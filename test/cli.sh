@@ -3442,9 +3442,11 @@ rms() {   # rms [VAR=val ...] -- <args...>
 check "rm: a delete refused while the box starts is tried again (#307)" 0 "removed work" \
   rms FAKE_REFUSE=2 -- work --force
 check "rm: ...three tries, the third went through (#307)" 0 "3" cat "$RDIR/tries"
-# shellcheck disable=SC2016  # expands in the child shell
-check "rm: ...and the refusals that did not matter are not printed (#307)" 1 "" bash -c '
-  env PATH="$1:$PATH" RSTATE="$1" FAKE_REFUSE=0 "$2" rm work --force 2>&1 | grep -q busy' _ "$RDIR" "$BOX"
+rm_notes() { rms FAKE_REFUSE=3 -- work --force | grep -c 'incus said .*busy running.*trying again'; }
+check "rm: ...and the first refusal is said, once (#307)" 0 "1" rm_notes
+rm_short() { echo 0 > "$RDIR/tries"; rm -f "$RDIR/gone"
+  timeout 2 env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 "$BOX" rm work --force </dev/null 2>&1; }
+check "rm: ...at once, so a caller with a shorter limit has the reason (#307)" 124 "busy running" rm_short
 check "rm: a failed try after which the box is gone is a success (#307)" 0 "removed work" \
   rms FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
 check "rm: ...after that one try (#307)" 0 "1" cat "$RDIR/tries"
@@ -3485,7 +3487,7 @@ case "$*" in
 esac
 SHIM
 chmod +x "$WRDIR/incus"
-sed 's/SECONDS - down)) -ge 10/SECONDS - down)) -ge 1/' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
+sed 's/SECONDS - down)) -ge 30/SECONDS - down)) -ge 1/' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
 wready() {   # wready [VAR=val ...] -- [flags]
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   : > "$WRDIR/log"
@@ -3501,7 +3503,18 @@ check "wait-ready: a box that is stopped is exit 4 (#310)" 4 "is not running" wr
 check "wait-ready: ...so is one in error (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --
 check "wait-ready: ...and it was not started (#310)" 0 "" wr_lacks '^start'
 check "wait-ready: a moment of STOPPED is no verdict (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=2 FAKE_STATE=STOPPED --
-check "wait-ready: ...ten seconds of it are, which the copy above shortened (#310)" 1 "" cmp -s "$BOX" "$WRDIR/box"
+check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310)" 1 "" cmp -s "$BOX" "$WRDIR/box"
+mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
+#!/bin/sh
+case "$*" in
+  "config get --expanded lab:work user.box") echo 1 ;;
+  'list lab:^work$ '*) echo STOPPED ;;
+  "exec "*) exit 1 ;;
+esac
+SHIM
+chmod +x "$WRDIR/r/incus"
+check "wait-ready --remote: a box stopped there is exit 4 too (#310)" 4 "is not running" \
+  env PATH="$WRDIR/r:$PATH" "$WRDIR/box" wait-ready work --remote lab --timeout 5
 check "wait-ready --booted: waits for the guest's systemd (#310)" 0 "ready: work" wready -- --booted
 check "wait-ready --booted: ...inside the guest, in one call (#310)" 0 "1" grep -c 'is-system-running --wait' "$WRDIR/log"
 check "wait-ready --booted: a degraded system has booted, and is named (#310)" 0 "some of its units failed" \
@@ -4207,6 +4220,9 @@ check "clone: a shimmed 'box new --from' runs to completion" 0 "cloned" \
   mintbox "$CLONELOG" new --name w2 --from work/authed
 check "clone: re-stamps the origin as a clone, not a mint (#103)" 0 "" \
   grep -qF 'user.box.origin=clone' "$CLONELOG"
+# shellcheck disable=SC2016  # awk's fields
+check "clone: gets its machine-id template before its first start (#311)" 0 "" \
+  awk '/^incus config metadata show w2/ { t = NR } /^incus start w2/ && !s { s = NR } END { exit !(t && s && t < s) }' "$CLONELOG"
 check "clone: names the source it was taken from — one hop (#103)" 0 "" \
   grep -qF 'user.box.origin.from=work/authed' "$CLONELOG"
 check "clone: re-stamps the box version that made THIS instance (#103)" 0 "" \
@@ -4745,12 +4761,16 @@ forensics() {   # forensics <instance> [bundle-root] — agent_forensics, out of
     eval "$(awk "/^forensic_line\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^keep_qemu_logs\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^agent_forensics\(\) \{/,/^\}/" "$1")"
-    agent_forensics "$2" "the finding this bundle was opened for."
+    agent_forensics "$2" "the finding this bundle was opened for." ${NEXT:+"$NEXT"}
   ' _ "$BOX" "$1" 2>&1
 }
 bundle_of() {   # bundle_of <instance> — drive it, and echo the bundle it reports
   forensics "$1" | sed -n 's/^box: forensics kept in \([^ ]*\) .*/\1/p' | tail -1
 }
+check "forensics: the bundle outlives the teardown, as it always said (#266)" 0 \
+  "they outlive the teardown this failure triggers:" forensics f307
+NEXT="the second start" check "forensics: ...or the second start, when that is what follows (#307)" 0 \
+  "they outlive the second start:" forensics f307
 F1=f266empty F2=f266read F3=f266guest F4=f266inst
 # THE DEFECT ITSELF. An empty console must not silence the report of the empty
 # console: before #266 the 'grep -v | tail | sed' exited 1 on a blank file,
@@ -5020,7 +5040,7 @@ check "clone identity: the reset restarts outright, after a sync (#311)" 0 "" ba
 # One STOPPED is not the end (#307), driven: the real wait_agent against a stub
 # whose state is a script. Each 'list' takes the next word of FAKE_STATES (the
 # last one repeats), 'start' switches to FAKE_AFTER_START, and the agent answers
-# once the state read last is RUNNING and FAKE_ANSWERS is set. 'sleep' is a
+# once the state read last is RUNNING, at the FAKE_ANSWERS'th try since the start. 'sleep' is a
 # no-op, so ten minutes of waiting cost none.
 # ---------------------------------------------------------------------------
 WDIR="$(mktemp -d)"
@@ -5028,29 +5048,31 @@ cat > "$WDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$WSTATE/log"
 case "$1" in
-  list) read -r now rest < "$WSTATE/states"
+  list) [ "$2" = "${FAKE_FILTER:-^work\$}" ] || exit 0   # another name, or a remote nobody has
+        read -r now rest < "$WSTATE/states" || now=""
         [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
         echo "$now" > "$WSTATE/now"; echo "$now" ;;
   start) [ -z "${FAKE_START_FAILS:-}" ] || { echo "Error: no" >&2; exit 1; }
-         echo "${FAKE_AFTER_START:-RUNNING}" > "$WSTATE/states" ;;
-  exec) [ -n "${FAKE_ANSWERS:-}" ] && [ "$(cat "$WSTATE/now")" = RUNNING ] ;;
+         echo "${FAKE_AFTER_START:-RUNNING}" > "$WSTATE/states"; echo 0 > "$WSTATE/execs" ;;
+  exec) n=$(( $(cat "$WSTATE/execs") + 1 )); echo "$n" > "$WSTATE/execs"
+        [ -n "${FAKE_ANSWERS:-}" ] && [ "$n" -ge "$FAKE_ANSWERS" ] && [ "$(cat "$WSTATE/now")" = RUNNING ] ;;
 esac
 SHIM
 printf '#!/bin/sh\nexit 0\n' > "$WDIR/sleep"
 chmod +x "$WDIR/incus" "$WDIR/sleep"
 waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
   local st="$1"; shift
-  mkdir -p "$WDIR/s"; : > "$WDIR/s/log"; echo "$st" > "$WDIR/s/states"; echo NONE > "$WDIR/s/now"
+  mkdir -p "$WDIR/s"; : > "$WDIR/s/log"; echo "$st" > "$WDIR/s/states"; echo NONE > "$WDIR/s/now"; echo 0 > "$WDIR/s/execs"
   # shellcheck disable=SC2016  # expands in the child shell, by design
   env PATH="$WDIR:$PATH" WSTATE="$WDIR/s" "$@" bash -c '
     set -euo pipefail
     die() { echo "box: $*" >&2; exit 1; }
-    agent_forensics() { echo "FORENSICS: $2" >&2; echo FORENSICS >> "$WSTATE/log"; }
+    agent_forensics() { echo "FORENSICS: $2 NEXT: ${3:-}" >&2; echo FORENSICS >> "$WSTATE/log"; }
     started_again=0
-    for f in box_state instance_is_running stays_down start_again wait_agent; do
+    for f in box_state exact_state instance_is_running stays_down start_again wait_agent; do
       eval "$(awk "/^$f\(\) \{/,/^\}/" "$1")"
     done
-    wait_agent work
+    wait_agent "${NAME:-work}"
     echo ANSWERED' _ "$BOX" 2>&1
 }
 starts_made() { grep -c '^start ' "$WDIR/s/log"; }
@@ -5058,6 +5080,14 @@ check "wait_agent: a box that reads STOPPED once and then runs is waited for (#3
   waits "STOPPED RUNNING" FAKE_ANSWERS=1
 check "wait_agent: ...with no extra start and no forensics (#307)" 1 "" \
   grep -qE '^start |FORENSICS' "$WDIR/s/log"
+check "wait_agent: one that reads STOPPED for most of 30 seconds is too (#307)" 0 "ANSWERED" \
+  waits "$(printf 'STOPPED %.0s' {1..15})RUNNING" FAKE_ANSWERS=1
+check "wait_agent: ...with no extra start (#307)" 1 "0" starts_made
+check "wait_agent: the extra start gets five minutes of its own (#307)" 0 "ANSWERED" waits "STOPPED" FAKE_ANSWERS=145
+check "wait_agent: the evidence kept before it does not speak of a teardown (#307)" 0 "NEXT: the second start" \
+  waits "STOPPED" FAKE_ANSWERS=1
+check "wait_agent: a box on a remote is looked up on that remote (#307)" 0 "ANSWERED" \
+  waits "STOPPED" FAKE_ANSWERS=1 NAME=lab:work FAKE_FILTER='lab:^work$'
 check "wait_agent: a box that stays STOPPED is started once more, and answers (#307)" 0 "ANSWERED" \
   waits "STOPPED" FAKE_ANSWERS=1
 check "wait_agent: ...once (#307)" 0 "1" starts_made
@@ -6437,11 +6467,12 @@ check "setup-host: ...and the fresh path does not converge on top of its create"
   grep -qF 'network set boxnet ipv6.address' "$W80/g3.log"
 
 # --- network_set: the old dnsmasq still holds the address (#314) ------------
+same_fn() { [ -s "$1" ] && cmp -s "$1" "$2"; }
 NSDIR="$(mktemp -d)"
 awk '/^network_set\(\) \{/,/^\}/' "$ROOT/host/setup-host.sh" > "$NSDIR/fn"
 awk '/^network_set\(\) \{/,/^\}/' "$ROOT/drill/doctor.sh" > "$NSDIR/fn2"
 check "network_set: extracted from setup-host.sh (guards the awk)" 0 "already in use" cat "$NSDIR/fn"
-check "network_set: setup-host's and doctor's copies are byte-identical (#314)" 0 "" cmp -s "$NSDIR/fn" "$NSDIR/fn2"
+check "network_set: setup-host's and doctor's copies are byte-identical, and there (#314)" 0 "" same_fn "$NSDIR/fn" "$NSDIR/fn2"
 cat > "$NSDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 echo "$*" >> "$NSLOG"
@@ -6612,12 +6643,25 @@ READY=(FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="
        FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_HAVE_ACL=1 FAKE_HAVE_PROFILE=1)
 nonft() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
   "${READY[@]}" "$@" bash "$W313/host/setup-host.sh"; }
-check "setup-host: a host without nft gets it (#313)" 0 "Host ready" nonft FAKE_SUDO_LOG="$W313/log"
-check "setup-host: ...whatever else is there (#313)" 0 "" grep -q 'apt-get .*install -y nftables' "$W313/log"
+check "setup-host: completes on a host without nft (#313)" 0 "Host ready" nonft FAKE_SUDO_LOG="$W313/log"
+check "setup-host: ...after installing nftables, with Incus already there (#313)" 0 "" grep -q 'apt-get .*install -y nftables' "$W313/log"
 # shellcheck disable=SC2016  # expands in the child shell
 check "setup-host: ...before Incus is installed (#313)" 0 "" bash -c '
   n="$(grep -n "apt_get install -y nftables" "$1" | cut -d: -f1)"; i="$(grep -n "apt_get install -y incus" "$1" | cut -d: -f1)"
   [ -n "$n" ] && [ -n "$i" ] && [ "$n" -lt "$i" ]' _ "$ROOT/host/setup-host.sh"
+# An installed copy, with the note its installer left beside versions/.
+mkdir -p "$W313/i/versions/1"; cp -r "$ROOT/host" "$ROOT/VERSION" "$ROOT/profiles" "$W313/i/versions/1/"
+installed() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
+  "${READY[@]}" "$@" bash "$W313/i/versions/1/host/setup-host.sh"; }
+check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_SUDO_LOG="$W313/done"
+check "setup-host: ...and takes the installer's note away (#313)" 0 "" \
+  grep -qxF "sudo rm -f $W313/i/host-setup-incomplete" "$W313/done"
+check "setup-host: a run that does not complete leaves the note (#313)" 1 "" installed FAKE_NO_DROP=1 FAKE_SUDO_LOG="$W313/undone"
+check "setup-host: ...not touched at all (#313)" 1 "" grep -q host-setup-incomplete "$W313/undone"
+for u in box-firewall box-firewall-early; do
+  check "setup-host: enables $u for the next boot (#312)" 0 "" grep -qE "systemctl enable( .*)? $u.service( |\$)" "$W313/done"
+  check "setup-host: ...and starts it now (#312)" 0 "" grep -qE "systemctl restart( .*)? $u.service( |\$)" "$W313/done"
+done
 check "setup-host: an Incus on xtables is restarted when nothing runs (#313)" 0 "no instance is running" \
   runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES='old,STOPPED' FAKE_SUDO_LOG="$W313/idle"
 check "setup-host: ...really (#313)" 0 "" grep -qxF 'sudo systemctl restart incus' "$W313/idle"
@@ -8446,8 +8490,11 @@ check "box-firewall-early: ...which default dependencies would undo (#312)" 0 ""
 check "box-firewall.service: puts Incus into the boot (#312)" 0 "" unit_has box-firewall.service "Wants=network.target incus.service"
 check "box-firewall.service: ...and runs after it (#312)" 0 "" \
   unit_has box-firewall.service "After=network.target nftables.service docker.service incus.service"
-check "box-firewall.service: ...with nothing ordered before Incus, so a drop-in that says After= fits (#312)" 1 "" \
-  grep -q '^Before=' "$ROOT/host/box-firewall.service"
+# A host may carry a drop-in of its own that orders this unit after Incus. A
+# Before= here would then close a circle, and systemd breaks one by leaving a
+# unit out of the boot.
+check "box-firewall.service: ...and never says Before=, Incus or other (#312)" 1 "" \
+  grep -qE '^[[:space:]]*Before[[:space:]]*=' "$ROOT/host/box-firewall.service"
 for u in box-firewall-early box-firewall; do
   check "$u: never requires Incus (#312)" 1 "" grep -qE '^(Requires|BindsTo|Requisite)=' "$ROOT/host/$u.service"
   check "$u: runs again when nftables restarts (#312)" 0 "" unit_has "$u.service" "PartOf=nftables.service"
@@ -8481,14 +8528,11 @@ chmod +x "$STD/systemctl"; awk '/^firewall_units_down\(\) \{/,/^\}/' "$ROOT/dril
 down() { env PATH="$STD:$PATH" "$@" bash -c '. "$1"; firewall_units_down "$2"' _ "$STFN" "$ROOT/host"; }
 check "doctor: two firewall units that are enabled and active are not named (#312)" 0 "" nothing down
 check "doctor: ...one that failed is (#312)" 0 "box-firewall-early.service is failed" down FAKE_DOWN=box-firewall-early.service
-# shellcheck disable=SC2016  # a literal in the target file
-check "setup-host: starts both firewall units (#312)" 0 "" \
-  grep -qxF '$SUDO systemctl restart box-firewall-early.service box-firewall.service' "$ROOT/host/setup-host.sh"
 for f in host/setup-host.sh drill/doctor.sh; do
   awk '/^has_box_drop\(\) \{/,/^\}/' "$ROOT/$f" > "$STD/$(basename "$f").fn"
 done
 check "has_box_drop: extracted from setup-host.sh (guards the awk)" 0 "ibrname boxnet" cat "$STD/setup-host.sh.fn"
-check "has_box_drop: setup-host's and doctor's copies are byte-identical (#312)" 0 "" cmp -s "$STD/setup-host.sh.fn" "$STD/doctor.sh.fn"
+check "has_box_drop: setup-host's and doctor's copies are byte-identical, and there (#312)" 0 "" same_fn "$STD/setup-host.sh.fn" "$STD/doctor.sh.fn"
 # shellcheck disable=SC2016  # expands in the child shell
 drop_in() { bash -c '. "$1"; printf "table bridge box {\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n%s\n\t}\n}\n" "$2" | has_box_drop' _ "$STD/setup-host.sh.fn" "$1"; }
 for r in $'\t\tmeta ibrname "boxnet" meta obrname "boxnet" drop' '  ibrname "boxnet"  obrname "boxnet"  drop ' \

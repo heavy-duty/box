@@ -729,8 +729,8 @@ box help [<command>]         # full help, or one command's page
 
 Every command takes `--help`, and options come after the command
 (`box list --json`). Exit status: `0` ok, `1` it went wrong, `2` you asked
-wrong. `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed;
-`setup-host` and `install.sh` use `3` for a host that is not ready yet.
+wrong. `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed
+for 30 seconds; `setup-host` and `install.sh` use `3` for a host that is not ready yet.
 
 The three lifecycle verbs also take `all` where a box name goes — `box
 restart all`, `box start all`, `box down all`. `all` means exactly the boxes

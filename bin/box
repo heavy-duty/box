@@ -627,8 +627,8 @@ units counts as booted, with a line that says so. --timeout is in seconds, 300
 unless given.
 
 Exit status: 0 ready, 3 not ready in time, 4 the box is stopped or failed. The
-4 is given once the box has been down for ten seconds: a box that restarts
-itself reads as stopped for a moment. 1 and 2 are the usual error and usage
+4 is given once the box has been down for 30 seconds: a box that restarts
+itself reads as stopped meanwhile. 1 and 2 are the usual error and usage
 error. It starts nothing: a box that is stopped stays stopped.
 EOF
       ;;
@@ -1803,8 +1803,8 @@ keep_qemu_logs() {   # $1 = instance, $2 = the bundle
   cp "/run/incus/$run/qemu.conf" "$dir/qemu.conf" 2>/dev/null || true
 }
 
-agent_forensics() {   # $1 = instance, $2 = the one-line finding
-  local n="$1" what="$2" dir="" clog crc=0 origin
+agent_forensics() {   # $1 = instance, $2 = the one-line finding, $3 = what comes next
+  local n="$1" what="$2" next="${3:-the teardown this failure triggers}" dir="" clog crc=0 origin
   echo "box: $what" >&2
   # Never fatal, any of it. This runs on the way to 'die' and its whole job is
   # to leave evidence; a diagnostic that can itself kill the run replaces the
@@ -1813,7 +1813,7 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
   if [ -z "$dir" ]; then
     echo "box: NO FORENSICS COULD BE KEPT — box could not create a private" >&2
     echo "box: directory under ${TMPDIR:-/tmp}. Read the guest by hand, before" >&2
-    echo "box: the teardown this failure triggers takes it:" >&2
+    echo "box: $next takes it:" >&2
     echo "box:   incus console $n --show-log" >&2
     echo "box:   incus info $n --show-log" >&2
     return 0
@@ -1832,7 +1832,8 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
       && : >"$dir/state.txt" ) 2>/dev/null; then
     echo "box: THE BUNDLE COULD NOT BE WRITTEN — $dir would not take the" >&2
     echo "box: capture files (no space left? read-only filesystem?), so box" >&2
-    echo "box: kept nothing. Read the guest by hand before the teardown:" >&2
+    echo "box: kept nothing. Read the guest by hand before" >&2
+    echo "box: $next:" >&2
     echo "box:   incus console $n --show-log" >&2
     echo "box:   incus info $n --show-log" >&2
     return 0
@@ -1849,7 +1850,7 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
   timeout -k 5 15 incus info "$n" </dev/null >"$dir/state.txt" 2>&1 || true
   keep_qemu_logs "$n" "$dir"
 
-  echo "box: forensics kept in $dir — they outlive the teardown this failure triggers:" >&2
+  echo "box: forensics kept in $dir — they outlive $next:" >&2
   # The console is always named: empty or not, the analysis below says which
   # empty it is, and that IS the finding. The other three are named only when
   # they hold something, because a line pointing at an empty file is the same
@@ -1932,9 +1933,16 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
 # as a substring, which is what box_state's other callers want and is wrong
 # here, where 'work2' answering for 'work' would end work's wait on a state
 # that was never work's.
+exact_state() {   # $1 = instance, with its remote in front if it has one
+  local r=""
+  case "$1" in *:*) r="${1%%:*}:" ;; esac
+  # The remote stays outside the anchor: Incus reads '^r:name$' as a remote '^r'.
+  box_state "$r^${1#"$r"}\$" | tr -d '" '
+}
+
 instance_is_running() {   # $1 = instance. False only on a state that says so.
   local st
-  st="$(box_state "^$1\$" | tr -d '" ')" || st=""
+  st="$(exact_state "$1")" || st=""
   case "$st" in
     STOPPED|ERROR) return 1 ;;
     *)             return 0 ;;   # RUNNING, STARTING, or nothing was read
@@ -1945,10 +1953,13 @@ instance_is_running() {   # $1 = instance. False only on a state that says so.
 # start and between the two halves of a guest's own reboot, and every new VM
 # reboots itself once on its first boot. One look that fell into that gap gave
 # up a box Incus was already starting again. So: down only when every look over
-# ten seconds says so.
+# 30 seconds says so. A number, because Incus shows nothing better: a restart
+# the guest began has no entry in 'incus operation list', and the instance's own
+# record says STOPPED in it as after a real stop. And not a short one: a second
+# start inside that restart is not refused, it runs beside the first.
 stays_down() {   # $1 = instance
   local _
-  for _ in 1 2 3 4 5; do
+  for _ in {1..15}; do
     if instance_is_running "$1"; then return 1; fi
     sleep 2
   done
@@ -1964,11 +1975,11 @@ started_again=0
 start_again() {   # $1 = instance. True when there is something to wait for.
   local st
   [ "$started_again" -eq 0 ] || return 1
-  st="$(box_state "^$1\$" | tr -d '" ')" || st=""
+  st="$(exact_state "$1")" || st=""
   [ "$st" = STOPPED ] || return 1
   started_again=1
   # Evidence first: the start below moves this boot's qemu.log aside.
-  agent_forensics "$1" "$1 stopped during its first boot and stayed stopped. Starting it once more (#307)."
+  agent_forensics "$1" "$1 stopped during its first boot and stayed stopped. Starting it once more (#307)." "the second start"
   incus start "$1" </dev/null >&2 || instance_is_running "$1"
 }
 
@@ -3252,7 +3263,7 @@ cmd_wait_ready() {
       down=""
     else
       down="${down:-$SECONDS}"
-      if [ $((SECONDS - down)) -ge 10 ]; then
+      if [ $((SECONDS - down)) -ge 30 ]; then
         echo "box: $box is not running, so it will not become ready. Start it: box start $box" >&2
         return 4
       fi
@@ -3655,7 +3666,7 @@ still_listed() {   # yes | no | unknown — an unreadable list is not an absence
   if [ -n "$left" ]; then echo yes; else echo no; fi
 }
 cmd_rm() {
-  local err rc end=$((SECONDS + 30))
+  local err rc said="" end=$((SECONDS + 30))
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
   while :; do
     rc=0; err="$(incus delete -f "$inst" </dev/null 2>&1)" || rc=$?
@@ -3665,6 +3676,9 @@ cmd_rm() {
       printf '%s\n' "${err:-Incus reported no error, but the box is still listed.}" >&2
       die "could not remove ${args[0]}, incus said why above"
     fi
+    # At once, not after the 30 seconds: the caller may have less patience.
+    [ -n "$said" ] || echo "box: incus said \"${err%%$'\n'*}\"; trying again for up to 30 seconds" >&2
+    said=1
     sleep 2
   done
   echo "box: removed ${args[0]}"
