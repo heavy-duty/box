@@ -720,7 +720,8 @@ box help [<command>]         # full help, or one command's page
 
 Every command takes `--help`, and options come after the command
 (`box list --json`). Exit status: `0` ok, `1` it went wrong, `2` you asked
-wrong.
+wrong. `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed;
+`setup-host` and `install.sh` use `3` for a host that is not ready yet.
 
 The three lifecycle verbs also take `all` where a box name goes — `box
 restart all`, `box start all`, `box down all`. `all` means exactly the boxes
@@ -942,6 +943,30 @@ files are re-read at every boot and every `setup-host` too. `box doctor` lists
 the active ports, and `teardown-host` leaves the directory alone, because the
 files belong to the tools that wrote them. To check that the installed
 firewall reads drop-ins: `box-firewall --supports dropins` (exit 0).
+
+### From a VM to a program on the host: vsock (#309)
+
+A VM box can connect to the host over vsock (`AF_VSOCK`), which is not a
+network: no address, no route, no DNS. The host is CID 2, and a program there
+listens on a port of its own choosing. box does not set this up and does not
+stop it.
+
+- **The box's network rules do not apply to it.** Every program on the host
+  that listens on vsock can be reached by every VM on the host. Incus listens
+  there itself, for its guest agent. So a listener is open to all of them, and
+  has to decide for each connection whether it wants that caller.
+- **The caller is known by its CID**, a number the host's kernel gives, not
+  the guest. `box info <box> --json` has it in `config`, as
+  `volatile.vsock_id`, and `user.box.id` beside it. Take the caller from
+  there, never from what it says, and refuse a CID that is no running box's.
+- **Look it up for each connection.** Incus draws the number at the first
+  start and keeps it over restarts, and a clone gets one of its own. But a
+  stopped box does not hold its number: if another VM has it when the box
+  starts, Incus draws a new one.
+- **VM boxes only.** A container has no CID of its own.
+
+What box promises is the field in `box info --json`, and that `box-isolate`
+and the host firewall are the same whether or not anything listens on vsock.
 
 ### Measured, not claimed
 

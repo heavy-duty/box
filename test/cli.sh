@@ -3516,6 +3516,23 @@ check "wait-ready: its flags are refused elsewhere (#310)" 2 "'box wait-ready' f
 check "wait-ready: the exit statuses are in the help (#310)" 0 "3 not ready in time, 4 the box is stopped" "$BOX" help wait-ready
 rm -rf "$WRDIR"
 
+# --- the CID is a field callers may rely on (#309) --------------------------
+VSDIR="$(mktemp -d)"
+cat > "$VSDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+case "$*" in
+  "config get --expanded work user.box") echo 1 ;;
+  "list work --format json") echo '[{"name":"work","config":{"user.box.id":"b-1","volatile.vsock_id":"3735928559"}}]' ;;
+esac
+SHIM
+chmod +x "$VSDIR/incus"
+check "info --json: carries the VM's vsock CID beside the box id (#309)" 0 '"user.box.id":"b-1","volatile.vsock_id":"3735928559"' \
+  env PATH="$VSDIR:$PATH" "$BOX" info work --json
+# shellcheck disable=SC2016  # expands in the child shell
+check "README: names the field, and says the network rules do not cover vsock (#309)" 0 "" bash -c '
+  tr "\n" " " < "$1/README.md" | tr -s " " | grep -qF "network rules do not apply to it" && grep -qF "volatile.vsock_id" "$1/README.md"' _ "$ROOT"
+rm -rf "$VSDIR"
+
 # --- snapshot rm (#308) -----------------------------------------------------
 SDIR="$(mktemp -d)"
 cat > "$SDIR/incus" <<'SHIM'
