@@ -667,6 +667,29 @@ PRESEED
   fi
 fi
 
+# 'incus network set', tried again while the old DNS service still holds the
+# address (#314). Each set makes Incus stop the bridge's dnsmasq and start a new
+# one at once; now and then the old socket is not free yet, and Incus answers
+# "Address already in use" and puts the old settings back. A second later it
+# works. Only that error is waited out, four times at most; any other fails here
+# as it always did. host/setup-host.sh and drill/doctor.sh carry the same copy,
+# and test/cli.sh diffs the two.
+network_set() {   # network_set <network> <key=value...>
+  local try err
+  for try in 1 2 3 4 5; do
+    if err="$(incus network set "$@" 2>&1)"; then return 0; fi
+    case "$try:$err" in
+      5:*) break ;;
+      *"Address already in use"*) ;;
+      *) break ;;
+    esac
+    echo "$1: the old DNS service still holds the address, trying again ($try of 4)" >&2
+    sleep 1
+  done
+  printf '%s\n' "$err" >&2
+  return 1
+}
+
 # Isolated NAT network. IPv6 off: one less egress path to reason about.
 # The default is 10.88 — not 10.87: a pre-rename host may still carry
 # claudenet on 10.87 with legacy boxes attached — two bridges must not claim
@@ -713,7 +736,7 @@ else
       echo "         nothing, so what is attached to the bridge is unknown. Converging" >&2
       echo "         RENUMBERS it, so nothing was changed. Check the daemon and re-run." >&2
     elif [ -z "$attached" ]; then
-      incus network set boxnet ipv4.address="$BOX_GW/24"
+      network_set boxnet ipv4.address="$BOX_GW/24"
       echo "boxnet: ipv4.address converged $BOXNET_IPV4_DRIFT -> $BOX_GW/24 (nothing attached)"
       unset BOXNET_IPV4_DRIFT
     else
@@ -730,7 +753,7 @@ else
   # The isolation contract's own keys, converged unconditionally. Neither
   # depends on the operator's subnet choice, and both are safe to set with
   # instances attached — which is the whole difference from the key above.
-  incus network set boxnet ipv6.address=none ipv4.nat=true
+  network_set boxnet ipv6.address=none ipv4.nat=true
 fi
 
 # ACL: default egress allow (internet), explicit drops for private space.
@@ -767,7 +790,7 @@ incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create b
   done
   printf 'ingress: []\n'
 } | incus network acl edit box-isolate
-incus network set boxnet security.acls=box-isolate \
+network_set boxnet security.acls=box-isolate \
   security.acls.default.egress.action=allow \
   security.acls.default.ingress.action=drop
 
@@ -777,7 +800,7 @@ incus network set boxnet security.acls=box-isolate \
 # from inside one box resolved another's name and address. Connection blocked,
 # reconnaissance wide open. dns.mode=none stops it registering instance records;
 # forwarding for public names is unaffected (verified live).
-incus network set boxnet dns.mode=none
+network_set boxnet dns.mode=none
 
 # A box's resolver must not be a function of the host's VPN posture (#33).
 # The bridge's dnsmasq forwards to whatever sits in the HOST's /etc/resolv.conf
@@ -790,7 +813,7 @@ incus network set boxnet dns.mode=none
 # lever — the bridge has no first-class upstream key. Verified live on the
 # drill host: pin applied, box resolves, cold mint survives.
 BOX_DNS="${BOX_DNS:-1.1.1.1 8.8.8.8}"
-incus network set boxnet raw.dnsmasq \
+network_set boxnet raw.dnsmasq \
   "$(printf 'no-resolv\n'; for s in $BOX_DNS; do printf 'server=%s\n' "$s"; done)"
 
 # Sibling isolation itself is NOT an ACL rule — an L3 ACL never sees frames

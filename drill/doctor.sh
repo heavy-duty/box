@@ -375,6 +375,29 @@ fi
 # a bare host went 84/84 green minutes after this doctor called it unfit.
 FRESH=0
 
+# 'incus network set', tried again while the old DNS service still holds the
+# address (#314). Each set makes Incus stop the bridge's dnsmasq and start a new
+# one at once; now and then the old socket is not free yet, and Incus answers
+# "Address already in use" and puts the old settings back. A second later it
+# works. Only that error is waited out, four times at most; any other fails here
+# as it always did. host/setup-host.sh and drill/doctor.sh carry the same copy,
+# and test/cli.sh diffs the two.
+network_set() {   # network_set <network> <key=value...>
+  local try err
+  for try in 1 2 3 4 5; do
+    if err="$(incus network set "$@" 2>&1)"; then return 0; fi
+    case "$try:$err" in
+      5:*) break ;;
+      *"Address already in use"*) ;;
+      *) break ;;
+    esac
+    echo "$1: the old DNS service still holds the address, trying again ($try of 4)" >&2
+    sleep 1
+  done
+  printf '%s\n' "$err" >&2
+  return 1
+}
+
 head_ "Network — boxnet"
 if incus network show boxnet >/dev/null 2>&1; then
   # dns.mode=none is SHIPPED — it is what stops a box enumerating its siblings
@@ -385,7 +408,7 @@ if incus network show boxnet >/dev/null 2>&1; then
   else
     no "dns.mode = ${dns:-<unset>} — a box can RESOLVE its siblings' names and addresses"
     inf "fix:  re-run:  box setup-host"
-    [ "$FIX" = 1 ] && { incus network set boxnet dns.mode=none && inf "set: dns.mode=none"; }
+    [ "$FIX" = 1 ] && { network_set boxnet dns.mode=none && inf "set: dns.mode=none"; }
   fi
   # ipv4.address was PRINTED here and never judged, in a section whose whole
   # job is to judge — so a bridge that had lost the key read as a clean line.
@@ -426,7 +449,7 @@ if incus network show boxnet >/dev/null 2>&1; then
     elif [ -z "$live" ]; then
       hold "ipv4.address — the bridge holds no address here, so there is nothing to converge it TO; 'box setup-host' decides the subnet, this tool never does"
     elif [ "$FIX" = 1 ]; then
-      incus network set boxnet ipv4.address="$live" \
+      network_set boxnet ipv4.address="$live" \
         && inf "set: ipv4.address=$live (the address the bridge already holds)"
     fi
   fi
@@ -463,7 +486,7 @@ if incus network show boxnet >/dev/null 2>&1; then
   else
     no "ipv6.address = ${ipv6:-<unset>} — IPv6 is on and NOT covered by any ACL rule"
     inf "fix:  re-run:  box setup-host   (it converges this key now, #227)"
-    [ "$FIX" = 1 ] && { incus network set boxnet ipv6.address=none && inf "set: ipv6.address=none"; }
+    [ "$FIX" = 1 ] && { network_set boxnet ipv6.address=none && inf "set: ipv6.address=none"; }
   fi
 else
   FRESH=1
@@ -839,12 +862,12 @@ fi
 
 if [ "$PIN" = 1 ]; then
   head_ "Pinning boxnet's resolver (issue #33)"
-  if incus network set boxnet raw.dnsmasq "$(printf 'no-resolv\nserver=1.1.1.1\nserver=8.8.8.8\n')" 2>/tmp/pin.err; then
+  if network_set boxnet raw.dnsmasq "$(printf 'no-resolv\nserver=1.1.1.1\nserver=8.8.8.8\n')" 2>/tmp/pin.err; then
     ok "set raw.dnsmasq: no-resolv + 1.1.1.1 + 8.8.8.8 — dnsmasq now ignores /etc/resolv.conf"
     inf "a box's DNS no longer depends on the host's VPN state, and MagicDNS is out of the path"
     inf "re-run the drill; if the cold mint now succeeds, issue #33 is confirmed and the fix belongs in setup-host.sh"
   else
-    no "incus rejected raw.dnsmasq: $(head -1 /tmp/pin.err 2>/dev/null)"
+    no "incus rejected raw.dnsmasq: $(tail -1 /tmp/pin.err 2>/dev/null)"
     inf "then raw.dnsmasq is the wrong lever and #33 needs a different mechanism — say so on the issue"
   fi
 fi

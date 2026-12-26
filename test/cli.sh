@@ -6229,6 +6229,40 @@ check "setup-host: ...the ACL carve-out follows the pick" 0 "" \
 check "setup-host: ...and the fresh path does not converge on top of its create" 1 "" \
   grep -qF 'network set boxnet ipv6.address' "$W80/g3.log"
 
+# --- network_set: the old dnsmasq still holds the address (#314) ------------
+NSDIR="$(mktemp -d)"
+awk '/^network_set\(\) \{/,/^\}/' "$ROOT/host/setup-host.sh" > "$NSDIR/fn"
+awk '/^network_set\(\) \{/,/^\}/' "$ROOT/drill/doctor.sh" > "$NSDIR/fn2"
+check "network_set: extracted from setup-host.sh (guards the awk)" 0 "already in use" cat "$NSDIR/fn"
+check "network_set: setup-host's and doctor's copies are byte-identical (#314)" 0 "" cmp -s "$NSDIR/fn" "$NSDIR/fn2"
+cat > "$NSDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+echo "$*" >> "$NSLOG"
+[ "$(wc -l < "$NSLOG")" -gt "${FAKE_REFUSE:-0}" ] || { echo "Error: ${FAKE_REASON:-dnsmasq: failed to create listening socket for 10.88.0.1: Address already in use}" >&2; exit 1; }
+SHIM
+printf '#!/bin/sh\nexit 0\n' > "$NSDIR/sleep"; chmod +x "$NSDIR/incus" "$NSDIR/sleep"
+nset() {   # nset [VAR=val ...]
+  : > "$NSDIR/log"
+  # shellcheck disable=SC2016  # expands in the child shell, by design
+  env PATH="$NSDIR:$PATH" NSLOG="$NSDIR/log" "$@" \
+    bash -c 'set -euo pipefail; . "$1"; network_set boxnet dns.mode=none a="b c"; echo SET' _ "$NSDIR/fn" 2>&1
+}
+nset_calls() { wc -l < "$NSDIR/log" | tr -d ' '; }
+check "network_set: an address still held is tried again (#314)" 0 "SET" nset FAKE_REFUSE=2
+check "network_set: ...until it goes through (#314)" 0 "3" nset_calls
+check "network_set: ...with the same arguments (#314)" 0 "3" grep -cxF 'network set boxnet dns.mode=none a=b c' "$NSDIR/log"
+check "network_set: it gives up, with Incus's reason (#314)" 1 "failed to create listening socket" nset FAKE_REFUSE=99
+check "network_set: ...after five tries (#314)" 0 "5" nset_calls
+check "network_set: any other error fails at once (#314)" 1 "Unsupported" nset FAKE_REFUSE=99 FAKE_REASON=Unsupported
+check "network_set: ...after one try (#314)" 0 "1" nset_calls
+rm -rf "$NSDIR"
+# EVERY such call: a line that runs 'incus network set' itself, and is neither
+# the helper nor a hint printed for a reader, is one that can still fail so.
+# shellcheck disable=SC2016  # expands in the child shell
+check "network_set: setup-host and doctor call nothing else (#314)" 1 "" bash -c '
+  grep -nE "incus network set" "$1/host/setup-host.sh" "$1/drill/doctor.sh" \
+    | grep -vE ":[0-9]+:( *#| *(echo|inf|hold) )|err=\"\$\(incus network set "' _ "$ROOT"
+
 # --- used_by_instances: is anything ATTACHED to the bridge? (#227) ----------
 # The read that decides whether setup-host may converge ipv4.address, and
 # whether doctor's --fix may. Pure text in, names out — the valid_subnet seam,
@@ -7534,7 +7568,7 @@ check "doctor: no finding blames phase D for a mutation" 1 "" \
 # comment the same change writes proves only that the change agrees with
 # itself, and the reader needs the two claims out and these five in.
 check "doctor: --fix still restores dns.mode=none" 0 "" \
-  grep -qF 'incus network set boxnet dns.mode=none' "$ROOT/drill/doctor.sh"
+  grep -qF 'network_set boxnet dns.mode=none' "$ROOT/drill/doctor.sh"
 check "doctor: --fix still removes an @internal ACL rule" 0 "" \
   grep -qF 'incus network acl rule remove box-isolate' "$ROOT/drill/doctor.sh"
 check "doctor: --fix still deletes all eight leftover drill boxes" 0 "" \
