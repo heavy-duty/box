@@ -246,6 +246,7 @@ CMDS=(
   "down^<box>|all [--force]^box,fleet,forceable^Stop a box — or all of yours — keeping state ('start' resumes it); --force if it is wedged^incus:stop^stopped {}"
   "start^<box>|all^box,fleet^Start a stopped box, or all of yours^incus:start^started {}"
   "restart^<box>|all^box,fleet^Restart a box, or all of yours — one incus call, not stop-then-start^incus:restart^restarted {}"
+  "wait-ready^<box> [--booted] [--timeout <seconds>]^box^Wait until a box takes 'box exec' — or, with --booted, until its system has finished starting^fn:cmd_wait_ready^"
   "rm^<box> [--force]^box,confirm^Delete a box and its snapshots — irreversible, and it asks first^fn:cmd_rm^^delete {} and all its snapshots"
   "expose^<box> <port> [<host-port>] | --list | --remove <port>^box^Forward a box port to the host's loopback — see a dev server^fn:cmd_expose^"
   "incus^<box> -- <args...>^box^Escape hatch: run any incus command against a box^fn:cmd_incus^"
@@ -613,6 +614,24 @@ with the --from line to clone one.
   box info work
 EOF
 ;;
+    wait-ready) cat <<'EOF'
+Wait until a box can be used, in one call.
+
+  box start work && box wait-ready work
+  box wait-ready work --booted --timeout 120
+
+It returns when 'box exec' works: for a VM that is when its guest agent
+answers, for a container when it runs. With --booted it goes on until the
+guest's systemd has finished starting, and a system that started with failed
+units counts as booted, with a line that says so. --timeout is in seconds, 300
+unless given.
+
+Exit status: 0 ready, 3 not ready in time, 4 the box is stopped or failed. The
+4 is given once the box has been down for ten seconds: a box that restarts
+itself reads as stopped for a moment. 1 and 2 are the usual error and usage
+error. It starts nothing: a box that is stopped stays stopped.
+EOF
+      ;;
     checkup) cat <<'EOF'
 Report whether one guest is fit to do its work. This is deliberately separate
 from 'box doctor': doctor asks whether the HOST is fit to mint and isolate
@@ -1338,7 +1357,7 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "$(id -un)" ] && [ -e "$SHARE_DI
   AS_SHARED=1
   export VISUAL=/bin/false EDITOR=/bin/false
   case "${1:-help}" in
-    new|list|info|checkup|shell|root|exec|cp|snapshot|restore|rm|down|start|restart|rename|help|version|-h|--help|-V|--version) ;;
+    new|list|info|checkup|shell|root|exec|cp|snapshot|restore|rm|down|start|restart|wait-ready|rename|help|version|-h|--help|-V|--version) ;;
     *) echo "box --as $(id -un): '${1:-}' is not available to a shared tenant's members — it reaches the host as $(id -un) (#287). Ask an admin." >&2
        exit 2 ;;
   esac
@@ -1352,6 +1371,7 @@ case "$cmd" in
 esac
 
 args=()
+booted="" wait_timeout=""
 # The host verbs hand EVERY argument to the script they wrap, verbatim
 # (#282, #283): box's own flags (--memory, --cpu, --force, --name …) must not
 # be parsed out first, or 'box grant --memory 16GiB' silently loses its cap —
@@ -1368,6 +1388,8 @@ while [ $# -gt 0 ]; do
     --template) [ $# -ge 2 ] || usage_error "--template needs a value"; template="$2"; shift 2 ;;
     --autostart) autostart=1; shift ;;
     --require-vm) require_vm=1; shift ;;
+    --booted) booted=1; shift ;;
+    --timeout) [ $# -ge 2 ] || usage_error "--timeout needs a value"; wait_timeout="$2"; shift 2 ;;
     --role) refuse_role ;;
     --size) [ $# -ge 2 ] || usage_error "--size needs a value"; size="$2"; shift 2 ;;
     --user) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--user needs a value"; fi; user="$2"; shift 2 ;;
@@ -1419,6 +1441,10 @@ if [ -n "$user" ]; then
 fi
 if [ "$autostart$require_vm" != 00 ] && [ "$cmd" != new ]; then
   usage_error "--autostart and --require-vm are 'box new' flags (got one on '$cmd')"
+fi
+
+if [ -n "$booted$wait_timeout" ] && [ "$cmd" != wait-ready ]; then
+  usage_error "--booted and --timeout are 'box wait-ready' flags (got one on '$cmd')"
 fi
 
 # --- preconditions ---------------------------------------------------------
@@ -3190,6 +3216,43 @@ cmd_info() {
 # for mutation — the incident's unprivileged journalctl returned an empty
 # answer indistinguishable from "no OOM". The probe still treats an explicit
 # read failure as unknown, never clean.
+# One call that returns when the box can be used (#310). Inside it asks once a
+# second: the Incus that Debian ships has no event for an agent that has
+# connected, so there is nothing to wait on. When it has one, this is the only
+# place that changes. Callers get the exit status either way.
+cmd_wait_ready() {
+  local box="${args[0]}" limit="${wait_timeout:-300}" end left down="" state=""
+  [ ${#args[@]} -eq 1 ] || usage_error "usage: $(synopsis_of wait-ready)"
+  [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || usage_error "--timeout takes whole seconds, at least 1 (got '$limit')"
+  end=$((SECONDS + limit))
+  while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
+    if timeout -k 5 "$left" incus exec "$inst" -- true </dev/null >/dev/null 2>&1; then
+      [ -n "$booted" ] || { echo "ready: $box"; return 0; }
+      # A guest that reboots here breaks the call, and the loop starts again.
+      left=$((end - SECONDS)); [ "$left" -gt 0 ] || break
+      state="$(timeout -k 5 "$left" incus exec "$inst" -- systemctl is-system-running --wait </dev/null 2>/dev/null | tr -d '\r')" || true
+      case "$state" in
+        running)  echo "ready: $box"; return 0 ;;
+        degraded) echo "ready: $box"
+                  echo "box: note — $box has started, but some of its units failed: box exec $box -- systemctl --failed" >&2
+                  return 0 ;;
+      esac
+      down=""
+    elif instance_is_running "$inst"; then
+      down=""
+    else
+      down="${down:-$SECONDS}"
+      if [ $((SECONDS - down)) -ge 10 ]; then
+        echo "box: $box is not running, so it will not become ready. Start it: box start $box" >&2
+        return 4
+      fi
+    fi
+    sleep 1
+  done
+  echo "box: $box was not ${booted:+fully }ready within $limit seconds${state:+ (its system says: $state)}" >&2
+  return 3
+}
+
 cmd_checkup() {
   local script="$root/guest/checkup.sh" type seed swap_policy
   [ -f "$script" ] || die "guest checkup script not found at $script — re-run install.sh"

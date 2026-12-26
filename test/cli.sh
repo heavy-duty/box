@@ -3464,6 +3464,58 @@ check "rm: a second name is refused, never deleted unchecked (#307)" 2 "takes on
 check "rm: ...and nothing was deleted (#307)" 0 "0" cat "$RDIR/tries"
 rm -rf "$RDIR"
 
+# --- wait-ready (#310) ------------------------------------------------------
+# The stub answers 'exec … true' from the FAKE_AGENT_AFTER'th try on, and
+# is-system-running from FAKE_SYSTEM, a word a call, the last one staying.
+WRDIR="$(mktemp -d)"
+cat > "$WRDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$WRLOG"
+case "$*" in
+  "config get --expanded work user.box") echo 1 ;;
+  "list "*) echo "${FAKE_STATE:-RUNNING}" ;;
+  "exec work -- true") [ "$(grep -cx 'exec work -- true' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ;;
+  "exec work -- systemctl is-system-running --wait")
+    # shellcheck disable=SC2206
+    w=(${FAKE_SYSTEM:-running}); n="$(grep -c is-system-running "$WRLOG")"
+    [ "$n" -le "${#w[@]}" ] || n="${#w[@]}"; w="${w[$((n - 1))]}"
+    [ "$w" != CUT ] || exit 1
+    echo "$w"; [ "$w" = running ] ;;
+esac
+SHIM
+chmod +x "$WRDIR/incus"
+sed 's/SECONDS - down)) -ge 10/SECONDS - down)) -ge 1/' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
+wready() {   # wready [VAR=val ...] -- [flags]
+  local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  : > "$WRDIR/log"
+  env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "${e[@]+"${e[@]}"}" "$WRDIR/box" wait-ready work "$@" </dev/null 2>&1
+}
+wr_lacks() { ! grep -q -- "$1" "$WRDIR/log"; }
+check "wait-ready: a box that takes exec is ready (#310)" 0 "ready: work" wready --
+check "wait-ready: ...and its boot was not asked about (#310)" 0 "" wr_lacks is-system-running
+check "wait-ready: one whose agent answers later is waited for (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=3 --
+check "wait-ready: ...asked until then (#310)" 0 "3" grep -cx 'exec work -- true' "$WRDIR/log"
+check "wait-ready: time running out is exit 3 (#310)" 3 "not ready within 1 seconds" wready FAKE_AGENT_AFTER=99 -- --timeout 1
+check "wait-ready: a box that is stopped is exit 4 (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED --
+check "wait-ready: ...so is one in error (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --
+check "wait-ready: ...and it was not started (#310)" 0 "" wr_lacks '^start'
+check "wait-ready: a moment of STOPPED is no verdict (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=2 FAKE_STATE=STOPPED --
+check "wait-ready: ...ten seconds of it are, which the copy above shortened (#310)" 1 "" cmp -s "$BOX" "$WRDIR/box"
+check "wait-ready --booted: waits for the guest's systemd (#310)" 0 "ready: work" wready -- --booted
+check "wait-ready --booted: ...inside the guest, in one call (#310)" 0 "1" grep -c 'is-system-running --wait' "$WRDIR/log"
+check "wait-ready --booted: a degraded system has booted, and is named (#310)" 0 "some of its units failed" \
+  wready FAKE_SYSTEM=degraded -- --booted
+check "wait-ready --booted: a guest that reboots meanwhile is waited for again (#310)" 0 "ready: work" \
+  wready FAKE_SYSTEM="CUT running" -- --booted
+check "wait-ready --booted: a system that never gets there is exit 3, with its word (#310)" 3 "its system says: maintenance" \
+  wready FAKE_SYSTEM=maintenance -- --booted --timeout 1
+check "wait-ready: --timeout wants seconds (#310)" 2 "whole seconds" wready -- --timeout 5m
+check "wait-ready: ...at least one (#310)" 2 "whole seconds" wready -- --timeout 0
+check "wait-ready: a second name is a usage error (#310)" 2 "usage: box wait-ready" wready -- other
+check "wait-ready: its flags are refused elsewhere (#310)" 2 "'box wait-ready' flags" "$BOX" list --booted
+check "wait-ready: the exit statuses are in the help (#310)" 0 "3 not ready in time, 4 the box is stopped" "$BOX" help wait-ready
+rm -rf "$WRDIR"
+
 # --- snapshot rm (#308) -----------------------------------------------------
 SDIR="$(mktemp -d)"
 cat > "$SDIR/incus" <<'SHIM'
