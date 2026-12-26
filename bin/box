@@ -628,8 +628,10 @@ unless given.
 
 Exit status: 0 ready, 3 not ready in time, 4 the box is stopped or failed. The
 4 is given once the box has been down for 30 seconds: a box that restarts
-itself reads as stopped meanwhile. 1 and 2 are the usual error and usage
-error. It starts nothing: a box that is stopped stays stopped.
+itself reads as stopped meanwhile. So 4 needs a --timeout above 30; with less, a
+stopped box gives 3 and the message says that it is stopped or failed. 1 and 2
+are the usual error and usage error. It starts nothing: a box that is stopped
+stays stopped.
 EOF
       ;;
     checkup) cat <<'EOF'
@@ -3270,7 +3272,9 @@ cmd_wait_ready() {
     fi
     sleep 1
   done
-  echo "box: $box was not ${booted:+fully }ready within $limit seconds${state:+ (its system says: $state)}" >&2
+  # Down when the time ran out: the caller should not take this 3 for slowness.
+  [ -z "$down" ] || state=""
+  echo "box: $box was not ${booted:+fully }ready within $limit seconds${state:+ (its system says: $state)}${down:+ (it is stopped or failed)}" >&2
   return 3
 }
 

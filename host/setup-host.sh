@@ -1047,14 +1047,17 @@ NO_SIBLING_DROP=""
 # Is the drop between boxes in this chain, as 'nft list chain' prints it? One
 # rule of exactly these two names and 'drop', in either order and any spacing,
 # with or without a counter or a handle: what differs between nft versions. A
-# rule with a further condition is another rule. setup-host.sh and doctor.sh
-# carry the same copy.
+# rule with a further condition is another rule. It has to be the first rule, in
+# a chain that hooks forwarding: an accept before it, or no hook, and it does
+# nothing. setup-host.sh and doctor.sh carry the same copy.
 has_box_drop() {
   awk '
     { gsub(/"/, ""); sub(/#.*/, "")
       gsub(/counter( packets [0-9]+ bytes [0-9]+)?/, "")
       gsub(/(^|[ \t])meta[ \t]/, " "); gsub(/[ \t]+/, " "); gsub(/^ | $/, "") }
-    $0 == "ibrname boxnet obrname boxnet drop" || $0 == "obrname boxnet ibrname boxnet drop" { found = 1 }
+    /^type filter hook forward / { hook = 1; next }
+    hook && $0 != "" && !rule++ {
+      found = ($0 == "ibrname boxnet obrname boxnet drop" || $0 == "obrname boxnet ibrname boxnet drop") }
     END { exit !found }'
 }
 sibling_drop="$($SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""

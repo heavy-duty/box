@@ -3502,6 +3502,11 @@ check "wait-ready: time running out is exit 3 (#310)" 3 "not ready within 1 seco
 check "wait-ready: a box that is stopped is exit 4 (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED --
 check "wait-ready: ...so is one in error (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --
 check "wait-ready: ...and it was not started (#310)" 0 "" wr_lacks '^start'
+check "wait-ready: a box still stopped when a short time runs out is 3, and the message says so (#310)" 3 "within 1 seconds (it is stopped or failed)" \
+  env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_AFTER=99999 FAKE_STATE=STOPPED "$BOX" wait-ready work --timeout 1
+wr_slow() { wready FAKE_AGENT_AFTER=99 -- --timeout 1 | grep -c 'stopped or failed'; }
+check "wait-ready: ...and does not say it of a slow one (#310)" 1 "0" wr_slow
+check "wait-ready: the help says what 4 needs (#310)" 0 "4 needs a --timeout above 30" "$BOX" help wait-ready
 check "wait-ready: a moment of STOPPED is no verdict (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=2 FAKE_STATE=STOPPED --
 check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310)" 1 "" cmp -s "$BOX" "$WRDIR/box"
 mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
@@ -6380,7 +6385,7 @@ cat > "$SETUPSHIM/sudo" <<'SHIM'
 [ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
 # The drop between boxes, as nft prints it; FAKE_NO_DROP is the table without it.
 case "$*" in *"nft list chain bridge box forward")
-  printf 'table bridge box {\n\tchain forward {\n'
+  printf 'table bridge box {\n\tchain forward {\n\t\ttype filter hook forward priority -200; policy accept;\n'
   [ -n "${FAKE_NO_DROP:-}" ] || printf '\t\tmeta ibrname "boxnet" meta obrname "boxnet" drop\n'
   printf '\t}\n}\n' ;;
 esac
@@ -7951,7 +7956,7 @@ cat > "$DOCSHIM/sudo" <<'SHIM'
 # nft table present (exit 0), 'bridge -d link show' empty (no attached taps),
 # ufw absent from its own answer. The doctor must never touch this machine.
 [ "$*" != "nft list chain bridge box forward" ] || [ -n "${FAKE_DOC_NO_DROP:-}" ] \
-  || printf '\t\tmeta ibrname "boxnet" meta obrname "boxnet" drop\n'
+  || printf '\t\t%s\n' 'type filter hook forward priority -200; policy accept;' 'meta ibrname "boxnet" meta obrname "boxnet" drop'
 exit 0
 SHIM
 chmod +x "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DOCSHIM/sudo"
@@ -8534,7 +8539,7 @@ done
 check "has_box_drop: extracted from setup-host.sh (guards the awk)" 0 "ibrname boxnet" cat "$STD/setup-host.sh.fn"
 check "has_box_drop: setup-host's and doctor's copies are byte-identical, and there (#312)" 0 "" same_fn "$STD/setup-host.sh.fn" "$STD/doctor.sh.fn"
 # shellcheck disable=SC2016  # expands in the child shell
-drop_in() { bash -c '. "$1"; printf "table bridge box {\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n%s\n\t}\n}\n" "$2" | has_box_drop' _ "$STD/setup-host.sh.fn" "$1"; }
+drop_in() { bash -c '. "$1"; printf "table bridge box {\n\tchain forward {\n\t\t%s\n%s\n\t}\n}\n" "$3" "$2" | has_box_drop' _ "$STD/setup-host.sh.fn" "$1" "${2-type filter hook forward priority -200; policy accept;}"; }
 for r in $'\t\tmeta ibrname "boxnet" meta obrname "boxnet" drop' '  ibrname "boxnet"  obrname "boxnet"  drop ' \
          'meta obrname "boxnet" meta ibrname "boxnet" counter packets 3 bytes 180 drop # handle 2'; do
   check "has_box_drop: takes '$r' (#312)" 0 "" drop_in "$r"
@@ -8544,6 +8549,12 @@ for r in '' 'meta ibrname "boxnet" meta obrname "boxnet" accept' 'meta ibrname "
          'meta ibrname "boxnet" meta obrname "boxnet" tcp dport 22 drop' '# meta ibrname "boxnet" meta obrname "boxnet" drop'; do
   check "has_box_drop: ...and not '$r' (#312)" 1 "" drop_in "$r"
 done
+r='meta ibrname "boxnet" meta obrname "boxnet" drop'
+check "has_box_drop: takes the priority by its name too (#312)" 0 "" drop_in "$r" "type filter hook forward priority filter; policy accept;"
+check "has_box_drop: ...and rules after the drop (#312)" 0 "" drop_in "$r"$'\naccept'
+check "has_box_drop: ...but not a drop behind another rule (#312)" 1 "" drop_in $'accept\n'"$r"
+check "has_box_drop: ...nor one in a chain without a hook (#312)" 1 "" drop_in "$r" ""
+check "has_box_drop: ...nor on another hook (#312)" 1 "" drop_in "$r" "type filter hook input priority -200; policy accept;"
 rm -rf "$STFN" "$STD"
 # UFW: the same ports, tagged, above the deny; tagged rules no longer listed go.
 check "box-firewall: drop-ins on a UFW host" 0 "" \
