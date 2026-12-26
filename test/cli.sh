@@ -3480,6 +3480,7 @@ case "$*" in
     w=(${FAKE_SYSTEM:-running}); n="$(grep -c is-system-running "$WRLOG")"
     [ "$n" -le "${#w[@]}" ] || n="${#w[@]}"; w="${w[$((n - 1))]}"
     [ "$w" != CUT ] || exit 1
+    if [ "$w" = HANG ]; then echo starting; echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
     echo "$w"; [ "$w" = running ] ;;
 esac
 SHIM
@@ -3514,6 +3515,13 @@ check "wait-ready --booted: only a short word of the guest's answer is printed (
   wr_word $'\033[1mMAINmainten'
 wr_long() { local o; o="$(wr_word "$(printf 'a%.0s' {1..5000})")"; [ "${#o}" -lt 200 ]; }
 check "wait-ready --booted: ...however long that is (#310)" 0 "" wr_long
+wr_left() {   # the calls still alive once box has given its answer
+  local p n=0; rm -f "$WRDIR/log.pids"
+  wready FAKE_SYSTEM=HANG -- --booted --timeout 4 >/dev/null
+  while read -r p; do if kill -0 "$p" 2>/dev/null; then n=$((n + 1)); kill "$p"; fi; done < "$WRDIR/log.pids"
+  echo "asked $([ "$(wc -l < "$WRDIR/log.pids")" -ge 2 ] && echo often), left $n"
+}
+check "wait-ready --booted: a guest that answers and hangs leaves no call behind (#310)" 0 "asked often, left 0" wr_left
 check "wait-ready: --timeout wants seconds (#310)" 2 "whole seconds" wready -- --timeout 5m
 check "wait-ready: ...at least one (#310)" 2 "whole seconds" wready -- --timeout 0
 check "wait-ready: a second name is a usage error (#310)" 2 "usage: box wait-ready" wready -- other
@@ -8460,6 +8468,38 @@ check "doctor: this version's firewall is not named (#312)" 0 "" nothing stale
 echo '# old' >> "$STD/box-firewall.service"; rm "$STD/box-firewall-early.service"
 check "doctor: an older unit is named (#312)" 0 "$STD/box-firewall.service" stale
 check "doctor: ...and one that was never installed (#312)" 0 "$STD/box-firewall-early.service" stale
+cat > "$STD/systemctl" <<'SHIM'
+#!/bin/sh
+case "$1 $2" in
+  "is-enabled "*) echo enabled ;;
+  "is-active ${FAKE_DOWN:-none}") echo failed; exit 3 ;;
+  "is-active "*) echo active ;;
+esac
+SHIM
+chmod +x "$STD/systemctl"; awk '/^firewall_units_down\(\) \{/,/^\}/' "$ROOT/drill/doctor.sh" > "$STFN"
+# shellcheck disable=SC2016  # expands in the child shell
+down() { env PATH="$STD:$PATH" "$@" bash -c '. "$1"; firewall_units_down "$2"' _ "$STFN" "$ROOT/host"; }
+check "doctor: two firewall units that are enabled and active are not named (#312)" 0 "" nothing down
+check "doctor: ...one that failed is (#312)" 0 "box-firewall-early.service is failed" down FAKE_DOWN=box-firewall-early.service
+# shellcheck disable=SC2016  # a literal in the target file
+check "setup-host: starts both firewall units (#312)" 0 "" \
+  grep -qxF '$SUDO systemctl restart box-firewall-early.service box-firewall.service' "$ROOT/host/setup-host.sh"
+for f in host/setup-host.sh drill/doctor.sh; do
+  awk '/^has_box_drop\(\) \{/,/^\}/' "$ROOT/$f" > "$STD/$(basename "$f").fn"
+done
+check "has_box_drop: extracted from setup-host.sh (guards the awk)" 0 "ibrname boxnet" cat "$STD/setup-host.sh.fn"
+check "has_box_drop: setup-host's and doctor's copies are byte-identical (#312)" 0 "" cmp -s "$STD/setup-host.sh.fn" "$STD/doctor.sh.fn"
+# shellcheck disable=SC2016  # expands in the child shell
+drop_in() { bash -c '. "$1"; printf "table bridge box {\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n%s\n\t}\n}\n" "$2" | has_box_drop' _ "$STD/setup-host.sh.fn" "$1"; }
+for r in $'\t\tmeta ibrname "boxnet" meta obrname "boxnet" drop' '  ibrname "boxnet"  obrname "boxnet"  drop ' \
+         'meta obrname "boxnet" meta ibrname "boxnet" counter packets 3 bytes 180 drop # handle 2'; do
+  check "has_box_drop: takes '$r' (#312)" 0 "" drop_in "$r"
+done
+for r in '' 'meta ibrname "boxnet" meta obrname "boxnet" accept' 'meta ibrname "boxnet" drop' \
+         'meta ibrname "boxnet" meta obrname "boxnet2" drop' 'meta ibrname "boxnet" meta obrname != "boxnet" drop' \
+         'meta ibrname "boxnet" meta obrname "boxnet" tcp dport 22 drop' '# meta ibrname "boxnet" meta obrname "boxnet" drop'; do
+  check "has_box_drop: ...and not '$r' (#312)" 1 "" drop_in "$r"
+done
 rm -rf "$STFN" "$STD"
 # UFW: the same ports, tagged, above the deny; tagged rules no longer listed go.
 check "box-firewall: drop-ins on a UFW host" 0 "" \

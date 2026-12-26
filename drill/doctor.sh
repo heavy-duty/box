@@ -495,8 +495,21 @@ fi
 
 head_ "Firewall — the box-to-box drop"
 # The rule itself, not only the table it belongs in (#312).
+# Is the drop between boxes in this chain, as 'nft list chain' prints it? One
+# rule of exactly these two names and 'drop', in either order and any spacing,
+# with or without a counter or a handle: what differs between nft versions. A
+# rule with a further condition is another rule. setup-host.sh and doctor.sh
+# carry the same copy.
+has_box_drop() {
+  awk '
+    { gsub(/"/, ""); sub(/#.*/, "")
+      gsub(/counter( packets [0-9]+ bytes [0-9]+)?/, "")
+      gsub(/(^|[ \t])meta[ \t]/, " "); gsub(/[ \t]+/, " "); gsub(/^ | $/, "") }
+    $0 == "ibrname boxnet obrname boxnet drop" || $0 == "obrname boxnet ibrname boxnet drop" { found = 1 }
+    END { exit !found }'
+}
 sibling_drop="$(sudo nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
-if grep -qE '^[[:space:]]*meta ibrname "boxnet" meta obrname "boxnet" drop$' <<<"$sibling_drop"; then
+if has_box_drop <<<"$sibling_drop"; then
   ok "nft bridge table 'box' is present — boxes cannot reach each other"
 elif [ "$FRESH" = 1 ]; then
   inf "not installed yet (a fresh host — setup-host.sh installs it)"
@@ -521,6 +534,24 @@ firewall_stale() {   # $1 = this version's host/, $2 = the script, $3 = the unit
 stale_fw="$(firewall_stale "$(dirname "$0")/../host" /usr/local/sbin/box-firewall /etc/systemd/system)"
 if [ -n "$stale_fw" ]; then
   no "the installed host firewall is not this version's: $(tr '\n' ' ' <<<"$stale_fw")"
+  inf "fix:  box setup-host"
+fi
+# Both units have work to do later, at a boot and when nftables loads its rules
+# again, and only an enabled and active one does it (#312).
+firewall_units_down() {   # $1 = the unit directory
+  local u is
+  for u in box-firewall-early.service box-firewall.service; do
+    [ -e "$1/$u" ] || continue
+    is="$(systemctl is-enabled "$u" 2>/dev/null)" || true
+    [ "$is" = enabled ] || echo "$u is ${is:-not enabled}"
+    is="$(systemctl is-active "$u" 2>/dev/null)" || true
+    [ "$is" = active ] || echo "$u is ${is:-not active}"
+  done
+}
+down_fw="$(firewall_units_down /etc/systemd/system)"
+if [ -n "$down_fw" ]; then
+  while IFS= read -r line; do no "$line, so the host firewall is not applied again when it should be"; done <<<"$down_fw"
+  inf "see:  systemctl status box-firewall-early box-firewall"
   inf "fix:  box setup-host"
 fi
 

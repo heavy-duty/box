@@ -868,8 +868,6 @@ $SUDO install -d -m 0755 /etc/box/firewall.d
 $SUDO install -m 644 "$here/host/box-firewall.service" \
   "$here/host/box-firewall-early.service" /etc/systemd/system/
 $SUDO systemctl daemon-reload
-# The early unit is for the next boot (#312): the restart below runs the same
-# script now, with the bridge up.
 $SUDO systemctl enable box-firewall.service box-firewall-early.service
 # RESTART, not 'enable --now'. The unit is RemainAfterExit, so once it has run
 # it stays "active" forever — and 'enable --now' does nothing to an active unit.
@@ -877,7 +875,9 @@ $SUDO systemctl enable box-firewall.service box-firewall-early.service
 # rules to /usr/local/sbin and never applied them: the host kept the old
 # firewall, silently, and the box→box hole stayed open through a release that
 # claimed to close it. Restart re-runs the script, which is idempotent by design.
-$SUDO systemctl restart box-firewall.service
+# The early unit too (#312), though it does its work at boot: systemd passes a
+# reload of nftables on to active units only, so both have to be.
+$SUDO systemctl restart box-firewall-early.service box-firewall.service
 
 # incus-user is what serves the restricted tier (box grant). Debian 13 and
 # Ubuntu 24.04 ship it inside the incus package; enabling it here makes the
@@ -1044,8 +1044,21 @@ incus profile edit box-profile < "$here/profiles/box-profile.yaml"
 # without it is not ready (#313): this used to be a warning above 'Host ready'.
 NO_SIBLING_DROP=""
 # The rule itself, not only the table it belongs in.
+# Is the drop between boxes in this chain, as 'nft list chain' prints it? One
+# rule of exactly these two names and 'drop', in either order and any spacing,
+# with or without a counter or a handle: what differs between nft versions. A
+# rule with a further condition is another rule. setup-host.sh and doctor.sh
+# carry the same copy.
+has_box_drop() {
+  awk '
+    { gsub(/"/, ""); sub(/#.*/, "")
+      gsub(/counter( packets [0-9]+ bytes [0-9]+)?/, "")
+      gsub(/(^|[ \t])meta[ \t]/, " "); gsub(/[ \t]+/, " "); gsub(/^ | $/, "") }
+    $0 == "ibrname boxnet obrname boxnet drop" || $0 == "obrname boxnet ibrname boxnet drop" { found = 1 }
+    END { exit !found }'
+}
 sibling_drop="$($SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
-if grep -qE '^[[:space:]]*meta ibrname "boxnet" meta obrname "boxnet" drop$' <<<"$sibling_drop"; then
+if has_box_drop <<<"$sibling_drop"; then
   echo "Isolation: box-to-box drop is live (nft bridge table 'box')."
 else
   NO_SIBLING_DROP=1

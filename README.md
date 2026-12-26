@@ -232,7 +232,8 @@ reach each other), and firewall rules blocking instance → host. All rules
 re-apply at boot — no post-reboot ritual: `box-firewall-early.service` before
 Incus starts any box, and `box-firewall.service` after it, for what needs the
 bridge's address (the `firewall.d` ports and the doors of `box expose`). The
-second one starts the Incus daemon at every boot.
+second one starts the Incus daemon at every boot. If the first one fails, Incus
+still starts its boxes; the second one tries again, and `box doctor` says so.
 
 Restarting or reloading `nftables.service` loads `/etc/nftables.conf`, which on
 Debian first removes every rule on the host. box's own rules are applied again

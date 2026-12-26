@@ -3221,7 +3221,7 @@ cmd_info() {
 # connected, so there is nothing to wait on. When it has one, this is the only
 # place that changes. Callers get the exit status either way.
 cmd_wait_ready() {
-  local box="${args[0]}" limit="${wait_timeout:-300}" end left down="" state=""
+  local box="${args[0]}" limit="${wait_timeout:-300}" end left down="" state="" answer pid
   [ ${#args[@]} -eq 1 ] || usage_error "usage: $(synopsis_of wait-ready)"
   [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || usage_error "--timeout takes whole seconds, at least 1 (got '$limit')"
   end=$((SECONDS + limit))
@@ -3231,8 +3231,15 @@ cmd_wait_ready() {
       # A guest that reboots here breaks the call, and the loop starts again.
       left=$((end - SECONDS)); [ "$left" -gt 0 ] || break
       # The guest's own answer, so one short word is all that is taken of it.
+      # Then the call is ended: a guest that answers and hangs would otherwise
+      # leave one behind for every second of the wait.
       state=""
-      IFS= read -r -n 64 state < <(timeout -k 5 "$left" incus exec "$inst" -- systemctl is-system-running --wait </dev/null 2>/dev/null) || true
+      exec {answer}< <(exec timeout -k 5 "$left" incus exec "$inst" -- systemctl is-system-running --wait </dev/null 2>/dev/null)
+      pid=$!
+      IFS= read -r -n 64 -u "$answer" state || true
+      exec {answer}<&-
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
       state="${state//[^a-z-]/}"
       case "$state" in
         running)  echo "ready: $box"; return 0 ;;
