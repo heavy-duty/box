@@ -6296,7 +6296,7 @@ rm -rf "$NSDIR"
 # shellcheck disable=SC2016  # expands in the child shell
 check "network_set: setup-host and doctor call nothing else (#314)" 1 "" bash -c '
   grep -nE "incus network set" "$1/host/setup-host.sh" "$1/drill/doctor.sh" \
-    | grep -vE ":[0-9]+:( *#| *(echo|inf|hold) )|err=\"\$\(incus network set "' _ "$ROOT"
+    | grep -vE ":[0-9]+:( *#| *(echo|inf|hold) )|err=.[$].incus network set "' _ "$ROOT"
 
 # --- used_by_instances: is anything ATTACHED to the bridge? (#227) ----------
 # The read that decides whether setup-host may converge ipv4.address, and
