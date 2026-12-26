@@ -7974,7 +7974,16 @@ SHIM
 cat > "$FWSHIM/nft" <<'SHIM'
 #!/usr/bin/env bash
 # Fake nft: logs to $FAKE_NFT_LOG. The bridge-table probe answers "absent"
-# so the creation path runs (and is logged) instead of being skipped.
+# so the creation path runs (and is logged) instead of being skipped. A ruleset
+# on stdin (#312) is logged a line per command, with the call itself in
+# $FAKE_NFT_LOG.calls, and FAKE_NFT_FAIL refuses one whole, as nft does.
+if [ "$*" = "-f -" ]; then
+  rules="$(cat)"
+  [ -z "${FAKE_NFT_LOG:-}" ] || echo "nft -f -" >> "$FAKE_NFT_LOG.calls"
+  case "${FAKE_NFT_FAIL:+x}$rules" in x*"${FAKE_NFT_FAIL:-}"*) echo "Error: syntax error" >&2; exit 1 ;; esac
+  [ -z "${FAKE_NFT_LOG:-}" ] || sed 's/^/nft /' <<<"$rules" >> "$FAKE_NFT_LOG"
+  exit 0
+fi
 [ -n "${FAKE_NFT_LOG:-}" ] && printf 'nft %s\n' "$*" >> "$FAKE_NFT_LOG"
 case "$*" in "list table bridge box") exit 1 ;; esac
 exit 0
@@ -8003,7 +8012,7 @@ runfw() { # runfw <ufw|noufw> [VAR=val ...] — the real box-firewall, under shi
   # fwlog_ready below show what the run actually said. Overwritten per call by
   # design: every fwlog_ready sits immediately after its own runfw, so "the
   # last run" is always the run being diagnosed.
-  env PATH="$p" BOX_FIREWALL_D="${FW_DROPINS:-$WFW/no-dropins}" "$@" bash "$ROOT/host/box-firewall.sh" 2>"$WFW/last-run.err" || rc=$?
+  env PATH="$p" BOX_FIREWALL_D="${FW_DROPINS:-$WFW/no-dropins}" BOX_FIREWALL_LOCK="$WFW/lock" "$@" bash "$ROOT/host/box-firewall.sh" 2>"$WFW/last-run.err" || rc=$?
   cat "$WFW/last-run.err" >&2
   return "$rc"
 }
@@ -8184,9 +8193,9 @@ nft add rule inet box input iifname boxnet ct state established,related accept
 nft add rule inet box input iifname boxnet udp dport { 53, 67 } accept
 nft add rule inet box input iifname boxnet tcp dport 53 accept
 nft add rule inet box input iifname boxnet drop
-nft list table bridge box
 nft add table bridge box
 nft add chain bridge box forward { type filter hook forward priority -200 ; policy accept ; }
+nft flush chain bridge box forward
 nft add rule bridge box forward meta ibrname boxnet meta obrname boxnet drop
 nft add table inet box
 nft add chain inet box expose-snat { type nat hook postrouting priority 110 ; }
@@ -8197,6 +8206,30 @@ check "box-firewall: with no firewall.d the run is clean" 0 "" \
   runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NFT_LOG="$WFW/after.log"
 check "box-firewall: ...and its nft rules are byte-identical to before #279" 0 "" \
   diff "$WFW/before.log" "$WFW/after.log"
+# --- one transaction per chain, one run at a time, two runs at boot (#312) ----
+check "box-firewall: ...loaded as three transactions, no rule on its own (#312)" 0 "3" grep -c . "$WFW/after.log.calls"
+check "box-firewall: no nft call changes a rule outside a transaction (#312)" 1 "" \
+  grep -nE "^ *nft +[\"']?(add|flush|delete|insert)" "$ROOT/host/box-firewall.sh"
+check "box-firewall: a load nft refuses fails the run (#312)" 1 "syntax error" \
+  runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NFT_LOG="$WFW/refused.log" FAKE_NFT_FAIL="inet box input"
+check "box-firewall: ...with nothing of it applied (#312)" 1 "" test -e "$WFW/refused.log"
+fw_locked() {   # a second run while the first holds the lock: it waits, then runs
+  local rc; ( flock 8; sleep 1; : > "$WFW/first-done" ) 8>"$WFW/lock" & sleep 0.3
+  runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NFT_LOG="$WFW/lock.log" BOX_FIREWALL_LOCK="$WFW/lock"; rc=$?
+  [ -e "$WFW/first-done" ] || { echo "ran beside the first"; rc=9; }
+  wait; return "$rc"
+}
+check "box-firewall: two runs at once take turns (#312)" 0 "" fw_locked
+unit_has() { grep -qxF "$2" "$ROOT/host/$1"; }
+check "box-firewall.service: runs before Incus starts any box (#312)" 0 "" unit_has box-firewall.service "Before=incus.service"
+check "box-firewall.service: ...and never after it (#312)" 1 "" grep -qE '^(After|Wants|Requires)=.*incus' "$ROOT/host/box-firewall.service"
+check "box-firewall-bridge.service: puts Incus into the boot (#312)" 0 "" unit_has box-firewall-bridge.service "Wants=incus.service"
+check "box-firewall-bridge.service: ...and runs after it and the first run (#312)" 0 "" \
+  unit_has box-firewall-bridge.service "After=box-firewall.service incus.service docker.service"
+check "box-firewall-bridge.service: ...without needing it (#312)" 1 "" grep -qE '^(Requires|BindsTo|Requisite)=' "$ROOT/host/box-firewall-bridge.service"
+for f in host/setup-host.sh host/teardown-host.sh drill/wipe.sh; do
+  check "$f knows box-firewall-bridge (#312)" 0 "" grep -qE '^[^#]*box-firewall-bridge' "$ROOT/$f"
+done
 # UFW: the same ports, tagged, above the deny; tagged rules no longer listed go.
 check "box-firewall: drop-ins on a UFW host" 0 "" \
   runfw_d ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_UFW_LOG="$WFW/ufwdrop.log"

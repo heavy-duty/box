@@ -127,7 +127,7 @@ if command -v incus >/dev/null; then
 fi
 
 # --- firewall: units, scripts, nft tables, UFW and Docker crumbs -------------
-for unit in box-firewall claudebox-firewall; do
+for unit in box-firewall-bridge box-firewall claudebox-firewall; do
   sudo systemctl disable --now "$unit.service" >/dev/null 2>&1 && say "disabled $unit.service"
   sudo rm -f "/etc/systemd/system/$unit.service" "/usr/local/sbin/$unit"
 done

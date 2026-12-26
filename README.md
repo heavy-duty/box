@@ -229,7 +229,10 @@ bridge (sibling-name resolution off, resolver pinned to public upstreams —
 `BOX_DNS` overrides), the `box-isolate` ACL (drops all RFC1918/CGNAT/
 link-local egress), the `box-profile` profile (port-isolated NICs — boxes can't
 reach each other), and firewall rules blocking instance → host. All rules
-re-apply at boot via `box-firewall.service` — no post-reboot ritual.
+re-apply at boot — no post-reboot ritual: `box-firewall.service` before Incus
+starts any box, and `box-firewall-bridge.service` after it, for what needs the
+bridge's address (the `firewall.d` ports and the doors of `box expose`). The
+second one starts the Incus daemon at every boot.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 

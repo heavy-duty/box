@@ -1,7 +1,12 @@
 [Unit]
 Description=Re-apply box host firewall rules
+# BEFORE Incus, and that is the point (#312): the daemon starts its instances
+# before it reports itself ready, so rules that waited for it would leave boxes
+# running without them. This run needs no bridge. What does need one is
+# box-firewall-bridge.service's, after Incus.
 # After docker so DOCKER-USER exists; still fine if docker is absent.
-After=network.target incus.service docker.service
+After=network.target docker.service
+Before=incus.service
 Wants=network.target
 
 [Service]

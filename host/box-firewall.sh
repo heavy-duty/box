@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Apply the box host-firewall rules. Idempotent; runs as root.
-# Invoked by setup-host.sh at install time and by box-firewall.service
-# at every boot (UFW rules persist on their own; the nft fallback table and
-# Docker's DOCKER-USER rules are runtime-only and need re-applying).
+# Invoked by setup-host.sh at install time and twice at every boot: by
+# box-firewall.service before Incus starts, and by box-firewall-bridge.service
+# after it, when the bridge has its address (#312). (UFW rules persist on their
+# own; the nft fallback table and Docker's DOCKER-USER rules are runtime-only
+# and need re-applying.)
 set -euo pipefail
 
 NET=boxnet
@@ -58,6 +60,13 @@ case "${1:-}" in
   "") ;;
   *) echo "usage: box-firewall [--supports dropins | --list-dropins]" >&2; exit 2 ;;
 esac
+
+# One run at a time (#312): with two units and 'systemctl restart', two can
+# overlap, and the UFW half reads rule numbers and then deletes by them. In /run
+# itself, where only root can make a file. BOX_FIREWALL_LOCK moves it for tests
+# only. A run that cannot get its turn changes nothing and fails.
+exec 9>"${BOX_FIREWALL_LOCK:-/run/box-firewall.lock}"
+flock -w 60 9 || { echo "box-firewall: another run has held the lock for 60 seconds — nothing was changed" >&2; exit 1; }
 read_dropins
 # The gateway is read off the live bridge, not hardcoded: the subnet is an
 # input now (BOX_SUBNET, setup-host.sh — #80), and a bridge moved off a
@@ -159,12 +168,18 @@ else
   # a box-originated SYN is a NEW flow, and NEW is what the drop is for.
   # (UFW hosts get the same semantics from ufw's built-in RELATED,ESTABLISHED
   # accept in before.rules — this branch must match it.)
-  nft add table inet box
-  nft 'add chain inet box input { type filter hook input priority -5 ; }'
-  nft flush chain inet box input
-  nft add rule inet box input iifname "$NET" ct state established,related accept
-  nft add rule inet box input iifname "$NET" udp dport '{ 53, 67 }' accept
-  nft add rule inet box input iifname "$NET" tcp dport 53 accept
+  #
+  # ONE TRANSACTION (#312). The flush and the rules used to be separate calls,
+  # which left this chain empty, and so open, for a moment on every run. That
+  # mattered little when the only run at boot came before any box; the second
+  # one comes with boxes up. 'nft -f' applies all of it or none, so a load that
+  # fails leaves the rules that were there.
+  input_rules="add table inet box
+add chain inet box input { type filter hook input priority -5 ; }
+flush chain inet box input
+add rule inet box input iifname $NET ct state established,related accept
+add rule inet box input iifname $NET udp dport { 53, 67 } accept
+add rule inet box input iifname $NET tcp dport 53 accept"
   # Drop-in ports (#279): to the gateway address only, so the host's other
   # addresses on the same port stay dropped. With no gateway yet (the boot
   # window above) they are left out — closed, not guessed — and the next run
@@ -172,13 +187,16 @@ else
   if [ "${#DROPINS[@]}" -gt 0 ]; then
     if [ -n "$GW" ]; then
       for e in "${DROPINS[@]}"; do
-        nft add rule inet box input iifname "$NET" ip daddr "$GW" "${e% *}" dport "${e#* }" accept
+        input_rules+="
+add rule inet box input iifname $NET ip daddr $GW ${e% *} dport ${e#* } accept"
       done
     else
       echo "box-firewall: $NET has no address yet — drop-in ports left closed until the next run" >&2
     fi
   fi
-  nft add rule inet box input iifname "$NET" drop
+  input_rules+="
+add rule inet box input iifname $NET drop"
+  nft -f - <<<"$input_rules"
 fi
 
 # --- Sibling isolation: a box must not reach another box --------------------
@@ -201,11 +219,16 @@ fi
 # every forwarded frame on this bridge isolates the boxes from one another and
 # costs them nothing else. DHCP and ARP still work: they are broadcast, and the
 # local delivery to dnsmasq happens on INPUT, not FORWARD.
-if ! nft list table bridge box >/dev/null 2>&1; then
-  nft add table bridge box
-  nft "add chain bridge box forward { type filter hook forward priority -200 ; policy accept ; }"
-  nft add rule bridge box forward meta ibrname "$NET" meta obrname "$NET" drop
-fi
+#
+# Rebuilt in one transaction rather than skipped when the table exists (#312): a
+# run that died between the table and the rule left a table that dropped nothing
+# and was never looked at again.
+nft -f - <<NFT
+add table bridge box
+add chain bridge box forward { type filter hook forward priority -200 ; policy accept ; }
+flush chain bridge box forward
+add rule bridge box forward meta ibrname $NET meta obrname $NET drop
+NFT
 
 # --- The loopback door's missing half (box expose, #55) ----------------------
 #
@@ -234,10 +257,12 @@ if [ -e "/proc/sys/net/ipv4/conf/$NET/route_localnet" ]; then
 else
   echo "box-firewall: $NET does not exist yet — route_localnet not set; expose's loopback door stays dead until this script runs again" >&2
 fi
-nft add table inet box
-nft "add chain inet box expose-snat { type nat hook postrouting priority 110 ; }"
-nft flush chain inet box expose-snat
-nft add rule inet box expose-snat oifname "$NET" ip saddr 127.0.0.0/8 masquerade
+nft -f - <<NFT
+add table inet box
+add chain inet box expose-snat { type nat hook postrouting priority 110 ; }
+flush chain inet box expose-snat
+add rule inet box expose-snat oifname $NET ip saddr 127.0.0.0/8 masquerade
+NFT
 
 # Docker rewrites FORWARD policy to DROP; DOCKER-USER is its escape hatch.
 if command -v docker >/dev/null && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
