@@ -238,7 +238,7 @@ CMDS=(
   "exec^[--user <user>] <box> -- <cmd...>^box^Run a command inside a box — as root unless --user names one^fn:cmd_exec^"
   "cp^[--user <user>] <src> <dst>^^Copy files between the host and a box (<box>:<path>) — no SSH^fn:cmd_cp^"
   "tmux^^^Removed in 0.11.0 — see 'box help tmux' for the replacement^fn:cmd_tmux^"
-  "snapshot^<box> [<label>]^box^Checkpoint a box (label defaults to manual-<epoch>)^fn:cmd_snapshot^"
+  "snapshot^<box> [<label>] | rm <box> <label> [--force]^box^Checkpoint a box (label defaults to manual-<epoch>), or delete one checkpoint^fn:cmd_snapshot^"
   "restore^<box> <snapshot> [--force]^box,arg2,confirm^Roll a box back to one of its snapshots — irreversible, and it asks first^incus:snapshot restore^restored {} to {1}^roll {} back to snapshot '{1}' and discard everything in the box since it was taken"
   "export^<box> [<file>] [--instance-only]^box^Export a stopped box to one portable file — it survives 'box rm' and this host^fn:cmd_export^"
   "import^<file> [--name <box>]^^Mint a box from an exported file, re-stamped onto this host's stack^fn:cmd_import^"
@@ -722,6 +722,15 @@ have.
 
 One label is taken for you (see 'box help restore'): every fresh mint marks
 'pristine' after cloud-init and before anything converges the box (#104).
+
+  box snapshot rm work authed
+
+'snapshot rm' deletes one snapshot. It asks nothing: the box itself is
+untouched, and only that way back is gone. A label the box does not have is an
+error (exit 1); with --force it is a success, so a script may run it twice.
+'pristine' cannot be taken again, so it goes only with --force (exit 2
+without). A box called 'rm' is still snapshotted by 'box snapshot rm' and
+'box snapshot rm <label>'.
 
 Snapshots do not outlive their box: 'box rm' deletes a box and every
 snapshot it has. They are an undo, not a backup — 'box export' is the
@@ -3470,7 +3479,29 @@ cmd_tmux() {
   exit 2
 }
 
+# One snapshot, deleted (#308). The list is read first because Incus's own "not
+# found" would have to be told from every other failure by its words, and an
+# unreadable list must never pass for "already gone" under --force.
+snapshot_rm() {
+  local box="${args[0]}" label="${args[1]}" snaps
+  [ "${#args[@]}" -eq 2 ] || usage_error "usage: box snapshot rm <box> <label> [--force]"
+  case "$label" in ''|*/*) usage_error "not a snapshot label: '$label'" ;; esac
+  snaps="$(incus snapshot list "$inst" --format csv --columns n </dev/null)" \
+    || die "could not read $box's snapshots, incus said why above"
+  if ! grep -qxF -e "$label" <<<"$snaps"; then
+    [ "$force" -eq 1 ] || die "$box has no snapshot '$label' (see 'box info $box')"
+    echo "box: $box has no snapshot '$label', nothing to delete"
+    return 0
+  fi
+  if [ "$label" = pristine ] && [ "$force" -ne 1 ]; then
+    usage_error "refusing to delete $box's 'pristine' snapshot without --force: it cannot be taken again"
+  fi
+  incus snapshot delete "$inst" "$label" </dev/null
+  echo "box: deleted snapshot $label of $box"
+}
+
 cmd_snapshot() {
+  if [ "$snap_rm" -eq 1 ]; then snapshot_rm; return; fi
   local label="${args[1]:-manual-$(date +%s)}"
   incus snapshot create "$inst" "$label"
   echo "$label"
@@ -4398,6 +4429,15 @@ IFS='^' read -r _ _ pre _ action ok cnf <<<"$row"
 # the fleet word, so the usage errors below still come from need_name and
 # need_arg2 as they always did.
 case ",$pre," in *,newname,*) refuse_fleet_word "${args[1]:-}" ;; esac
+
+# 'box snapshot rm <box> <label>' (#308). Taken for the subcommand only when a
+# box and a label follow, so a box that is really called 'rm' keeps both forms
+# it always had. The word comes off here, and <box> then meets the same 'box'
+# precondition as everywhere else.
+snap_rm=0
+if [ "$cmd" = snapshot ] && [ "${args[0]:-}" = rm ] && [ "${#args[@]}" -ge 3 ]; then
+  snap_rm=1; args=("${args[@]:1}")
+fi
 
 # 'all' short-circuits the resolve and nothing else: the name is still
 # required, so 'box restart' with no argument is still a usage error, and a

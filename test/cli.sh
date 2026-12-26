@@ -3464,6 +3464,41 @@ check "rm: a second name is refused, never deleted unchecked (#307)" 2 "takes on
 check "rm: ...and nothing was deleted (#307)" 0 "0" cat "$RDIR/tries"
 rm -rf "$RDIR"
 
+# --- snapshot rm (#308) -----------------------------------------------------
+SDIR="$(mktemp -d)"
+cat > "$SDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SLOG"
+case "$*" in
+  "config get --expanded work user.box"|"config get --expanded rm user.box") echo 1 ;;
+  "snapshot list work --format csv --columns n")
+    [ -z "${FAKE_LIST_DEAD:-}" ] || { echo "Error: no daemon" >&2; exit 1; }
+    printf 'pristine\nauthed\nauthed-2\n' ;;
+esac
+SHIM
+chmod +x "$SDIR/incus"
+snap() { : > "$SDIR/log"; env PATH="$SDIR:$PATH" SLOG="$SDIR/log" "$BOX" snapshot "$@" </dev/null 2>&1; }
+snap_deleted() { grep '^snapshot delete' "$SDIR/log"; }
+check "snapshot rm: deletes one snapshot, asking nothing (#308)" 0 "deleted snapshot authed of work" snap rm work authed
+check "snapshot rm: ...that one (#308)" 0 "" grep -qxF 'snapshot delete work authed' "$SDIR/log"
+check "snapshot rm: a label the box does not have is refused (#308)" 1 "no snapshot 'auth'" snap rm work auth
+check "snapshot rm: ...a part of a label is no match (#308)" 1 "" snap_deleted
+check "snapshot rm --force: ...and a success with --force (#308)" 0 "nothing to delete" snap rm work gone --force
+check "snapshot rm --force: ...with no call to delete (#308)" 1 "" snap_deleted
+check "snapshot rm: 'pristine' needs --force (#308)" 2 "without --force" snap rm work pristine
+check "snapshot rm: ...and stayed (#308)" 1 "" snap_deleted
+check "snapshot rm --force: 'pristine' goes (#308)" 0 "deleted snapshot pristine" snap rm work pristine --force
+unread_snaps() { export FAKE_LIST_DEAD=1; snap rm work gone --force; local rc=$?; unset FAKE_LIST_DEAD; return $rc; }
+check "snapshot rm --force: an unreadable list is not 'already gone' (#308)" 1 "could not read" unread_snaps
+check "snapshot rm: somebody else's instance is refused (#308)" 1 "no such box: vm" snap rm vm authed
+check "snapshot rm: ...untouched (#308)" 1 "" snap_deleted
+check "snapshot rm: a fourth word is a usage error (#308)" 2 "usage: box snapshot rm" snap rm work a b
+check "snapshot: a box called 'rm' is still snapshotted (#308)" 0 "l1" snap rm l1
+check "snapshot: ...under that label (#308)" 0 "" grep -qxF 'snapshot create rm l1' "$SDIR/log"
+check "snapshot: the ordinary form is unchanged (#308)" 0 "l1" snap work l1
+check "snapshot rm: is in the help (#308)" 0 "box snapshot rm work authed" "$BOX" help snapshot
+rm -rf "$SDIR"
+
 # --- the table invariant: a confirm row must carry its own words ------------
 # Fail-closed on the shape itself, so a future 'confirm' row cannot ship with
 # an empty prompt field and inherit whatever the dispatch happens to say.
