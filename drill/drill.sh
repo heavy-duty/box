@@ -58,7 +58,7 @@
 #   G. Guest interiors — what a fresh box holds, measured from inside (#292).
 #      chrony, skew, no tenant, root entry, /tmp, no swap, drop-ins, cp.    [19]
 #   C. Isolation baseline — does the trust boundary actually hold?
-#      (#15 section A)                                                      [9]
+#      (#15 section A)                                                     [11]
 #   E. box expose — a deliberate loopback door, opened and shut (#55).      [7]
 #   D. The isolation contract, STATED — not rehearsed. What it used to apply
 #      live is shipped, so C tests the real stack and a run leaves no
@@ -291,7 +291,8 @@ declare -A PHASE_EXPECT=(
             # a container) + no tenant + box root + checkup seed + /tmp cap +
             # ENOSPC + no swap + no converger + no stamp + role refused +
             # --autostart + restart + drop-in 2 + box cp 3 (#278)
-  [C]=9     # C1–C7, plus archive-is-up and the peer clone
+  [C]=11    # C1–C7, plus archive-is-up, the peer clone, and what a clone is:
+            # its boots and its identity (#311)
   [E]=7     # box expose: add, list, info, the door, per-port, remove, shut
   [D]=0     # D states the settled contract; it judges only a failed baseline
             # M was migration — 10 probes that built a pre-0.4.0 stack to prove
@@ -1334,7 +1335,7 @@ This will, ON THIS HOST ($(hostname)):
   · install Incus and a systemd unit
   · create a network (boxnet), an ACL, and a profile
   · rewrite firewall rules (nft or UFW, and Docker's DOCKER-USER chain)
-  · create and destroy instances named: drill, clone, archive, peer, payroll, cbprobe, cbcopy, tpl, codex, grok
+  · create and destroy instances named: drill, clone, archive, peer, twin, payroll, cbprobe, cbcopy, tpl, codex, grok
 Only do this on a machine you can format.
 EOF
     [ -t 0 ] || { echo "drill: no TTY to confirm on — pass --yes if you mean it." >&2; exit 2; }
@@ -1613,7 +1614,7 @@ fi
 inf "clearing anything a previous run left behind…"
 # One name at a time — 'incus delete -f a b c' aborts at the first MISSING name,
 # which is how run 2 inherited run 1's boxes and cascaded five false FAILs.
-for n in drill clone archive peer payroll cbprobe cbcopy cbnotours tpl codex grok; do
+for n in drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl codex grok; do
   timeout -k 5 60 incus delete -f "$n" >/dev/null 2>&1
 done
 if incus network show boxnet >/dev/null 2>&1; then
@@ -2133,11 +2134,40 @@ wait_box archive && ok "archive is back up (agent answering)" \
 
 # Sibling isolation needs a sibling. Clone from the snapshot — fast, no cold mint.
 printf '\n  cloning a peer for the sibling probes…\n'
+# The daemon's own account of the clone's boots (#311), taken while it is made:
+# afterwards nothing on the host says how often a guest has been started.
+incus monitor --type=lifecycle --format=json >/tmp/peer-events.log 2>/dev/null </dev/null &
+MONITOR=$!
 if mint_box /tmp/mint-peer.log --name peer --from archive/authed && wait_box peer; then
   ok "peer minted from archive/authed and answering"
 else
   no "peer clone failed or never answered — tail: $(mint_evidence /tmp/mint-peer.log)"
 fi
+kill "$MONITOR" 2>/dev/null; wait "$MONITOR" 2>/dev/null
+
+# What a clone is (#311). A VM's first boot learns its new name and identity and
+# its second is the one to use; a container is written before it starts.
+boots_max=2; [ "$(incus list '^peer$' --format csv --columns t 2>/dev/null)" = CONTAINER ] && boots_max=1
+boots="$(grep '/instances/peer"' /tmp/peer-events.log 2>/dev/null | grep -cE '"action":"instance-(started|restarted)"')"
+if [ "$boots" -ge 1 ] && [ "$boots" -le "$boots_max" ]; then
+  ok "the clone booted $boots time(s) before it was handed over, $boots_max allowed (#311)"
+else
+  no "the clone booted $boots time(s), 1 to $boots_max expected — a 0 means the daemon's events were not read (#311)"
+fi
+
+# Two clones of one snapshot, and the box they came from, all three running.
+mint_box /tmp/mint-twin.log --name twin --from archive/authed && wait_box twin
+ids="$(for b in archive peer twin; do
+  printf '%s %s %s %s\n' "$(in_box "$b" cat /etc/machine-id)" "$(in_box "$b" hostname)" \
+    "$(in_box "$b" sh -c 'cat /sys/class/net/e*/address' | head -1)" "$(boxnet_ip "$b")"
+done)"
+if [ "$(awk 'NF == 4' <<<"$ids" | wc -l)" -eq 3 ] && [ "$(awk 'NR > 1 { print $2 }' <<<"$ids" | paste -sd' ')" = "peer twin" ] \
+   && [ "$(tr ' ' '\n' <<<"$ids" | sort | uniq -d | wc -l)" -eq 0 ]; then
+  ok "a source and two clones of it, all running, share no machine-id, hostname, MAC or address (#311)"
+else
+  no "a source and its two clones share an identity, or one could not be read (#311): $(paste -sd';' <<<"$ids")"
+fi
+box rm twin --force >/dev/null 2>&1
 
 # C1 — public egress (#15 A1; resolving the hostname also proves A5, gateway DNS)
 BASELINE_OK=1
@@ -2377,7 +2407,7 @@ if [ "$KEEP" = 1 ]; then
 else
   phase T "T. Teardown — every box the drill minted is gone"
   # every name the drill can have left, whatever branch a partial run took
-  for n in drill clone archive peer tpl codex grok; do box rm "$n" --force >/dev/null 2>&1; done
+  for n in drill clone archive peer twin tpl codex grok; do box rm "$n" --force >/dev/null 2>&1; done
   # Assert OUR boxes are gone — not that the host is empty. The rm loop above
   # already embodies the discipline (only names the drill minted); demanding
   # 'no boxes yet' here would flag any pre-existing operator box as a failure.

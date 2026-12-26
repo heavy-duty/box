@@ -81,7 +81,7 @@ if command -v incus >/dev/null; then
           && say "deleted instance $i ($tag, project $project)" || say "instance $i in $project: delete FAILED — look at it by hand"
       done
     done
-    for n in drill clone archive peer payroll cbprobe cbcopy cbnotours tpl; do
+    for n in drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl; do
       incus --project "$project" info "$n" >/dev/null 2>&1 || continue
       timeout -k 5 60 incus --project "$project" delete -f "$n" >/dev/null 2>&1 \
         && say "deleted untagged drill instance $n (project $project)" || say "instance $n in $project: delete FAILED — look at it by hand"

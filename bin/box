@@ -2000,11 +2000,68 @@ reset_identity() {
     ln -sf /etc/machine-id /var/lib/dbus/machine-id
     test -s /etc/machine-id
   ' </dev/null || die "could not reset the clone's machine-id"
-  # The new id only takes effect at boot. Ask nicely, then insist — a clone that
-  # keeps its source's DHCP lease is worse than an unclean stop of a box that
-  # booted 30 seconds ago.
-  incus restart --timeout 60 "$i" >/dev/null 2>&1 || incus restart -f "$i"
+  # The new id only takes effect at boot. This used to ask the guest to stop and
+  # give it 60 seconds; measured, most of them were spent (#311), on a guest
+  # nobody has used yet. So write out what it holds, then restart it outright: a
+  # clone that keeps its source's DHCP lease is worse than an unclean stop of a
+  # box that booted 30 seconds ago.
+  incus exec "$i" -- sync </dev/null >/dev/null 2>&1 || true
+  incus restart -f "$i"
   wait_agent "$i"
+}
+
+# THE CLONE'S IDENTITY, WRITTEN BEFORE ANYTHING ELSE RUNS (#311). A clone booted
+# three times: once to be told its new name (Incus's own agent writes the
+# cloud-init seed on a copy's first boot and then runs 'reboot', before it lets
+# anyone in), once for reset_identity's restart, and once to be used. Incus can
+# write a file into a copy at that same first boot, from a template in the
+# instance's metadata. Given the machine-id that way, the agent's own reboot is
+# the boot that takes it, and box needs none of its own. A container's templates
+# are written before it starts at all, so it needs one boot.
+#
+# Only the clone's own metadata is touched, never the source's or a snapshot's.
+# The entry stays there: a later 'box new --from' this clone replaces it, and it
+# acts on a copy only ('when: copy').
+#
+# The second file is the proof. /run is empty after every boot, so while it is
+# there the guest has not rebooted since the id was written, and is still
+# running on its source's.
+IDENTITY_TPL="box-machine-id.tpl"
+IDENTITY_MARK=/run/box-identity-not-booted
+new_machine_id=""
+template_identity() {   # $1 = the clone, not started yet
+  local i="$1" id meta
+  id="$(box_id)" || return 1
+  id="${id//-/}"
+  meta="$(incus config metadata show "$i" </dev/null 2>/dev/null)" || return 1
+  # Our own entries out first (the source may be a clone itself), then in again.
+  # Anything but the plain shape Incus prints leaves the metadata alone.
+  meta="$(awk -v tpl="$IDENTITY_TPL" -v mark="$IDENTITY_MARK" '
+    function entry(path) {
+      print "  " path ":"; print "    when:"; print "    - copy"
+      print "    create_only: false"; print "    template: " tpl; print "    properties: {}"
+    }
+    /^templates:( \{\})?$/ { print "templates:"; entry("/etc/machine-id"); entry(mark); seen = 1; inside = 1; next }
+    /^[^ ]/ { inside = 0 }
+    inside && /^  [^ ]/ { drop = ($0 == "  /etc/machine-id:" || $0 == "  " mark ":") }
+    inside && drop { next }
+    { print }
+    END { exit !seen }' <<<"$meta")" || return 1
+  # The template first: metadata naming a file that is not there stops the start.
+  printf '%s\n' "$id" | incus config template create "$i" "$IDENTITY_TPL" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$meta" | incus config metadata edit "$i" >/dev/null 2>&1 || return 1
+  new_machine_id="$id"
+}
+
+# Checked, not assumed. The id was drawn a moment ago, so a guest that has it
+# and has booted since is not its source; everything else goes the long way.
+identity_took() {   # $1 = the clone, its agent answering
+  [ -n "$new_machine_id" ] || return 1
+  # shellcheck disable=SC2016  # $1/$2 are the guest shell's
+  incus exec "$1" -- sh -c '
+    [ "$(cat /etc/machine-id)" = "$1" ] && [ ! -e "$2" ] || exit 1
+    mkdir -p /var/lib/dbus && ln -sf /etc/machine-id /var/lib/dbus/machine-id
+  ' _ "$new_machine_id" "$IDENTITY_MARK" </dev/null >/dev/null 2>&1
 }
 
 # Templates set image, user, resources, boot demands and
@@ -2609,9 +2666,14 @@ cmd_new() {
       incus config unset "$instance" user.box.id >/dev/null 2>&1 || true
       echo "box: note — no host UUID source, so this clone gets no stable id (#181)" >&2
     fi
+    template_identity "$instance" || true
     incus start "$instance"
     wait_agent "$instance"
-    reset_identity "$instance"
+    if identity_took "$instance"; then
+      echo "box: the instance has its own identity (machine-id, DHCP lease), taken at its first boot."
+    else
+      reset_identity "$instance"
+    fi
     echo "box: cloned $srcref — isolation and auth state carry over from the source."
     # A clone gets NO 'pristine' of its own (#104). It skips cloud-init
     # entirely, so the pristine MOMENT never happens here —

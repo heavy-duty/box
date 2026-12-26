@@ -8,7 +8,7 @@
 # --fix has two halves because a host goes wrong in two ways.
 #
 #   · A RUN LEFT THINGS BEHIND. An aborted drill leaves its boxes (drill,
-#     clone, archive, peer, payroll, cbprobe, cbcopy, cbnotours), and an
+#     clone, archive, peer, twin, payroll, cbprobe, cbcopy, cbnotours), and an
 #     interrupted multiuser.sh leaves its rehearsal users and their projects.
 #     --fix deletes the boxes and names the users' own cleanup.
 #   · THE HOST IS MISSING SHIPPED STACK PIECES. dns.mode=none, the box-isolate
@@ -772,7 +772,7 @@ fi
 head_ "Instances"
 left="$(incus list --format csv --columns ns 2>/dev/null)"
 [ -z "$left" ] && inf "(none)" || printf '        %s\n' "$left"
-for b in drill clone archive peer payroll cbprobe cbcopy cbnotours; do
+for b in drill clone archive peer twin payroll cbprobe cbcopy cbnotours; do
   if incus config show "$b" >/dev/null 2>&1; then
     no "leftover drill box: $b"
     [ "$FIX" = 1 ] && { timeout 60 incus delete -f "$b" >/dev/null 2>&1 && inf "reverted: deleted $b"; }
