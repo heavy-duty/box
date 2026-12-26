@@ -3406,6 +3406,64 @@ check "rm --force: still deletes" 0 "removed work" runbox "$CWORK/rmf.log" rm wo
 check "rm --force: ...via 'incus delete -f'" 0 "" \
   grep -qF 'incus delete -f work' "$CWORK/rmf.log"
 
+# --- rm while Incus is still starting the box (#307) ------------------------
+# The stub refuses the first FAKE_REFUSE deletes the way Incus does, and lists
+# the box until a delete went through (or until FAKE_GONE_AFTER tries).
+RDIR="$(mktemp -d)"
+cat > "$RDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$RSTATE/log"
+case "$*" in
+  "config get --expanded "*" user.box") echo 1 ;;
+  "delete -f "*)
+    n=$(( $(cat "$RSTATE/tries") + 1 )); echo "$n" > "$RSTATE/tries"
+    [ "$n" -lt "${FAKE_GONE_AFTER:-999}" ] || : > "$RSTATE/gone"
+    if [ "$n" -le "${FAKE_REFUSE:-0}" ]; then
+      echo "Error: ${FAKE_REASON:-Instance is busy running a \"start\" operation}" >&2; exit 1
+    fi
+    [ -n "${FAKE_LIES:-}" ] || : > "$RSTATE/gone" ;;
+  list*) [ -z "${FAKE_LIST_DEAD:-}" ] || exit 1
+         case "$2" in "${FAKE_REMOTE:-}^work\$") [ -e "$RSTATE/gone" ] || echo work ;; esac ;;
+esac
+exit 0
+SHIM
+# The bound is driven on a copy of box whose 30 seconds are one.
+sed 's/SECONDS + 30/SECONDS + 1/' "$BOX" > "$RDIR/box"; chmod +x "$RDIR/box"
+cat > "$RDIR/sleep" <<'SHIM'
+#!/usr/bin/env bash
+exec /bin/sleep 0.05
+SHIM
+chmod +x "$RDIR/incus" "$RDIR/sleep"
+rms() {   # rms [VAR=val ...] -- <args...>
+  local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  rm -f "$RDIR/gone"; echo 0 > "$RDIR/tries"; : > "$RDIR/log"
+  env PATH="$RDIR:$PATH" RSTATE="$RDIR" "${e[@]+"${e[@]}"}" "$BOX" rm "$@" </dev/null 2>&1
+}
+check "rm: a delete refused while the box starts is tried again (#307)" 0 "removed work" \
+  rms FAKE_REFUSE=2 -- work --force
+check "rm: ...three tries, the third went through (#307)" 0 "3" cat "$RDIR/tries"
+# shellcheck disable=SC2016  # expands in the child shell
+check "rm: ...and the refusals that did not matter are not printed (#307)" 1 "" bash -c '
+  env PATH="$1:$PATH" RSTATE="$1" FAKE_REFUSE=0 "$2" rm work --force 2>&1 | grep -q busy' _ "$RDIR" "$BOX"
+check "rm: a failed try after which the box is gone is a success (#307)" 0 "removed work" \
+  rms FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
+check "rm: ...after that one try (#307)" 0 "1" cat "$RDIR/tries"
+check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance is protected" \
+  rms FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force
+check "rm: ...one try (#307)" 0 "1" cat "$RDIR/tries"
+check "rm: a box that is never removed fails within the bound, naming the last error (#307)" 1 \
+  "busy running" timeout 20 env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 "$RDIR/box" rm work --force
+check "rm: ...a bound of 30 seconds, which the copy above really shortened (#307)" 1 "" cmp -s "$BOX" "$RDIR/box"
+check "rm: an unreadable list is no proof that a refused delete worked (#307)" 1 "is protected" \
+  rms FAKE_REFUSE=99 FAKE_LIST_DEAD=1 FAKE_REASON="Instance is protected" -- work --force
+check "rm: ...and does not fail a delete Incus reported done (#307)" 0 "removed work" \
+  rms FAKE_LIST_DEAD=1 -- work --force
+check "rm --remote: the list is read on that remote, not here (#307)" 1 "is protected" \
+  rms FAKE_REMOTE=lab: FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force --remote lab
+check "rm: a second name is refused, never deleted unchecked (#307)" 2 "takes one box" rms -- work other --force
+check "rm: ...and nothing was deleted (#307)" 0 "0" cat "$RDIR/tries"
+rm -rf "$RDIR"
+
 # --- the table invariant: a confirm row must carry its own words ------------
 # Fail-closed on the shape itself, so a future 'confirm' row cannot ship with
 # an empty prompt field and inherit whatever the dispatch happens to say.
@@ -4540,6 +4598,11 @@ case "$*" in
     printf '%s' "${FAKE_CONFIG_ERR-}" >&2
     exit "${FAKE_CONFIG_RC:-0}" ;;
   info\ *)            printf 'Name: %s\nStatus: STOPPED\n' "${2-}" ;;
+  # qemu's own logs (#307), as the API serves them: by project, per file.
+  "project get-current") echo "${FAKE_PROJECT:-default}" ;;
+  "query /1.0/instances/"*"/logs/qemu.log?project=${FAKE_PROJECT:-default}")
+    printf '%s' "${FAKE_QEMULOG-}" ;;
+  query\ *) echo "Error: not found" >&2; exit 1 ;;
 esac
 exit 0
 SHIM
@@ -4563,6 +4626,7 @@ forensics() {   # forensics <instance> [bundle-root] — agent_forensics, out of
     die() { echo "box: $*" >&2; exit 1; }
     eval "$(awk "/^strip_ansi\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^forensic_line\(\) \{/,/^\}/" "$1")"
+    eval "$(awk "/^keep_qemu_logs\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^agent_forensics\(\) \{/,/^\}/" "$1")"
     agent_forensics "$2" "the finding this bundle was opened for."
   ' _ "$BOX" "$1" 2>&1
@@ -4728,6 +4792,15 @@ unset FAKE_CONFIG_RC FAKE_CONFIG_ERR
 export FAKE_INSTLOG='qemu: the host side said this'
 check "forensics: ...while a capture that succeeded is named by its path (#266)" \
   0 "instance.log   'incus info --show-log'" forensics "$F1"
+# qemu's own log (#307): kept as a file, in a tenant's project too, and a log
+# that is not there is neither kept nor named.
+export FAKE_QEMULOG='qemu-system-x86_64: terminating on signal 15' FAKE_PROJECT=user-1000
+check "forensics: qemu.log is kept, asked for in the caller's own project (#307)" 0 "" \
+  bundle_has "$F1" qemu.log
+check "forensics: ...and named in the report (#307)" 0 "/qemu.log   qemu's own" forensics "$F1"
+check "forensics: ...while a log Incus does not have is not claimed (#307)" 1 "" \
+  forensics_says "$F1" "qemu.early.log"
+unset FAKE_QEMULOG FAKE_PROJECT
 unset FAKE_CONSOLE FAKE_CONSOLE_RC FAKE_CONSOLE_ERR FAKE_INSTLOG FAKE_CONFIG
 rm -rf "$FTMP" "$FSHIM"
 # Both exits from the wait produce a bundle, and the early one exists at all.
@@ -4747,6 +4820,71 @@ check "wait_agent: an unreadable state is not a stopped instance (#266)" 0 "" ba
   fn="$(awk "/^instance_is_running\(\) \{/,/^\}/" "'"$ROOT"'/bin/box")"
   printf "%s\n" "$fn" | grep -qE "STOPPED\|ERROR\) return 1" &&
   printf "%s\n" "$fn" | grep -qE "\*\)\s+return 0"'
+# ---------------------------------------------------------------------------
+# One STOPPED is not the end (#307), driven: the real wait_agent against a stub
+# whose state is a script. Each 'list' takes the next word of FAKE_STATES (the
+# last one repeats), 'start' switches to FAKE_AFTER_START, and the agent answers
+# once the state read last is RUNNING and FAKE_ANSWERS is set. 'sleep' is a
+# no-op, so ten minutes of waiting cost none.
+# ---------------------------------------------------------------------------
+WDIR="$(mktemp -d)"
+cat > "$WDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$WSTATE/log"
+case "$1" in
+  list) read -r now rest < "$WSTATE/states"
+        [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
+        echo "$now" > "$WSTATE/now"; echo "$now" ;;
+  start) [ -z "${FAKE_START_FAILS:-}" ] || { echo "Error: no" >&2; exit 1; }
+         echo "${FAKE_AFTER_START:-RUNNING}" > "$WSTATE/states" ;;
+  exec) [ -n "${FAKE_ANSWERS:-}" ] && [ "$(cat "$WSTATE/now")" = RUNNING ] ;;
+esac
+SHIM
+printf '#!/bin/sh\nexit 0\n' > "$WDIR/sleep"
+chmod +x "$WDIR/incus" "$WDIR/sleep"
+waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
+  local st="$1"; shift
+  mkdir -p "$WDIR/s"; : > "$WDIR/s/log"; echo "$st" > "$WDIR/s/states"; echo NONE > "$WDIR/s/now"
+  # shellcheck disable=SC2016  # expands in the child shell, by design
+  env PATH="$WDIR:$PATH" WSTATE="$WDIR/s" "$@" bash -c '
+    set -euo pipefail
+    die() { echo "box: $*" >&2; exit 1; }
+    agent_forensics() { echo "FORENSICS: $2" >&2; echo FORENSICS >> "$WSTATE/log"; }
+    started_again=0
+    for f in box_state instance_is_running stays_down start_again wait_agent; do
+      eval "$(awk "/^$f\(\) \{/,/^\}/" "$1")"
+    done
+    wait_agent work
+    echo ANSWERED' _ "$BOX" 2>&1
+}
+starts_made() { grep -c '^start ' "$WDIR/s/log"; }
+check "wait_agent: a box that reads STOPPED once and then runs is waited for (#307)" 0 "ANSWERED" \
+  waits "STOPPED RUNNING" FAKE_ANSWERS=1
+check "wait_agent: ...with no extra start and no forensics (#307)" 1 "" \
+  grep -qE '^start |FORENSICS' "$WDIR/s/log"
+check "wait_agent: a box that stays STOPPED is started once more, and answers (#307)" 0 "ANSWERED" \
+  waits "STOPPED" FAKE_ANSWERS=1
+check "wait_agent: ...once (#307)" 0 "1" starts_made
+# shellcheck disable=SC2016  # awk's fields
+check "wait_agent: ...with the evidence taken before that start (#307)" 0 "" \
+  awk '/FORENSICS/ && !f { f = NR } /^start / && !s { s = NR } END { exit !(f && s && f < s) }' "$WDIR/s/log"
+check "wait_agent: one that stops again fails in the words it always had (#307)" 1 \
+  "work stopped while box waited for its agent" waits "STOPPED" FAKE_AFTER_START=STOPPED
+check "wait_agent: ...the last line too (#307)" 1 "box: instance not running" \
+  waits "STOPPED" FAKE_AFTER_START=STOPPED
+check "wait_agent: ...after ONE extra start, never a second (#307)" 0 "1" starts_made
+check "wait_agent: an extra start that Incus refuses fails the same way (#307)" 1 \
+  "stopped while box waited for its agent" waits "STOPPED" FAKE_START_FAILS=1
+check "wait_agent: a box in ERROR is not started again (#307)" 1 "box: instance not running" waits "ERROR"
+check "wait_agent: ...not once (#307)" 1 "0" starts_made
+rm -rf "$WDIR"
+# Only a box this run made may get that start: every caller sits in new, import
+# or reset_identity, and start_again has the one caller.
+# shellcheck disable=SC2016  # awk's fields
+check "wait_agent: its callers are the ones that made the box (#307)" 0 \
+  "cmd_import cmd_new reset_identity" bash -c '
+  awk "/^[a-z_]+\(\) \{/ { f = \$1; sub(/\(\)/, \"\", f) } /^ +wait_agent \"/ && f != \"wait_agent\" { print f }" \
+    "'"$ROOT"'/bin/box" | sort -u | paste -sd" " -'
 # The drill's half of the same rule (#266). A bundle in /tmp that no finding
 # names is evidence only for whoever is still sitting at that terminal, and the
 # finding is what the emitted drills/<version>.md keeps — so the path rides the
