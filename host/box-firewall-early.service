@@ -12,6 +12,8 @@ Before=shutdown.target
 Conflicts=shutdown.target
 PartOf=nftables.service
 ReloadPropagatedFrom=nftables.service
+# However often it is asked for, as in box-firewall.service.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

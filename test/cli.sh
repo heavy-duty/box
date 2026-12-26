@@ -8500,7 +8500,12 @@ check "box-firewall.service: ...and runs after it (#312)" 0 "" \
 # unit out of the boot.
 check "box-firewall.service: ...and never says Before=, Incus or other (#312)" 1 "" \
   grep -qE '^[[:space:]]*Before[[:space:]]*=' "$ROOT/host/box-firewall.service"
+unit_unlimited() {   # the setting counts in [Unit] only
+  awk '/^\[/ { s = $0 } s == "[Unit]" && $0 == "StartLimitIntervalSec=0" { f = 1 } END { exit !f }' "$ROOT/host/$1"
+}
 for u in box-firewall-early box-firewall; do
+  check "$u: is never refused for running often (#312)" 0 "" \
+    unit_unlimited "$u.service"
   check "$u: never requires Incus (#312)" 1 "" grep -qE '^(Requires|BindsTo|Requisite)=' "$ROOT/host/$u.service"
   check "$u: runs again when nftables restarts (#312)" 0 "" unit_has "$u.service" "PartOf=nftables.service"
   check "$u: ...and when it reloads (#312)" 0 "" unit_has "$u.service" "ReloadPropagatedFrom=nftables.service"

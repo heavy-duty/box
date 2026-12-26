@@ -13,6 +13,9 @@ After=network.target nftables.service docker.service incus.service
 # when it is stopped and later started.
 PartOf=nftables.service
 ReloadPropagatedFrom=nftables.service
+# No limit on how often: by default systemd refuses the sixth start in ten
+# seconds, and rules that were asked for again have to be applied.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
