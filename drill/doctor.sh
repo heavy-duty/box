@@ -494,7 +494,9 @@ else
 fi
 
 head_ "Firewall — the box-to-box drop"
-if sudo nft list table bridge box >/dev/null 2>&1; then
+# The rule itself, not only the table it belongs in (#312).
+sibling_drop="$(sudo nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
+if grep -qE '^[[:space:]]*meta ibrname "boxnet" meta obrname "boxnet" drop$' <<<"$sibling_drop"; then
   ok "nft bridge table 'box' is present — boxes cannot reach each other"
 elif [ "$FRESH" = 1 ]; then
   inf "not installed yet (a fresh host — setup-host.sh installs it)"
@@ -504,6 +506,22 @@ else
   inf "the drop is an nft BRIDGE-family rule, and without it siblings are wide open."
   inf "fix:  sudo /usr/local/sbin/box-firewall"
   inf "      (or: sudo systemctl restart box-firewall.service)"
+fi
+
+# What 'box setup-host' installed, against what this version of box ships
+# (#312): an upgrade of box alone changes neither. Silence is agreement.
+firewall_stale() {   # $1 = this version's host/, $2 = the script, $3 = the unit directory
+  local u
+  [ -e "$2" ] || return 0
+  cmp -s "$1/box-firewall.sh" "$2" || echo "$2"
+  for u in box-firewall-early.service box-firewall.service; do
+    cmp -s "$1/$u" "$3/$u" || echo "$3/$u"
+  done
+}
+stale_fw="$(firewall_stale "$(dirname "$0")/../host" /usr/local/sbin/box-firewall /etc/systemd/system)"
+if [ -n "$stale_fw" ]; then
+  no "the installed host firewall is not this version's: $(tr '\n' ' ' <<<"$stale_fw")"
+  inf "fix:  box setup-host"
 fi
 
 # The UFW blind spot: the ACL check further down compares the ACL's carve-out

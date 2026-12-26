@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Apply the box host-firewall rules. Idempotent; runs as root.
 # Invoked by setup-host.sh at install time and twice at every boot: by
-# box-firewall.service before Incus starts, and by box-firewall-bridge.service
+# box-firewall-early.service before Incus starts, and by box-firewall.service
 # after it, when the bridge has its address (#312). (UFW rules persist on their
 # own; the nft fallback table and Docker's DOCKER-USER rules are runtime-only
 # and need re-applying.)
-set -euo pipefail
+# NOT -e: a part that fails must not keep the parts after it out (#312). Every
+# failed command sets the exit status instead, so the unit still says it.
+set -uo pipefail
+failed=0
+trap 'failed=1' ERR
 
 NET=boxnet
 
@@ -64,9 +68,42 @@ esac
 # One run at a time (#312): with two units and 'systemctl restart', two can
 # overlap, and the UFW half reads rule numbers and then deletes by them. In /run
 # itself, where only root can make a file. BOX_FIREWALL_LOCK moves it for tests
-# only. A run that cannot get its turn changes nothing and fails.
-exec 9>"${BOX_FIREWALL_LOCK:-/run/box-firewall.lock}"
+# only. Root's alone (0600, from its creation), as nobody else has a use for it.
+# A run that cannot get its turn changes nothing and fails.
+mask="$(umask)"; umask 077
+exec 9>"${BOX_FIREWALL_LOCK:-/run/box-firewall.lock}" || exit 1
+umask "$mask"
 flock -w 60 9 || { echo "box-firewall: another run has held the lock for 60 seconds — nothing was changed" >&2; exit 1; }
+# --- Sibling isolation: a box must not reach another box --------------------
+#
+# This is the ONE rule that makes "isolated even from each other" true, and it
+# is not the one anyone expected. The Incus ACL drops egress to 10.0.0.0/8, and
+# boxnet's 10.88.0.0/24 sits inside it — so on paper box→box was already
+# blocked twice over (the ingress default is drop as well). It was not: a live
+# probe found box A's SYN arriving at box B and B answering with a RST.
+#
+# Why: two boxes on one bridge are on the same L2 segment. Their frames are
+# SWITCHED between bridge ports, never routed — so they never traverse the
+# netfilter path where an L3 ACL lives. The ACL is not wrong, it simply never
+# sees this traffic.
+#
+# The bridge family DOES see it. Its forward hook fires exactly when a frame is
+# passed from one bridge port to another — which, on boxnet, means box→box
+# and nothing else: frames addressed to the gateway are delivered locally (the
+# INPUT hook), and so is anything being routed out to the internet. So dropping
+# every forwarded frame on this bridge isolates the boxes from one another and
+# costs them nothing else. DHCP and ARP still work: they are broadcast, and the
+# local delivery to dnsmasq happens on INPUT, not FORWARD.
+#
+# First of all the parts, so that no other one can keep it out, and replaced in
+# one transaction on every run rather than skipped when the table exists (#312).
+nft -f - <<NFT
+add table bridge box
+add chain bridge box forward { type filter hook forward priority -200 ; policy accept ; }
+flush chain bridge box forward
+add rule bridge box forward meta ibrname $NET meta obrname $NET drop
+NFT
+
 read_dropins
 # The gateway is read off the live bridge, not hardcoded: the subnet is an
 # input now (BOX_SUBNET, setup-host.sh — #80), and a bridge moved off a
@@ -169,11 +206,9 @@ else
   # (UFW hosts get the same semantics from ufw's built-in RELATED,ESTABLISHED
   # accept in before.rules — this branch must match it.)
   #
-  # ONE TRANSACTION (#312). The flush and the rules used to be separate calls,
-  # which left this chain empty, and so open, for a moment on every run. That
-  # mattered little when the only run at boot came before any box; the second
-  # one comes with boxes up. 'nft -f' applies all of it or none, so a load that
-  # fails leaves the rules that were there.
+  # ONE TRANSACTION (#312): 'nft -f' applies all of it or none, so a reload
+  # goes from the old rules to the new ones, and a load that fails leaves the
+  # rules that were there.
   input_rules="add table inet box
 add chain inet box input { type filter hook input priority -5 ; }
 flush chain inet box input
@@ -198,37 +233,6 @@ add rule inet box input iifname $NET ip daddr $GW ${e% *} dport ${e#* } accept"
 add rule inet box input iifname $NET drop"
   nft -f - <<<"$input_rules"
 fi
-
-# --- Sibling isolation: a box must not reach another box --------------------
-#
-# This is the ONE rule that makes "isolated even from each other" true, and it
-# is not the one anyone expected. The Incus ACL drops egress to 10.0.0.0/8, and
-# boxnet's 10.88.0.0/24 sits inside it — so on paper box→box was already
-# blocked twice over (the ingress default is drop as well). It was not: a live
-# probe found box A's SYN arriving at box B and B answering with a RST.
-#
-# Why: two boxes on one bridge are on the same L2 segment. Their frames are
-# SWITCHED between bridge ports, never routed — so they never traverse the
-# netfilter path where an L3 ACL lives. The ACL is not wrong, it simply never
-# sees this traffic.
-#
-# The bridge family DOES see it. Its forward hook fires exactly when a frame is
-# passed from one bridge port to another — which, on boxnet, means box→box
-# and nothing else: frames addressed to the gateway are delivered locally (the
-# INPUT hook), and so is anything being routed out to the internet. So dropping
-# every forwarded frame on this bridge isolates the boxes from one another and
-# costs them nothing else. DHCP and ARP still work: they are broadcast, and the
-# local delivery to dnsmasq happens on INPUT, not FORWARD.
-#
-# Rebuilt in one transaction rather than skipped when the table exists (#312): a
-# run that died between the table and the rule left a table that dropped nothing
-# and was never looked at again.
-nft -f - <<NFT
-add table bridge box
-add chain bridge box forward { type filter hook forward priority -200 ; policy accept ; }
-flush chain bridge box forward
-add rule bridge box forward meta ibrname $NET meta obrname $NET drop
-NFT
 
 # --- The loopback door's missing half (box expose, #55) ----------------------
 #
@@ -269,3 +273,6 @@ if command -v docker >/dev/null && iptables -L DOCKER-USER -n >/dev/null 2>&1; t
   iptables -C DOCKER-USER -i "$NET" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i "$NET" -j ACCEPT
   iptables -C DOCKER-USER -o "$NET" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -o "$NET" -j ACCEPT
 fi
+
+[ "$failed" -eq 0 ] || echo "box-firewall: a part of the rules could not be applied (see above); the other parts were" >&2
+exit "$failed"

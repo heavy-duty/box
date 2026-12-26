@@ -3230,7 +3230,10 @@ cmd_wait_ready() {
       [ -n "$booted" ] || { echo "ready: $box"; return 0; }
       # A guest that reboots here breaks the call, and the loop starts again.
       left=$((end - SECONDS)); [ "$left" -gt 0 ] || break
-      state="$(timeout -k 5 "$left" incus exec "$inst" -- systemctl is-system-running --wait </dev/null 2>/dev/null | tr -d '\r')" || true
+      # The guest's own answer, so one short word is all that is taken of it.
+      state=""
+      IFS= read -r -n 64 state < <(timeout -k 5 "$left" incus exec "$inst" -- systemctl is-system-running --wait </dev/null 2>/dev/null) || true
+      state="${state//[^a-z-]/}"
       case "$state" in
         running)  echo "ready: $box"; return 0 ;;
         degraded) echo "ready: $box"

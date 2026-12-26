@@ -2156,7 +2156,7 @@ else
 fi
 
 # Two clones of one snapshot, and the box they came from, all three running.
-mint_box /tmp/mint-twin.log --name twin --from archive/authed && wait_box twin
+mint_box /tmp/mint-twin.log --name twin --from archive/authed --memory 1GiB && wait_box twin
 ids="$(for b in archive peer twin; do
   printf '%s %s %s %s\n' "$(in_box "$b" cat /etc/machine-id)" "$(in_box "$b" hostname)" \
     "$(in_box "$b" sh -c 'cat /sys/class/net/e*/address' | head -1)" "$(boxnet_ip "$b")"

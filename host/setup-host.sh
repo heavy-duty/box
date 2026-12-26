@@ -866,11 +866,11 @@ $SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
 # is discoverable; never removed by teardown — the files are the tools'.
 $SUDO install -d -m 0755 /etc/box/firewall.d
 $SUDO install -m 644 "$here/host/box-firewall.service" \
-  "$here/host/box-firewall-bridge.service" /etc/systemd/system/
+  "$here/host/box-firewall-early.service" /etc/systemd/system/
 $SUDO systemctl daemon-reload
-# The second unit is for the next boot (#312): the restart below runs the same
+# The early unit is for the next boot (#312): the restart below runs the same
 # script now, with the bridge up.
-$SUDO systemctl enable box-firewall.service box-firewall-bridge.service
+$SUDO systemctl enable box-firewall.service box-firewall-early.service
 # RESTART, not 'enable --now'. The unit is RemainAfterExit, so once it has run
 # it stays "active" forever — and 'enable --now' does nothing to an active unit.
 # Re-running setup-host after upgrading the tool therefore installed the new
@@ -1043,7 +1043,9 @@ incus profile edit box-profile < "$here/profiles/box-profile.yaml"
 # working, and boxes can simply reach each other. Assert it landed. A host
 # without it is not ready (#313): this used to be a warning above 'Host ready'.
 NO_SIBLING_DROP=""
-if $SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list table bridge box >/dev/null 2>&1; then
+# The rule itself, not only the table it belongs in.
+sibling_drop="$($SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
+if grep -qE '^[[:space:]]*meta ibrname "boxnet" meta obrname "boxnet" drop$' <<<"$sibling_drop"; then
   echo "Isolation: box-to-box drop is live (nft bridge table 'box')."
 else
   NO_SIBLING_DROP=1

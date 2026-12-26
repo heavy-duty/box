@@ -3509,6 +3509,11 @@ check "wait-ready --booted: a guest that reboots meanwhile is waited for again (
   wready FAKE_SYSTEM="CUT running" -- --booted
 check "wait-ready --booted: a system that never gets there is exit 3, with its word (#310)" 3 "its system says: maintenance" \
   wready FAKE_SYSTEM=maintenance -- --booted --timeout 1
+wr_word() { wready FAKE_SYSTEM="$1" -- --booted --timeout 1; }
+check "wait-ready --booted: only a short word of the guest's answer is printed (#310)" 3 "its system says: mmainten)" \
+  wr_word $'\033[1mMAINmainten'
+wr_long() { local o; o="$(wr_word "$(printf 'a%.0s' {1..5000})")"; [ "${#o}" -lt 200 ]; }
+check "wait-ready --booted: ...however long that is (#310)" 0 "" wr_long
 check "wait-ready: --timeout wants seconds (#310)" 2 "whole seconds" wready -- --timeout 5m
 check "wait-ready: ...at least one (#310)" 2 "whole seconds" wready -- --timeout 0
 check "wait-ready: a second name is a usage error (#310)" 2 "usage: box wait-ready" wready -- other
@@ -6335,6 +6340,12 @@ cat > "$SETUPSHIM/sudo" <<'SHIM'
 # setup-host must never mutate the machine running this suite.
 [ -n "${FAKE_SUDO_LOG:-}" ] && printf 'sudo %s\n' "$*" >> "$FAKE_SUDO_LOG"
 [ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
+# The drop between boxes, as nft prints it; FAKE_NO_DROP is the table without it.
+case "$*" in *"nft list chain bridge box forward")
+  printf 'table bridge box {\n\tchain forward {\n'
+  [ -n "${FAKE_NO_DROP:-}" ] || printf '\t\tmeta ibrname "boxnet" meta obrname "boxnet" drop\n'
+  printf '\t}\n}\n' ;;
+esac
 exit 0
 SHIM
 cat > "$SETUPSHIM/lsblk" <<'SHIM'
@@ -6612,10 +6623,12 @@ check "setup-host: ...no restart was issued (#313)" 1 "" grep -q 'restart incus'
 check "setup-host: an Incus on nftables is left alone (#313)" 0 "Host ready" \
   runsetup "${READY[@]}" FAKE_DRIVER=nftables FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/nft"
 check "setup-host: ...with no restart (#313)" 1 "" grep -q 'restart incus' "$W313/nft"
-nodrop() { runsetup "${READY[@]}" FAKE_SUDO_FAIL="table bridge box"; }
+nodrop() { runsetup "${READY[@]}" FAKE_SUDO_FAIL="chain bridge box"; }
 check "setup-host: no box-to-box drop is a failure (#313)" 1 "boxes can reach each other" nodrop
 notready() { local o; o="$(nodrop 2>&1)"; ! grep -q "Host ready" <<<"$o"; }
 check "setup-host: ...and the host is not called ready (#313)" 0 "" notready
+check "setup-host: ...nor with the table there and the rule not in it (#312)" 1 "boxes can reach each other" \
+  runsetup "${READY[@]}" FAKE_NO_DROP=1
 rm -rf "$W313"
 
 # --- Where the pool LIVES (#180) -------------------------------------------
@@ -7885,6 +7898,8 @@ cat > "$DOCSHIM/sudo" <<'SHIM'
 #!/usr/bin/env bash
 # nft table present (exit 0), 'bridge -d link show' empty (no attached taps),
 # ufw absent from its own answer. The doctor must never touch this machine.
+[ "$*" != "nft list chain bridge box forward" ] || [ -n "${FAKE_DOC_NO_DROP:-}" ] \
+  || printf '\t\tmeta ibrname "boxnet" meta obrname "boxnet" drop\n'
 exit 0
 SHIM
 chmod +x "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DOCSHIM/sudo"
@@ -7937,6 +7952,8 @@ DOC_SHOW="$UB_PROFILES"
 D1="$DOCSTATE/measured"; drifted "$D1"
 check "doctor: the 2026-08-27 host state is 3 problems, as measured" 1 "3 problem(s)" \
   rundoctor "$D1"
+check "doctor: ...and a bridge table without its rule is one more (#312)" 1 "4 problem(s)" \
+  env FAKE_DOC_NO_DROP=1 bash -c "$(declare -f rundoctor); $(declare -p ROOT DOCSHIM SHIMDIR D_LAN A_HOSTSTACK DOC_SHOW); rundoctor '$D1'"
 check "doctor: ...ipv4.address is JUDGED now, not just printed" 1 "DIRTY ipv4.address = <unset>" \
   rundoctor "$D1"
 check "doctor: ...naming what an unrecorded address costs" 1 "silently passes" rundoctor "$D1"
@@ -8373,6 +8390,10 @@ check "box-firewall: ...no drop-in rule in that window" 1 "" grep -qF 'dport 999
 # (839888e) emitted it under these same shims, recorded here rather than read
 # from git, so a shallow checkout cannot skip the comparison.
 cat >"$WFW/before.log" <<'NFT'
+nft add table bridge box
+nft add chain bridge box forward { type filter hook forward priority -200 ; policy accept ; }
+nft flush chain bridge box forward
+nft add rule bridge box forward meta ibrname boxnet meta obrname boxnet drop
 nft add table inet box
 nft add chain inet box input { type filter hook input priority -5 ; }
 nft flush chain inet box input
@@ -8380,10 +8401,6 @@ nft add rule inet box input iifname boxnet ct state established,related accept
 nft add rule inet box input iifname boxnet udp dport { 53, 67 } accept
 nft add rule inet box input iifname boxnet tcp dport 53 accept
 nft add rule inet box input iifname boxnet drop
-nft add table bridge box
-nft add chain bridge box forward { type filter hook forward priority -200 ; policy accept ; }
-nft flush chain bridge box forward
-nft add rule bridge box forward meta ibrname boxnet meta obrname boxnet drop
 nft add table inet box
 nft add chain inet box expose-snat { type nat hook postrouting priority 110 ; }
 nft flush chain inet box expose-snat
@@ -8399,7 +8416,14 @@ check "box-firewall: no nft call changes a rule outside a transaction (#312)" 1 
   grep -nE "^ *nft +[\"']?(add|flush|delete|insert)" "$ROOT/host/box-firewall.sh"
 check "box-firewall: a load nft refuses fails the run (#312)" 1 "syntax error" \
   runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NFT_LOG="$WFW/refused.log" FAKE_NFT_FAIL="inet box input"
-check "box-firewall: ...with nothing of it applied (#312)" 1 "" test -e "$WFW/refused.log"
+check "box-firewall: ...with nothing of it applied (#312)" 1 "" grep -q 'inet box input' "$WFW/refused.log"
+check "box-firewall: ...and the parts after it in place (#312)" 0 "" grep -q 'expose-snat oifname boxnet' "$WFW/refused.log"
+check "box-firewall: the rule between boxes is loaded first (#312)" 0 "nft add table bridge box" head -1 "$WFW/refused.log"
+check "box-firewall: when that one fails, the run fails (#312)" 1 "a part of the rules could not be applied" \
+  runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NFT_LOG="$WFW/nosib.log" FAKE_NFT_FAIL="bridge box"
+check "box-firewall: ...and the host's own rules are in place (#312)" 0 "" grep -q 'input iifname boxnet drop' "$WFW/nosib.log"
+lock_mode() { rm -f "$WFW/lock2"; (umask 022; runfw noufw FAKE_IP4_BOXNET="$BX89" BOX_FIREWALL_LOCK="$WFW/lock2") >/dev/null 2>&1; stat -c %a "$WFW/lock2"; }
+check "box-firewall: its lock is for root alone (#312)" 0 "600" lock_mode
 fw_locked() {   # a second run while the first holds the lock: it waits, then runs
   local rc; ( flock 8; sleep 1; : > "$WFW/first-done" ) 8>"$WFW/lock" & sleep 0.3
   runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NFT_LOG="$WFW/lock.log" BOX_FIREWALL_LOCK="$WFW/lock"; rc=$?
@@ -8408,15 +8432,35 @@ fw_locked() {   # a second run while the first holds the lock: it waits, then ru
 }
 check "box-firewall: two runs at once take turns (#312)" 0 "" fw_locked
 unit_has() { grep -qxF "$2" "$ROOT/host/$1"; }
-check "box-firewall.service: runs before Incus starts any box (#312)" 0 "" unit_has box-firewall.service "Before=incus.service"
-check "box-firewall.service: ...and never after it (#312)" 1 "" grep -qE '^(After|Wants|Requires)=.*incus' "$ROOT/host/box-firewall.service"
-check "box-firewall-bridge.service: puts Incus into the boot (#312)" 0 "" unit_has box-firewall-bridge.service "Wants=incus.service"
-check "box-firewall-bridge.service: ...and runs after it and the first run (#312)" 0 "" \
-  unit_has box-firewall-bridge.service "After=box-firewall.service incus.service docker.service"
-check "box-firewall-bridge.service: ...without needing it (#312)" 1 "" grep -qE '^(Requires|BindsTo|Requisite)=' "$ROOT/host/box-firewall-bridge.service"
-for f in host/setup-host.sh host/teardown-host.sh drill/wipe.sh; do
-  check "$f knows box-firewall-bridge (#312)" 0 "" grep -qE '^[^#]*box-firewall-bridge' "$ROOT/$f"
+check "box-firewall-early: runs before Incus and its sockets (#312)" 0 "" \
+  unit_has box-firewall-early.service "Before=incus.socket incus-user.socket incus.service incus-startup.service"
+check "box-firewall-early: ...which default dependencies would undo (#312)" 0 "" unit_has box-firewall-early.service "DefaultDependencies=no"
+check "box-firewall.service: puts Incus into the boot (#312)" 0 "" unit_has box-firewall.service "Wants=network.target incus.service"
+check "box-firewall.service: ...and runs after it (#312)" 0 "" \
+  unit_has box-firewall.service "After=network.target nftables.service docker.service incus.service"
+check "box-firewall.service: ...with nothing ordered before Incus, so a drop-in that says After= fits (#312)" 1 "" \
+  grep -q '^Before=' "$ROOT/host/box-firewall.service"
+for u in box-firewall-early box-firewall; do
+  check "$u: never requires Incus (#312)" 1 "" grep -qE '^(Requires|BindsTo|Requisite)=' "$ROOT/host/$u.service"
+  check "$u: runs again when nftables restarts (#312)" 0 "" unit_has "$u.service" "PartOf=nftables.service"
+  check "$u: ...and when it reloads (#312)" 0 "" unit_has "$u.service" "ReloadPropagatedFrom=nftables.service"
+  check "$u: ...and when it is started after a stop (#312)" 0 "" unit_has "$u.service" "WantedBy=multi-user.target nftables.service"
+  check "$u: ...which needs a reload of its own (#312)" 0 "" unit_has "$u.service" "ExecReload=/usr/local/sbin/box-firewall"
 done
+for f in host/setup-host.sh host/teardown-host.sh drill/wipe.sh; do
+  check "$f knows box-firewall-early (#312)" 0 "" grep -qE '^[^#]*box-firewall-early' "$ROOT/$f"
+done
+STFN="$(mktemp)"; STD="$(mktemp -d)"
+awk '/^firewall_stale\(\) \{/,/^\}/' "$ROOT/drill/doctor.sh" > "$STFN"
+stale() { bash -c '. "$1"; firewall_stale "$2" "$3/fw" "$3"' _ "$STFN" "$ROOT/host" "$STD"; }
+nothing() { local o; o="$("$@")" && [ -z "$o" ]; }
+check "doctor: a host with no box firewall has none that is old (#312)" 0 "" nothing stale
+cp "$ROOT/host/box-firewall.sh" "$STD/fw"; cp "$ROOT"/host/box-firewall*.service "$STD/"
+check "doctor: this version's firewall is not named (#312)" 0 "" nothing stale
+echo '# old' >> "$STD/box-firewall.service"; rm "$STD/box-firewall-early.service"
+check "doctor: an older unit is named (#312)" 0 "$STD/box-firewall.service" stale
+check "doctor: ...and one that was never installed (#312)" 0 "$STD/box-firewall-early.service" stale
+rm -rf "$STFN" "$STD"
 # UFW: the same ports, tagged, above the deny; tagged rules no longer listed go.
 check "box-firewall: drop-ins on a UFW host" 0 "" \
   runfw_d ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_UFW_LOG="$WFW/ufwdrop.log"

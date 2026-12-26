@@ -67,11 +67,11 @@ incus network acl delete box-isolate 2>/dev/null || true
 incus network acl delete claude-isolate 2>/dev/null || true   # legacy
 
 # Boot-persistence units — both generations
-sudo systemctl disable --now box-firewall-bridge.service 2>/dev/null || true
+sudo systemctl disable --now box-firewall-early.service 2>/dev/null || true
 sudo systemctl disable --now box-firewall.service 2>/dev/null || true
 sudo systemctl disable --now claudebox-firewall.service 2>/dev/null || true
 sudo rm -f /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
-           /etc/systemd/system/box-firewall-bridge.service \
+           /etc/systemd/system/box-firewall-early.service \
            /etc/systemd/system/claudebox-firewall.service /usr/local/sbin/claudebox-firewall
 sudo systemctl daemon-reload
 

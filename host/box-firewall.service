@@ -1,13 +1,18 @@
 [Unit]
 Description=Re-apply box host firewall rules
-# BEFORE Incus, and that is the point (#312): the daemon starts its instances
-# before it reports itself ready, so rules that waited for it would leave boxes
-# running without them. This run needs no bridge. What does need one is
-# box-firewall-bridge.service's, after Incus.
+# After Incus, whose bridge has its address by then (#312): the firewall.d
+# ports and the doors of 'box expose' need it. box-firewall-early.service has
+# put the rest in place before Incus. Wants=, because Debian starts Incus
+# through its socket and After= alone starts nothing; not Requires=, so that
+# the rules are applied without Incus as well.
 # After docker so DOCKER-USER exists; still fine if docker is absent.
-After=network.target docker.service
-Before=incus.service
-Wants=network.target
+Wants=network.target incus.service
+After=network.target nftables.service docker.service incus.service
+# Loading /etc/nftables.conf again replaces every rule on the host. These two
+# run this again after a restart and after a reload of it; WantedBy= below does
+# when it is stopped and later started.
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
@@ -19,6 +24,7 @@ Type=oneshot
 # comment already assumed this was set; it was not.
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/box-firewall
+ExecReload=/usr/local/sbin/box-firewall
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target nftables.service
