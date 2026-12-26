@@ -443,8 +443,31 @@ esac
 # #115 is about, in the one case where the operator's boxes make it costly.
 # $VDIR is unambiguously the version this run installed, which is the version
 # whose host contract we are being asked to satisfy.
+#
+# "Has made this decision" is not "has a ready host" (#313): a first install
+# whose host setup FAILED was never offered it again. Two signs say so. The note
+# this script leaves before it starts host setup, removed when that finishes;
+# and, for a host that failed before there was a note, a half-built stack: the
+# bridge is there and no box profile under either name, which is where a setup
+# that died on the way stops. A host that said no has neither. The second sign
+# is read only by someone who administers Incus: to a user of a shared host with
+# no grant yet, a finished stack looks the same.
+SETUP_NOTE="$DEST/host-setup-incomplete"
+setup_unfinished() {
+  [ ! -e "$SETUP_NOTE" ] || return 0
+  [ "$(id -u)" -eq 0 ] || id -nG | grep -qw incus-admin || return 1
+  command -v incus >/dev/null 2>&1 || return 1
+  timeout 10 incus profile list >/dev/null 2>&1 </dev/null || return 1
+  timeout 10 incus network show boxnet >/dev/null 2>&1 </dev/null || return 1
+  ! timeout 10 incus profile show box-profile >/dev/null 2>&1 </dev/null \
+    && ! timeout 10 incus profile show box-net >/dev/null 2>&1 </dev/null
+}
 setup_ok=""
 setup_declined=""
+if [ "$had_install" -eq 1 ] && setup_unfinished; then
+  log "host setup was started on this host and never finished — offering it again."
+  had_install=0
+fi
 if [ "$had_install" -eq 1 ]; then
   log "this host already had a box install — skipping host setup (re-apply stack changes any time: box setup-host)"
   setup_declined=1
@@ -461,8 +484,10 @@ elif confirm "Set up this machine as a box host now? (installs Incus + the isola
   # it prompts on /dev/tty, so an interactive host can still authenticate.
   # setup-host re-execs itself under sg incus-admin if it must add you to the
   # group; that re-exec is a child here and completes the whole setup in one go.
+  : > "$SETUP_NOTE"
   if bash "$VDIR/host/setup-host.sh" </dev/null; then
     setup_ok=1
+    rm -f "$SETUP_NOTE"
   else
     warn "host setup did not complete — box is installed, the host is not ready."
     warn "  fix the error above and re-run: box setup-host"
@@ -488,3 +513,8 @@ if [ -n "$migrated_from" ]; then
   log "note: your pre-0.7.0 install was migrated to versions/$migrated_from and 'box versions' now lists it."
   log "  keep it to roll back ('box use $migrated_from'), or remove it: box uninstall $migrated_from"
 fi
+
+# Host setup was asked for and did not finish: say it in the one place an
+# unattended install reads (#313). 3, and not 1: box itself is installed, which
+# 1 never means here. Declined or skipped stays 0.
+if [ -z "$setup_ok$setup_declined" ]; then exit 3; fi

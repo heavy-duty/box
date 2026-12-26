@@ -6156,6 +6156,10 @@ if [ -n "${FAKE_PROFILE_STATE:-}" ]; then
   esac
 fi
 case "$*" in
+  "info")                         [ -z "${FAKE_DRIVER:-}" ] || printf '  firewall: %s\n' "$FAKE_DRIVER" ;;
+  "list --all-projects --format csv --columns ns")
+                                  [ "${FAKE_INSTANCES:-}" != FAIL ] || exit 1
+                                  printf '%s\n' "${FAKE_INSTANCES:-}" ;;
   "storage show default")         [ -n "${FAKE_HAVE_STORAGE:-}" ] || exit 1 ;;
   # The live pool's placement (#180): FAKE_POOL_SOURCE unset answers the way a
   # pool whose source was never recorded does — an empty line, not a refusal.
@@ -6182,6 +6186,7 @@ cat > "$SETUPSHIM/sudo" <<'SHIM'
 # Fake sudo: logs to $FAKE_SUDO_LOG and swallows everything — the driven
 # setup-host must never mutate the machine running this suite.
 [ -n "${FAKE_SUDO_LOG:-}" ] && printf 'sudo %s\n' "$*" >> "$FAKE_SUDO_LOG"
+[ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
 exit 0
 SHIM
 cat > "$SETUPSHIM/lsblk" <<'SHIM'
@@ -6430,6 +6435,40 @@ check "setup-host: an unreadable 'network show' does not read as 'nothing attach
 check "setup-host: ...so the address is left alone" 1 "" \
   grep -qF 'network set boxnet ipv4.address' "$W227/blind.log"
 check "setup-host: ...and the run still completes" 0 "Host ready" "${RUNBLIND[@]}"
+
+# --- nft before Incus, and an Incus that chose without it (#313) ------------
+W313="$(mktemp -d)"; mkdir "$W313/host"; cp "$ROOT"/host/* "$W313/host/"; cp -r "$ROOT/VERSION" "$ROOT/profiles" "$W313/"
+sed -i 's/^have_nft() .*/have_nft() { false; }/' "$W313/host/setup-host.sh"
+check "setup-host: the copy without nft really lacks it (guards the sed)" 0 "" \
+  grep -qxF 'have_nft() { false; }' "$W313/host/setup-host.sh"
+READY=(FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="$B_88"
+       FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_HAVE_ACL=1 FAKE_HAVE_PROFILE=1)
+nonft() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
+  "${READY[@]}" "$@" bash "$W313/host/setup-host.sh"; }
+check "setup-host: a host without nft gets it (#313)" 0 "Host ready" nonft FAKE_SUDO_LOG="$W313/log"
+check "setup-host: ...whatever else is there (#313)" 0 "" grep -q 'apt-get .*install -y nftables' "$W313/log"
+# shellcheck disable=SC2016  # expands in the child shell
+check "setup-host: ...before Incus is installed (#313)" 0 "" bash -c '
+  n="$(grep -n "apt_get install -y nftables" "$1" | cut -d: -f1)"; i="$(grep -n "apt_get install -y incus" "$1" | cut -d: -f1)"
+  [ -n "$n" ] && [ -n "$i" ] && [ "$n" -lt "$i" ]' _ "$ROOT/host/setup-host.sh"
+check "setup-host: an Incus on xtables is restarted when nothing runs (#313)" 0 "no instance is running" \
+  runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES='old,STOPPED' FAKE_SUDO_LOG="$W313/idle"
+check "setup-host: ...really (#313)" 0 "" grep -qxF 'sudo systemctl restart incus' "$W313/idle"
+for state in RUNNING FROZEN ERROR; do
+  check "setup-host: ...and never under a $state instance: exit 3 and the command (#313)" 3 "systemctl restart incus && box setup-host" \
+    runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES=$'old,STOPPED\nwork,'"$state" FAKE_SUDO_LOG="$W313/busy"
+done
+check "setup-host: ...nor when the list cannot be read (#313)" 3 "could not be listed" \
+  runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES=FAIL FAKE_SUDO_LOG="$W313/busy"
+check "setup-host: ...no restart was issued (#313)" 1 "" grep -q 'restart incus' "$W313/busy"
+check "setup-host: an Incus on nftables is left alone (#313)" 0 "Host ready" \
+  runsetup "${READY[@]}" FAKE_DRIVER=nftables FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/nft"
+check "setup-host: ...with no restart (#313)" 1 "" grep -q 'restart incus' "$W313/nft"
+nodrop() { runsetup "${READY[@]}" FAKE_SUDO_FAIL="table bridge box"; }
+check "setup-host: no box-to-box drop is a failure (#313)" 1 "boxes can reach each other" nodrop
+notready() { local o; o="$(nodrop 2>&1)"; ! grep -q "Host ready" <<<"$o"; }
+check "setup-host: ...and the host is not called ready (#313)" 0 "" notready
+rm -rf "$W313"
 
 # --- Where the pool LIVES (#180) -------------------------------------------
 # pool_block is pure — driver and source in, the preseed's storage block out —
@@ -6935,7 +6974,7 @@ rm -rf "$W180"
 # name what was renamed announces nothing. drills/ is exempt for the reason
 # drill/RUNS.md is: a release record says what that release actually carried,
 # and rewriting one would have 0.9.1 shipping a profile it never had.
-OLDNAME_KEEP='^(CHANGELOG\.md|changelog\.d/.*\.md|drill/RUNS\.md|drills/.*\.md|host/setup-host\.sh|host/teardown-host\.sh|host/revoke-user\.sh|drill/doctor\.sh|drill/wipe\.sh|test/cli\.sh)$'
+OLDNAME_KEEP='^(CHANGELOG\.md|changelog\.d/.*\.md|drill/RUNS\.md|drills/.*\.md|host/setup-host\.sh|host/teardown-host\.sh|host/revoke-user\.sh|drill/doctor\.sh|drill/wipe\.sh|install\.sh|test/cli\.sh)$'
 OLDSWEEP="$(mktemp)"
 git -C "$ROOT" ls-files | grep -vE "$OLDNAME_KEEP" > "$OLDSWEEP"
 oldname_survivors() { # oldname_survivors [root] — prints offenders; 0 if any
@@ -6980,7 +7019,7 @@ printf 'incus network create boxnet ipv4.address=10.88.0.1/24\n' > "$OLDFIX/bin/
 check "rename: ...while 'boxnet' itself is untouched by it (the boundary)" 1 "" \
   oldname_survivors "$OLDFIX"
 rm -rf "$OLDFIX"
-for f in host/setup-host.sh host/teardown-host.sh host/revoke-user.sh drill/doctor.sh drill/wipe.sh; do
+for f in host/setup-host.sh host/teardown-host.sh host/revoke-user.sh drill/doctor.sh drill/wipe.sh install.sh; do
   check "rename: $f handles the old name on purpose, and still does" 0 "" \
     grep -qw -- 'box-net' "$ROOT/$f"
 done
@@ -7212,7 +7251,7 @@ rm -rf "$W80" "$SETUPSHIM"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "setup-host: the subnet decision precedes the first mutation" 0 "" bash -c '
   guard="$(grep -n "^BOX_SUBNET=\"\$(choose_subnet " "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^if ! command -v incus" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^if ! have_nft ||" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # The placement gate says "Nothing was changed" too, and that is only true
 # ABOVE the apt calls — the suite's shim pre-installs incus, so no driven check
@@ -7221,7 +7260,7 @@ check "setup-host: the subnet decision precedes the first mutation" 0 "" bash -c
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
 check "setup-host: the placement gate precedes the first mutation too (#180)" 0 "" bash -c '
   guard="$(grep -n "^case \"\$BOX_STORAGE_SOURCE\" in" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^if ! command -v incus" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^if ! have_nft ||" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # box-firewall follows the bridge, wherever BOX_SUBNET put it.
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
@@ -10366,6 +10405,7 @@ cat > "$ISHIM/incus" <<'SHIM'
 # line); everything else succeeds silently. Just enough for the existing-boxes
 # gate that guards version flips.
 case " $* " in
+  *" profile show "*) [ -z "${FAKE_NO_PROFILE:-}" ] || exit 1 ;;
   *" list "*) for b in ${FAKE_BOXES:-}; do printf '%s\n' "$b"; done ;;
 esac
 exit 0
@@ -10575,6 +10615,29 @@ check "versioned upgrade: an existing versioned install still SKIPS host setup" 
   cat "$vers_out"
 check "versioned upgrade: ...and the stub did NOT run" 1 "" \
   grep -qF "SETUP-HOST-RAN-FROM" "$vers_out"
+
+# "Has a box install" is not "has a ready host" (#313): a host setup that was
+# asked for and FAILED is said in the exit code, and offered again next time.
+SRCF="$WORK/src-fails"; cp -r "$SRC9" "$SRCF"
+# shellcheck disable=SC2016  # the stub expands it
+printf '#!/usr/bin/env bash\necho "SETUP-HOST-RAN"\n[ -z "${FAKE_SETUP_FAIL:-}" ] || exit 1\n' > "$SRCF/host/setup-host.sh"
+HF="$WORK/hf"; BF="$WORK/bf"
+check "install: a host setup that fails ends in exit 3 (#313)" 3 "did not complete" \
+  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF" FAKE_SETUP_FAIL=1
+check "install: ...with box itself installed (#313)" 0 "box 9.9.9-drill" ibox "$BF/box" --version
+check "install: ...and the next run sets the host up (#313)" 0 "SETUP-HOST-RAN" \
+  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF"
+check "install: ...once: a finished host is left alone again (#313)" 0 "already had a box install" \
+  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF"
+check "install: declining host setup stays exit 0 (#313)" 0 "skipping host setup" \
+  inst "$WORK/hf2" "$WORK/bf2" BOX_INSTALL_SOURCE="$SRCF" FAKE_SETUP_FAIL=1
+# A host that failed before the note existed: the bridge, and no box profile.
+check "install: a half-built stack is recognised without the note (#313)" 0 "SETUP-HOST-RAN" \
+  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF" FAKE_NO_PROFILE=1 \
+    PATH="$SHIMDIR:$ISHIM:$PATH" FAKE_UID=1000 FAKE_GROUPS="users incus-admin"
+check "install: ...but not by a user who does not administer Incus (#313)" 0 "already had a box install" \
+  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF" FAKE_NO_PROFILE=1 \
+    PATH="$SHIMDIR:$ISHIM:$PATH" FAKE_UID=1001 FAKE_GROUPS="users incus"
 
 # 'current' does not always flip: the #66 guard holds the default under existing
 # boxes. Host setup must still come from the version just installed, or the

@@ -254,10 +254,18 @@ apt_get() {
   $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"
 }
 
-if ! command -v incus >/dev/null; then
+# nft, before Incus and whatever else is installed (#313). box-firewall.sh uses
+# it on every host, a UFW one too: the bridge table that keeps boxes apart is
+# nft. And Incus picks its firewall driver when it starts: with no nft it takes
+# xtables, which refuses the address ranges in the ACL below, so installing nft
+# after it is too late. Looked for in the sbin directories as well, because a
+# Debian user's PATH leaves them out.
+have_nft() { PATH="$PATH:/usr/sbin:/sbin" command -v nft >/dev/null 2>&1; }
+if ! have_nft || ! command -v incus >/dev/null; then
   apt_get update
-  apt_get install -y incus
 fi
+have_nft || apt_get install -y nftables
+command -v incus >/dev/null || apt_get install -y incus
 
 # dnsmasq-base serves boxnet's DHCP and DNS (#280). The incus package only
 # Recommends it, and Debian cloud images skip Recommends — so a fresh host
@@ -309,6 +317,27 @@ elif ! id -nG | grep -qw incus-admin; then
   echo "ERROR: still not in incus-admin after usermod + sg." >&2
   echo "       log out and back in, then re-run: box setup-host" >&2
   exit 1
+fi
+
+# An Incus that was here before nft was still runs on xtables, and only a
+# restart makes it choose again (#313). Never under a running instance, box's or
+# anybody's: that is the operator's moment to pick. An unreadable list, and any
+# state but STOPPED, counts as running. Exit 3: nothing is broken, the host is
+# not ready.
+incus_driver() { incus info </dev/null 2>/dev/null | awk '$1 == "firewall:" && !d { d = $2 } END { print d }'; }
+if [ "$(incus_driver)" = xtables ]; then
+  if ! running="$(incus list --all-projects --format csv --columns ns </dev/null 2>/dev/null)" \
+     || grep -qvE '^$|,STOPPED$' <<<"$running"; then
+    echo "ERROR: Incus runs with the xtables firewall driver, and box needs nftables." >&2
+    echo "       Restarting Incus makes it choose again, but instances are running (or" >&2
+    echo "       could not be listed), so this run will not do it. Stop them, then:" >&2
+    echo "         sudo systemctl restart incus && box setup-host" >&2
+    exit 3
+  fi
+  echo "incus: restarting it, so that it uses nftables (no instance is running)"
+  $SUDO systemctl restart incus
+  [ "$(incus_driver)" != xtables ] \
+    || echo "WARNING: Incus still uses xtables after the restart — 'incus info' shows it as firewall:" >&2
 fi
 
 # Storage pool + base config (safe to re-run: skipped once the pool exists).
@@ -832,11 +861,6 @@ network_set boxnet raw.dnsmasq \
 # which the RFC1918-only ACL cannot express. Rules live in
 # box-firewall.sh; a boot-time systemd unit re-applies the runtime-only
 # parts (nft table, DOCKER-USER) after every reboot.
-# The no-UFW path drives nft directly, and a stock Debian 13 cloud image ships
-# neither nftables nor UFW — install the dependency we are about to use.
-if ! command -v ufw >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
-  apt_get install -y nftables
-fi
 $SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
 # The drop-in directory tools write their ports into (#279). Made here so it
 # is discoverable; never removed by teardown — the files are the tools'.
@@ -1016,11 +1040,14 @@ fi
 incus profile edit box-profile < "$here/profiles/box-profile.yaml"
 
 # The sibling drop is the one rule whose absence is invisible: everything keeps
-# working, and boxes can simply reach each other. Assert it landed.
-if $SUDO nft list table bridge box >/dev/null 2>&1; then
+# working, and boxes can simply reach each other. Assert it landed. A host
+# without it is not ready (#313): this used to be a warning above 'Host ready'.
+NO_SIBLING_DROP=""
+if $SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list table bridge box >/dev/null 2>&1; then
   echo "Isolation: box-to-box drop is live (nft bridge table 'box')."
 else
-  echo "WARNING: the box-to-box drop is NOT active — boxes can reach each other." >&2
+  NO_SIBLING_DROP=1
+  echo "ERROR: the box-to-box drop is NOT active — boxes can reach each other." >&2
   echo "         check: sudo /usr/local/sbin/box-firewall ; sudo nft list table bridge box" >&2
 fi
 
@@ -1080,8 +1107,14 @@ if [ -n "$PROJECTS_UNREAD" ]; then
   echo "         then run this script again." >&2
 fi
 
-if [ -n "$PROFILE_UNCONVERGED$PROFILE_HALFDONE$PROJECTS_UNREAD" ]; then
+if [ -n "$NO_SIBLING_DROP$PROFILE_UNCONVERGED$PROFILE_HALFDONE$PROJECTS_UNREAD" ]; then
   exit 1
 fi
+
+# The installer's note that its host setup never finished (#313). It has now, by
+# whichever door, so the next install has nothing to offer again.
+case "$here" in
+  */versions/*) $SUDO rm -f "$(dirname "$(dirname "$here")")/host-setup-incomplete" || true ;;
+esac
 
 echo "Host ready. Launch with: box new --name <box>"
