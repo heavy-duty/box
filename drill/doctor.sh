@@ -97,8 +97,8 @@ gw_squat_signature() {
 # setup-host converges the ACL's gateway allow and box-firewall converges
 # UFW's — but a doctor that reads only the ACL hands a remapped UFW host a
 # clean bill while a stale 'allow … to <old-gw> port 53' quietly drops
-# box→gateway DNS. This reads UFW's own table. Pure text in (`ufw status`
-# output, the network, the live gateway), findings out (one per line,
+# box→gateway DNS. This reads UFW's own table. Pure text in (`ufw status
+# verbose` output, the network, the live gateway), findings out (one per line,
 # silence is agreement) — the gw_squat_signature seam, so test/cli.sh drives
 # it against canned tables. Judged only where UFW is active: box's own nft
 # chain is interface-scoped (no gateway address to go stale).
@@ -107,10 +107,11 @@ ufw_dns_findings() {
   allows="$(printf '%s\n' "$status" | awk -v net="$net" '
     $2 ~ /^53\// && $3 == "on" && $4 == net { print $1 }' | sort -u)"
   if [ -z "$allows" ]; then
-    # No DNS allow at all is a drop only if OUR deny is there to do the
-    # dropping — a UFW host box-firewall never touched has nothing to judge.
-    printf '%s\n' "$status" | grep " on $net" | grep -q "DENY" \
-      && printf 'UFW denies in on %s with NO DNS allow at all — box DNS to the gateway is dropped\n' "$net"
+    # Dropped by our own deny, or by UFW's default once it is turned on or
+    # reset after host setup (#312). Only a default of allow lets DNS through.
+    if grep -q '^Default: allow (incoming)' <<<"$status" \
+       && ! grep -q " on $net .*DENY" <<<"$status"; then return 0; fi
+    printf 'UFW is active with NO DNS allow for %s — box DNS to the gateway is dropped\n' "$net"
     return 0
   fi
   if ! printf '%s\n' "$allows" | grep -qxF "$gw"; then
@@ -498,28 +499,46 @@ else
 fi
 
 head_ "Firewall — the box-to-box drop"
-# The rule itself, not only the table it belongs in (#312).
-sibling_drop="$(sudo nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
-if grep -qF 'meta ibrname "boxnet" meta obrname "boxnet" drop' <<<"$sibling_drop"; then
-  ok "nft bridge table 'box' is present — boxes cannot reach each other"
-elif [ "$FRESH" = 1 ]; then
+# Read once, for every check of a rule here (#312).
+if [ "$FRESH" = 1 ]; then
   inf "not installed yet (a fresh host — setup-host.sh installs it)"
+elif ! rules="$(sudo nft list ruleset 2>/dev/null)"; then
+  no "cannot read the nft rules, so the firewall was NOT checked (sudo nft list ruleset has to work here)"
 else
-  no "the box-to-box drop is MISSING — boxes can reach each other"
-  inf "an L3 ACL never sees frames switched between two ports of one bridge;"
-  inf "the drop is an nft BRIDGE-family rule, and without it siblings are wide open."
-  inf "fix:  sudo /usr/local/sbin/box-firewall"
-  inf "      (or: sudo systemctl restart box-firewall.service)"
-fi
+  # The rule itself, not only the table it belongs in.
+  if grep -qF 'meta ibrname "boxnet" meta obrname "boxnet" drop' <<<"$rules"; then
+    ok "nft bridge table 'box' is present — boxes cannot reach each other"
+  else
+    no "the box-to-box drop is MISSING — boxes can reach each other"
+    inf "an L3 ACL never sees frames switched between two ports of one bridge;"
+    inf "the drop is an nft BRIDGE-family rule, and without it siblings are wide open."
+    inf "fix:  sudo /usr/local/sbin/box-firewall"
+    inf "      (or: sudo systemctl restart box-firewall.service)"
+  fi
 
-# What a box may reach on the host itself ends in a drop, with UFW or without
-# (#312): UFW can be turned off, and these rules stay.
-host_drop="$(sudo nft list chain inet box input 2>/dev/null)" || host_drop=""
-if grep -qE '^[[:space:]]*iifname "boxnet" drop$' <<<"$host_drop"; then
-  ok "the host takes only DNS, DHCP and the drop-in ports from boxes"
-elif [ "$FRESH" = 0 ]; then
-  no "box's rules for the host itself are MISSING — boxes may reach any service on it"
-  inf "fix:  sudo systemctl restart box-firewall.service"
+  # What a box may reach on the host itself ends in a drop, with UFW or
+  # without: UFW can be turned off, and these rules stay.
+  host_rules="$(sed -n '/^table inet box {/,/^}/p' <<<"$rules")"
+  if grep -qE '^[[:space:]]*iifname "boxnet" drop$' <<<"$host_rules"; then
+    ok "the host takes only DNS, DHCP and the drop-in ports from boxes"
+  else
+    no "box's rules for the host itself are MISSING — boxes may reach any service on it"
+    inf "fix:  sudo systemctl restart box-firewall.service"
+  fi
+
+  # Incus's own rules: NAT, and the ACL that keeps boxes off private networks.
+  # It loads them when it starts and not again, so whatever removes every rule
+  # on the host, as a restart of nftables does, takes them for good. The chain
+  # is there from when boxnet starts, with or without a box on it.
+  if [ -z "$live" ]; then
+    :
+  elif grep -qF 'chain acl.boxnet {' <<<"$rules"; then
+    ok "Incus's rules for boxnet are loaded, the box-isolate ACL among them"
+  else
+    no "Incus's rules for boxnet are MISSING — no NAT, and boxes can reach private networks"
+    inf "fix:  sudo systemctl restart incus   (boxes keep running)"
+    inf "      still missing after that:  box setup-host"
+  fi
 fi
 
 # Both units have work to do later, at a boot and when nftables loads its rules
@@ -538,39 +557,22 @@ if [ "$FRESH" = 0 ]; then
   fi
 fi
 
-# Incus's own rules: NAT, and the ACL that keeps boxes off private networks. It
-# loads them when it starts and not again, so whatever removes every rule on the
-# host, as a restart of nftables does, takes them for good (#312). The chain is
-# there from when boxnet starts, with or without a box on it. All chains are
-# listed, because that fails only when they cannot be read.
-if [ "$FRESH" = 0 ] && [ -n "$live" ]; then
-  if ! chains="$(sudo nft list chains inet 2>/dev/null)"; then
-    inf "cannot read the nft rules from here, so the box-isolate ACL was not checked in them"
-  elif grep -qF 'chain acl.boxnet {' <<<"$chains"; then
-    ok "Incus's rules for boxnet are loaded, the box-isolate ACL among them"
-  else
-    no "Incus's rules for boxnet are MISSING — no NAT, and boxes can reach private networks"
-    inf "fix:  sudo systemctl restart incus   (boxes keep running)"
-    inf "      still missing after that:  box setup-host"
-  fi
-fi
-
 # The UFW blind spot: the ACL check further down compares the ACL's carve-out
 # to the live gateway, but on a UFW host the SAME stale-carve-out failure can
 # live in UFW's own table — and did, invisibly (#86 review). Judge it here,
 # from `ufw status`, wherever UFW is the active firewall and a bridge exists
 # to compare against (a fresh host has neither).
 if command -v ufw >/dev/null 2>&1; then
-  ufw_out="$(sudo ufw status 2>/dev/null)"
+  ufw_out="$(sudo ufw status verbose 2>/dev/null)"
   ufw_gw="$(incus network get boxnet ipv4.address 2>/dev/null | cut -d/ -f1)"
   if printf '%s\n' "$ufw_out" | grep -q "Status: active" && [ -n "$ufw_gw" ]; then
     findings="$(ufw_dns_findings "$ufw_out" boxnet "$ufw_gw")"
     if [ -n "$findings" ]; then
       while IFS= read -r line; do no "$line"; done <<<"$findings"
-      inf "the bridge moved (#80's escape hatch) and UFW did not follow"
-      inf "fix:  sudo /usr/local/sbin/box-firewall   (it converges the UFW allows off the live bridge now)"
+      inf "the bridge moved (#80's escape hatch), or UFW was turned on or reset, since box-firewall last ran"
+      inf "fix:  sudo systemctl restart box-firewall   (it converges the UFW allows off the live bridge)"
     else
-      ok "no stale UFW DNS carve-out — box DNS to the gateway ($ufw_gw) survives UFW"
+      ok "box DNS to the gateway ($ufw_gw) survives UFW"
     fi
   fi
 fi

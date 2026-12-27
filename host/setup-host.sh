@@ -323,9 +323,12 @@ fi
 # restart makes it choose again (#313). Never under a running instance, box's or
 # anybody's: that is the operator's moment to pick. An unreadable list, and any
 # state but STOPPED, counts as running. Exit 3: nothing is broken, the host is
-# not ready. box's rules go in before the restart, because Incus takes nftables
-# only where nft rules are in use already, or no xtables rules are: on a host
-# with legacy iptables rules it would choose xtables every time.
+# not ready.
+# box's rules go in before any restart, because Incus takes nftables only where
+# nft rules are in use already, or no xtables rules are: on a host with legacy
+# iptables rules it would choose xtables every time. '|| true': what the caller
+# reads next says whether it was enough.
+restart_incus() { $SUDO bash "$here/host/box-firewall.sh" || true; $SUDO systemctl restart incus; }
 incus_driver() { incus info </dev/null 2>/dev/null | awk '$1 == "firewall:" && !d { d = $2 } END { print d }'; }
 if [ "$(incus_driver)" = xtables ]; then
   if ! running="$(incus list --all-projects --format csv --columns ns </dev/null 2>/dev/null)" \
@@ -337,9 +340,7 @@ if [ "$(incus_driver)" = xtables ]; then
     exit 3
   fi
   echo "incus: restarting it, so that it uses nftables (no instance is running)"
-  # '|| true': the driver, read below, is what says whether it was enough.
-  $SUDO bash "$here/host/box-firewall.sh" || true
-  $SUDO systemctl restart incus
+  restart_incus
   if [ "$(incus_driver)" = xtables ]; then
     echo "ERROR: Incus still runs with the xtables firewall driver after the restart, and" >&2
     echo "       box needs nftables. box's own nft rules have to load for Incus to choose" >&2
@@ -829,6 +830,15 @@ acl_drop_dest() {   # acl_drop_dest <cidr> <gw> → the cidr, or two ranges arou
   local IFS=,; echo "${parts[*]}"
 }
 incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create box-isolate
+# With boxnet on the ACL already, the edit below makes Incus flush the ACL's nft
+# chain, and that fails where something removed every rule on the host, as a
+# restart of nftables does (#312). Only a start of Incus builds them again: it
+# skips a 'network set' that changes nothing. A first run has no ACL on boxnet.
+if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] \
+   && ! $SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list chain inet incus acl.boxnet >/dev/null 2>&1; then
+  echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running)"
+  restart_incus
+fi
 {
   printf 'description: ""\negress:\n- action: allow\n  destination: %s/32\n  state: enabled\n' "$BOX_GW"
   for blk in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
