@@ -151,6 +151,10 @@ run_as() {
 }
 
 getent passwd "$user" >/dev/null || { echo "box grant: no such user: $user" >&2; exit 1; }
+if [ -n "$share_group" ]; then
+  getent group "$share_group" >/dev/null || { echo "box grant --share: no such group: $share_group (box never creates host groups; groupadd it first)" >&2; exit 1; }
+  [ -x "$share_bin" ] || { echo "box grant --share: $share_bin is not there — sharing needs box installed globally (sudo install.sh), so every member runs the same path" >&2; exit 1; }
+fi
 uid="$(id -u "$user")"
 [ "$uid" -eq 0 ] && { echo "box grant: root does not need a tier — UID 0 owns the daemon socket outright." >&2; exit 1; }
 
@@ -537,10 +541,10 @@ fi
 # seconds apart. The profile itself is saved even then, so a second try finds
 # nothing to change and succeeds: it would hide an instance that failed for
 # another reason, and so one such line ends it (doProfileUpdate, Incus 6.0.4).
-profile_update() {   # profile_update <stdin file> <incus profile arguments...>
-  local in="$1" busy='Instance is busy running a "' try err; shift
+profile_update() {   # profile_update <the profile's YAML>
+  local busy='Instance is busy running a "' try err
   for try in 1 2 3 4 5 6 7 8 9 10; do
-    if err="$(incus --project "$project" profile "$@" 2>&1 <"$in")"; then return 0; fi
+    if err="$(incus --project "$project" profile edit box-profile 2>&1 <<<"$1")"; then return 0; fi
     if [ "$try" -eq 10 ] || ! grep -qF "$busy" <<<"$err"; then break; fi
     if grep -F ' - Project: ' <<<"$err" | grep -vF "$busy" >/dev/null; then break; fi
     echo "profile: an instance in $project is busy, trying again ($try of 9)" >&2
@@ -552,12 +556,12 @@ profile_update() {   # profile_update <stdin file> <incus profile arguments...>
 }
 incus --project "$project" profile show box-profile >/dev/null 2>&1 </dev/null \
   || incus --project "$project" profile create box-profile >/dev/null </dev/null
-profile_update "$here/profiles/box-profile.yaml" edit box-profile
-# The shipped profile roots on 'default'; a grant pool (#282) re-points it, read
-# back from the project's marker so a re-run WITHOUT --pool keeps it.
+# The shipped profile roots on 'default'. A grant pool (#282) takes its place in
+# the one edit, so that no failure leaves the tenant on the shared pool (#318).
+# Read back from the project's marker, so a re-run WITHOUT --pool keeps it.
 grant_pool="$(incus project get "$project" user.box.pool </dev/null 2>/dev/null || true)"
+profile_update "$(sed "s/^    pool: default\$/    pool: ${grant_pool:-default}/" "$here/profiles/box-profile.yaml")"
 if [ -n "$grant_pool" ]; then
-  profile_update /dev/null device set box-profile root pool "$grant_pool"
   echo "profile: box-profile installed in $project, rooted on $grant_pool"
 else
   echo "profile: box-profile installed in $project"
@@ -588,8 +592,6 @@ fi
 # LAST, after every step that can fail: a share that stood before this run is
 # then never touched by a failed one (#318).
 if [ -n "$share_group" ]; then
-  getent group "$share_group" >/dev/null || { echo "box grant --share: no such group: $share_group (box never creates host groups; groupadd it first)" >&2; exit 1; }
-  [ -x "$share_bin" ] || { echo "box grant --share: $share_bin is not there — sharing needs box installed globally (sudo install.sh), so every member runs the same path" >&2; exit 1; }
   $SUDO install -d -m 0755 "$share_dir"
   printf '%s\n' "$share_group" | $SUDO tee "$tmp_record" >/dev/null
   $SUDO chmod 0644 "$tmp_record"
