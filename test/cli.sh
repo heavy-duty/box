@@ -2818,6 +2818,10 @@ rs_reset; mkdir -p "$RS/sudoers.d" "$RS/shares"; echo rule >"$RS/sudoers.d/box-s
 check "revoke: a shared tenant's sudoers rule and record go with the revoke (#287)" 0 "share: removed" \
   env BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc
 check "revoke: ...the rule file is gone" 1 "" test -e "$RS/sudoers.d/box-share-svc"
+rs_reset; mkdir "$RS/sudoers.d/box-share-svc"; echo staging >"$RS/shares/svc"   # a rule that rm refuses
+check "revoke: a share rule that cannot be removed fails the revoke (#318)" 1 "" \
+  env BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc
+check "revoke: ...and keeps the record, so that the next one tries again (#318)" 0 "staging" cat "$RS/shares/svc"
 rs_reset; : >"$RS/state/service"; : >"$RS/state/pool"
 check "revoke: --force on a person's grant is refused" 2 "for service grants" rs_revoke svc --force
 printf 'something.service\n' >"$RS/state/units"
@@ -6907,7 +6911,7 @@ acl_drops() { sed -n '/^  | - action: drop/{n;s/.*: //p}' "$W313/acl" | paste -s
 check "setup-host: the ACL drops every private range that box-firewall has (#312)" 0 \
   "10.0.0.0-10.88.0.0,10.88.0.2-10.255.255.255 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10" acl_drops
 : > "$W313/flushed"
-check "setup-host: Incus's nft rules gone from under boxnet are repaired (#312)" 0 "incus: its firewall rules are gone" \
+check "setup-host: Incus's nft rules gone from under boxnet are repaired (#312)" 0 "a door of 'box expose' needs: box restart <box>" \
   runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/flush"
 check "setup-host: ...by one restart of Incus (#312)" 0 "1" grep -cxF 'sudo systemctl restart incus' "$W313/flush"
 check "setup-host: ...and none where they are there (#312)" 0 "Host ready" \
@@ -8346,6 +8350,7 @@ done
 check "doctor: ...one problem each, with the fix (#312)" 1 "1 problem(s)" docfw "FAKE_DOC_UNIT=is-active box-firewall.service failed"
 check "doctor: Incus's rules gone from under boxnet are a problem (#312)" 1 "DIRTY Incus's rules for boxnet are MISSING" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart incus" docfw FAKE_DOC_CHAINS=none
+check "doctor: ...with what it does not put back (#312)" 1 "box restart <box> puts back a door" docfw FAKE_DOC_CHAINS=none
 check "doctor: nft rules that cannot be read are said to be so (#312)" 1 "DIRTY cannot read the nft rules" docfw FAKE_DOC_CHAINS=unreadable
 check "doctor: ...once, as one problem (#312)" 1 "1 problem(s)" docfw FAKE_DOC_CHAINS=unreadable
 docfw_unread() { docfw FAKE_DOC_CHAINS=unreadable | grep -F MISSING; }
@@ -8673,13 +8678,11 @@ To                         Action      From
 22/tcp                     ALLOW       Anywhere'
 U_FRESH="$U_HDR"
 U_OLDGW="$U_HDR
-Anywhere on boxnet         DENY        Anywhere
 10.88.0.1 53/tcp on boxnet ALLOW       Anywhere
 10.88.0.1 53/udp on boxnet ALLOW       Anywhere
 67/udp on boxnet           ALLOW       Anywhere
 Anywhere on boxnet         ALLOW FWD   Anywhere"
 U_LIVEGW="$U_HDR
-Anywhere on boxnet         DENY        Anywhere
 10.89.0.1 53/tcp on boxnet ALLOW       Anywhere
 10.89.0.1 53/udp on boxnet ALLOW       Anywhere
 67/udp on boxnet           ALLOW       Anywhere
@@ -8713,13 +8716,12 @@ check "box-firewall: an agreeing UFW host deletes nothing" 0 "" \
 check "box-firewall: ...the run logged ufw mutations at all" 0 "" fwlog_ready "$WFW/agree.log"
 check "box-firewall: ...no delete was issued" 1 "" grep -qF ' delete ' "$WFW/agree.log"
 
-# The fresh host: no boxnet rules yet — exactly the five historical commands,
-# aimed at the live gateway, and nothing else (unchanged behavior).
+# The fresh host: no boxnet rules yet — exactly these four commands,
+# aimed at the live gateway, and nothing else.
 check "box-firewall: a fresh UFW host runs clean" 0 "" \
   runfw ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_UFW_LOG="$WFW/fresh.log"
 check "box-firewall: ...the run logged ufw mutations at all" 0 "" fwlog_ready "$WFW/fresh.log"
-check "box-firewall: ...the deny lands" 0 "" \
-  grep -qF 'ufw prepend deny in on boxnet' "$WFW/fresh.log"
+check "box-firewall: ...no deny, which could end up above the allows (#312)" 1 "" grep deny "$WFW/fresh.log"
 check "box-firewall: ...the DNS allows aim at the live gateway" 0 "" \
   grep -qF 'ufw prepend allow in on boxnet to 10.88.0.1 port 53 proto tcp' "$WFW/fresh.log"
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
@@ -8727,8 +8729,8 @@ check "box-firewall: ...DHCP and the route allow land too" 0 "" bash -c '
   grep -qF "ufw prepend allow in on boxnet to any port 67 proto udp" "$1" &&
   grep -qF "ufw route allow in on boxnet" "$1"' _ "$WFW/fresh.log"
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
-check "box-firewall: ...exactly the five historical mutations, no more" 0 "" \
-  bash -c '[ "$(grep -vc "^ufw status" "$1")" -eq 5 ]' _ "$WFW/fresh.log"
+check "box-firewall: ...exactly these four mutations, no more" 0 "" \
+  bash -c '[ "$(grep -vc "^ufw status" "$1")" -eq 4 ]' _ "$WFW/fresh.log"
 
 check "box-firewall: an active UFW without a single rule is set up too (#312)" 0 "" \
   runfw ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="Status: active" FAKE_UFW_LOG="$WFW/empty.log"
@@ -8805,14 +8807,14 @@ nft add rule bridge box forward meta ibrname boxnet meta obrname boxnet drop
 nft add table inet box
 nft add chain inet box input { type filter hook input priority -5 ; }
 nft flush chain inet box input
-nft add rule inet box input iifname boxnet ct state established,related accept
+nft add rule inet box input iifname boxnet ct state established,related ct direction reply accept
 nft add rule inet box input iifname boxnet udp dport { 53, 67 } accept
 nft add rule inet box input iifname boxnet tcp dport 53 accept
 nft add rule inet box input iifname boxnet drop
 nft add chain inet box forward { type filter hook forward priority -5 ; }
 nft flush chain inet box forward
-nft add rule inet box forward ct state established,related accept
 nft add rule inet box forward iifname boxnet ip daddr { 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 } drop
+nft add rule inet box forward oifname boxnet ct state established,related ct direction reply accept
 nft add rule inet box forward oifname boxnet drop
 nft add table inet box
 nft add chain inet box expose-snat { type nat hook postrouting priority 110 ; }
@@ -8921,21 +8923,20 @@ check "box-firewall: ...down to its drop (#312)" 0 "" grep -qxF 'nft add rule in
 check "box-firewall: every private range is dropped on its way through the host (#312)" 0 "" grep -qxF \
   'nft add rule inet box forward iifname boxnet ip daddr { 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 } drop' "$WFW/chain-ufw.log"
 # shellcheck disable=SC2016  # expands in the child shell
-check "box-firewall: ...after the accept of replies, and before the drop of what comes in to a box (#312)" 0 \
-  "accept drop drop" bash -c 'sed -n "s/^nft add rule inet box forward .* //p" "$1" | paste -sd" "' _ "$WFW/chain-ufw.log"
+check "box-firewall: ...before any accept, and only replies come in to a box (#312)" 0 \
+  "drop accept drop" bash -c 'sed -n "s/^nft add rule inet box forward .* //p" "$1" | paste -sd" "' _ "$WFW/chain-ufw.log"
+# shellcheck disable=SC2016  # expands in the child shell
+check "box-firewall: no accept takes a connection that a box opened (#312)" 1 "" bash -c \
+  'grep "ct state" "$1" | grep -v "ct direction reply accept$"' _ "$WFW/chain-ufw.log"
 check "box-firewall: ...the same rules as without UFW (#312)" 0 "" cmp "$WFW/chain-noufw.log" "$WFW/chain-ufw.log"
 check "box-firewall: ...and in the boot window (#312)" 0 "" \
   runfw ufw FAKE_IP4_BOXNET= FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/chain-boot.log"
 check "box-firewall: ...really (#312)" 0 "" grep -qxF 'nft add rule inet box input iifname boxnet drop' "$WFW/chain-boot.log"
-# UFW: the same ports, tagged, above the deny; tagged rules no longer listed go.
+# UFW: the same ports, tagged; tagged rules no longer listed go.
 check "box-firewall: drop-ins on a UFW host" 0 "" \
   runfw_d ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_UFW_LOG="$WFW/ufwdrop.log"
 check "box-firewall: ...each port is a tagged gateway-only allow" 0 "" \
   grep -qF "ufw prepend allow in on boxnet to 10.88.0.1 port 9997 proto tcp comment box-firewall.d" "$WFW/ufwdrop.log"
-# shellcheck disable=SC2016  # $1 expands in the child shell, by design
-check "box-firewall: ...inserted after the deny, so they sit above it" 0 "" bash -c '
-  d="$(grep -n "prepend deny in on boxnet" "$1" | cut -d: -f1)"; a="$(grep -n "port 9997 proto tcp comment" "$1" | cut -d: -f1)"
-  [ -n "$d" ] && [ -n "$a" ] && [ "$d" -lt "$a" ]' _ "$WFW/ufwdrop.log"
 U_STALE="$(printf 'Status: active\n\n[ 1] 10.88.0.1 53/tcp on boxnet ALLOW IN Anywhere\n[ 2] 10.88.0.1 4444/tcp on boxnet ALLOW IN Anywhere # box-firewall.d\n[ 3] 10.88.0.1 9997/tcp on boxnet ALLOW IN Anywhere # box-firewall.d\n[ 4] 10.77.0.1 8080/tcp on boxnet ALLOW IN Anywhere # box-firewall.d\n[ 5] 10.88.0.1 3000/tcp on boxnet ALLOW IN Anywhere\n')"
 check "box-firewall: stale tagged drop-in rules converge away" 0 "" \
   runfw_d ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_STALE" FAKE_UFW_LOG="$WFW/ufwstale.log"
@@ -8967,19 +8968,11 @@ check "ufw findings: a stale carve-out is flagged as NOT the live gateway" \
   0 "NOT boxnet's live gateway" ufwsig "$U_OLDGW" boxnet 10.89.0.1
 check "ufw findings: ...naming the address it points at" \
   0 "10.88.0.1" ufwsig "$U_OLDGW" boxnet 10.89.0.1
-# Our deny with no DNS allow at all is a drop — say so.
-U_DENYONLY="$U_HDR
-Anywhere on boxnet         DENY        Anywhere"
-check "ufw findings: a deny with NO DNS allow is a drop" \
-  0 "NO DNS allow" ufwsig "$U_DENYONLY" boxnet 10.89.0.1
-# UFW turned on or reset after host setup drops by default, without our deny (#312).
+# UFW turned on or reset after host setup drops by default (#312).
 check "ufw findings: an active UFW with none of box's rules is a drop (#312)" \
   0 "NO DNS allow" ufwsig "$U_FRESH" boxnet 10.89.0.1
 U_ALLOW="${U_FRESH/active/active$'\n'Default: allow (incoming), allow (outgoing), deny (routed)}"
 check "ufw findings: ...but not one that allows incoming (#312)" 0 "" noufwsig "$U_ALLOW" boxnet 10.89.0.1
-check "ufw findings: ...unless our deny is in it (#312)" 0 "NO DNS allow" \
-  ufwsig "$U_ALLOW
-Anywhere on boxnet         DENY IN     Anywhere" boxnet 10.89.0.1
 # A stale allow left BESIDE the live one still gets named (residue, not a drop).
 U_BOTH="$U_LIVEGW
 10.88.0.1 53/tcp on boxnet ALLOW       Anywhere"
@@ -11544,7 +11537,9 @@ case "$*" in
   "network show boxnet")
     [ -z "${TD_KEEP:-}" ] && grep -qx 'incus network delete boxnet' "$TD_LOG" && exit 1
     printf 'used_by:\n- /1.0/instances/mine\n- /1.0/profiles/box-profile\n'
-    [ -z "${TD_GRANT:-}" ] || printf -- '- /1.0/instances/web?project=user-0\n- /1.0/profiles/box-profile?project=user-0\n' ;;
+    [ -z "${TD_GRANT:-}" ] || printf -- '- /1.0/instances/web?project=user-0\n- /1.0/profiles/box-profile?project=user-0\n'
+    [ -z "${TD_GONE:-}" ] || printf -- '- /1.0/profiles/box-profile?project=user-%s\n' "$TD_GONE" ;;
+  "project show "*) [ -n "${TD_NONAME:-}" ] || echo 'description: User restricted project for "gig" (4000000001)' ;;
   "list user.box=1 "*) echo mine ;;
 esac
 SHIM
@@ -11555,6 +11550,10 @@ printf '#!/bin/sh\n[ -n "${TD_LINK:-}" ]\n' > "$TDW/ip"
 chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip"
 teardown() { : > "$TDW/log"; env TD_LOG="$TDW/log" PATH="$TDW:$PATH" "$@" bash "$ROOT/host/teardown-host.sh" --yes 2>&1; }
 check "teardown-host: a granted user's box refuses it, with the command (#312)" 1 "user-0   (box revoke root --purge)" teardown TD_GRANT=1
+check "teardown-host: ...or, for an account that is gone, the two that work (#312)" 1 \
+  "sudo useradd -M -u 4000000001 gig; box revoke gig --purge)" teardown TD_GONE=4000000001
+check "teardown-host: ...also where Incus has no name for it (#312)" 1 \
+  "sudo useradd -M -u 4000000001 <its old name>; box revoke" teardown TD_GONE=4000000001 TD_NONAME=1
 check "teardown-host: ...before anything is removed (#312)" 1 "" grep -E 'delete|sudo' "$TDW/log"
 for k in TD_KEEP TD_LINK; do
   check "teardown-host: a boxnet that stays ends it (#312): $k" 1 "its firewall was left in place" teardown $k=1

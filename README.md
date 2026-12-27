@@ -247,8 +247,11 @@ not put back Incus's rules: `sudo systemctl restart incus` (or `box
 setup-host`) does that for its network rules, which `box doctor` reports as
 missing until then, and `box restart <box>` for the doors of a box that had
 some. Until then boxes have no NAT, so no internet; box's own rules still keep
-them off private networks. So keep rules of your own in a file you load by
-itself.
+them off private networks. A connection that a box opened to the host while
+box's rules were gone is cut when they are back. One can survive: where nothing
+on the host tracked connections until then, and the host's side of it keeps
+sending first. `box restart <box>` ends that one. So keep rules of your own in
+a file you load by itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 

@@ -104,18 +104,17 @@ gw_squat_signature() {
 # chain is interface-scoped (no gateway address to go stale).
 ufw_dns_findings() {
   local status="$1" net="$2" gw="$3" allows stale
+  # A default of allow lets DNS through without a rule.
+  if grep -q '^Default: allow (incoming)' <<<"$status"; then return 0; fi
   allows="$(printf '%s\n' "$status" | awk -v net="$net" '
     $2 ~ /^53\// && $3 == "on" && $4 == net { print $1 }' | sort -u)"
   if [ -z "$allows" ]; then
-    # Dropped by our own deny, or by UFW's default once it is turned on or
-    # reset after host setup (#312). Only a default of allow lets DNS through.
-    if grep -q '^Default: allow (incoming)' <<<"$status" \
-       && ! grep -q " on $net .*DENY" <<<"$status"; then return 0; fi
+    # As when UFW is turned on or reset after host setup (#312).
     printf 'UFW is active with NO DNS allow for %s — box DNS to the gateway is dropped\n' "$net"
     return 0
   fi
   if ! printf '%s\n' "$allows" | grep -qxF "$gw"; then
-    printf "UFW's DNS allow points at %s — NOT %s's live gateway (%s): box DNS dies at UFW's deny\n" \
+    printf "UFW's DNS allow points at %s — NOT %s's live gateway (%s): UFW drops box DNS\n" \
       "$(printf '%s' "$allows" | tr '\n' ' ')" "$net" "$gw"
     return 0
   fi
@@ -544,7 +543,7 @@ else
     ok "Incus's rules for boxnet are loaded, the box-isolate ACL among them"
   else
     no "Incus's rules for boxnet are MISSING — no NAT, so boxes have no internet"
-    inf "fix:  sudo systemctl restart incus   (boxes keep running)"
+    inf "fix:  sudo systemctl restart incus   (boxes keep running; box restart <box> puts back a door of box expose)"
     inf "      still missing after that:  box setup-host"
   fi
 fi

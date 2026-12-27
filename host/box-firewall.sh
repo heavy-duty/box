@@ -132,11 +132,13 @@ GW="$(ip -4 -o addr show dev "$NET" 2>/dev/null | awk '{ split($4, a, "/"); prin
 # Replaced on every run, not skipped when it is there, so that a rule changed by
 # a release lands.
 #
-# The established,related accept is load-bearing for 'box expose' (#55): the
+# The accept of replies is load-bearing for 'box expose' (#55): the
 # door's traffic reaches the box masqueraded as the gateway, so the box's
 # REPLY arrives here as input on boxnet — a stateless drop eats it and the
 # door times out (drill-found). Boxes still cannot INITIATE toward the host:
-# a box-originated SYN is a NEW flow, and NEW is what the drop is for.
+# a box-originated SYN is a NEW flow, and NEW is what the drop is for. Replies
+# only, by their direction: a connection that a box opened while these rules
+# were gone is established too, and must not outlive their return (#312).
 #
 # ONE TRANSACTION (#312): 'nft -f' applies all of it or none, so a reload
 # goes from the old rules to the new ones, and a load that fails leaves the
@@ -144,7 +146,7 @@ GW="$(ip -4 -o addr show dev "$NET" 2>/dev/null | awk '{ split($4, a, "/"); prin
 rules="add table inet box
 add chain inet box input { type filter hook input priority -5 ; }
 flush chain inet box input
-add rule inet box input iifname $NET ct state established,related accept
+add rule inet box input iifname $NET ct state established,related ct direction reply accept
 add rule inet box input iifname $NET udp dport { 53, 67 } accept
 add rule inet box input iifname $NET tcp dport 53 accept"
 # Drop-in ports (#279): to the gateway address only, so the host's other
@@ -171,12 +173,13 @@ add rule inet box input iifname $NET drop"
 # host routes, as docker's. Both must let a packet pass. A door is opened from
 # the host itself and does not come through here; its replies are input. IPv6
 # needs no rule: Incus turns it off on the bridge, and the kernel drops it there.
+# The private ranges come first, so that no old connection passes them.
 private="$(IFS=,; echo "${PRIVATE[*]}")"
 rules+="
 add chain inet box forward { type filter hook forward priority -5 ; }
 flush chain inet box forward
-add rule inet box forward ct state established,related accept
 add rule inet box forward iifname $NET ip daddr { $private } drop
+add rule inet box forward oifname $NET ct state established,related ct direction reply accept
 add rule inet box forward oifname $NET drop"
 nft -f - <<<"$rules"
 
@@ -199,12 +202,13 @@ if [[ "$UFW_STATUS" == *"Status: active"* ]]; then
   if [ -z "$GW" ]; then
     echo "box-firewall: $NET has no address yet — UFW DNS carve-out left as-is (no rule beats a wrong one; the persisted rules survive boots, and setup-host or a service restart converges them once the bridge is addressed)" >&2
   else
-    # Converge, don't create-once (the ACL's own #86 lesson, applied to UFW):
-    # gating this block on "a DENY on boxnet exists" pinned every host to the
-    # gateway of the FIRST run — a bridge remapped off a colliding subnet
-    # (#80's escape hatch) kept its stale 'allow … to <old-gw> port 53' and
-    # never gained the live gateway's, so box→gateway DNS died at our own
-    # deny while every config looked right. Drop the DNS allows aimed
+    # Allows only. What is not allowed is dropped by the chain above, and by
+    # UFW's own default behind it. A deny here as well needs the allows above
+    # it, and one failed 'ufw' call put it on top of them for good (#312).
+    # Converge, don't create-once (the ACL's own #86 lesson, applied to UFW): a
+    # bridge remapped off a colliding subnet (#80's escape hatch) must not keep
+    # its stale 'allow … to <old-gw> port 53' and never gain the live
+    # gateway's (box→gateway DNS dies). Drop the DNS allows aimed
     # anywhere else, then ensure the live set: ufw skips a rule that already
     # exists, so the re-run is a no-op and a fresh host gets exactly the
     # rules it always did.
@@ -215,12 +219,10 @@ if [[ "$UFW_STATUS" == *"Status: active"* ]]; then
       ufw delete allow in on "$NET" to "$stale" port 53 proto tcp || true
       ufw delete allow in on "$NET" to "$stale" port 53 proto udp || true
     done
-    # 'prepend', not 'insert 1', which UFW refuses while it has no rule yet.
-    ufw prepend deny in on "$NET"
     # Drop-in ports (#279), tagged with a comment so a later run can tell its
     # own rules from an operator's: any tagged rule no longer listed — or aimed
     # at an old gateway — is deleted, highest number first so the numbering
-    # holds, and the live set is inserted above the deny.
+    # holds, and the live set is added.
     # Captured first, never piped: the same SIGPIPE race the status read above
     # documents (#102) applies to any multi-line writer feeding a reader.
     ufw_numbered="$(ufw status numbered 2>/dev/null || true)"
@@ -233,6 +235,8 @@ if [[ "$UFW_STATUS" == *"Status: active"* ]]; then
           if (to != gw || index(want, " " key " ") == 0) print n
         }' | sort -rn)"
     for num in $stale_nums; do ufw --force delete "$num" || true; done
+    # 'prepend', to be above an operator's own denies; not 'insert 1', which UFW
+    # refuses while it has no rule yet.
     for e in "${DROPINS[@]+"${DROPINS[@]}"}"; do
       ufw prepend allow in on "$NET" to "$GW" port "${e#* }" proto "${e% *}" comment 'box-firewall.d'
     done
