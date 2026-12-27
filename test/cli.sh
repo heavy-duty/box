@@ -2166,6 +2166,9 @@ rm -f "$CLONEBR"
 # actually executed on a host with no daemon.
 PRISFN="$(mktemp)"
 awk '/^storage_driver\(\) \{/,/^\}/;/^snapshot_mark\(\) \{/,/^\}/;/^mark_taken\(\)/;/^snapshot_pristine\(\) \{/,/^\}/' "$ROOT/bin/box" > "$PRISFN"
+# Their 'incus' is a shell function below, which the real 'timeout' cannot run.
+# shellcheck disable=SC2016  # expands where the file is sourced
+echo 'timeout() { shift 3; "$@"; }; bounded() { shift; "$@"; }' >> "$PRISFN"
 check "pristine: the functions extracted from bin/box (guards the awk)" 0 "BOX_SNAPSHOT_PRISTINE" cat "$PRISFN"
 check "pristine: the extracted functions are valid bash" 0 "" bash -n "$PRISFN"
 
@@ -3572,7 +3575,7 @@ for c in "wait-ready work/authed" "info work/authed --json"; do
 done
 mkdir "$RDIR/down"; printf '#!/bin/sh\necho "Error: no daemon" >&2\nexit 1\n' > "$RDIR/down/incus"; chmod +x "$RDIR/down/incus"
 # shellcheck disable=SC2016  # expands in the stub
-mkdir "$RDIR/down/lab"; printf '#!/bin/sh\n[ "$*" = "list lab:" ]\n' > "$RDIR/down/lab/incus"; chmod +x "$RDIR/down/lab/incus"
+mkdir "$RDIR/down/lab"; printf '#!/bin/sh\n[ "$*" = "list lab: --format csv --columns n" ]\n' > "$RDIR/down/lab/incus"; chmod +x "$RDIR/down/lab/incus"
 for c in "rm work --force" "info work" "snapshot rm work authed --force" "down work" "export work" "restore work authed --force"; do
   # shellcheck disable=SC2086  # words of a command line
   check "an Incus that does not answer is not a missing box: box $c (#307)" 1 "the incus daemon is not answering" \
@@ -3584,6 +3587,8 @@ for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work" "i
   # shellcheck disable=SC2086  # words of a command line
   check "a remote in the name is refused, pointing to --remote: box $c (#307)" 2 "add: --remote lab" "$BOX" $c
 done
+check "rm: Incus's reason is the last line it wrote, not a warning before it (#307)" 0 'incus said "Error: busy"' \
+  rms FAKE_REFUSE=1 FAKE_REASON=$'a warning\nError: busy' -- work --force
 check "rm: a second name is refused, never deleted unchecked (#307)" 2 "takes one box" rms -- work other --force
 check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
 rm -rf "$RDIR"
@@ -3733,8 +3738,52 @@ check "wait-ready: --timeout wants seconds (#310)" 2 "whole seconds" wready -- -
 check "wait-ready: ...at least one (#310)" 2 "whole seconds" wready -- --timeout 0
 check "wait-ready: a second name is a usage error (#310)" 2 "usage: box wait-ready" wready -- other
 check "wait-ready: its flags are refused elsewhere (#310)" 2 "'box wait-ready' flags" "$BOX" list --booted
+check "help: names wait-ready's exit statuses (#310)" 0 "3, 4  'box wait-ready' only" "$BOX" help
+check "help: ...and its flags (#310)" 0 "--timeout <seconds>" "$BOX" help
 check "wait-ready: the exit statuses are in the help (#310)" 0 "3 not ready in time, 4 the box is stopped" "$BOX" help wait-ready
 rm -rf "$WRDIR"
+
+# --- a box is looked up by its whole name (#309) ----------------------------
+# As Incus does it: a bare word is the beginning of a name, '^' and '$' bound it,
+# and what stands before a ':' is a remote. 'work' is stopped, 'work2' runs.
+PXDIR="$(mktemp -d)"
+cat > "$PXDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$PXDIR/log"
+case "$*" in
+  "config get --expanded "*" user.box") echo 1 ;;
+  "network get boxnet ipv4.address") echo 10.1.2.1/24 ;;
+  "config device get work expose-3000 listen") [ -n "${FAKE_DOOR:-}" ] ;;
+  "config device get "*) exit 1 ;;
+  "list user."*) [[ "$*" != *user.box=1* ]] || printf 'work,STOPPED,CONTAINER,0\nwork2,RUNNING,CONTAINER,0\n' ;;
+  "list "*)
+    f="$2"; case "$f" in lab:*) f="${f#lab:}" ;; *:*) echo "Error: no such remote" >&2; exit 1 ;; esac
+    [ -z "${FAKE_LIST_HANGS:-}" ] || /bin/sleep 6
+    for b in work:STOPPED: "work2:RUNNING:10.1.2.4 (eth0)"; do
+      IFS=: read -r n s a <<<"$b"; [[ "$n" =~ ^${f#^} ]] || continue
+      case "$*" in *"columns 4") echo "$a" ;; *"columns s") echo "$s" ;; *"columns t") echo CONTAINER ;; *n,volatile.uuid) echo "$n,u-$n" ;; esac
+    done ;;
+esac
+SHIM
+chmod +x "$PXDIR/incus"
+mkdir "$PXDIR/quick"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/bash\n[ "$3" != 15 ] || set -- -k 5 1 "${@:4}"\nexec /usr/bin/timeout "$@"\n' > "$PXDIR/quick/timeout"; chmod +x "$PXDIR/quick/timeout"
+px() { : > "$PXDIR/log"; env PXDIR="$PXDIR" PATH="$PXDIR:$PATH" "$BOX" "$@" </dev/null 2>&1; }
+px_ip() { px info work | grep '^IPV4'; }
+check "info: a stopped box does not show the address of one whose name begins the same (#309)" 0 "IPV4       -" px_ip
+check "expose: nor is that one's address opened and pinned (#309)" 1 "work has no boxnet address yet" px expose work 3000
+check "expose: ...no rule was added (#309)" 1 "" grep -q "acl rule add" "$PXDIR/log"
+px_close() { FAKE_DOOR=1 px expose work --remove 3000; }
+check "expose --remove: the door is closed (#309)" 0 "closed the door on port 3000" px_close
+check "expose --remove: ...and the other box's rule stays (#309)" 1 "" grep -q "acl rule remove" "$PXDIR/log"
+check "checkup --remote: the type is read on that remote (#309)" 0 "" px checkup work --remote lab
+px_hung() { PATH="$PXDIR/quick:$PATH" FAKE_LIST_HANGS=1 px rm work --force; }
+check "rm: a list that hangs is ended, and nothing is removed (#307)" 1 "could not read work from Incus" px_hung
+# shellcheck disable=SC2016  # a literal in bin/box
+check "bin/box: no lookup by a bare name is left (#309)" 1 "" \
+  grep -nE 'incus list "?\$(1|i|n|inst|instance|target|box|name)\b' "$BOX"
+rm -rf "$PXDIR"
 
 # --- the CID is a field callers may rely on (#309) --------------------------
 VSDIR="$(mktemp -d)"
@@ -4453,7 +4502,28 @@ IDQUICK="$(mktemp -d)"
 printf '#!/bin/bash\n[ "$3" != 15 ] || set -- -k 5 1 "${@:4}"\nexec /usr/bin/timeout "$@"\n' > "$IDQUICK/timeout"; chmod +x "$IDQUICK/timeout"
 idclone_hung() { FAKE_ID_HANGS=1 SHIM_PREFIX="$IDQUICK" idclone; }
 check "clone: a guest that hangs when asked for its id is reset, not waited for (#311)" 0 "giving the instance its own identity" idclone_hung
+# The rest between the copy and the handover (#307): 60 seconds and 600, made 1.
+# shellcheck disable=SC2016  # expands in the stubs
+printf '#!/bin/bash\n[ "$1" != -k ] || set -- -k 5 1 "${@:4}"\nexec /usr/bin/timeout "$@"\n' > "$IDQUICK/timeout"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/bash\n[[ "$*" != ${FAKE_HANGS_ON}* ]] || { /bin/sleep 6; exit 0; }\nexec "%s/incus" "$@"\n' "$MSHIM" > "$IDQUICK/incus"; chmod +x "$IDQUICK/incus"
+hung_on() { FAKE_HANGS_ON="$1" SHIM_PREFIX="$IDQUICK" idclone; }
+hung_reset() { FAKE_OLD_ID=1 hung_on "restart -f"; }
+check "clone: a start that never returns is ended, and said (#307)" 1 "'incus start' was ended" hung_on "start w2"
+check "clone: ...so is a config call (#307)" 1 "'incus config' was ended" hung_on "config set w2"
+check "clone: ...and the restart of the reset (#307)" 1 "'incus restart' was ended" hung_reset
 rm -rf "$IDQUICK"
+# Read off the source, so that a new call cannot come in without a limit: what is
+# left is the check for the name, the copy, the import and the wait for cloud-init.
+unlimited() {
+  awk '/^(exact_list|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import)\(\) \{/ { on = 1 }
+       /^\}/ { on = 0 }
+       on && !/^ *#/ && !/(echo|die|agent_forensics) .*incus/ && /(^|[ (])incus [a-z]/ && !/(timeout -k 5|bounded) [^ ]+ incus / { sub(/^ +/, ""); print }' "$BOX"
+}
+unlimited_count() { unlimited | wc -l; }
+limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |if \[ -n .*incus import |if ! incus exec .*cloud-init status --wait)'; }
+check "new, import: every other call on the way to the handover has a limit (#307)" 1 "" limits_missing
+check "new, import: ...and those four are the ones the source has (#307)" 0 "4" unlimited_count
 check "clone: says how to wait for cloud-init, which runs again (#311)" 0 "box wait-ready w2 --booted" idclone
 # A box that needed the extra start, driven to the end (#307). Incus reads
 # STOPPED until that start; then box's own look into the guest runs for real,
@@ -5342,6 +5412,7 @@ cat > "$WDIR/incus" <<'SHIM'
 printf '%s\n' "$*" >> "$WSTATE/log"
 case "$1" in
   list) [ "$2" = "${FAKE_FILTER:-^work\$}" ] || exit 0   # another name, or a remote nobody has
+        if [ -n "${FAKE_LIST_HANGS:-}" ]; then /bin/sleep 6; echo "sat out" >> "$WSTATE/log"; exit 1; fi
         read -r now rest < "$WSTATE/states" || now=""
         [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
         echo "$now" > "$WSTATE/now"; echo "$now" ;;
@@ -5363,7 +5434,7 @@ waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
     die() { echo "box: $*" >&2; exit 1; }
     agent_forensics() { echo "FORENSICS: $2 NEXT: ${3:-}" >&2; echo FORENSICS >> "$WSTATE/log"; }
     started_again=0 only_stopped=0
-    for f in box_state exact_state instance_is_running stays_down start_again wait_agent; do
+    for f in exact_list exact_state bounded instance_is_running stays_down start_again wait_agent; do
       eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/-k 5 15 /-k 5 1 /; s/SECONDS + 300/SECONDS + ${FAKE_MINUTES:-300}/")"
     done
     wait_agent "${NAME:-work}"
@@ -5380,6 +5451,9 @@ check "wait_agent: ...with no extra start (#307)" 1 "0" starts_made
 check "wait_agent: the extra start gets five minutes of its own (#307)" 0 "ANSWERED" waits "STOPPED" FAKE_ANSWERS=145
 check "wait_agent: a call that hangs is ended, and the next one answers (#307)" 0 "ANSWERED" \
   waits "RUNNING" FAKE_HANGS=1 FAKE_ANSWERS=2
+check "wait_agent: ...not sat out (#307)" 1 "" grep -q "sat out" "$WDIR/s/log"
+check "wait_agent: a list that hangs is ended too, and is no verdict (#307)" 1 "never came up after 5 minutes" \
+  waits "RUNNING" FAKE_LIST_HANGS=1 FAKE_MINUTES=3
 check "wait_agent: ...not sat out (#307)" 1 "" grep -q "sat out" "$WDIR/s/log"
 check "wait_agent: calls that all hang end with the five minutes, here 3 seconds (#307)" 1 "never came up after 5 minutes" \
   waits "RUNNING" FAKE_HANGS=6 FAKE_MINUTES=3
@@ -11956,10 +12030,10 @@ case "${1:-}" in
     # twice per box would show up as duplicate lifecycle calls in the log.
     case "$*" in
       *--columns\ s*)
-        # box_state()'s read, which the 'stopped' precondition goes through.
+        # exact_state()'s read, which the 'stopped' precondition goes through.
         # A different --columns spelling from boxes_csv()'s 'nstS', so the two
         # reads cannot be confused for one another here either.
-        state_of "${2:-}"; echo ;;
+        b="${2#^}"; state_of "${b%\$}"; echo ;;
       *--columns\ n,volatile.uuid*)   # rm's look for the box (#307)
         for b in ${FAKE_BOXES:-}; do
           [ "$2" != "^$b\$" ] || echo "$b,u-$b"
