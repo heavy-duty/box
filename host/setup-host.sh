@@ -839,9 +839,10 @@ if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] \
   echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running)"
   restart_incus
 fi
+private="$(bash "$here/host/box-firewall.sh" --list-private)"
 {
   printf 'description: ""\negress:\n- action: allow\n  destination: %s/32\n  state: enabled\n' "$BOX_GW"
-  for blk in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
+  for blk in $private; do
     printf -- '- action: drop\n  destination: %s\n  state: enabled\n' "$(acl_drop_dest "$blk" "$BOX_GW")"
   done
   printf 'ingress: []\n'

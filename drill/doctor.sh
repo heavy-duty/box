@@ -500,6 +500,7 @@ fi
 
 head_ "Firewall — the box-to-box drop"
 # Read once, for every check of a rule here (#312).
+host_rules=""
 if [ "$FRESH" = 1 ]; then
   inf "not installed yet (a fresh host — setup-host.sh installs it)"
 elif ! rules="$(sudo nft list ruleset 2>/dev/null)"; then
@@ -526,16 +527,23 @@ else
     inf "fix:  sudo systemctl restart box-firewall.service"
   fi
 
-  # Incus's own rules: NAT, and the ACL that keeps boxes off private networks.
-  # It loads them when it starts and not again, so whatever removes every rule
-  # on the host, as a restart of nftables does, takes them for good. The chain
-  # is there from when boxnet starts, with or without a box on it.
+  if grep -qE '^[[:space:]]*iifname "boxnet" ip daddr \{ .* \} drop$' <<<"$host_rules"; then
+    ok "boxes cannot reach private networks through the host"
+  else
+    no "box's rules for private networks are MISSING — only Incus's ACL keeps boxes off them"
+    inf "fix:  sudo systemctl restart box-firewall.service"
+  fi
+
+  # Incus's own rules: NAT, and the box-isolate ACL. It loads them when it
+  # starts and not again, so whatever removes every rule on the host, as a
+  # restart of nftables does, takes them for good. The chain is there from when
+  # boxnet starts, with or without a box on it.
   if [ -z "$live" ]; then
     :
   elif grep -qF 'chain acl.boxnet {' <<<"$rules"; then
     ok "Incus's rules for boxnet are loaded, the box-isolate ACL among them"
   else
-    no "Incus's rules for boxnet are MISSING — no NAT, and boxes can reach private networks"
+    no "Incus's rules for boxnet are MISSING — no NAT, so boxes have no internet"
     inf "fix:  sudo systemctl restart incus   (boxes keep running)"
     inf "      still missing after that:  box setup-host"
   fi
@@ -593,7 +601,17 @@ if [ -d "${BOX_FIREWALL_D:-/etc/box/firewall.d}" ]; then
   else
     dropin_err="$(mktemp)"
     dropin_list="$(bash "$FW_BIN" --list-dropins 2>"$dropin_err" || true)"
-    if [ -n "$dropin_list" ]; then
+    # The files say what should be open, the live rules what is.
+    not_live=""
+    while read -r proto port; do
+      grep -qF " $proto dport $port accept" <<<"$host_rules" || not_live="$not_live $proto/$port"
+    done <<<"$dropin_list"
+    if [ -n "$dropin_list" ] && [ -z "$host_rules" ]; then
+      inf "listed, and not checked in the live rules: $(tr '\n' ',' <<<"$dropin_list" | sed 's/,$//; s/,/, /g')"
+    elif [ -n "$dropin_list" ] && [ -n "$not_live" ]; then
+      no "listed, but not open in the live rules:$not_live"
+      inf "fix:  sudo systemctl restart box-firewall"
+    elif [ -n "$dropin_list" ]; then
       ok "accepted from boxnet to the gateway only: $(tr '\n' ',' <<<"$dropin_list" | sed 's/,$//; s/,/, /g')"
     else
       inf "no drop-in ports"

@@ -12,6 +12,8 @@ failed=0
 trap 'failed=1' ERR
 
 NET=boxnet
+# Every private range. setup-host.sh reads them from here for the ACL.
+PRIVATE=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10)
 
 # --- Drop-ins: /etc/box/firewall.d/*.conf (#279) ------------------------------
 # The one extension point a tool has into this firewall: a file per tool, each
@@ -52,7 +54,8 @@ read_dropins() {
 }
 
 # The stable detection signal tools key on (heavy-duty/gig asked for one on
-# #279), and a read-only listing for 'box doctor'. Neither touches a rule.
+# #279), and read-only listings for 'box doctor' and setup-host. None touches a
+# rule.
 case "${1:-}" in
   --supports)
     [ "${2:-}" = dropins ] && { echo dropins; exit 0; }
@@ -61,8 +64,9 @@ case "${1:-}" in
     read_dropins
     for e in "${DROPINS[@]+"${DROPINS[@]}"}"; do echo "$e"; done
     exit 0 ;;
+  --list-private) printf '%s\n' "${PRIVATE[@]}"; exit 0 ;;
   "") ;;
-  *) echo "usage: box-firewall [--supports dropins | --list-dropins]" >&2; exit 2 ;;
+  *) echo "usage: box-firewall [--supports dropins | --list-dropins | --list-private]" >&2; exit 2 ;;
 esac
 
 # One run at a time (#312): with two units and 'systemctl restart', two can
@@ -137,7 +141,7 @@ GW="$(ip -4 -o addr show dev "$NET" 2>/dev/null | awk '{ split($4, a, "/"); prin
 # ONE TRANSACTION (#312): 'nft -f' applies all of it or none, so a reload
 # goes from the old rules to the new ones, and a load that fails leaves the
 # rules that were there.
-input_rules="add table inet box
+rules="add table inet box
 add chain inet box input { type filter hook input priority -5 ; }
 flush chain inet box input
 add rule inet box input iifname $NET ct state established,related accept
@@ -150,16 +154,31 @@ add rule inet box input iifname $NET tcp dport 53 accept"
 if [ "${#DROPINS[@]}" -gt 0 ]; then
   if [ -n "$GW" ]; then
     for e in "${DROPINS[@]}"; do
-      input_rules+="
+      rules+="
 add rule inet box input iifname $NET ip daddr $GW ${e% *} dport ${e#* } accept"
     done
   else
     echo "box-firewall: $NET has no address yet — drop-in ports left closed until the next run" >&2
   fi
 fi
-input_rules+="
+rules+="
 add rule inet box input iifname $NET drop"
-nft -f - <<<"$input_rules"
+
+# --- What a box may reach through the host -----------------------------------
+#
+# The box-isolate ACL's rules once more (#312): Incus loads its own only when it
+# starts, so until then a flush of the host's rules opened every network that the
+# host routes, as docker's. Both must let a packet pass. A door is opened from
+# the host itself and does not come through here; its replies are input. IPv6
+# needs no rule: Incus turns it off on the bridge, and the kernel drops it there.
+private="$(IFS=,; echo "${PRIVATE[*]}")"
+rules+="
+add chain inet box forward { type filter hook forward priority -5 ; }
+flush chain inet box forward
+add rule inet box forward ct state established,related accept
+add rule inet box forward iifname $NET ip daddr { $private } drop
+add rule inet box forward oifname $NET drop"
+nft -f - <<<"$rules"
 
 # --- UFW: the holes it needs -------------------------------------------------
 #
@@ -265,10 +284,10 @@ if command -v docker >/dev/null && iptables -L DOCKER-USER -n >/dev/null 2>&1; t
 fi
 
 # Incus's rules are its own to load, and it does so only when it starts: what
-# removed every rule on the host (a restart of nftables does) took NAT and the
-# box-isolate ACL too (#312). Said here, and by 'box doctor'.
+# removed every rule on the host (a restart of nftables does) took NAT too
+# (#312). Said here, and by 'box doctor'.
 if [ -n "$GW" ] && ! nft list chain inet incus "acl.$NET" >/dev/null 2>&1; then
-  echo "box-firewall: WARNING: Incus's own rules for $NET (NAT and the box-isolate ACL) are missing. Put them back: sudo systemctl restart incus" >&2
+  echo "box-firewall: WARNING: Incus's own rules for $NET (NAT, so boxes have no internet) are missing. Put them back: sudo systemctl restart incus" >&2
 fi
 
 [ "$failed" -eq 0 ] || echo "box-firewall: a part of the rules could not be applied (see above); the other parts were" >&2
