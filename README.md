@@ -993,7 +993,11 @@ stop it.
   start and keeps it over restarts, and a clone gets one of its own. But a
   stopped box does not hold its number: if another VM has it when the box
   starts, Incus draws a new one.
-- **VM boxes only.** A container has no CID of its own.
+- **VM boxes only.** A container has no CID of its own. But a program in one may
+  reach such a listener too: vsock in Debian 13's kernel (6.12) knows no network
+  namespaces, so with the `vsock_loopback` module loaded a container connects as
+  any program on the host does, with CID 1. That is no box's, and one more
+  reason to refuse a CID you cannot look up.
 
 What box promises is the field in `box info --json`, and that `box-isolate`
 and the host firewall are the same whether or not anything listens on vsock.

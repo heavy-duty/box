@@ -3507,7 +3507,7 @@ check "rm: ...and the first refusal is said, once (#307)" 0 "1" rm_notes
 rm_short() { echo 0 > "$RDIR/tries"; rm -f "$RDIR/gone"
   timeout 2 env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 "$BOX" rm work --force </dev/null 2>&1; }
 check "rm: ...at once, so a caller with a shorter limit has the reason (#307)" 124 "busy running" rm_short
-check "rm: a failed try after which the box is gone is a success (#307)" 0 "removed work" \
+check "rm: a failed try after which the box is gone is a success, and says what was seen (#307)" 0 "there is no work any more: it was removed or renamed" \
   rms FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
 check "rm: ...after that one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance is protected" \
@@ -3529,7 +3529,7 @@ check "rm: ...no try (#307)" 0 "" grep -qx 0 "$RDIR/tries"
 check "rm: a new box that took the name after the delete is left alone (#307)" 0 "removed work" \
   rms FAKE_REMADE_AFTER=1 -- work --force
 check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
-check "rm: ...also when the delete was refused first (#307)" 0 "removed work" \
+check "rm: ...also when the delete was refused first (#307)" 0 "the name work belongs to another box now" \
   rms FAKE_REFUSE=99 FAKE_REMADE_AFTER=1 -- work --force
 check "rm: ...one try there too (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm --remote: the list is read on that remote, not here (#307)" 1 "is protected" \
@@ -3548,7 +3548,12 @@ printf '%s\n' "$*" >> "$WRLOG"
 case "$*" in
   "config get --expanded work user.box")
     if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
+    [ -z "${FAKE_REFUSED:-}" ] || exit 1
     echo "${FAKE_TAG-1}" ;;
+  "list ^work$ --format csv --columns n,user.box")
+    if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
+    [ "$(grep -c 'n,user.box$' "$WRLOG")" -gt "${FAKE_REFUSED:-0}" ] || exit 1
+    [ -n "${FAKE_ABSENT:-}" ] || echo "work,${FAKE_TAG-1}" ;;
   "list "*) case "${FAKE_STATE:-RUNNING}" in
       GONE) ;; DEAD) exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
       *) echo "${FAKE_STATE:-RUNNING}" ;; esac ;;
@@ -3591,7 +3596,7 @@ check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310
 mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
 #!/bin/sh
 case "$*" in
-  "config get --expanded lab:work user.box") echo 1 ;;
+  'list lab:^work$ '*user.box) echo work,1 ;;
   'list lab:^work$ '*) echo STOPPED ;;
   "exec "*) exit 1 ;;
 esac
@@ -3655,6 +3660,11 @@ check "wait-ready: an Incus that fails is named at the end (#310)" 3 "(Incus did
 check "wait-ready: ...and a box that is gone (#310)" 3 "(there is no box of that name any more)" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=GONE
 check "wait-ready: somebody else's instance is refused (#310)" 1 "no such box: work" wready FAKE_TAG= --
+check "wait-ready: ...and a name that the list does not have (#310)" 1 "no such box: work" wready FAKE_ABSENT=1 --
+check "wait-ready: an Incus that refuses the connection first is waited for (#310)" 0 "ready: work" wready FAKE_REFUSED=2 --
+check "wait-ready: ...and one that never takes it is exit 3, not 'no such box' (#310)" 3 "(Incus did not answer)" \
+  wready FAKE_REFUSED=999 -- --timeout 2
+check "wait-ready: the help says that the answer can be late (#310)" 0 "12 seconds later" "$BOX" help wait-ready
 check "wait-ready: an empty --timeout is refused (#310)" 2 "--timeout needs a value" wready -- --timeout ""
 check "wait-ready: no name is a usage error (#310)" 2 "usage: box wait-ready" "$BOX" wait-ready
 check "wait-ready: --timeout wants seconds (#310)" 2 "whole seconds" wready -- --timeout 5m
@@ -3978,6 +3988,7 @@ case "$*" in
   # A clone's machine-id (#311): the metadata a template can be put in, and a
   # guest that has the id it was given unless FAKE_OLD_ID is set.
   "config metadata show "*)    [ -z "${FAKE_IDSTATE:-}" ] || echo 'templates: {}' ;;
+  "config metadata edit "*)    cat >/dev/null ;;   # unread, box's printf dies of SIGPIPE
   "config template create "*)  [ -z "${FAKE_IDSTATE:-}" ] || cat > "$FAKE_IDSTATE" ;;
   "exec "*" /run/box-identity-not-booted")
     [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] ;
@@ -5087,6 +5098,11 @@ check "forensics: ...and named in the report (#307)" 0 "/qemu.log   qemu's own" 
 check "forensics: ...while a log Incus does not have is not claimed (#307)" 1 "" \
   forensics_says "$F1" "qemu.early.log"
 unset FAKE_QEMULOG FAKE_PROJECT
+in_project() { INCUS_PROJECT=lab-2 FAKE_PROJECT=lab-2 forensics f307p; }
+sed -i 's/"project get-current") echo .*/"project get-current") echo default ;;/' "$FSHIM/incus"
+FAKE_QEMULOG='signal 15' in_project >"$FTMP/p.out"
+check "forensics: qemu's logs are asked for in INCUS_PROJECT, which get-current ignores (#307)" 0 "signal 15" \
+  cat "$(sed -n 's/^box: forensics kept in \([^ ]*\) .*/\1/p' "$FTMP/p.out" | tail -1)/qemu.log"
 unset FAKE_CONSOLE FAKE_CONSOLE_RC FAKE_CONSOLE_ERR FAKE_INSTLOG FAKE_CONFIG
 rm -rf "$FTMP" "$FSHIM"
 # Both exits from the wait produce a bundle, and the early one exists at all.
@@ -5542,7 +5558,9 @@ case "$*" in
     done ;;
   # Nothing exists under that name: the collision guard passes. The same call
   # enumerates volatile hwaddrs later, where an empty answer is also correct.
-  "config show "*) exit 1 ;;
+  "config show "*)
+    [ -n "${FAKE_VOLATILE:-}" ] && grep -q '^incus import ' "$FAKE_INCUS_LOG" || exit 1
+    printf 'config:\n  volatile.eth0.hwaddr: 00:16:3e:2f:11:aa\n  volatile.vsock_id: "77"\n' ;;
   "config get "*)
     [ -n "${FAKE_CFG:-}" ] || exit 0
     key="$*"; key="${key##* }"
@@ -5688,6 +5706,20 @@ check "import: re-mints the id — importing is minting (#181)" 0 "" \
   import_set "$ILOG" 'user\.box\.id=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 check "import: ...so the artifact's id does not survive the trip (#181)" 1 "" \
   import_set "$ILOG" 'user\.box\.id=11111111-1111-4111-8111-111111111111'
+# A VM's new machine-id is derived from volatile.uuid, which Incus restores as it
+# was (#311): without a new one, an import beside its source shares its lease.
+UUIDRE='[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+uuid_of() { grep -oE "$2=$UUIDRE" "$1" | head -1 | cut -d= -f2; }
+import_uuids() {   # the generation follows the uuid, and neither is the box id
+  local u g b; u="$(uuid_of "$1" ' volatile\.uuid')"; g="$(uuid_of "$1" 'volatile\.uuid\.generation')"; b="$(uuid_of "$1" 'user\.box\.id')"
+  [ -n "$u" ] && [ "$u" = "$g" ] && [ "$u" != "$b" ]
+}
+check "import: draws a new volatile.uuid, before the start (#311)" 0 "" \
+  awk '/config set .* volatile\.uuid=/ && !u { u = NR } /^incus start / && !s { s = NR } END { exit !(u && s && u < s) }' "$ILOG"
+check "import: ...for the VM generation too, and not the box id (#311)" 0 "" import_uuids "$ILOG"
+FAKE_VOLATILE=1 importbox "$IWORK/volatile.log" "$MINTED_ART" >/dev/null 2>&1
+check "import: the source's vsock CID goes (#309)" 0 "" grep -q '^incus config unset work volatile.vsock_id' "$IWORK/volatile.log"
+check "import: ...and its MAC (#309)" 0 "" grep -q '^incus config unset work volatile.eth0.hwaddr' "$IWORK/volatile.log"
 # It rides the same pre-start 'config set' as the import record, so an imported
 # box is never observable wearing the identity of the box it came from.
 import_id_precedes_start() {
