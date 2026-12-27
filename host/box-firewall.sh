@@ -190,6 +190,15 @@ if [[ "$UFW_STATUS" == *"Status: active"* ]]; then
     ufw insert 1 allow in on "$NET" to "$GW" port 53 proto udp
     ufw insert 1 allow in on "$NET" to any port 67 proto udp
     ufw route allow in on "$NET"
+    # UFW holds the host's side now. A run from before it was turned on left the
+    # chain below, whose drop would keep every later drop-in port shut (#312).
+    # Added first, because deleting a chain that is not there is an error.
+    nft -f - <<NFT
+add table inet box
+add chain inet box input
+flush chain inet box input
+delete chain inet box input
+NFT
   fi
 else
   # No UFW: protect the host's own sockets with a dedicated nft table.
@@ -272,6 +281,13 @@ NFT
 if command -v docker >/dev/null && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
   iptables -C DOCKER-USER -i "$NET" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i "$NET" -j ACCEPT
   iptables -C DOCKER-USER -o "$NET" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -o "$NET" -j ACCEPT
+fi
+
+# Incus's rules are its own to load, and it does so only when it starts: what
+# removed every rule on the host (a restart of nftables does) took NAT and the
+# box-isolate ACL too (#312). Said here, and by 'box doctor'.
+if [ -n "$GW" ] && ! nft list chain inet incus "acl.$NET" >/dev/null 2>&1; then
+  echo "box-firewall: WARNING: Incus's own rules for $NET (NAT and the box-isolate ACL) are missing. Put them back: sudo systemctl restart incus" >&2
 fi
 
 [ "$failed" -eq 0 ] || echo "box-firewall: a part of the rules could not be applied (see above); the other parts were" >&2

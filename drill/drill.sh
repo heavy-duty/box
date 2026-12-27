@@ -1563,6 +1563,20 @@ if [ "$TREE_DIRTY" = 1 ]; then
   note "the worktree was DIRTY and --allow-dirty was given: this run drilled work that is not in the commit — uncommitted paths, and '!!' paths git ignores and install.sh copied into the box regardless — and the record's ref field is stamped '-dirty' because it cannot be reproduced from the commit it names — $(printf '%s' "$TREE_DIRTY_PATHS" | tr '\n' ';')"
 fi
 
+# Is the drop between boxes in this chain, as 'nft list chain' prints it (#312)?
+# The copy that setup-host.sh and doctor.sh carry, where it is explained;
+# test/cli.sh diffs the three.
+has_box_drop() {
+  awk '
+    { gsub(/"/, ""); sub(/#.*/, "")
+      gsub(/counter( packets [0-9]+ bytes [0-9]+)?/, "")
+      gsub(/(^|[ \t])meta[ \t]/, " "); gsub(/[ \t]+/, " "); gsub(/^ | $/, "") }
+    /^type filter hook forward / { hook = 1; next }
+    hook && $0 != "" && !rule++ {
+      found = ($0 == "ibrname boxnet obrname boxnet drop" || $0 == "obrname boxnet ibrname boxnet drop") }
+    END { exit !found }'
+}
+
 # PROVE THE INSTALLER'S CONTRACT (#64) — first, before the clean or anything
 # else on this host mutates the stack, and before the drill runs setup-host
 # itself further down. That ordering is the whole point: the old flow ran
@@ -1576,8 +1590,10 @@ if [ "${DRILL_OWNS_SETUP:-0}" != 1 ]; then
   incus network show boxnet        >/dev/null 2>&1 || missing="$missing boxnet"
   incus network acl show box-isolate >/dev/null 2>&1 || missing="$missing box-isolate"
   incus profile show box-profile       >/dev/null 2>&1 || missing="$missing box-profile"
-  # Last thing setup-host does, so it doubles as "it ran to the end".
-  sudo nft list table bridge box   >/dev/null 2>&1 || missing="$missing nft-bridge-box"
+  # The rule itself, not only the table it belongs in (#312).
+  # Captured, not piped: has_box_drop need not read to the end (#102).
+  sibling_drop="$(sudo nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
+  has_box_drop <<<"$sibling_drop" || missing="$missing nft-box-to-box-drop"
   if [ -n "$missing" ]; then
     echo "drill: FATAL — install.sh reported success but left an INCOMPLETE stack:$missing" >&2
     echo "  install.sh is supposed to run the host setup itself (#64), and setup-host" >&2

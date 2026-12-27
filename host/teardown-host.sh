@@ -72,7 +72,9 @@ sudo systemctl disable --now box-firewall.service 2>/dev/null || true
 sudo systemctl disable --now claudebox-firewall.service 2>/dev/null || true
 sudo rm -f /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
            /etc/systemd/system/box-firewall-early.service \
+           /etc/systemd/system/nftables.service.d/box.conf \
            /etc/systemd/system/claudebox-firewall.service /usr/local/sbin/claudebox-firewall
+sudo rmdir /etc/systemd/system/nftables.service.d 2>/dev/null || true   # not when it holds others' files
 sudo systemctl daemon-reload
 
 # Firewall crumbs — UFW rules mentioning either network (numbers shift after

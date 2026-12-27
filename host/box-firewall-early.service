@@ -4,14 +4,13 @@ Description=Apply box host firewall rules before Incus starts
 # before it reports itself ready, so the rules that need no bridge have to be
 # there before the daemon and its sockets. box-firewall.service runs after it.
 # No default dependencies: they would put this behind the sockets.
-# After nftables and ufw, because each replaces rules when it starts.
+# After nftables and ufw, because each replaces rules when it starts. Whenever
+# nftables does so later, its drop-in (nftables-box.conf) starts this again.
 DefaultDependencies=no
 After=local-fs.target nftables.service ufw.service
 Before=incus.socket incus-user.socket incus.service incus-startup.service
 Before=shutdown.target
 Conflicts=shutdown.target
-PartOf=nftables.service
-ReloadPropagatedFrom=nftables.service
 # However often it is asked for, as in box-firewall.service.
 StartLimitIntervalSec=0
 
@@ -19,7 +18,6 @@ StartLimitIntervalSec=0
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/box-firewall
-ExecReload=/usr/local/sbin/box-firewall
 
 [Install]
-WantedBy=multi-user.target nftables.service
+WantedBy=multi-user.target

@@ -235,13 +235,15 @@ bridge's address (the `firewall.d` ports and the doors of `box expose`). The
 second one starts the Incus daemon at every boot. If the first one fails, Incus
 still starts its boxes; the second one tries again, and `box doctor` says so.
 
-Restarting or reloading `nftables.service` loads `/etc/nftables.conf`, which on
-Debian first removes every rule on the host. box's own rules are applied again
-right after it. (Turning `nftables.service` on for the first time does the
-same to a running host and nothing follows it: run `sudo systemctl restart
-box-firewall` then.) Incus's are not: `sudo systemctl restart incus` puts back its
-network rules (NAT and the `box-isolate` ACL), and `box restart <box>` the doors
-of a box that had some. So keep rules of your own in a file you load by itself.
+Starting, restarting or reloading `nftables.service` loads
+`/etc/nftables.conf`, which on Debian first removes every rule on the host;
+stopping it removes them too. box's own rules are applied again right after
+each: `setup-host` puts a drop-in beside that service
+(`nftables.service.d/box.conf`) that restarts box's two units. Incus's rules
+are not: `sudo systemctl restart incus` puts back its network rules (NAT and
+the `box-isolate` ACL), which `box doctor` reports as missing until then, and
+`box restart <box>` the doors of a box that had some. So keep rules of your own
+in a file you load by itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 

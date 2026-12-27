@@ -504,7 +504,7 @@ head_ "Firewall — the box-to-box drop"
 # with or without a counter or a handle: what differs between nft versions. A
 # rule with a further condition is another rule. It has to be the first rule, in
 # a chain that hooks forwarding: an accept before it, or no hook, and it does
-# nothing. setup-host.sh and doctor.sh carry the same copy.
+# nothing. setup-host.sh, doctor.sh and drill.sh carry the same copy.
 has_box_drop() {
   awk '
     { gsub(/"/, ""); sub(/#.*/, "")
@@ -528,38 +528,37 @@ else
   inf "      (or: sudo systemctl restart box-firewall.service)"
 fi
 
-# What 'box setup-host' installed, against what this version of box ships
-# (#312): an upgrade of box alone changes neither. Silence is agreement.
-firewall_stale() {   # $1 = this version's host/, $2 = the script, $3 = the unit directory
-  local u
-  [ -e "$2" ] || return 0
-  cmp -s "$1/box-firewall.sh" "$2" || echo "$2"
-  for u in box-firewall-early.service box-firewall.service; do
-    cmp -s "$1/$u" "$3/$u" || echo "$3/$u"
-  done
-}
-stale_fw="$(firewall_stale "$(dirname "$0")/../host" /usr/local/sbin/box-firewall /etc/systemd/system)"
-if [ -n "$stale_fw" ]; then
-  no "the installed host firewall is not this version's: $(tr '\n' ' ' <<<"$stale_fw")"
-  inf "fix:  box setup-host"
-fi
 # Both units have work to do later, at a boot and when nftables loads its rules
-# again, and only an enabled and active one does it (#312).
-firewall_units_down() {   # $1 = the unit directory
-  local u is
+# again, and only an enabled and active one is known to have done it (#312).
+if [ "$FRESH" = 0 ]; then
+  down_fw=""
   for u in box-firewall-early.service box-firewall.service; do
-    [ -e "$1/$u" ] || continue
     is="$(systemctl is-enabled "$u" 2>/dev/null)" || true
-    [ "$is" = enabled ] || echo "$u is ${is:-not enabled}"
+    [ "$is" = enabled ] || { down_fw=1; no "$u is ${is:-not enabled}, so the host firewall is not applied at boot"; }
     is="$(systemctl is-active "$u" 2>/dev/null)" || true
-    [ "$is" = active ] || echo "$u is ${is:-not active}"
+    [ "$is" = active ] || { down_fw=1; no "$u is ${is:-not active}, so a part of the host firewall may be missing"; }
   done
-}
-down_fw="$(firewall_units_down /etc/systemd/system)"
-if [ -n "$down_fw" ]; then
-  while IFS= read -r line; do no "$line, so the host firewall is not applied again when it should be"; done <<<"$down_fw"
-  inf "see:  systemctl status box-firewall-early box-firewall"
-  inf "fix:  box setup-host"
+  if [ -n "$down_fw" ]; then
+    inf "see:  systemctl status box-firewall-early box-firewall"
+    inf "fix:  box setup-host"
+  fi
+fi
+
+# Incus's own rules: NAT, and the ACL that keeps boxes off private networks. It
+# loads them when it starts and not again, so whatever removes every rule on the
+# host, as a restart of nftables does, takes them for good (#312). The chain is
+# there from when boxnet starts, with or without a box on it. All chains are
+# listed, because that fails only when they cannot be read.
+if [ "$FRESH" = 0 ] && [ -n "$live" ]; then
+  if ! chains="$(sudo nft list chains inet 2>/dev/null)"; then
+    inf "cannot read the nft rules from here, so the box-isolate ACL was not checked in them"
+  elif grep -qF 'chain acl.boxnet {' <<<"$chains"; then
+    ok "Incus's rules for boxnet are loaded, the box-isolate ACL among them"
+  else
+    no "Incus's rules for boxnet are MISSING — no NAT, and boxes can reach private networks"
+    inf "fix:  sudo systemctl restart incus   (boxes keep running)"
+    inf "      still missing after that:  box setup-host"
+  fi
 fi
 
 # The UFW blind spot: the ACL check further down compares the ACL's carve-out

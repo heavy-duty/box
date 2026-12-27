@@ -131,6 +131,8 @@ for unit in box-firewall-early box-firewall claudebox-firewall; do
   sudo systemctl disable --now "$unit.service" >/dev/null 2>&1 && say "disabled $unit.service"
   sudo rm -f "/etc/systemd/system/$unit.service" "/usr/local/sbin/$unit"
 done
+sudo rm -f /etc/systemd/system/nftables.service.d/box.conf
+sudo rmdir /etc/systemd/system/nftables.service.d 2>/dev/null   # not when it holds others' files
 sudo systemctl daemon-reload
 for t in "inet box" "bridge box" "inet claudebox" "bridge claudebox"; do
   # shellcheck disable=SC2086 # the table spec is two words by design

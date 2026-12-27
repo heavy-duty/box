@@ -884,6 +884,8 @@ $SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
 $SUDO install -d -m 0755 /etc/box/firewall.d
 $SUDO install -m 644 "$here/host/box-firewall.service" \
   "$here/host/box-firewall-early.service" /etc/systemd/system/
+# nftables is on every host by now, on or off; this makes it call the two (#312).
+$SUDO install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable box-firewall.service box-firewall-early.service
 # RESTART, not 'enable --now'. The unit is RemainAfterExit, so once it has run
@@ -892,8 +894,8 @@ $SUDO systemctl enable box-firewall.service box-firewall-early.service
 # rules to /usr/local/sbin and never applied them: the host kept the old
 # firewall, silently, and the box→box hole stayed open through a release that
 # claimed to close it. Restart re-runs the script, which is idempotent by design.
-# The early unit too (#312), though it does its work at boot: systemd passes a
-# reload of nftables on to active units only, so both have to be.
+# The early unit too (#312), though it does its work at boot: one that cannot
+# run is then found now, and not at the next boot.
 $SUDO systemctl restart box-firewall-early.service box-firewall.service
 
 # incus-user is what serves the restricted tier (box grant). Debian 13 and
@@ -1066,7 +1068,7 @@ NO_SIBLING_DROP=""
 # with or without a counter or a handle: what differs between nft versions. A
 # rule with a further condition is another rule. It has to be the first rule, in
 # a chain that hooks forwarding: an accept before it, or no hook, and it does
-# nothing. setup-host.sh and doctor.sh carry the same copy.
+# nothing. setup-host.sh, doctor.sh and drill.sh carry the same copy.
 has_box_drop() {
   awk '
     { gsub(/"/, ""); sub(/#.*/, "")
