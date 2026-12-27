@@ -3490,14 +3490,21 @@ cat > "$WRDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$WRLOG"
 case "$*" in
-  "config get --expanded work user.box") echo 1 ;;
-  "list "*) echo "${FAKE_STATE:-RUNNING}" ;;
-  "exec work -- true") [ "$(grep -cx 'exec work -- true' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ;;
+  "config get --expanded work user.box")
+    if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
+    echo "${FAKE_TAG-1}" ;;
+  "list "*) case "${FAKE_STATE:-RUNNING}" in
+      GONE) ;; DEAD) exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
+      *) echo "${FAKE_STATE:-RUNNING}" ;; esac ;;
+  "exec work -- true")
+    if [ -n "${FAKE_AGENT_HANGS:-}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
+    [ "$(grep -cx 'exec work -- true' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ;;
   "exec work -- systemctl is-system-running --wait")
     # shellcheck disable=SC2206
     w=(${FAKE_SYSTEM:-running}); n="$(grep -c is-system-running "$WRLOG")"
     [ "$n" -le "${#w[@]}" ] || n="${#w[@]}"; w="${w[$((n - 1))]}"
     [ "$w" != CUT ] || exit 1
+    if [ "$w" = MUTE ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
     if [ "$w" = HANG ]; then echo starting; echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
     echo "$w"; [ "$w" = running ] ;;
 esac
@@ -3518,8 +3525,8 @@ check "wait-ready: time running out is exit 3 (#310)" 3 "not ready within 1 seco
 check "wait-ready: a box that is stopped is exit 4 (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED --
 check "wait-ready: ...so is one in error (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --
 check "wait-ready: ...and it was not started (#310)" 0 "" wr_lacks '^start'
-check "wait-ready: a box still stopped when a short time runs out is 3, and the message says so (#310)" 3 "within 1 seconds (it is stopped or failed)" \
-  env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_AFTER=99999 FAKE_STATE=STOPPED "$BOX" wait-ready work --timeout 1
+check "wait-ready: a box still stopped when a short time runs out is 3, and the message says so (#310)" 3 "within 3 seconds (it is stopped or failed)" \
+  env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_AFTER=99999 FAKE_STATE=STOPPED "$BOX" wait-ready work --timeout 3
 wr_slow() { wready FAKE_AGENT_AFTER=99 -- --timeout 1 | grep -c 'stopped or failed'; }
 check "wait-ready: ...and does not say it of a slow one (#310)" 1 "0" wr_slow
 check "wait-ready: the help says what 4 needs (#310)" 0 "4 needs a --timeout above 30" "$BOX" help wait-ready
@@ -3543,8 +3550,8 @@ check "wait-ready --booted: a degraded system has booted, and is named (#310)" 0
 check "wait-ready --booted: a guest that reboots meanwhile is waited for again (#310)" 0 "ready: work" \
   wready FAKE_SYSTEM="CUT running" -- --booted
 check "wait-ready --booted: a system that never gets there is exit 3, with its word (#310)" 3 "its system says: maintenance" \
-  wready FAKE_SYSTEM=maintenance -- --booted --timeout 1
-wr_word() { wready FAKE_SYSTEM="$1" -- --booted --timeout 1; }
+  wready FAKE_SYSTEM=maintenance -- --booted --timeout 3
+wr_word() { wready FAKE_SYSTEM="$1" -- --booted --timeout 3; }
 check "wait-ready --booted: only a short word of the guest's answer is printed (#310)" 3 "its system says: mmainten)" \
   wr_word $'\033[1mMAINmainten'
 wr_long() { local o; o="$(wr_word "$(printf 'a%.0s' {1..5000})")"; [ "${#o}" -lt 200 ]; }
@@ -3556,6 +3563,44 @@ wr_left() {   # the calls still alive once box has given its answer
   echo "asked $([ "$(wc -l < "$WRDIR/log.pids")" -ge 2 ] && echo often), left $n"
 }
 check "wait-ready --booted: a guest that answers and hangs leaves no call behind (#310)" 0 "asked often, left 0" wr_left
+# Each call of the wait is held open in turn, and a caller stops box meanwhile:
+# box ends at once, with the signal's status, and takes its call along.
+wr_stopped() {   # wr_stopped <signal> [VAR=val ...] -- [flags]
+  local sig="$1" p i n=0 rc=0 t; shift
+  local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  : > "$WRDIR/log"; : > "$WRDIR/log.pids"
+  # A script's background job ignores INT, which a job in a terminal does not.
+  env --default-signal=INT PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "${e[@]+"${e[@]}"}" \
+    "$WRDIR/box" wait-ready work --timeout 25 "$@" </dev/null >/dev/null 2>&1 & p=$!
+  for i in {1..100}; do [ ! -s "$WRDIR/log.pids" ] || break; /bin/sleep 0.1; done
+  t=$SECONDS; kill -s "$sig" "$p"; wait "$p" || rc=$?
+  [ $((SECONDS - t)) -lt 10 ] || echo "box took $((SECONDS - t)) seconds"
+  for i in {1..50}; do   # the call has a moment to go
+    n=0; while read -r p; do if kill -0 "$p" 2>/dev/null; then n=$((n + 1)); fi; done < "$WRDIR/log.pids"
+    [ "$n" -gt 0 ] || break; /bin/sleep 0.1
+  done
+  echo "asked $(wc -l < "$WRDIR/log.pids"), exit $rc, left $n"
+}
+check "wait-ready: ^C ends it and its call to the guest (#310)" 0 "asked 1, exit 130, left 0" wr_stopped INT FAKE_AGENT_HANGS=1 --
+check "wait-ready: ...so does the caller's TERM (#310)" 0 "asked 1, exit 143, left 0" wr_stopped TERM FAKE_AGENT_HANGS=1 --
+check "wait-ready: ...and a terminal that closes (#310)" 0 "asked 1, exit 129, left 0" wr_stopped HUP FAKE_AGENT_HANGS=1 --
+check "wait-ready --booted: ^C ends the call that waits for the boot (#310)" 0 "asked 1, exit 130, left 0" \
+  wr_stopped INT FAKE_SYSTEM=MUTE -- --booted
+check "wait-ready --booted: ...so does TERM (#310)" 0 "asked 1, exit 143, left 0" wr_stopped TERM FAKE_SYSTEM=MUTE -- --booted
+wr_bounded() {   # an Incus that never answers, against --timeout 2: 'timeout' would give 124
+  timeout 15 env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "$@" "$WRDIR/box" wait-ready work --timeout 2 </dev/null 2>&1
+}
+check "wait-ready: an Incus that hangs on the first question is exit 3 in time (#310)" 3 "within 2 seconds (Incus did not answer)" \
+  wr_bounded FAKE_INCUS_HANGS=1
+check "wait-ready: ...so is one that hangs on the state (#310)" 3 "within 2 seconds (Incus did not answer)" \
+  wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG
+check "wait-ready: an Incus that fails is named at the end (#310)" 3 "(Incus did not answer)" \
+  wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=DEAD
+check "wait-ready: ...and a box that is gone (#310)" 3 "(there is no box of that name any more)" \
+  wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=GONE
+check "wait-ready: somebody else's instance is refused (#310)" 1 "no such box: work" wready FAKE_TAG= --
+check "wait-ready: an empty --timeout is refused (#310)" 2 "--timeout needs a value" wready -- --timeout ""
+check "wait-ready: no name is a usage error (#310)" 2 "usage: box wait-ready" "$BOX" wait-ready
 check "wait-ready: --timeout wants seconds (#310)" 2 "whole seconds" wready -- --timeout 5m
 check "wait-ready: ...at least one (#310)" 2 "whole seconds" wready -- --timeout 0
 check "wait-ready: a second name is a usage error (#310)" 2 "usage: box wait-ready" wready -- other

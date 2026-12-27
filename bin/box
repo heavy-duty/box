@@ -246,7 +246,7 @@ CMDS=(
   "down^<box>|all [--force]^box,fleet,forceable^Stop a box — or all of yours — keeping state ('start' resumes it); --force if it is wedged^incus:stop^stopped {}"
   "start^<box>|all^box,fleet^Start a stopped box, or all of yours^incus:start^started {}"
   "restart^<box>|all^box,fleet^Restart a box, or all of yours — one incus call, not stop-then-start^incus:restart^restarted {}"
-  "wait-ready^<box> [--booted] [--timeout <seconds>]^box^Wait until a box takes 'box exec' — or, with --booted, until its system has finished starting^fn:cmd_wait_ready^"
+  "wait-ready^<box> [--booted] [--timeout <seconds>]^^Wait until a box takes 'box exec' — or, with --booted, until its system has finished starting^fn:cmd_wait_ready^"
   "rm^<box> [--force]^box,confirm^Delete a box and its snapshots — irreversible, and it asks first^fn:cmd_rm^^delete {} and all its snapshots"
   "expose^<box> <port> [<host-port>] | --list | --remove <port>^box^Forward a box port to the host's loopback — see a dev server^fn:cmd_expose^"
   "incus^<box> -- <args...>^box^Escape hatch: run any incus command against a box^fn:cmd_incus^"
@@ -1391,7 +1391,7 @@ while [ $# -gt 0 ]; do
     --autostart) autostart=1; shift ;;
     --require-vm) require_vm=1; shift ;;
     --booted) booted=1; shift ;;
-    --timeout) [ $# -ge 2 ] || usage_error "--timeout needs a value"; wait_timeout="$2"; shift 2 ;;
+    --timeout) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--timeout needs a value"; fi; wait_timeout="$2"; shift 2 ;;
     --role) refuse_role ;;
     --size) [ $# -ge 2 ] || usage_error "--size needs a value"; size="$2"; shift 2 ;;
     --user) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--user needs a value"; fi; user="$2"; shift 2 ;;
@@ -3235,52 +3235,79 @@ cmd_info() {
 # for mutation — the incident's unprivileged journalctl returned an empty
 # answer indistinguishable from "no OOM". The probe still treats an explicit
 # read failure as unknown, never clean.
+# One Incus call of 'box wait-ready', ended when the wait's time is up. A guest
+# that answers and then hangs would leave the call open, so the first line is
+# the answer and the call is ended after it. True when there was an answer;
+# without one, the call's own exit status. Uses the caller's end, said and call.
+ask() {
+  local left=$((end - SECONDS)) answer rc=0
+  # Never 0, which 'timeout' takes for "no limit".
+  [ "$left" -ge 1 ] || left=1
+  said=""
+  exec {answer}< <(exec timeout -k 5 "$left" incus "$@" </dev/null 2>/dev/null)
+  call=$!
+  IFS= read -r -n 64 -u "$answer" said || true
+  exec {answer}<&-
+  [ -z "$said" ] || kill "$call" 2>/dev/null || true
+  wait "$call" 2>/dev/null || rc=$?
+  call=""
+  [ -n "$said" ] || return "$rc"
+}
+
 # One call that returns when the box can be used (#310). Inside it asks once a
 # second: the Incus that Debian ships has no event for an agent that has
 # connected, so there is nothing to wait on. When it has one, this is the only
 # place that changes. Callers get the exit status either way.
 cmd_wait_ready() {
-  local box="${args[0]}" limit="${wait_timeout:-300}" end left down="" state="" answer pid
+  need_name
+  local box="${args[0]}" limit="${wait_timeout:-300}" end down="" why="" said="" call=""
   [ ${#args[@]} -eq 1 ] || usage_error "usage: $(synopsis_of wait-ready)"
   [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || usage_error "--timeout takes whole seconds, at least 1 (got '$limit')"
-  end=$((SECONDS + limit))
-  while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
-    if timeout -k 5 "$left" incus exec "$inst" -- true </dev/null >/dev/null 2>&1; then
+  end=$((SECONDS + limit)); inst="$(iname_of "$box")"
+  # 'timeout' has a process group of its own, so neither ^C nor a signal from
+  # the program that called box reaches the Incus call: end it from here.
+  trap 'kill "$call" 2>/dev/null || true; exit 129' HUP
+  trap 'kill "$call" 2>/dev/null || true; exit 130' INT
+  trap 'kill "$call" 2>/dev/null || true; exit 143' TERM
+  # resolve_box's question, asked here because an Incus that hangs has to count
+  # against --timeout.
+  ask config get --expanded "$inst" user.box || true
+  if [ "$said" != 1 ]; then
+    [ "$SECONDS" -ge "$end" ] || die "no such box: $box (see 'box list')"
+    why="Incus did not answer"
+  fi
+  while [ "$SECONDS" -lt "$end" ]; do
+    if ask exec "$inst" -- true; then
       [ -n "$booted" ] || { echo "ready: $box"; return 0; }
+      down="" why=""
       # A guest that reboots here breaks the call, and the loop starts again.
-      left=$((end - SECONDS)); [ "$left" -gt 0 ] || break
+      ask exec "$inst" -- systemctl is-system-running --wait || true
       # The guest's own answer, so one short word is all that is taken of it.
-      # Then the call is ended: a guest that answers and hangs would otherwise
-      # leave one behind for every second of the wait.
-      state=""
-      exec {answer}< <(exec timeout -k 5 "$left" incus exec "$inst" -- systemctl is-system-running --wait </dev/null 2>/dev/null)
-      pid=$!
-      IFS= read -r -n 64 -u "$answer" state || true
-      exec {answer}<&-
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      state="${state//[^a-z-]/}"
-      case "$state" in
+      said="${said//[^a-z-]/}"
+      case "$said" in
         running)  echo "ready: $box"; return 0 ;;
         degraded) echo "ready: $box"
                   echo "box: note — $box has started, but some of its units failed: box exec $box -- systemctl --failed" >&2
                   return 0 ;;
+        ?*)       why="its system says: $said" ;;
       esac
-      down=""
-    elif instance_is_running "$inst"; then
-      down=""
+    elif ! ask list "$remote^$box\$" --format csv --columns s; then
+      down="" why="Incus did not answer"
     else
-      down="${down:-$SECONDS}"
-      if [ $((SECONDS - down)) -ge 30 ]; then
-        echo "box: $box is not running, so it will not become ready. Start it: box start $box" >&2
-        return 4
-      fi
+      case "$said" in
+        STOPPED|ERROR)
+          down="${down:-$SECONDS}" why="it is stopped or failed"
+          if [ $((SECONDS - down)) -ge 30 ]; then
+            echo "box: $box is not running, so it will not become ready. Start it: box start $box" >&2
+            return 4
+          fi ;;
+        "") down="" why="there is no box of that name any more" ;;
+        *)  down="" why="" ;;
+      esac
     fi
     sleep 1
   done
-  # Down when the time ran out: the caller should not take this 3 for slowness.
-  [ -z "$down" ] || state=""
-  echo "box: $box was not ${booted:+fully }ready within $limit seconds${state:+ (its system says: $state)}${down:+ (it is stopped or failed)}" >&2
+  echo "box: $box was not ${booted:+fully }ready within $limit seconds${why:+ ($why)}" >&2
   return 3
 }
 
