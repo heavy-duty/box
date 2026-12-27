@@ -719,8 +719,8 @@ colon is written ./a:b.
 A shared tenant's members (box --as) use the same grammar, directories too: box
 reads and writes the host side AS THE MEMBER, before sudo, and hands the service
 only a tar stream, so the service never touches a host path for them (#287). A
-pulled stream is checked before it lands: one top entry, no absolute or '..'
-path, no symlink pointing outside the copied tree.
+pulled stream is checked before it lands: one top entry, itself no symlink, no
+absolute or '..' path, no symlink pointing outside the copied tree.
 
   box cp ./notes.md work:                  # → /root/notes.md
   box cp --user ops ./dist work:proj/dist  # → ~ops/proj/dist, owned by ops
@@ -1330,12 +1330,19 @@ as_cp() {
       *) echo "box: refusing the archive: '$n' is outside '$top'" >&2; return 1 ;;
     esac
   done <<<"$names"
-  if [ -n "$want" ] && [ "$top" != "$want" ]; then
-    echo "box: refusing the archive: it holds '$top', not '$want' — to take it anyway, name a destination that does not exist yet" >&2; return 1
-  fi
   mkdir -- "$tmp/x"
   # --no-same-permissions: no setuid or setgid bits, also when root copies.
   tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner --no-same-permissions || { echo "box: could not unpack what the box sent" >&2; return 1; }
+  # From here the name as it is on disk: tar's listing escapes an ñ in LC_ALL=C.
+  top="$(find "$tmp/x" -mindepth 1 -maxdepth 1 -printf '%f')"
+  [ -n "$top" ] || { echo "box: refusing the archive: no single top entry" >&2; return 1; }
+  if [ -n "$want" ] && [ "$top" != "$want" ]; then
+    echo "box: refusing the archive: it holds ${top@Q}, not '$want' — to take it anyway, name a destination that does not exist yet" >&2; return 1
+  fi
+  # Its target would be looked up beside it, among the member's own files.
+  if [ -L "$tmp/x/$top" ]; then
+    echo "box: refusing the archive: $bside is itself a symlink — copy what it points to" >&2; return 1
+  fi
   # Read whole, then judged: piped into grep -q, find dies of the first match
   # and the bad link passes. A directory that cannot be read is refused too.
   local links special
@@ -1352,7 +1359,13 @@ as_cp() {
   if [ -d "$final" ] && [ ! -L "$final" ]; then
     echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
   fi
+  # Only a directory that its owner may write to can be moved; its mode is put back.
+  local mode=""
+  if [ -d "$tmp/x/$top" ] && [ ! -w "$tmp/x/$top" ]; then
+    mode="$(stat -c %a -- "$tmp/x/$top")"; chmod u+w -- "$tmp/x/$top"
+  fi
   mv -fT -- "$tmp/x/$top" "$final" || return 1
+  [ -z "$mode" ] || chmod "$mode" -- "$final" || return 1
   echo "box: copied $bside → $final"
 }
 
@@ -1506,13 +1519,14 @@ iname_of() { echo "$remote$1"; }   # instance name = box name
 # The boundary, enforced: a box is an Incus instance WE tagged. Anything else is
 # somebody's VM, and box will not stop, rename or delete it by accident.
 resolve_box() {
-  local box="$1" i
+  local box="$1" i said
   i="$(iname_of "$box")"
   if ! has_box_tag "$i"; then
     # An Incus that does not answer gave no tag either, and that is no absence.
     # Once it answers it is asked again: the first question may have come too early.
-    bounded 10 incus list ${remote:+"$remote"} --format csv --columns n >/dev/null 2>&1 </dev/null \
-      || die "the incus daemon is not answering — diagnose it: box doctor"
+    # Its own last line goes along: a mistyped --remote ends here too.
+    said="$(bounded 10 incus list ${remote:+"$remote"} --format csv --columns n 2>&1 >/dev/null </dev/null)" \
+      || { said="${said##*$'\n'}"; die "the incus daemon is not answering${said:+ (${said//[[:cntrl:]]/})} — diagnose it: box doctor"; }
     has_box_tag "$i" || die "no such box: $box (see 'box list')"
   fi
   echo "$i"
@@ -3344,7 +3358,9 @@ cmd_wait_ready() {
       down="" why="" left=$((end - SECONDS))
       # A guest that reboots here breaks the call, and the loop starts again. Its
       # answer is the guest's own, so one short word is all that is taken of it.
-      said="$(bounded $((left < 1 ? 1 : left)) incus exec "$inst" -- systemctl is-system-running --wait </dev/null 2>/dev/null | tail -c 64)" || true
+      # The exec: a TERM to box alone leaves this running, and then no part of it
+      # may hold the caller's stderr open.
+      said="$(exec 2>/dev/null; bounded $((left < 1 ? 1 : left)) incus exec "$inst" -- systemctl is-system-running --wait </dev/null | tail -c 64)" || true
       said="${said//[^a-z-]/}"
       case "$said" in
         running)  echo "ready: $box"; return 0 ;;
@@ -4217,7 +4233,7 @@ cmd_import() {
   # identity, the same reasoning as the in-guest machine-id reset below. The
   # vsock CID goes the same way: a program on the host knows a VM by it (#309).
   local k config
-  config="$(bounded 60 incus config show "$target" 2>/dev/null || true)"
+  config="$(bounded 60 incus config show "$target")" || exit 1
   while IFS= read -r k; do
     bounded 60 incus config unset "$target" "$k" </dev/null || exit 1
   done < <(awk -F: '/^ *volatile\.(.*\.hwaddr|vsock_id):/ { gsub(/ /, "", $1); print $1 }' <<<"$config")
