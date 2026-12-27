@@ -40,6 +40,8 @@ else
   echo "ERROR: box revoke needs root and 'sudo' was not found." >&2
   exit 1
 fi
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
 
 getent passwd "$user" >/dev/null || { echo "box revoke: no such user: $user" >&2; exit 1; }
 uid="$(id -u "$user")"

@@ -2462,7 +2462,7 @@ gs_stub gpasswd 'echo "gpasswd $*" >>"$GS/log"; echo svc >"$GS/state/groups"'
 gs_stub systemctl 'exit 0'
 gs_stub pgrep 'exit 1'
 gs_stub chown 'exit 0'
-gs_stub timeout 'shift; exec "$@"'
+gs_stub timeout 'shift 2; exec "$@"'
 gs_stub sleep 'echo "sleep $*" >>"$GS/log"'
 gs_stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 gs_stub incus '[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
@@ -2790,11 +2790,39 @@ case "$*" in
   *) echo "STUB: unexpected incus ${p:+--project $p }$*" >&2; exit 3 ;;
 esac'
 }
-rs_stub timeout 'shift 3; exec /usr/bin/timeout 1 "$@"'   # a hang ends soon here
+rs_stub timeout 'shift 4; exec /usr/bin/timeout 1 "$@"'   # a hang ends soon here
 rs_reset() { rm -rf "$RS/state" "$RS/log"; mkdir -p "$RS/state"; : >"$RS/log"; echo true >"$RS/state/service"; echo gig >"$RS/state/pool"; echo svc >"$RS/state/pool-owner"; }
 rs_revoke() { env PATH="$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" "$@"; }
 rs_log() { cat "$RS/log"; }
 
+# ^C (#312): a signal to the whole group, as a terminal sends it, during a call
+# that takes it for itself and exits 1, as Incus's client does for some. The
+# script has to end there, and to start nothing more.
+INTSHIM="$(mktemp -d)"
+cat > "$INTSHIM/incus" <<'SHIM'
+#!/bin/bash
+"$INT_NEXT/incus" "$@"; rc=$?
+case "$*" in *"$INT_AT"*) trap 'kill $!; exit 1' INT; /bin/sleep 30 & echo "$*" >> "$INT_LOG"; wait ;; *) [ ! -s "$INT_LOG" ] || echo "$*" >> "$INT_LOG" ;; esac
+exit "$rc"
+SHIM
+# sudo's command has a terminal of its own: of that ^C only sudo itself dies.
+cat > "$INTSHIM/sudo" <<'SHIM'
+#!/bin/bash
+case "$*" in *"$INT_AT"*) echo "$*" >> "$INT_LOG"; kill -INT $$ ;; *) [ ! -s "$INT_LOG" ] || echo "$*" >> "$INT_LOG" ;; esac
+SHIM
+printf '#!/bin/sh\nexec /usr/bin/timeout "$@"\n' > "$INTSHIM/timeout"
+chmod +x "$INTSHIM/incus" "$INTSHIM/sudo" "$INTSHIM/timeout"
+int_at() {   # int_at <the call> <dir of the next incus> <command...>: how it ended, and the calls from there on
+  local rc=0 p i; export INT_AT="$1" INT_NEXT="$2" INT_LOG="$INTSHIM/log"; shift 2; : > "$INT_LOG"
+  env --default-signal=INT setsid "$@" </dev/null >/dev/null 2>&1 & p=$!
+  for i in {1..300}; do [ ! -s "$INT_LOG" ] || break; /bin/sleep 0.1; done
+  [[ "$INT_AT" != *delete* ]] || kill -INT -- "-$p"
+  wait "$p" || rc=$?
+  echo "exit $rc, calls: $(wc -l < "$INT_LOG")"
+}
+rs_reset
+check "revoke --purge: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" \
+  int_at "delete -f" "$RS/bin" env PATH="$INTSHIM:$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" svc --purge
 rs_reset
 check "revoke --purge: with another default remote, deletes on this host (#312)" 0 "" here_only rs_revoke svc --purge
 rs_reset; printf 'garm.service\nuser@1500.service\n' >"$RS/state/units"
@@ -7478,6 +7506,9 @@ check "setup-host: ...really (#312)" 1 "" grep -q 'restart incus' "$W313/noflush
 check "setup-host: ...nor on a first run, whose boxnet has no ACL yet (#312)" 0 "Host ready" \
   runsetup "${READY[@]}" FAKE_FLUSHED="$W313/flushed" FAKE_SUDO_LOG="$W313/first"
 check "setup-host: ...really (#312)" 1 "" grep -q 'restart incus' "$W313/first"
+check "setup-host: a sudo that refuses is found out first (#312)" 1 "sudo refused. Nothing was changed." \
+  runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_SUDO_FAIL=t FAKE_SUDO_LOG="$W313/nosu"
+check "setup-host: ...with nothing more tried (#312)" 0 "" test "$(cat "$W313/nosu")" = "sudo true"
 nofw() { runsetup "${READY[@]}" FAKE_SUDO_FAIL="systemctl restart box-firewall"; }
 check "setup-host: a firewall that could not be applied is a failure (#313)" 1 "the host firewall could not be applied" nofw
 notready() { local o; o="$(nofw 2>&1)"; ! grep -q "Host ready" <<<"$o"; }
@@ -8672,7 +8703,7 @@ rm -f "$DRIFTF"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "doctor: this machine's signature precedes the daemon checks" 0 "" bash -c '
   sig="$(grep -n "is a nested box stack squatting" "'"$ROOT"'/drill/doctor.sh" | head -1 | cut -d: -f1)"
-  daemon="$(grep -n "timeout 10 incus list" "'"$ROOT"'/drill/doctor.sh" | head -1 | cut -d: -f1)"
+  daemon="$(grep -n "timeout --foreground 10 incus list" "'"$ROOT"'/drill/doctor.sh" | head -1 | cut -d: -f1)"
   [ -n "$sig" ] && [ -n "$daemon" ] && [ "$sig" -lt "$daemon" ]'
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
 check "doctor: the signature is probed inside boxes on BOTH tiers" 0 "" bash -c '
@@ -12215,7 +12246,7 @@ esac
 SHIM
 # shellcheck disable=SC2016  # expands in the child shell
 printf '#!/bin/sh\necho "sudo $*" >> "$TD_LOG"\n[ -z "${TD_NORIGHT:-}" ]\n' > "$TDW/sudo"
-printf '#!/bin/sh\nshift 3; exec /usr/bin/timeout 1 "$@"\n' > "$TDW/timeout"   # a hang ends soon here
+printf '#!/bin/sh\nshift 4; exec /usr/bin/timeout 1 "$@"\n' > "$TDW/timeout"   # a hang ends soon here
 # shellcheck disable=SC2016  # expands in the child shell
 printf '#!/bin/sh\n[ -n "${TD_LINK:-}" ]\n' > "$TDW/ip"
 chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip" "$TDW/timeout"
@@ -12404,8 +12435,17 @@ drill_nonft() {
 }
 check "drill: a host with UFW and no nft has none (#313)" 0 "absent=1" drill_nonft ufw
 check "drill: ...and one whose nft is in sbin has it (#313)" 0 "absent=0" drill_nonft sbin
+int_td() {   # int_td <the call> <script>
+  : > "$TDW/log"
+  int_at "$1" "$TDW" env TD_LOG="$TDW/log" TD_OLD=1 TD_PROJECT="$P3" FAKE_UID=1000 PATH="$INTSHIM:$TDW:$SHIMDIR:$PATH" bash "$ROOT/$2" --yes
+}
+check "teardown-host: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" int_td "delete -f" host/teardown-host.sh
+check "teardown-host: ...at one whose failure it would shrug off (#312)" 0 "exit 130, calls: 1" int_td "delete box-profile" host/teardown-host.sh
+check "teardown-host: ...and at a command of sudo's (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" host/teardown-host.sh
+check "wipe: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" int_td "delete -f" drill/wipe.sh
+check "wipe: ...and at a command of sudo's in teardown-host (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" drill/wipe.sh
 unset BOX_SUDOERS_D BOX_SHARE_DIR
-rm -rf "$TDW"
+rm -rf "$TDW" "$INTSHIM"
 
 # Same other-direction pin for the non-ufw writer the sweep now names: the
 # --purge leftover assert must match a captured trust store, so the sweep

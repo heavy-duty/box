@@ -66,6 +66,8 @@ done
 # This host's Incus, whatever root's client has saved (#312). The rehearsal users'
 # own project is Incus's choice, so they do not get the variable.
 export INCUS_PROJECT=default INCUS_REMOTE=local
+# shellcheck source=SCRIPTDIR/../host/interrupt.sh
+. "$(dirname "$0")/../host/interrupt.sh"
 runuser() { env -u INCUS_PROJECT runuser "$@"; }
 
 [ "$(id -u)" -eq 0 ] || { echo "multiuser.sh: root only (it creates users and grants tiers)." >&2; exit 1; }

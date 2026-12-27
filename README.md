@@ -239,6 +239,8 @@ boxes, the second one tries again, and `box doctor` says so. A drop-in for
 `nftables.service` restarts both, and with them Incus if it is not running,
 whenever that service starts, stops, restarts or reloads, as each of those
 removes every rule on the host (Debian's `/etc/nftables.conf` begins with that).
+Where nftables is enabled, that holds for a boot into `rescue.target` too: Incus
+starts there, and the boxes that start with it.
 
 | After | Run |
 |---|---|
