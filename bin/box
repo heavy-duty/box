@@ -3762,6 +3762,8 @@ cmd_rm() {
   local err first now said="" end=$((SECONDS + 30))
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
   first="$(name_and_uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
+  # An absence counts only for a box that was seen.
+  [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list')"
   while ! err="$(incus delete -f "$inst" </dev/null 2>&1)"; do
     case "$err" in
       *"Instance is protected"*) end=0 ;;
@@ -4703,6 +4705,16 @@ if [ "$cmd" = snapshot ] && [ "${args[0]:-}" = rm ]; then
   elif ! (resolve_box rm) >/dev/null 2>&1; then
     usage_error "usage: box snapshot rm <box> <label> [--force]"
   fi
+fi
+
+# rm and wait-ready look the name up in Incus's list, where a snapshot's name or
+# a 'remote:' matches nothing, while 'incus config get' takes both (#307).
+# 'snapshot rm' takes the same names as they do.
+if [ "$cmd" = rm ] || [ "$cmd" = wait-ready ] || [ "$snap_rm" -eq 1 ]; then
+  case "${args[0]:-}" in
+    */*) usage_error "'${args[0]}' is a snapshot, not a box — to delete one: box snapshot rm <box> <label>" ;;
+    *:*) usage_error "'${args[0]}' has a remote in it — name the box alone and add: --remote ${args[0]%%:*}" ;;
+  esac
 fi
 
 # 'all' short-circuits the resolve and nothing else: the name is still

@@ -3117,6 +3117,7 @@ cat > "$CSHIM/incus" <<'SHIM'
 [ -n "${FAKE_INCUS_LOG:-}" ] && printf 'incus %s\n' "$*" >> "$FAKE_INCUS_LOG"
 case "$*" in
   "config get work user.box"|"config get --expanded work user.box") echo 1 ;;
+  "list ^work\$ --format csv --columns n,volatile.uuid") echo work,u-1 ;;
   "exec work -- bash -l")
     if [ "${FAKE_ROOT_STOPPED:-0}" = 1 ]; then
       echo "Error: Instance is not running" >&2
@@ -3536,6 +3537,17 @@ check "rm: ...also when the delete was refused first (#307)" 0 "the name work be
 check "rm: ...one try there too (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm --remote: the list is read on that remote, not here (#307)" 1 "is protected" \
   rms FAKE_REMOTE=lab: FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force --remote lab
+check "rm: a box that the list never had is no absence but an error (#307)" 1 "no such box: work" \
+  rms FAKE_REMOTE=elsewhere: -- work --force
+check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
+for c in "rm work/authed --force" "snapshot rm work/authed x" "wait-ready work/authed"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "a snapshot's name is refused, pointing to snapshot rm: box $c (#307)" 2 "box snapshot rm <box> <label>" "$BOX" $c
+done
+for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "a remote in the name is refused, pointing to --remote: box $c (#307)" 2 "add: --remote lab" "$BOX" $c
+done
 check "rm: a second name is refused, never deleted unchecked (#307)" 2 "takes one box" rms -- work other --force
 check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
 rm -rf "$RDIR"
@@ -11639,6 +11651,10 @@ case "${1:-}" in
         # A different --columns spelling from boxes_csv()'s 'nstS', so the two
         # reads cannot be confused for one another here either.
         state_of "${2:-}"; echo ;;
+      *--columns\ n,volatile.uuid*)   # rm's look for the box (#307)
+        for b in ${FAKE_BOXES:-}; do
+          [ "$2" != "^$b\$" ] || echo "$b,u-$b"
+        done ;;
       *user.box=1*)
         for b in ${FAKE_BOXES:-}; do
           printf '%s,%s,CONTAINER,0\n' "$b" "$(state_of "$b")"
