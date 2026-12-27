@@ -5212,7 +5212,7 @@ rm -rf "$IDIR"
 # shellcheck disable=SC2016  # the $-strings are literals in bin/box
 check "clone identity: the reset restarts outright, after a sync (#311)" 0 "" bash -c '
   fn="$(awk "/^reset_identity\(\) \{/,/^\}/" "$1")"
-  grep -A1 -- "-- sync" <<<"$fn" | grep -qF "incus restart -f" && ! grep -q "restart --timeout" <<<"$fn"' _ "$BOX"
+  grep -A1 -- "timeout -k 5 60 incus exec .* -- sync" <<<"$fn" | grep -qF "incus restart -f" && ! grep -q "restart --timeout" <<<"$fn"' _ "$BOX"
 # ---------------------------------------------------------------------------
 # One STOPPED is not the end (#307), driven: the real wait_agent against a stub
 # whose state is a script. Each 'list' takes the next word of FAKE_STATES (the
