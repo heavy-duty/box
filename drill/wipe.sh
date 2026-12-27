@@ -139,7 +139,12 @@ if command -v incus >/dev/null; then
   fi
 fi
 
-# Whatever still holds boxnet may be running: its firewall stays (#312).
+# Whatever still holds boxnet may be running: its firewall stays (#312). An Incus
+# that stopped answering has not said that boxnet is gone.
+if command -v incus >/dev/null && ! timeout -k 5 30 incus --project default network list -f csv >/dev/null 2>&1; then
+  say "NOT clean — Incus does not answer, so box's firewall was left in place"
+  exit 1
+fi
 if incus --project default network show boxnet >/dev/null 2>&1 || ip link show boxnet >/dev/null 2>&1; then
   say "NOT clean — boxnet could not be deleted, so its firewall was left in place: incus network show boxnet"
   exit 1

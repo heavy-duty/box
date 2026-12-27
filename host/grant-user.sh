@@ -134,6 +134,7 @@ else
   echo "       re-run as root: $self $user" >&2
   exit 1
 fi
+PATH="$PATH:/usr/sbin:/sbin"   # usermod and visudo, for a root who came by a plain 'su'
 
 # Run a command as the granted user. 'runuser' when we are root (sudo may not
 # exist there), sudo -u otherwise. -H so incus's client state lands in THEIR
