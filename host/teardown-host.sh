@@ -72,7 +72,7 @@ incus() { timeout -k 5 120 incus "$@" </dev/null; }
 no_answer="Incus does not answer, or not to you (see: incus project list)"
 
 if [ -n "$has_incus" ]; then
-  projects="$(timeout -k 5 30 incus project list -f csv -c n </dev/null 2>/dev/null)" || projects=""
+  projects="$(incus project list -f csv -c n 2>/dev/null)" || projects=""
   grep -qE '^default( |$)' <<<"$projects" || fail "$no_answer. Nothing was removed."
 
   # A granted user's boxes and profile are on boxnet too, and are not this

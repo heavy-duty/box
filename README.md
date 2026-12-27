@@ -1041,8 +1041,9 @@ git log --oneline -1                                    #   checkout — this co
                                                         #   the drill that will judge
 bash drill/doctor.sh    # read-only: is this host healthy and the stack live?
 bash drill/drill.sh     # FULL end-to-end — mutates the host; use a machine you own
-bash drill/wipe.sh      # scorched earth: strip BOTH name generations, images and
-                        #   (--purge-storage) the pool, so a run starts from bare
+bash drill/wipe.sh      # scorched earth: strip BOTH name generations and
+                        #   (--purge-storage) the pool and its images, so a run
+                        #   starts from bare
 ```
 
 To drill something other than latest `main` — a release ref, or a PR branch
