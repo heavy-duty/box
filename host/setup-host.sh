@@ -44,6 +44,7 @@ else
   echo "       re-run this as root: $self" >&2
   exit 1
 fi
+PATH="$PATH:/usr/sbin:/sbin"   # nft and usermod, for a root who came by a plain 'su'
 
 # --- The subnet: never build on one something already owns ------------------
 # (#80.) The stack's subnet was hardcoded, and running setup-host INSIDE a box
@@ -258,13 +259,11 @@ apt_get() {
 # it on every host, a UFW one too: the bridge table that keeps boxes apart is
 # nft. And Incus picks its firewall driver when it starts: with no nft it takes
 # xtables, which refuses the address ranges in the ACL below, so installing nft
-# after it is too late. Looked for in the sbin directories as well, because a
-# Debian user's PATH leaves them out.
-have_nft() { PATH="$PATH:/usr/sbin:/sbin" command -v nft >/dev/null 2>&1; }
-if ! have_nft || ! command -v incus >/dev/null; then
+# after it is too late.
+if ! command -v nft >/dev/null || ! command -v incus >/dev/null; then
   apt_get update
 fi
-have_nft || apt_get install -y nftables
+command -v nft >/dev/null || apt_get install -y nftables
 command -v incus >/dev/null || apt_get install -y incus
 
 # dnsmasq-base serves boxnet's DHCP and DNS (#280). The incus package only
@@ -834,7 +833,7 @@ incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create b
 # chain, and that fails where something removed every rule on the host, as a
 # restart of nftables does (#312). Only a start of Incus builds them again: it
 # skips a 'network set' that changes nothing. A first run has no ACL on boxnet.
-acl_loaded() { $SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list chain inet incus acl.boxnet >/dev/null 2>&1; }
+acl_loaded() { $SUDO nft list chain inet incus acl.boxnet >/dev/null 2>&1; }
 if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] && ! acl_loaded; then
   echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; a door of 'box expose' needs: box restart <box>)"
   restart_incus

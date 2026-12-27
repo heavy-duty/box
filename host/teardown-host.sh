@@ -62,46 +62,76 @@ else
   case "$a" in y|Y) ;; *) echo "aborted"; exit 1 ;; esac
 fi
 
-# A granted user's boxes and profile are on boxnet too, and are not this
-# script's to delete: refused here, before anything is gone (#312).
-granted="$(incus network show boxnet 2>/dev/null </dev/null | sed -n 's|^- /1\.0/.*[?&]project=||p' | sort -u || true)"
-if [ -n "$granted" ]; then
-  echo "teardown-host: these projects still use boxnet, so nothing was removed:" >&2
-  for p in $granted; do
-    if name="$(id -nu "${p#user-}" 2>/dev/null)"; then
-      echo "  $p   (box revoke $name --purge)" >&2
-    else
-      # incus-user keeps the account's name in the project's description.
-      name="$(incus project show "$p" 2>/dev/null </dev/null | sed -n 's/^description: .* for "\(.*\)" (.*/\1/p' || true)"; name="${name:-<its old name>}"
-      echo "  $p   (its account is gone, and revoke needs it: sudo useradd -M -u ${p#user-} $name; box revoke $name --purge)" >&2
-    fi
-  done
-  exit 1
+fail() { echo "teardown-host: $1" >&2; exit 1; }
+has_incus=""; ! command -v incus >/dev/null || has_incus=1
+# Incus is asked in its default project, whatever the client has saved, and never
+# for ever. What it does not say is not a "no": boxes that a broken Incus still
+# has come back with it, so box's firewall stays until Incus says they are gone.
+export INCUS_PROJECT=default
+incus() { timeout -k 5 120 incus "$@" </dev/null; }
+no_answer="Incus does not answer, or not to you (see: incus project list)"
+
+if [ -n "$has_incus" ]; then
+  projects="$(timeout -k 5 30 incus project list -f csv -c n </dev/null 2>/dev/null)" || projects=""
+  grep -qE '^default( |$)' <<<"$projects" || fail "$no_answer. Nothing was removed."
+
+  # A granted user's boxes and profile are on boxnet too, and are not this
+  # script's to delete: refused here, before anything is gone (#312).
+  nets="$(incus network list -f csv)" || fail "$no_answer. Nothing was removed."
+  used=""
+  if grep -q '^boxnet,' <<<"$nets"; then
+    used="$(incus network show boxnet)" || fail "$no_answer. Nothing was removed."
+  fi
+  granted="$(sed -n 's|^- /1\.0/.*[?&]project=||p' <<<"$used" | sort -u)"
+  if [ -n "$granted" ]; then
+    echo "teardown-host: these projects still use boxnet, so nothing was removed:" >&2
+    for p in $granted; do
+      if ! [[ "$p" =~ ^user-[0-9]+$ ]]; then
+        echo "  $p" >&2   # not one that box grant made
+      elif name="$(id -nu "${p#user-}" 2>/dev/null)"; then
+        echo "  $p   (box revoke $name --purge)" >&2
+      else
+        # incus-user keeps the account's name in the project's description.
+        name="$(incus project show "$p" 2>/dev/null | sed -n 's/^description: .* for "\(.*\)" (.*/\1/p' || true)"; name="${name:-<its old name>}"
+        echo "  $p   (its account is gone, and revoke needs it: sudo useradd -M -u ${p#user-} $name; box revoke $name --purge)" >&2
+      fi
+    done
+    exit 1
+  fi
 fi
 
-# Instances — both tag generations, one delete at a time (a multi-name
-# 'incus delete' aborts at the first missing name).
-for tag in "user.box=1" "user.claudebox=1"; do
-  for i in $(incus list "$tag" -f csv -c n 2>/dev/null || true); do
-    echo "deleting instance $i"
-    incus delete -f "$i"
+# A sudo that refuses is found out here, not after the boxes are gone.
+$SUDO true || fail "root is needed, and sudo refused. Nothing was removed."
+
+if [ -n "$has_incus" ]; then
+  # Instances — both tag generations, one delete at a time (a multi-name
+  # 'incus delete' aborts at the first missing name).
+  for tag in "user.box=1" "user.claudebox=1"; do
+    boxes="$(incus list "$tag" -f csv -c n)" || fail "$no_answer. box's firewall was left in place."
+    for i in $boxes; do
+      echo "deleting instance $i"
+      incus delete -f "$i" || fail "instance $i was not deleted, so box's firewall was left in place."
+    done
   done
-done
 
-incus profile delete box-profile 2>/dev/null || true
-incus profile delete box-net 2>/dev/null || true       # pre-0.10.0 name (#229)
-incus profile delete claude-dev 2>/dev/null || true    # legacy, pre-0.4.0
-incus network delete boxnet 2>/dev/null || true
-incus network delete claudenet 2>/dev/null || true     # legacy, pre-0.4.0
-incus network acl delete box-isolate 2>/dev/null || true
-incus network acl delete claude-isolate 2>/dev/null || true   # legacy
+  incus profile delete box-profile 2>/dev/null || true
+  incus profile delete box-net 2>/dev/null || true       # pre-0.10.0 name (#229)
+  incus profile delete claude-dev 2>/dev/null || true    # legacy, pre-0.4.0
+  incus network delete boxnet 2>/dev/null || true
+  incus network delete claudenet 2>/dev/null || true     # legacy, pre-0.4.0
+  incus network acl delete box-isolate 2>/dev/null || true
+  incus network acl delete claude-isolate 2>/dev/null || true   # legacy
 
-# Whatever still holds boxnet may be running: its firewall stays (#312).
-if incus network show boxnet >/dev/null 2>&1 </dev/null || ip link show boxnet >/dev/null 2>&1; then
-  echo "teardown-host: boxnet could not be deleted, so its firewall was left in place. See" >&2
-  echo "       what uses it, remove that, then run this again: incus network show boxnet" >&2
-  exit 1
+  # The verdict on those deletes. Whatever still holds boxnet may be running: its
+  # firewall stays (#312).
+  now="$(incus profile list -f csv && incus network list -f csv && incus network acl list -f csv)" \
+    || fail "$no_answer. box's firewall was left in place."
+  left="$(cut -d, -f1 <<<"$now" | grep -xE 'box-profile|box-net|claude-dev|boxnet|claudenet|box-isolate|claude-isolate' | paste -sd' ')" || true
+  [ -z "$left" ] || fail "Incus still has: $left. Something uses it, so its firewall was left in place.
+       See what ('used_by'), remove that, then run this again: incus network show boxnet"
 fi
+! ip link show boxnet >/dev/null 2>&1 || fail "the bridge boxnet is still up, so its firewall was left in place.
+       If Incus is gone, remove it, then run this again: sudo ip link delete boxnet"
 
 # Boot-persistence units — both generations
 $SUDO systemctl disable --now box-firewall-early.service 2>/dev/null || true
@@ -119,7 +149,8 @@ $SUDO systemctl daemon-reload
 # deleted by its own text, which UFW takes on or off. Captured, not piped (#102).
 ufw_rules() {
   local added
-  added="$($SUDO ufw show added 2>/dev/null)" || return 0
+  command -v ufw >/dev/null || return 0
+  added="$($SUDO ufw show added 2>/dev/null)" || return 1
   sed -nE "/^ufw [^']* on (boxnet|claudenet)( |\$)/{s/^ufw /delete /;s/^delete route /route delete /;p}" <<<"$added"
 }
 while IFS= read -r rule; do
@@ -138,10 +169,22 @@ if command -v docker >/dev/null; then
   done
 fi
 
-if $purge; then
-  remaining="$(incus list -f csv 2>/dev/null | wc -l)"
-  if [ "$remaining" -gt 0 ]; then
-    echo "NOTE: $remaining non-box instance(s) remain on this host — leaving Incus installed."
+# "Complete" is said of what is seen to be gone.
+left=""
+if command -v nft >/dev/null; then
+  tables="$($SUDO nft list tables)" || fail "cannot read the nft rules, so box's may still be there. Run this again."
+  left="$(grep -xE 'table (inet|bridge) (box|claudebox)' <<<"$tables" | paste -sd' ')" || true
+fi
+rules="$(ufw_rules)" || fail "cannot read UFW's rules (ufw show added), so box's may still be there. Run this again."
+[ -z "$rules" ] || left="${left:+$left, }UFW rules on box's bridge"
+[ -z "$left" ] || fail "still there: $left. Remove that, then run this again."
+
+if $purge && [ -n "$has_incus" ]; then
+  # In every project: a purge can take all of /var/lib/incus with it (#312).
+  if ! others="$(incus list --all-projects -f csv -c n)"; then
+    echo "NOTE: could not read which instances remain on this host — leaving Incus installed."
+  elif [ -n "$others" ]; then
+    echo "NOTE: $(wc -l <<<"$others") non-box instance(s) remain on this host, in all projects — leaving Incus installed."
   else
     $SUDO apt-get purge -y incus
     $SUDO apt-get autoremove -y

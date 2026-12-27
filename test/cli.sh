@@ -427,7 +427,7 @@ esac
 SHIM
 chmod +x "$SHIMDIR/id"
 # A PATH for a host without sudo (#312): everything in /usr/bin but that.
-NOSUDO="$(mktemp -d)"; ln -s /usr/bin/* "$NOSUDO"; rm -f "$NOSUDO/sudo"
+NOSUDO="$(mktemp -d)"; ln -s /usr/bin/* "$NOSUDO"; rm -f "$NOSUDO/sudo" "$NOSUDO/incus"
 
 # ---------------------------------------------------------------------------
 # install.sh — #71 global/root install. bash -n first, then drive the actual
@@ -2579,6 +2579,13 @@ gs_share() { env BOX_SHARE_BIN="$GS/box" BOX_SHARE_DIR="$GS/shares" BOX_SUDOERS_
 gs_reset
 check "grant --share: lets the group act as the service" 0 "share: 'staging' may act as svc" gs_share --service --share staging svc
 check "grant --share: the sudoers rule allows box only, as the service, for the group" 0 "%staging ALL=(svc) NOPASSWD: $GS/box" cat "$GS/sudoers.d/box-share-svc"
+# A root who came by a plain 'su' has no sbin directory in PATH (#312).
+# shellcheck disable=SC2016  # the $-strings expand in the stub
+gs_stub visudo 'echo "$PATH:" >"$GS/path"'
+env BOX_SHARE_BIN="$GS/box" BOX_SHARE_DIR="$GS/shares" BOX_SUDOERS_D="$GS/sudoers.d" PATH="$GS/bin:$NOSUDO" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --share staging svc >/dev/null 2>&1
+check "grant: finds usermod and visudo from a PATH without sbin (#312)" 0 "" grep -q ':/usr/sbin:' "$GS/path"
+# shellcheck disable=SC2016  # the $-strings expand in the child shell or stub, by design
+gs_stub visudo '[ -z "${GS_VISUDO_FAIL:-}" ] || exit 1; grep -q "^%[a-z_][a-z0-9_-]* ALL=([a-z_][a-z0-9_-]*) NOPASSWD: /" "$2"'
 check "grant --share: the rule is 0440" 0 "440" stat -c %a "$GS/sudoers.d/box-share-svc"
 check "grant --share: the share record names the group" 0 "staging" cat "$GS/shares/svc"
 check "grant --share: no temp rule is left behind" 1 "" test -e "$GS/sudoers.d/.box-share-svc.tmp"
@@ -6659,6 +6666,7 @@ cat > "$SETUPSHIM/sudo" <<'SHIM'
 [ -n "${FAKE_SUDO_LOG:-}" ] && printf 'sudo %s\n' "$*" >> "$FAKE_SUDO_LOG"
 [ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
 case "$*" in
+  *"/box-firewall.sh") [ -z "${FAKE_PATH_LOG:-}" ] || echo "$PATH:" > "$FAKE_PATH_LOG" ;;&
   *"nft list chain inet incus acl.boxnet") [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || exit 1 ;;
   "systemctl restart incus") [ -n "${FAKE_RACE_LOST:-}" ] || rm -f "${FAKE_FLUSHED:-/nonexistent}" ;;
 esac
@@ -6925,9 +6933,9 @@ check "setup-host: ...and the run still completes" 0 "Host ready" "${RUNBLIND[@]
 
 # --- nft before Incus, and an Incus that chose without it (#313) ------------
 W313="$(mktemp -d)"; mkdir "$W313/host"; cp "$ROOT"/host/* "$W313/host/"; cp -r "$ROOT/VERSION" "$ROOT/profiles" "$W313/"
-sed -i 's/^have_nft() .*/have_nft() { false; }/' "$W313/host/setup-host.sh"
+sed -i 's/command -v nft /command -v no-nft /' "$W313/host/setup-host.sh"
 check "setup-host: the copy without nft really lacks it (guards the sed)" 0 "" \
-  grep -qxF 'have_nft() { false; }' "$W313/host/setup-host.sh"
+  grep -qxF 'command -v no-nft >/dev/null || apt_get install -y nftables' "$W313/host/setup-host.sh"
 READY=(FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="$B_88"
        FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_HAVE_ACL=1 FAKE_HAVE_PROFILE=1)
 nonft() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
@@ -6975,6 +6983,9 @@ check "setup-host: the ACL drops every private range that box-firewall has (#312
 check "setup-host: Incus's nft rules gone from under boxnet are repaired (#312)" 0 "a door of 'box expose' needs: box restart <box>" \
   runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/flush"
 check "setup-host: ...by one restart of Incus (#312)" 0 "1" grep -cxF 'sudo systemctl restart incus' "$W313/flush"
+: > "$W313/flushed"
+runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_PATH_LOG="$W313/path" PATH="$SETUPSHIM:$SHIMDIR:$NOSUDO" >/dev/null 2>&1
+check "setup-host: ...with box's own rules first, also from a PATH without sbin (#312)" 0 "" grep -q ':/usr/sbin:' "$W313/path"
 acl_race() { : > "$W313/flushed"; runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_RACE_LOST=1 FAKE_INCUS_LOG="$W313/race"; }
 check "setup-host: ...and a boxnet that does not come up with it ends the run, with what to do (#314)" 1 "Wait for that, then run: box setup-host" acl_race
 check "setup-host: ...before the ACL is touched (#314)" 1 "" grep -q 'acl edit' "$W313/race"
@@ -7818,7 +7829,7 @@ rm -rf "$W80" "$SETUPSHIM"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "setup-host: the subnet decision precedes the first mutation" 0 "" bash -c '
   guard="$(grep -n "^BOX_SUBNET=\"\$(choose_subnet " "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^if ! have_nft ||" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^if ! command -v nft " "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # The placement gate says "Nothing was changed" too, and that is only true
 # ABOVE the apt calls — the suite's shim pre-installs incus, so no driven check
@@ -7827,7 +7838,7 @@ check "setup-host: the subnet decision precedes the first mutation" 0 "" bash -c
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
 check "setup-host: the placement gate precedes the first mutation too (#180)" 0 "" bash -c '
   guard="$(grep -n "^case \"\$BOX_STORAGE_SOURCE\" in" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^if ! have_nft ||" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^if ! command -v nft " "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # box-firewall follows the bridge, wherever BOX_SUBNET put it.
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
@@ -8335,7 +8346,9 @@ set -- "$1" "$2" ${FAKE_DOC_UNIT:-}
 if [ "$1 $2" = "${3:-} ${4:-}" ]; then echo "$5"; exit 3; fi
 case "$1" in is-enabled) echo enabled ;; is-active) echo active ;; esac
 SHIM
-chmod +x "$DOCSHIM/ufw" "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DOCSHIM/sudo" "$DOCSHIM/systemctl"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\necho "${FAKE_DOC_LOCALNET:-1}"\n' > "$DOCSHIM/sysctl"   # route_localnet on boxnet
+chmod +x "$DOCSHIM/sysctl" "$DOCSHIM/ufw" "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DOCSHIM/sudo" "$DOCSHIM/systemctl"
 
 rundoctor() { # rundoctor <state-dir> [--fix] — the real doctor, under shims
   local state="$1"; shift
@@ -8433,6 +8446,7 @@ D_UFW=$'Status: active\nLogging: on (low)\nDefault: deny (incoming), allow (outg
 check "doctor: a UFW turned on after host setup drops the boxes' DNS (#312)" 1 "NO DNS allow for boxnet" docfw FAKE_DOC_UFW="$D_UFW"
 check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart box-firewall" docfw FAKE_DOC_UFW="$D_UFW"
 check "doctor: ...but not one that allows incoming (#312)" 0 "survives UFW" docfw FAKE_DOC_UFW="${D_UFW/deny (incoming)/allow (incoming)}"
+check "doctor: a boxnet that came up after box-firewall has dead doors (#312)" 1 "DIRTY route_localnet is off on boxnet" docfw FAKE_DOC_LOCALNET=0
 docfw_down() { ( export FAKE_DOC_CHAINS=none; DOC_LIVE=""; rundoctor "$DFW" ) | grep -qF "MISSING"; }
 check "doctor: ...nor while boxnet is not up (#312)" 1 "" docfw_down
 check "doctor: ...ipv4.address is JUDGED now, not just printed" 1 "DIRTY ipv4.address = <unset>" \
@@ -11586,7 +11600,8 @@ case "$*" in
      mv "$UFW_RULES.new" "$UFW_RULES" ;;
 esac
 SHIM
-chmod +x "$UFWDEL/sudo"
+printf '#!/bin/sh\nexit 1\n' > "$UFWDEL/ufw"   # there; it is asked through sudo
+chmod +x "$UFWDEL/sudo" "$UFWDEL/ufw"
 cat > "$UFWDEL/kept" <<'RULES'
 ufw allow 22/tcp comment 'not on boxnet at all'
 ufw allow in on boxnet9 to any port 9
@@ -11609,21 +11624,35 @@ TDW="$(mktemp -d)"
 cat > "$TDW/incus" <<'SHIM'
 #!/usr/bin/env bash
 echo "incus $*" >> "$TD_LOG"
+# TD_DEAD never answers, TD_HANG neither and takes its time, TD_DIES stops with
+# the first delete of a profile.
+[ -z "${TD_HANG:-}" ] || sleep 3
+[ -z "${TD_DEAD:-}${TD_HANG:-}" ] || exit 1
+[ -z "${TD_DIES:-}" ] || ! grep -q '^incus profile delete' "$TD_LOG" || exit 1
+there() { [ -n "${TD_KEEP:-}" ] || ! grep -qx 'incus network delete boxnet' "$TD_LOG"; }
 case "$*" in
+  "project list -f csv -c n") echo "${TD_PROJECT:-default (current)}" ;;
+  "network list -f csv") echo 'eth0,physical,NO,,,,0,'; ! there || echo 'boxnet,bridge,YES,10.88.0.1/24,none,,2,CREATED' ;;
   "network show boxnet")
-    [ -z "${TD_KEEP:-}" ] && grep -qx 'incus network delete boxnet' "$TD_LOG" && exit 1
+    there || exit 1
     printf 'used_by:\n- /1.0/instances/mine\n- /1.0/profiles/box-profile\n'
     [ -z "${TD_GRANT:-}" ] || printf -- '- /1.0/instances/web?project=user-0\n- /1.0/profiles/box-profile?project=user-0\n'
+    [ -z "${TD_LAB:-}" ] || printf -- '- /1.0/instances/web?project=root\n'
     [ -z "${TD_GONE:-}" ] || printf -- '- /1.0/profiles/box-profile?project=user-%s\n' "$TD_GONE" ;;
+  "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || echo 'box-profile,,1' ;;
   "project show "*) [ -n "${TD_NONAME:-}" ] || echo 'description: User restricted project for "gig" (4000000001)' ;;
-  "list user.box=1 "*) echo mine ;;
+  "list user.box=1 "*) [ -z "${TD_NOLIST:-}" ] || exit 1; echo mine ;;
+  "list user.claudebox=1 "*) ;;
+  # An instance of the admin's own, in another project and not on boxnet.
+  "list "*) [ -z "${TD_NOCOUNT:-}" ] || exit 1; case "$*" in *--all-projects*) [ -z "${TD_OTHER:-}" ] || echo mydb ;; esac ;;
 esac
 SHIM
 # shellcheck disable=SC2016  # expands in the child shell
-printf '#!/bin/sh\necho "sudo $*" >> "$TD_LOG"\n' > "$TDW/sudo"
+printf '#!/bin/sh\necho "sudo $*" >> "$TD_LOG"\n[ -z "${TD_NORIGHT:-}" ]\n' > "$TDW/sudo"
+printf '#!/bin/sh\nshift 3; exec /usr/bin/timeout 1 "$@"\n' > "$TDW/timeout"   # a hang ends soon here
 # shellcheck disable=SC2016  # expands in the child shell
 printf '#!/bin/sh\n[ -n "${TD_LINK:-}" ]\n' > "$TDW/ip"
-chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip"
+chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip" "$TDW/timeout"
 teardown() { : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID=1000 PATH="$TDW:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/teardown-host.sh" --yes 2>&1; }
 check "teardown-host: a granted user's box refuses it, with the command (#312)" 1 "user-0   (box revoke root --purge)" teardown TD_GRANT=1
 check "teardown-host: ...or, for an account that is gone, the two that work (#312)" 1 \
@@ -11633,40 +11662,89 @@ check "teardown-host: ...also where Incus has no name for it (#312)" 1 \
 check "teardown-host: ...before anything is removed (#312)" 1 "" grep -E 'delete|sudo' "$TDW/log"
 for k in TD_KEEP TD_LINK; do
   check "teardown-host: a boxnet that stays ends it (#312): $k" 1 "its firewall was left in place" teardown $k=1
-  check "teardown-host: ...with the firewall still there (#312): $k" 1 "" grep sudo "$TDW/log"
+  check "teardown-host: ...with the firewall still there (#312): $k" 1 "" grep 'sudo [^t]' "$TDW/log"
 done
+teardown TD_LAB=1 > "$TDW/lab"
+check "teardown-host: a project that box grant did not make is only named (#312)" 0 "" grep -qx '  root' "$TDW/lab"
+# What Incus does not say is not a "no" (#312).
+for k in TD_DEAD=1 TD_HANG=1 TD_PROJECT=user-1000; do
+  check "teardown-host: an Incus that does not answer, or not to this user, ends it (#312): $k" 1 "Nothing was removed" teardown $k
+  check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -E 'delete|sudo' "$TDW/log"
+done
+check "teardown-host: a sudo that refuses is found out first (#312)" 1 "Nothing was removed" teardown TD_NORIGHT=1
+check "teardown-host: ...with the boxes still there (#312)" 1 "" grep delete "$TDW/log"
+for k in TD_NOLIST TD_DIES; do
+  check "teardown-host: an Incus that stops answering keeps the firewall (#312): $k" 1 "firewall was left in place" teardown $k=1
+  check "teardown-host: ...all of it (#312): $k" 1 "" grep 'sudo [^t]' "$TDW/log"
+done
+check "teardown-host: a profile that stays is named (#312)" 1 "Incus still has: box-profile" teardown TD_PROFILE=1
 check "teardown-host: goes through where the admin's boxes are all there is (#312)" 0 "Teardown complete" teardown TD_NONE=1
 check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'sudo nft delete table inet box' "$TDW/log"
 check "teardown-host: ...and its lock (#312)" 0 "" grep -q '^sudo rm .* /run/box-firewall.lock' "$TDW/log"
 # On a host without sudo (#312). root there runs everything itself, so what
 # changes the host is a stub that logs, the same for both scripts.
-TDR="$TDW/nosudo"; mkdir "$TDR"; cp "$TDW/incus" "$TDW/ip" "$TDR"
+TDR="$TDW/nosudo"; mkdir "$TDR"; cp "$TDW/incus" "$TDW/ip" "$TDW/timeout" "$TDR"
 cat > "$TDR/nft" <<'SHIM'
 #!/bin/sh
 echo "${0##*/} $*" >> "$TD_LOG"
 case "${0##*/} $*" in
-  "ufw show added") [ -n "${TD_NOUFW:-}" ] || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
+  "ufw show added") [ -n "${TD_NOUFW:-}" ] || { [ -z "${TD_KEEPUFW:-}" ] && grep -q '^ufw delete' "$TD_LOG"; } || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
   "nft list table inet box") [ -n "${TD_NFT:-}" ] ;;
+  "nft list tables") [ -z "${TD_NONFT:-}" ] || exit 1; echo "table inet incus"; [ -z "${TD_NFT:-}" ] || echo "table inet box" ;;
   "nft list table "*) exit 1 ;;
 esac
 SHIM
 chmod +x "$TDR/nft"
 for k in systemctl rm rmdir ufw iptables docker apt-get; do ln -s nft "$TDR/$k"; done
-nosudo() { local u="$1" f="$2"; shift 2; : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID="$u" PATH="$TDR:$SHIMDIR:$NOSUDO" "$@" bash "$ROOT/$f" --yes 2>&1; }
+nosudo() { local u="$1" f="$2"; shift 2; : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID="$u" PATH="$TDR:$SHIMDIR:$NOSUDO" "$@" bash "$ROOT/$f" --yes ${TDARG:+"$TDARG"} 2>&1; }
 check "teardown-host: root without sudo gets to the end (#312)" 0 "Teardown complete" nosudo 0 host/teardown-host.sh
 for k in 'systemctl disable --now box-firewall-early.service' 'nft delete table inet box' 'ufw delete allow in on boxnet to any port 9 comment a b' \
          'iptables -D DOCKER-USER -i boxnet -j ACCEPT' 'systemctl daemon-reload'; do
   check "teardown-host: ...with: $k (#312)" 0 "" grep -qxF "$k" "$TDW/log"
 done
+check "teardown-host: is not complete with a table of box's left (#312)" 1 "still there: table inet box" nosudo 0 host/teardown-host.sh TD_NFT=1
+check "teardown-host: ...or a UFW rule (#312)" 1 "still there: UFW rules" nosudo 0 host/teardown-host.sh TD_KEEPUFW=1
+check "teardown-host: ...or rules that cannot be read (#312)" 1 "cannot read the nft rules" nosudo 0 host/teardown-host.sh TD_NONFT=1
+purge() { TDARG=--purge-incus nosudo 0 host/teardown-host.sh "$@"; }
+check "teardown-host: --purge-incus uninstalls an Incus with nothing in it (#312)" 0 "Teardown complete" purge
+check "teardown-host: ...really (#312)" 0 "" grep -qx 'apt-get purge -y incus' "$TDW/log"
+check "teardown-host: ...not one with an instance in another project (#312)" 0 "1 non-box instance(s) remain" purge TD_OTHER=1
+check "teardown-host: ...really not (#312)" 1 "" grep apt-get "$TDW/log"
+check "teardown-host: ...nor one whose instances cannot be read (#312)" 0 "could not read which instances remain" purge TD_NOCOUNT=1
+check "teardown-host: ...really not (#312): unread" 1 "" grep apt-get "$TDW/log"
+mv "$TDR/incus" "$TDW/away"
+check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardown complete" purge
+check "teardown-host: ...taking box's rules (#312)" 0 "" grep -qx 'nft delete table inet box' "$TDW/log"
+check "teardown-host: ...but not from under a bridge that is still up (#312)" 1 "sudo ip link delete boxnet" purge TD_LINK=1
+mv "$TDW/away" "$TDR/incus"
 for f in host/teardown-host.sh drill/wipe.sh; do
   check "$f: a user without sudo is told so (#312)" 1 "re-run this as root" nosudo 1000 "$f"
   check "$f: ...before anything is touched (#312)" 0 "" test ! -s "$TDW/log"
 done
 # wipe's incus: a daemon with one project and nothing in it.
-printf '#!/bin/sh\n[ "$*" = "project list --format csv --columns n" ] && echo default\n' > "$TDR/incus"
+cat > "$TDR/incus" <<'SHIM'
+#!/bin/sh
+case "$*" in
+  "project list --format csv --columns n") echo default ;;
+  *"network list -f csv") [ -z "${TD_DIES:-}" ] ;;
+  *) exit 1 ;;
+esac
+SHIM
 check "wipe: root without sudo finds a clean host clean (#312)" 0 "clean — no trace" nosudo 0 drill/wipe.sh TD_NOUFW=1
-check "wipe: ...and one with box's rules left not (#312)" 1 "still present: nft:inet-box ufw-rules" nosudo 0 drill/wipe.sh TD_NFT=1
+check "wipe: ...and one with box's rules left not (#312)" 1 "still present: nft:inet-box ufw-rules" nosudo 0 drill/wipe.sh TD_NFT=1 TD_KEEPUFW=1
 check "wipe: ...having tried to remove them (#312)" 0 "" grep -qxF 'nft delete table inet box' "$TDW/log"
+check "wipe: an Incus that stops answering keeps the firewall (#312)" 1 "firewall was left in place" nosudo 0 drill/wipe.sh TD_DIES=1
+check "wipe: ...all of it (#312)" 1 "" grep -E '^(nft|systemctl) ' "$TDW/log"
+# The drill's note that host setup has nftables to install (#313): UFW does not
+# count, and an nft in a sbin directory does. That directory is $1 here.
+drill_nonft() {
+  mkdir -p "$TDW/$1" "$TDW/empty"; [ "$1" = ufw ] || : > "$TDW/$1/nft"; : > "$TDW/$1/ufw"; chmod +x "$TDW/$1"/*
+  sed -n '/^  fw_absent_pre=0$/,/^  fi$/p' "$ROOT/drill/drill.sh" | sed "s|/usr/sbin:/sbin|$TDW/$1|" > "$TDW/part"
+  # shellcheck disable=SC2016  # expands in the child shell
+  "$BASH" -c 'PATH="$2:$3"; . "$1"; echo "absent=$fw_absent_pre"' _ "$TDW/part" "$TDW/empty" "$([ "$1" != ufw ] || echo "$TDW/ufw")"
+}
+check "drill: a host with UFW and no nft has none (#313)" 0 "absent=1" drill_nonft ufw
+check "drill: ...and one whose nft is in sbin has it (#313)" 0 "absent=0" drill_nonft sbin
 wipe_names() {   # every name the loop deletes is in the text that asks
   local n t; t="$(FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$ROOT/drill/wipe.sh" </dev/null 2>&1)"
   # shellcheck disable=SC2013  # words are what is wanted
@@ -11698,6 +11776,7 @@ fi
 case "$*" in
   "--project default network show boxnet") [ -n "${WIPE_BOXNET:-}" ] ;;
   *" profile delete box-profile"|*" profile delete box-net"|*" profile delete claude-dev") exit 0 ;;
+  "--project default network list -f csv") exit 0 ;;
   "--project default network delete "*|"--project default network acl delete "*) exit 0 ;;
   *) exit 1 ;;
 esac

@@ -234,6 +234,9 @@ Incus starts any box, and `box-firewall.service` after it, for what needs the
 bridge's address (the `firewall.d` ports and the doors of `box expose`). The
 second one starts the Incus daemon at every boot. If the first one fails, Incus
 still starts its boxes; the second one tries again, and `box doctor` says so.
+If boxnet itself comes up late at a boot (Incus tries a failed network again
+once a minute), those ports and doors stay shut until `sudo systemctl restart
+box-firewall`.
 After you turn UFW on, or reset it, and after a restart of Docker, run `sudo
 systemctl restart box-firewall`: box's holes in those two are gone until then.
 

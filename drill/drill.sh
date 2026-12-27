@@ -1372,11 +1372,11 @@ EOF
   # Pre-setup observations must be READ BEFORE install.sh, because install.sh
   # is now what runs setup-host. Read after it and setup has already had its
   # chance to act, so the observation says nothing.
-  # setup-host.sh installs nftables itself when neither nft nor UFW exists
-  # (a stock Debian 13 cloud image ships neither). This is a tripwire: if it
-  # fires, that fix regressed.
+  # setup-host.sh installs nftables itself where there is no nft, with UFW or
+  # without (a stock Debian 13 cloud image ships neither). Looked for in the sbin
+  # directories too, which a Debian user's PATH leaves out.
   fw_absent_pre=0
-  if ! command -v nft >/dev/null 2>&1 && ! command -v ufw >/dev/null 2>&1; then
+  if ! PATH="$PATH:/usr/sbin:/sbin" command -v nft >/dev/null 2>&1; then
     fw_absent_pre=1
   fi
 
@@ -1498,7 +1498,7 @@ EOF
 
   phase - "Host setup (Incus, boxnet, ACL, profile, firewall)"
   if [ "$fw_absent_pre" = 1 ]; then
-    note "neither nft nor ufw present pre-setup — setup-host.sh must install nftables itself (it fixed this once; watch that it still does)"
+    note "no nft pre-setup — setup-host.sh must install nftables itself (it fixed this once; watch that it still does)"
   fi
 
   # apt's lock is held by apt-daily / unattended-upgrades on a fresh cloud

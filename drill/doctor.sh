@@ -550,6 +550,11 @@ else
     inf "fix:  sudo systemctl restart incus   (boxes keep running; box restart <box> puts back a door of box expose)"
     inf "      still missing after that:  box setup-host"
   fi
+  # Set on the bridge by box-firewall, and lost where boxnet came up after it.
+  if [ -n "$live" ] && [ "$(sysctl -n net.ipv4.conf.boxnet.route_localnet 2>/dev/null)" != 1 ]; then
+    no "route_localnet is off on boxnet — a door of box expose does not answer on 127.0.0.1"
+    inf "fix:  sudo systemctl restart box-firewall"
+  fi
 fi
 
 # Both units have work to do later, at a boot and when nftables loads its rules
