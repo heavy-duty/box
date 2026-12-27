@@ -2430,7 +2430,7 @@ check "grant: allows snapshots (the clone workflow)" 0 "" \
   grep -qF 'restricted.snapshots allow' "$ROOT/host/grant-user.sh"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "grant: installs the SHIPPED profile into the project" 0 "" \
-  grep -qF 'profile edit box-profile < "$here/profiles/box-profile.yaml"' "$ROOT/host/grant-user.sh"
+  grep -qF 'profile_update "$here/profiles/box-profile.yaml" edit box-profile' "$ROOT/host/grant-user.sh"
 check "grant: unpins the private-bridge eth0 from the default profile" 0 "" \
   grep -qF 'profile device remove default eth0' "$ROOT/host/grant-user.sh"
 check "grant: an incus-admin member is provisioned, not refused (#99)" 1 "" \
@@ -2452,7 +2452,7 @@ check "grant: the touch's stderr is kept, not swallowed (#281)" 0 "" \
 check "grant: the old swallowing touch is gone" 1 "" \
   grep -qF 'incus project list >/dev/null 2>&1 || true' "$ROOT/host/grant-user.sh"
 check "grant --service: the throwaway home is removed on every exit" 0 "" \
-  grep -qF "trap 'cleanup_svc_home || true; backout_share || true; backout' EXIT" "$ROOT/host/grant-user.sh"
+  grep -qF "trap 'cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT" "$ROOT/host/grant-user.sh"
 check "grant --service: the throwaway home lives under /tmp, never root's TMPDIR" 0 "" \
   grep -qF 'mktemp -d /tmp/box-grant.XXXXXX' "$ROOT/host/grant-user.sh"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
@@ -2479,6 +2479,7 @@ gs_stub systemctl 'exit 0'
 gs_stub pgrep 'exit 1'
 gs_stub chown 'exit 0'
 gs_stub timeout 'shift; exec "$@"'
+gs_stub sleep 'echo "sleep $*" >>"$GS/log"'
 gs_stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 gs_stub incus 'st="$GS/state"; log() { echo "incus $*" >>"$GS/log"; }
 p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
@@ -2488,8 +2489,11 @@ case "$*" in
   "info") echo "api_extensions:"; [ -n "${GS_NO_EXT:-}" ] || echo "- projects_limits_disk_pool"; echo "- other" ;;
   "profile device get default eth0 type") exit 1 ;;
   "profile show box-profile") exit 0 ;;
-  "profile edit box-profile") cat >/dev/null; log "--project $p $*" ;;
-  "profile device set box-profile root pool "*) log "--project $p $*" ;;
+  "profile edit box-profile"|"profile device set box-profile root pool "*)
+    log "--project $p $*"; [ "$2" = device ] || echo "fed $(cksum)" >>"$GS/log"
+    # GS_REFUSE: which of the two is refused, GS_TIMES times, with GS_REASON.
+    [ "$2" = "${GS_REFUSE:-}" ] && [ "$(grep -c " profile $2 " "$GS/log")" -le "${GS_TIMES:-99}" ] || exit 0
+    printf "Error: The following instances failed to update (profile change still saved):\n%b\n" "$GS_REASON" >&2; exit 1 ;;
   "storage list --format csv -c n") echo default; for f in "$st"/pool-*; do [ -e "$f" ] && basename "$f" | sed s/^pool-//; done ;;
   "storage show "*) [ -e "$st/pool-$3" ] || exit 1; echo "driver: $(cat "$st/pool-$3")" ;;
   "storage get "*) cat "$st/pool-$3.$4" 2>/dev/null; exit 0 ;;
@@ -2587,6 +2591,51 @@ check "grant --share without --service is refused" 2 "for service grants" gs_sha
 check "grant --share with --unshare is refused" 2 "together make no sense" gs_share --service --share staging --unshare svc
 check "grant --share: refused without a global install" 1 "needs box installed globally" \
   env BOX_SHARE_BIN="$GS/nope" BOX_SHARE_DIR="$GS/shares" BOX_SUDOERS_D="$GS/sudoers.d" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --share staging svc
+
+# A grant that fails after the share was asked for (#318): what stood before the
+# run still stands, to the inode; nothing stood, nothing is left.
+gs_busy=' - Project: user-1500, Instance: web: Failed to create instance update operation: Instance is busy running a "stop" operation'
+gs_other=' - Project: user-1500, Instance: db: Cannot update key'
+gs_files() { (cd "$GS" && find shares sudoers.d -type f -printf '%p %i %m %u %g %s %T@\n' -exec cat {} + | sort); }
+gs_same() { [ "$(gs_files)" = "$1" ] || { diff <(printf '%s\n' "$1") <(gs_files); return 1; }; }
+gs_count() { grep -cF -- "$1" "$GS/log"; }
+gs_refuse() { # gs_refuse <edit|device> <times> <reason> <grant arguments...>
+  local GS_REFUSE="$1" GS_TIMES="$2" GS_REASON="$3"; shift 3
+  export GS_REFUSE GS_TIMES GS_REASON; : >"$GS/log"; gs_share "$@"
+}
+# shellcheck disable=SC2016  # the $-strings expand in the stub, by design
+gs_stub getent 'case "$1 $2" in "passwd svc"|"group staging"|"group ops") exit 0 ;; *) exit 2 ;; esac'
+gs_reset
+check "grant --share: a failed profile update fails the grant (#318)" 1 "Cannot update key" gs_refuse edit 99 "$gs_other" --service --share staging svc
+check "grant --share: ...and leaves nothing behind where no share stood (#318)" 0 "" gs_same ""
+check "grant --share: any other error is not retried (#318)" 0 "1" gs_count "profile edit box-profile"
+gs_share --service --share staging svc >/dev/null 2>&1
+gs_before="$(gs_files)"
+check "grant --share: a share stands before the next runs (guards the harness)" 0 "%staging ALL=(svc)" printf '%s\n' "$gs_before"
+check "grant --share: the same share, and a failed profile update (#318)" 1 "Cannot update key" gs_refuse edit 99 "$gs_other" --service --share staging svc
+check "grant --share: ...the share that stood is untouched (#318)" 0 "" gs_same "$gs_before"
+check "grant --share: another group, and a failed profile update (#318)" 1 "Cannot update key" gs_refuse edit 99 "$gs_other" --service --share ops svc
+check "grant --share: ...the first group's share is untouched (#318)" 0 "" gs_same "$gs_before"
+check "grant --share: another group, and a rule visudo rejects (#318)" 1 "did not validate" env GS_VISUDO_FAIL=1 bash -c "$(declare -f gs_share); GS='$GS' ROOT='$ROOT'; gs_share --service --share ops svc"
+check "grant --share: ...the first group's share is untouched there too (#318)" 0 "" gs_same "$gs_before"
+# A busy instance is waited out, and nothing else is.
+check "grant: busy twice, then the grant goes through (#318)" 0 "granted:" gs_refuse edit 2 "$gs_busy" --service --share ops svc
+check "grant: ...on the third try (#318)" 0 "3" gs_count "profile edit box-profile"
+check "grant: ...each try fed the whole profile (#318)" 0 "3" gs_count "fed $(cksum <"$ROOT/profiles/box-profile.yaml")"
+check "grant --share: ...and the new group has the share (#318)" 0 "%ops ALL=(svc)" gs_files
+gs_before="$(gs_files)"
+check "grant: busy for good fails with Incus's reason (#318)" 1 'Instance is busy running a "stop" operation' gs_refuse edit 99 "$gs_busy" --service --share staging svc
+check "grant: ...after ten tries (#318)" 0 "10" gs_count "profile edit box-profile"
+check "grant: ...with nine waits of two seconds (#318)" 0 "9" gs_count "sleep 2"
+check "grant --share: ...the share that stood is untouched (#318)" 0 "" gs_same "$gs_before"
+check "grant: one busy instance and one that failed otherwise is no wait (#318)" 1 "Cannot update key" gs_refuse edit 99 "$gs_busy\n$gs_other" --service svc
+check "grant: ...after one try (#318)" 0 "1" gs_count "profile edit box-profile"
+gs_share --service --pool gig --pool-size 1GiB svc >/dev/null 2>&1
+check "grant --pool: re-pointing the root waits for a busy instance too (#318)" 0 "rooted on gig" gs_refuse device 2 "$gs_busy" --service svc
+check "grant --pool: ...on the third try (#318)" 0 "3" gs_count "profile device set box-profile root pool gig"
+gs_share --service --share staging svc >/dev/null 2>&1
+check "grant --unshare: a grant that fails at a cap (#318)" 1 "could not set limits.memory" gs_share --service --unshare --memory 1GiB svc
+check "grant --unshare: ...has still taken the share away (#318)" 0 "" gs_same ""
 
 # box --as NAME (#287): the re-exec through sudo, never a prompt, and the two
 # refusals — a share the caller is not in (naming the group), and no share.

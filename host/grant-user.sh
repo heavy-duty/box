@@ -154,6 +154,14 @@ getent passwd "$user" >/dev/null || { echo "box grant: no such user: $user" >&2;
 uid="$(id -u "$user")"
 [ "$uid" -eq 0 ] && { echo "box grant: root does not need a tier — UID 0 owns the daemon socket outright." >&2; exit 1; }
 
+# --unshare first of all: whatever fails below, the group's way in is gone
+# (#318). The rule before its record, so a rule is never live without one.
+if [ "$unshare" -eq 1 ]; then
+  $SUDO rm -f -- "$sudoers_d/box-share-$user"
+  $SUDO rm -f -- "$share_dir/$user"
+  echo "share: $user is no longer shared ('box --as $user' now refuses everyone)"
+fi
+
 # An incus-admin member gets the full convergence anyway (#99). This used to
 # be a hard refusal, on the reasoning that admin membership wins at the socket
 # so nothing here could restrict them. True — and beside the point, because it
@@ -277,14 +285,11 @@ backout() {
 # $SUDO's: a non-root admin runs this script too. The trap is set FIRST, and
 # a failed cleanup can never skip the group backout.
 cleanup_svc_home() { [ -z "$svc_home" ] || $SUDO rm -rf -- "$svc_home" || true; }
-# A share this run wrote, backed out with the rest when the grant fails (#287).
-share_written=0
-backout_share() {
-  [ "$share_written" -eq 1 ] || return 0
-  $SUDO rm -f -- "$sudoers_d/box-share-$user" "$sudoers_d/.box-share-$user.tmp" "$share_dir/$user" || true
-  echo "box grant: FAILED — the share this run wrote was removed again" >&2
-}
-trap 'cleanup_svc_home || true; backout_share || true; backout' EXIT
+# The share's two files are written under these names, and moved into place last
+# (step 8). sudo skips a name with a dot, so the rule is not live before that.
+tmp_record="$share_dir/.$user.tmp"; tmp_rule="$sudoers_d/.box-share-$user.tmp"
+cleanup_share_tmp() { [ -z "$share_group" ] || $SUDO rm -f -- "$tmp_record" "$tmp_rule" || true; }
+trap 'cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT
 if [ "$service" -eq 1 ]; then
   svc_home="$($SUDO mktemp -d /tmp/box-grant.XXXXXX)"
   $SUDO chown "$user" "$svc_home"
@@ -523,55 +528,36 @@ if [ "$service" -eq 1 ]; then
   fi
 fi
 
-# 6d. Sharing (#287). The group may run box — only box, the global install's
-# stable path — as this service, and nothing else: no shell, no other command.
-# The sudoers drop-in is validated by visudo before it is moved into place, so
-# a bad write can never break sudo for the host. The share record beside it is
-# world-readable on purpose: 'box --as' reads it to tell a refused user which
-# group to join, and sudoers itself is root's to read.
-if [ -n "$share_group" ]; then
-  getent group "$share_group" >/dev/null || { echo "box grant --share: no such group: $share_group (box never creates host groups; groupadd it first)" >&2; exit 1; }
-  [ -x "$share_bin" ] || { echo "box grant --share: $share_bin is not there — sharing needs box installed globally (sudo install.sh), so every member runs the same path" >&2; exit 1; }
-  # The record FIRST: revoke and doctor key on it, so a rule can never be live
-  # without one. Both are removed again if this grant fails after writing them.
-  $SUDO install -d -m 0755 "$share_dir"
-  printf '%s\n' "$share_group" | $SUDO tee "$share_dir/$user" >/dev/null
-  $SUDO chmod 0644 "$share_dir/$user"
-  share_written=1
-  tmp_rule="$sudoers_d/.box-share-$user.tmp"
-  printf '# Written by box grant --share (#287); removed by --unshare and revoke.\n%%%s ALL=(%s) NOPASSWD: %s\n' "$share_group" "$user" "$share_bin" \
-    | $SUDO tee "$tmp_rule" >/dev/null
-  $SUDO chmod 0440 "$tmp_rule"
-  if ! $SUDO visudo -cf "$tmp_rule" >/dev/null 2>&1; then
-    $SUDO rm -f -- "$tmp_rule"
-    echo "box grant --share: the sudoers rule did not validate (visudo -cf) — nothing written" >&2; exit 1
-  fi
-  $SUDO mv -f -- "$tmp_rule" "$sudoers_d/box-share-$user"
-  echo "share: '$share_group' may act as $user through 'box --as $user …' (box only, never a shell)"
-  {
-    echo "box: ============================== WARNING =============================="
-    echo "box: everyone in '$share_group' holds EVERYTHING put inside $user's boxes:"
-    echo "box: agent logins, git credentials, SSH keys, shell history — whatever"
-    echo "box: anyone left there. A shared box is shared all the way down."
-    echo "box: share only what that whole group may hold."
-    echo "box: ====================================================================="
-  } >&2
-elif [ "$unshare" -eq 1 ]; then
-  $SUDO rm -f -- "$sudoers_d/box-share-$user" "$share_dir/$user"
-  echo "share: $user is no longer shared ('box --as $user' now refuses everyone)"
-fi
-
 # 7. The placement contract itself, installed into their project. Created if
 # missing, refreshed unconditionally — same convergence discipline as
 # setup-host's own profile handling, so a box upgrade propagates by re-run.
+#
+# Incus updates every instance that uses the profile, and refuses one that is
+# busy, say still stopping (#318). Only that is waited out: ten tries, two
+# seconds apart. The profile itself is saved even then, so a second try finds
+# nothing to change and succeeds: it would hide an instance that failed for
+# another reason, and so one such line ends it (doProfileUpdate, Incus 6.0.4).
+profile_update() {   # profile_update <stdin file> <incus profile arguments...>
+  local in="$1" busy='Instance is busy running a "' try err; shift
+  for try in 1 2 3 4 5 6 7 8 9 10; do
+    if err="$(incus --project "$project" profile "$@" 2>&1 <"$in")"; then return 0; fi
+    if [ "$try" -eq 10 ] || ! grep -qF "$busy" <<<"$err"; then break; fi
+    if grep -F ' - Project: ' <<<"$err" | grep -vF "$busy" >/dev/null; then break; fi
+    echo "profile: an instance in $project is busy, trying again ($try of 9)" >&2
+    sleep 2
+  done
+  echo "box grant: could not update box-profile in $project:" >&2
+  printf '%s\n' "$err" >&2
+  return 1
+}
 incus --project "$project" profile show box-profile >/dev/null 2>&1 </dev/null \
   || incus --project "$project" profile create box-profile >/dev/null </dev/null
-incus --project "$project" profile edit box-profile < "$here/profiles/box-profile.yaml"
+profile_update "$here/profiles/box-profile.yaml" edit box-profile
 # The shipped profile roots on 'default'; a grant pool (#282) re-points it, read
 # back from the project's marker so a re-run WITHOUT --pool keeps it.
 grant_pool="$(incus project get "$project" user.box.pool </dev/null 2>/dev/null || true)"
 if [ -n "$grant_pool" ]; then
-  incus --project "$project" profile device set box-profile root pool "$grant_pool" </dev/null
+  profile_update /dev/null device set box-profile root pool "$grant_pool"
   echo "profile: box-profile installed in $project, rooted on $grant_pool"
 else
   echo "profile: box-profile installed in $project"
@@ -590,6 +576,42 @@ if [ -n "$user_socket" ]; then
 else
   run_as "$user" timeout 30 incus profile show box-profile >/dev/null 2>&1 \
     || { echo "box grant: converged, but $user cannot see the box-profile profile through incus-user — check journalctl -u incus-user" >&2; exit 1; }
+fi
+
+# 8. Sharing (#287). The group may run box — only box, the global install's
+# stable path — as this service, and nothing else: no shell, no other command.
+# The sudoers drop-in is validated by visudo before it is moved into place, so
+# a bad write can never break sudo for the host. The share record beside it is
+# world-readable on purpose: 'box --as' reads it to tell a refused user which
+# group to join, and sudoers itself is root's to read.
+#
+# LAST, after every step that can fail: a share that stood before this run is
+# then never touched by a failed one (#318).
+if [ -n "$share_group" ]; then
+  getent group "$share_group" >/dev/null || { echo "box grant --share: no such group: $share_group (box never creates host groups; groupadd it first)" >&2; exit 1; }
+  [ -x "$share_bin" ] || { echo "box grant --share: $share_bin is not there — sharing needs box installed globally (sudo install.sh), so every member runs the same path" >&2; exit 1; }
+  $SUDO install -d -m 0755 "$share_dir"
+  printf '%s\n' "$share_group" | $SUDO tee "$tmp_record" >/dev/null
+  $SUDO chmod 0644 "$tmp_record"
+  printf '# Written by box grant --share (#287); removed by --unshare and revoke.\n%%%s ALL=(%s) NOPASSWD: %s\n' "$share_group" "$user" "$share_bin" \
+    | $SUDO tee "$tmp_rule" >/dev/null
+  $SUDO chmod 0440 "$tmp_rule"
+  if ! $SUDO visudo -cf "$tmp_rule" >/dev/null 2>&1; then
+    echo "box grant --share: the sudoers rule did not validate (visudo -cf) — nothing written" >&2; exit 1
+  fi
+  # The record FIRST: revoke and doctor key on it, so a rule can never be live
+  # without one.
+  $SUDO mv -f -- "$tmp_record" "$share_dir/$user"
+  $SUDO mv -f -- "$tmp_rule" "$sudoers_d/box-share-$user"
+  echo "share: '$share_group' may act as $user through 'box --as $user …' (box only, never a shell)"
+  {
+    echo "box: ============================== WARNING =============================="
+    echo "box: everyone in '$share_group' holds EVERYTHING put inside $user's boxes:"
+    echo "box: agent logins, git credentials, SSH keys, shell history — whatever"
+    echo "box: anyone left there. A shared box is shared all the way down."
+    echo "box: share only what that whole group may hold."
+    echo "box: ====================================================================="
+  } >&2
 fi
 
 trap - EXIT   # converged and verified: the grant stands
