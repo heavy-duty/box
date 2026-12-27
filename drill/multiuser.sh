@@ -544,8 +544,7 @@ phase "h. the escape hatches, tried and refused"
 # collision also exits nonzero, and reading that as "the escape is closed"
 # is a false verdict wearing a green light (the drill has relearned this
 # enough times to earn a rule). For the attach, the incus ERROR WORDING
-# drifts between 6.0.x releases (6.0.4 refuses before "Launching", 6.0.0
-# after — MU-4), so the assertion is the OUTCOME: nothing may end up running
+# drifts between releases (MU-4), so the assertion is the OUTCOME: nothing may end up running
 # on the private bridge, and the refusal line is printed as evidence.
 out="$(as_u "$U1" incus launch images:debian/13 esc --network "incusbr-$uid1" 2>&1)"; rc=$?
 st="$(incus --project "$p1" list esc --format csv --columns s 2>/dev/null | head -n1)"
@@ -591,12 +590,12 @@ phase "m. a raw attach to boxnet — the scoped guarantee, measured"
 rawextra=(-c security.nesting=true)
 rawout="$(as_u "$U1" incus launch images:debian/13/cloud esc2 --network boxnet "${rawextra[@]}" 2>&1)"; rawrc=$?
 if [ "$rawrc" -ne 0 ]; then
-  # Version fork, measured: 6.0.4 permits a restricted cert a raw --network
-  # reference to an allowed network; 6.0.0 refuses it at the permission
-  # layer. A refusal is not a broken probe — it is the STRONGEST of the
-  # three resolutions (prevention): on such a daemon the bypass this
-  # criterion measures cannot be expressed at all. Anything else (an image
-  # error, a name collision) is a broken probe and says so with its log.
+  # Incus 6.0.4 permits a restricted cert a raw --network reference to an
+  # allowed network, and by its source 7.0.2 does too. A refusal is not a
+  # broken probe — it is the STRONGEST of the three resolutions (prevention):
+  # on such a daemon the bypass this criterion measures cannot be expressed at
+  # all. Anything else (an image error, a name collision) is a broken probe and
+  # says so with its log.
   if printf '%s' "$rawout" | grep -qiE 'permission|not allowed|restricted'; then
     ok "(m) raw attach to boxnet is REFUSED outright by this incus — prevention, the strongest resolution"
     inf "refusal: $(printf '%s\n' "$rawout" | grep -m1 -i 'error' || printf '%s\n' "$rawout" | tail -1)"
@@ -734,10 +733,10 @@ usermod -aG incus "$U4"
 as_u "$U4" incus project list >/dev/null 2>&1   # materialize their project
 # Stage the blocker with an INSTANCE-LOCAL NIC, the shape that actually
 # blocks narrowing (a profile-inherited NIC is detached by grant's own
-# eth0 removal — no conflict). A raw --network flag would do it on 6.0.4
-# but 6.0.0 refuses that spelling for restricted certs (see criterion m);
-# 'device override' lifts their own stock profile NIC into the instance —
-# their instance, their config, permitted on both — same resulting state.
+# eth0 removal — no conflict). An Incus may refuse a raw --network flag to a
+# restricted cert (see criterion m); 'device override' lifts their own stock
+# profile NIC into the instance — their instance, their config, always permitted —
+# same resulting state.
 stage="$(as_u "$U4" incus launch images:debian/13 blocker 2>&1)"; stagerc=$?
 [ "$stagerc" -eq 0 ] && { stage="$(as_u "$U4" incus config device override blocker eth0 2>&1)"; stagerc=$?; }
 if [ "$stagerc" -eq 0 ]; then
