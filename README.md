@@ -242,10 +242,14 @@ removes every rule on the host (Debian's `/etc/nftables.conf` begins with that).
 
 | After | Run |
 |---|---|
-| UFW turned on or reset, Docker installed, or boxnet up late at a boot (`box doctor` says so) | `sudo systemctl restart box-firewall` |
+| UFW turned on or reset, or boxnet up late at a boot (`box doctor` reports these) | `sudo systemctl restart box-firewall` |
+| Docker installed, or restarted because a change of nftables took its rules (`box doctor` does not look at Docker) | `sudo systemctl restart box-firewall` |
 | nftables started, stopped, restarted or reloaded | `sudo systemctl restart incus` (or `box setup-host`), then `box restart <box>` for each box with a door |
+| Every rule removed by hand (`nft flush ruleset`, `nft -f /etc/nftables.conf`) | `box setup-host`, then `box restart <box>` for each box with a door |
 
-Until Incus has its own rules back after such a change of nftables:
+The last one runs no unit, so box's own rules are gone too, and boxes can reach
+the host and the private networks it routes until `box setup-host` has run. After
+a change through the service, until Incus has its own rules back:
 
 - Boxes have no internet, as NAT is Incus's.
 - Private networks and the host stay closed to them, by box's own rules.

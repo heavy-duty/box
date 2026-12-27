@@ -8687,8 +8687,8 @@ check "doctor: ...ipv4.address is JUDGED now, not just printed" 1 "DIRTY ipv4.ad
   rundoctor "$D1"
 check "doctor: ...naming what an unrecorded address costs" 1 "silently passes" rundoctor "$D1"
 check "doctor: ...ipv6 is still caught" 1 "IPv6 is on and NOT covered" rundoctor "$D1"
-check "doctor: ...and with nothing held, --fix is offered without qualification" 1 \
-  "run:  bash drill/doctor.sh --fix" rundoctor "$D1"
+check "doctor: ...and with nothing held, --fix is offered for some of the lines" 1 \
+  "Some of them this does:  bash drill/doctor.sh --fix" rundoctor "$D1"
 check "doctor: ...no line claims --fix cannot reach a key" 0 "" docnohold "$D1"
 # The acceptance criterion in one line: --fix on that state, then a fresh run.
 drifted "$D1"
@@ -11984,7 +11984,8 @@ check "teardown-host: ...before anything is touched (#312)" 0 "" test ! -s "$TDW
 P3=$'default (current)\nuser-1000\nuser-1001'
 wipe() { nosudo 0 drill/wipe.sh TD_PROJECT="$P3" "$@"; }
 wiped() { grep -qxF "$1" "$TDW/log"; }
-check "wipe: a three-project daemon finishes clean" 0 "clean — no trace" wipe TD_TWIN=user-1001
+check "wipe: names a granted user's project, which stays (#312)" 0 "box revoke <user with uid 1001> --purge" wipe
+check "wipe: a three-project daemon finishes clean" 0 "clean — no instance" wipe TD_TWIN=user-1001
 # A profile in ANY project holds the shared network: the 0.10.0 release run found
 # user-1001/box-net after a loop over the current project alone (#263).
 for project in default user-1000 user-1001; do

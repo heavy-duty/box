@@ -137,7 +137,8 @@ if [ -n "$has_incus" ]; then
     || fail "$no_answer. box's firewall was left in place."
   left="$(cut -d, -f1 <<<"$now" | grep -xE 'box-profile|box-net|claude-dev|boxnet|claudenet|box-isolate|claude-isolate' | paste -sd' ')" || true
   [ -z "$left" ] || fail "Incus still has: $left. Something uses it, so its firewall was left in place.
-       See what ('used_by'), remove that, then run this again: incus network show boxnet"
+       See what ('used_by'), remove that, then run this again: incus network show boxnet
+       If that says 'managed: false', the bridge is left from an Incus that is gone: sudo ip link delete boxnet"
 fi
 ! ip link show boxnet >/dev/null 2>&1 || fail "the bridge boxnet is still up, so its firewall was left in place.
        If Incus is gone, remove it, then run this again: sudo ip link delete boxnet"
