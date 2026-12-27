@@ -3544,11 +3544,11 @@ check "rm --remote: the list is read on that remote, not here (#307)" 1 "is prot
 check "rm: a box that the list never had is no absence but an error (#307)" 1 "no such box: work" \
   rms FAKE_REMOTE=elsewhere: -- work --force
 check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
-for c in "rm work/authed --force" "snapshot rm work/authed x" "wait-ready work/authed"; do
+for c in "rm work/authed --force" "snapshot rm work/authed x" "wait-ready work/authed" "info work/authed --json"; do
   # shellcheck disable=SC2086  # words of a command line
   check "a snapshot's name is refused, pointing to snapshot rm: box $c (#307)" 2 "box snapshot rm <box> <label>" "$BOX" $c
 done
-for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work"; do
+for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work" "info lab:work --json"; do
   # shellcheck disable=SC2086  # words of a command line
   check "a remote in the name is refused, pointing to --remote: box $c (#307)" 2 "add: --remote lab" "$BOX" $c
 done
@@ -3576,7 +3576,7 @@ case "$*" in
       GONE) ;; DEAD) printf 'a warning\nError: no \033[1mdaemon\n' >&2; exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
       *) echo "${FAKE_STATE:-RUNNING}" ;; esac ;;
   "exec work -- true")
-    if [ -n "${FAKE_AGENT_HANGS:-}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
+    if [ "$(grep -cx 'exec work -- true' "$WRLOG")" -le "${FAKE_AGENT_HANGS:-0}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
     [ "$(grep -cx 'exec work -- true' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ;;
   "exec work -- systemctl is-system-running --wait")
     # shellcheck disable=SC2206
@@ -3589,7 +3589,7 @@ case "$*" in
 esac
 SHIM
 chmod +x "$WRDIR/incus"
-sed 's/SECONDS - down)) -ge 30/SECONDS - down)) -ge 1/' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
+sed 's/SECONDS - down)) -ge 30/SECONDS - down)) -ge 1/; s/SECONDS + 15/SECONDS + 5/g' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
 wready() {   # wready [VAR=val ...] -- [flags]
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   : > "$WRDIR/log"
@@ -3600,6 +3600,8 @@ check "wait-ready: a box that takes exec is ready (#310)" 0 "ready: work" wready
 check "wait-ready: ...and its boot was not asked about (#310)" 0 "" wr_lacks is-system-running
 check "wait-ready: one whose agent answers later is waited for (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=3 --
 check "wait-ready: ...asked until then (#310)" 0 "3" grep -cx 'exec work -- true' "$WRDIR/log"
+check "wait-ready: one call that hangs is given up, and the next one answers (#310)" 0 "ready: work" wready FAKE_AGENT_HANGS=1 -- --timeout 20
+check "wait-ready: ...within the time that was asked for, when that is shorter (#310)" 3 "within 2 seconds" wready FAKE_AGENT_HANGS=9 -- --timeout 2
 check "wait-ready: time running out is exit 3 (#310)" 3 "not ready within 1 seconds" wready FAKE_AGENT_AFTER=99 -- --timeout 1
 check "wait-ready: a box that is stopped is exit 4 (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED --
 check "wait-ready: ...so is one in error (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --
@@ -3708,12 +3710,16 @@ cat > "$VSDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 case "$*" in
   "config get --expanded work user.box") echo 1 ;;
-  "list work --format json") echo '[{"name":"work","config":{"user.box.id":"b-1","volatile.vsock_id":"3735928559"}}]' ;;
+  # Incus takes a bare word as the beginning of a name.
+  "list work --format json") echo '[{"name":"work","config":{"user.box.id":"b-1","volatile.vsock_id":"3735928559"}},{"name":"work2"}]' ;;
+  "list ^work$ --format json") echo '[{"name":"work","config":{"user.box.id":"b-1","volatile.vsock_id":"3735928559"}}]' ;;
 esac
 SHIM
 chmod +x "$VSDIR/incus"
 check "info --json: carries the VM's vsock CID beside the box id (#309)" 0 '"user.box.id":"b-1","volatile.vsock_id":"3735928559"' \
   env PATH="$VSDIR:$PATH" "$BOX" info work --json
+info_others() { env PATH="$VSDIR:$PATH" "$BOX" info work --json | grep -c work2; }
+check "info --json: ...and no other box whose name begins the same (#309)" 1 "0" info_others
 # shellcheck disable=SC2016  # expands in the child shell
 check "README: names the field, and says the network rules do not cover vsock (#309)" 0 "" bash -c '
   tr "\n" " " < "$1/README.md" | tr -s " " | grep -qF "network rules do not apply to it" && grep -qF "volatile.vsock_id" "$1/README.md"' _ "$ROOT"
@@ -4407,6 +4413,48 @@ check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
 check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
 check "clone: ...by a restart (#311)" 0 "" grep -q '^incus restart -f w2' "$IDCLONE"
 check "clone: says how to wait for cloud-init, which runs again (#311)" 0 "box wait-ready w2 --booted" idclone
+# A box that needed the extra start, driven to the end (#307). Incus reads
+# STOPPED until that start; then box's own look into the guest runs for real,
+# with $MWORK/seed as the guest's seed directory. 'sleep' is a no-op.
+LOST="$(mktemp -d)"
+printf '#!/bin/sh\nexit 0\n' > "$LOST/sleep"
+cat > "$LOST/incus" <<'SHIM'
+#!/usr/bin/env bash
+up() { [ "$(grep -c '^incus start w5' "$FAKE_INCUS_LOG")" -ge "$FAKE_UP_AT" ]; }
+case "$*" in
+  "list ^w5$ "*"--columns s") if up; then echo RUNNING; else echo STOPPED; fi; exit ;;
+  "exec w5 -- true") up; exit ;;
+  "exec w5 -- sh -c "*nocloud-net*)
+    printf 'seed looked for\n' >> "$FAKE_INCUS_LOG"
+    shift 5; s="$1"; shift
+    exec sh -c "${s//\/var\/lib\/cloud\/seed\/nocloud-net/$SEED}" "$@" ;;
+esac
+exec "$MSHIM/incus" "$@"
+SHIM
+chmod +x "$LOST/incus" "$LOST/sleep"
+lost() {   # lost <the extra start's number> <name in the seed, or none> <args of new...>
+  local at="$1" seed="$2"; shift 2
+  rm -rf "$MWORK/seed"; mkdir "$MWORK/seed"
+  if [ "$seed" != none ]; then
+    printf 'instance-id: %s\nlocal-hostname: %s\n' "$seed" "$seed" > "$MWORK/seed/meta-data"
+    echo '#cloud-config' > "$MWORK/seed/user-data"
+  fi
+  [ -z "${NO_USERDATA:-}" ] || : > "$MWORK/seed/user-data"
+  TMPDIR="$MWORK" MSHIM="$MSHIM" SEED="$MWORK/seed" FAKE_UP_AT="$at" SHIM_PREFIX="$LOST" FAKE_IDSTATE="$MWORK/id" \
+    mintbox "$MWORK/lost.log" new --name w5 "$@"
+}
+lost_said() { grep -qF -- "$1" "$MWORK/lost.log"; }
+check "mint: a box that lost its first boot after the seed arrived is handed over (#307)" 0 "ready" lost 1 w5 --container
+check "mint: ...and the seed was looked for (#307)" 0 "" lost_said "seed looked for"
+check "mint: one that stopped before the seed arrived is not (#307)" 1 "the box is incomplete" lost 1 none --container
+check "mint: ...the evidence is kept (#307)" 0 "" grep -qF "forensics kept in" "$MWORK/lost.log.out"
+check "mint: ...and nothing of it is called pristine (#307)" 1 "" lost_said "snapshot create"
+lost_half() { NO_USERDATA=1 lost 1 w5 --container; }
+check "mint: ...so is one whose user-data is empty (#307)" 1 "the box is incomplete" lost_half
+check "clone: one that has its own seed after the extra start is handed over (#307)" 0 "cloned" lost 2 w5 --from work/authed
+check "clone: one that still has its source's is not (#307)" 1 "the box is incomplete" lost 2 work --from work/authed
+check "mint: without an extra start nobody looks for the seed (#307)" 1 "" grep -q nocloud-net "$MLOG"
+rm -rf "$LOST"
 check "clone: names the source it was taken from — one hop (#103)" 0 "" \
   grep -qF 'user.box.origin.from=work/authed' "$CLONELOG"
 check "clone: re-stamps the box version that made THIS instance (#103)" 0 "" \
