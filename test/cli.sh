@@ -4420,12 +4420,13 @@ LOST="$(mktemp -d)"
 printf '#!/bin/sh\nexit 0\n' > "$LOST/sleep"
 cat > "$LOST/incus" <<'SHIM'
 #!/usr/bin/env bash
-up() { [ "$(grep -c '^incus start w5' "$FAKE_INCUS_LOG")" -ge "$FAKE_UP_AT" ]; }
-case "$*" in
+up() { [ "$(grep -cE '^incus start (lab:)?w5' "$FAKE_INCUS_LOG")" -ge "$FAKE_UP_AT" ]; }
+case "${*/lab:/}" in
   "list ^w5$ "*"--columns s") if up; then echo RUNNING; else echo STOPPED; fi; exit ;;
   "exec w5 -- true") up; exit ;;
   "exec w5 -- sh -c "*nocloud-net*)
     printf 'seed looked for\n' >> "$FAKE_INCUS_LOG"
+    [ "$(grep -c '^seed looked for' "$FAKE_INCUS_LOG")" -gt "${FAKE_MUTE:-0}" ] || exit 1
     shift 5; s="$1"; shift
     exec sh -c "${s//\/var\/lib\/cloud\/seed\/nocloud-net/$SEED}" "$@" ;;
 esac
@@ -4451,6 +4452,15 @@ check "mint: ...the evidence is kept (#307)" 0 "" grep -qF "forensics kept in" "
 check "mint: ...and nothing of it is called pristine (#307)" 1 "" lost_said "snapshot create"
 lost_half() { NO_USERDATA=1 lost 1 w5 --container; }
 check "mint: ...so is one whose user-data is empty (#307)" 1 "the box is incomplete" lost_half
+lost_mute() { FAKE_MUTE="$1" lost 1 w5 --container; }
+check "mint: a look into the guest that fails is no missing seed, and is made again (#307)" 0 "ready" lost_mute 2
+check "mint: ...three times, then box says that it could not look (#307)" 1 "box could not look for its cloud-init seed" lost_mute 99
+check "mint: ...and does not call the box incomplete (#307)" 1 "" grep -qF "the box is incomplete" "$MWORK/lost.log.out"
+check "mint: ...three looks, no more (#307)" 0 "3" grep -c "^seed looked for" "$MWORK/lost.log"
+lost_far() { FAKE_SNAPS="pristine,x" lost 2 "$1" --from work/authed --remote lab; }
+check "clone --remote: the hint to wait names the remote (#311)" 0 "box wait-ready w5 --booted --remote lab" lost_far w5
+check "clone --remote: ...so does the one to clone the snapshot (#311)" 0 "box new --name <new> --from w5/pristine --remote lab" lost_far w5
+check "clone --remote: ...and the one to remove a box that is refused (#307)" 1 "(box rm w5 --remote lab)" lost_far work
 check "clone: one that has its own seed after the extra start is handed over (#307)" 0 "cloned" lost 2 w5 --from work/authed
 check "clone: one that still has its source's is not (#307)" 1 "the box is incomplete" lost 2 work --from work/authed
 check "mint: without an extra start nobody looks for the seed (#307)" 1 "" grep -q nocloud-net "$MLOG"

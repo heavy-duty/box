@@ -2017,15 +2017,29 @@ start_again() {   # $1 = instance. True when there is something to wait for.
 # agent writes it to the disk before it takes any exec. A VM that stopped before
 # that has no seed: cloud-init finds nothing to do and calls it success, and a
 # clone still holds its source's. So look for the seed with this box's name, as
-# the image's templates write it for a new box and for a copy.
+# the image's templates write it for a new box and for a copy. The guest answers
+# with a word: a call that brings none has not looked, and is made again.
 seed_arrived() {   # $1 = an instance 'new' made, its agent answering
+  local said="" try
+  local what="box could not look for its cloud-init seed: three calls into it brought no answer."
+  local end="box cannot tell whether the box is complete"
   [ "$started_again" -eq 1 ] || return 0
-  # shellcheck disable=SC2016  # $1 is the guest shell's
-  if timeout -k 5 15 incus exec "$1" -- sh -c '
-    cd /var/lib/cloud/seed/nocloud-net && [ -s user-data ] && grep -qxF "local-hostname: $1" meta-data
-  ' _ "${1##*:}" </dev/null >/dev/null 2>&1; then return 0; fi
-  agent_forensics "$1" "$1 runs after its second start, but box found no cloud-init seed of its own in it: it stopped too early in its first boot." "its removal"
-  die "the box is incomplete, so refusing to hand it over. Remove it (box rm ${1##*:}) and make it again (#307)"
+  for try in 1 2 3; do
+    [ "$try" -eq 1 ] || sleep 5
+    # shellcheck disable=SC2016  # $1 is the guest shell's
+    said="$(timeout -k 5 15 incus exec "$1" -- sh -c '
+      if cd /var/lib/cloud/seed/nocloud-net && [ -s user-data ] && grep -qxF "local-hostname: $1" meta-data
+      then echo arrived; else echo missing; fi
+    ' _ "${1##*:}" </dev/null 2>/dev/null)" || true
+    [ -z "$said" ] || break
+  done
+  [ "$said" != arrived ] || return 0
+  if [ "$said" = missing ]; then
+    what="box found no cloud-init seed of its own in it: it stopped too early in its first boot."
+    end="the box is incomplete"
+  fi
+  agent_forensics "$1" "$1 runs after its second start, but $what" "its removal"
+  die "$end, so refusing to hand it over. Remove it (box rm ${1##*:}${remote:+ --remote ${remote%:}}) and make it again (#307)"
 }
 
 # Five minutes, not three: the first VM launch on a fresh pool unpacks the
@@ -2086,7 +2100,8 @@ reset_identity() {
   ' </dev/null || die "could not reset the clone's machine-id"
   # The new id only takes effect at boot. This used to ask the guest to stop and
   # give it 60 seconds; measured, most of them were spent (#311), on a guest
-  # nobody has used yet. So write out what it holds, then restart it outright: a
+  # nobody has worked in yet. In a clone cloud-init may be at its package steps
+  # by now. So write out what it holds, then restart it outright: a
   # clone that keeps its source's DHCP lease is worse than an unclean stop of a
   # box that booted 30 seconds ago.
   timeout -k 5 60 incus exec "$i" -- sync </dev/null >/dev/null 2>&1 || true
@@ -2761,7 +2776,7 @@ cmd_new() {
     fi
     echo "box: cloned $srcref — isolation and auth state carry over from the source."
     echo "box: cloud-init runs its first-boot steps again in a clone. To wait until it has finished:"
-    echo "box:   box wait-ready $name --booted"
+    echo "box:   box wait-ready $name --booted${remote:+ --remote ${remote%:}}"
     # A clone gets NO 'pristine' of its own (#104). cloud-init does run its
     # first-boot steps again, because Incus gives a copy a new instance-id, but
     # on a disk the source has used, so the pristine MOMENT never happens here —
@@ -2794,7 +2809,7 @@ cmd_new() {
     if printf '%s\n' "$snaps" | grep -q '^pristine,'; then
       echo "box: it inherited the source's snapshots, 'pristine' among them. Clone one rather than"
       echo "box: restoring it here, where it would bring the source's network identity along:"
-      echo "box:   box new --name <new> --from $name/pristine"
+      echo "box:   box new --name <new> --from $name/pristine${remote:+ --remote ${remote%:}}"
     else
       echo "box: no 'pristine' mark here — a clone has no pristine moment to capture, and box"
       echo "box: will not label the source's state as one. 'box info $name' lists what it did inherit."
