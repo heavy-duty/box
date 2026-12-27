@@ -3480,7 +3480,7 @@ case "$*" in
     fi
     : > "$RSTATE/gone" ;;
   list*) n="$(cat "$RSTATE/tries")"
-         [ "${FAKE_LIST_DEAD:-999}" -gt "$n" ] || exit 1
+         [ "${FAKE_LIST_DEAD:-999}" -gt "$n" ] || { echo "Error: no daemon here" >&2; exit 1; }
          [ "$2" = "${FAKE_REMOTE:-}^work\$" ] || exit 0
          if [ "$n" -ge "${FAKE_REMADE_AFTER:-999}" ]; then echo work,uuid-2
          elif [ ! -e "$RSTATE/gone" ]; then echo work,uuid-1; fi ;;
@@ -3523,6 +3523,8 @@ check "rm: ...nor a reason to delete again without knowing what (#307)" 1 "busy 
 check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: ...and does not fail a delete Incus reported done (#307)" 0 "removed work" \
   rms FAKE_LIST_DEAD=1 -- work --force
+check "rm: a first list that cannot be read gives Incus's reason (#307)" 1 "Error: no daemon here" \
+  rms FAKE_LIST_DEAD=0 -- work --force
 check "rm: a list that cannot be read at all removes nothing (#307)" 1 "nothing was removed" \
   rms FAKE_LIST_DEAD=0 -- work --force
 check "rm: ...no try (#307)" 0 "" grep -qx 0 "$RDIR/tries"

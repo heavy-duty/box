@@ -3738,7 +3738,7 @@ cmd_snapshot() {
 # force-delete. volatile.uuid tells them apart: every instance has one, also
 # those that box did not mint, and it stays the same for the instance's life.
 name_and_uuid() {   # empty when no instance has the name
-  incus list "$remote^${args[0]}\$" --format csv --columns n,volatile.uuid 2>/dev/null </dev/null
+  incus list "$remote^${args[0]}\$" --format csv --columns n,volatile.uuid </dev/null
 }
 cmd_rm() {
   local err first now said="" end=$((SECONDS + 30))
