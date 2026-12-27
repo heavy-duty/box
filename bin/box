@@ -3175,7 +3175,7 @@ box_ipv4() {   # first address only; strips Incus's " (iface)" suffix. "-" if no
 box_net_ip() {   # 2 when Incus does not answer, 1 when the box has no such address
   local pfx addresses
   addresses="$(exact_list "$1" 4 2>/dev/null)" || return 2
-  pfx="$(bounded 15 incus network get boxnet ipv4.address 2>/dev/null | cut -d/ -f1 | cut -d. -f1-3)" || return 2
+  pfx="$(bounded 15 incus network get "${remote}boxnet" ipv4.address 2>/dev/null | cut -d/ -f1 | cut -d. -f1-3)" || return 2
   [ -n "$pfx" ] || return 1
   printf '%s\n' "$addresses" \
     | tr -d '"' | tr ' ,' '\n' | grep -E "^${pfx//./\\.}\.[0-9]+$" | head -n1 | grep .
@@ -4614,6 +4614,21 @@ cmd_incus() {
 #     without one (see below).
 exposure_dev() { echo "expose-$1"; }   # device name for a port
 
+# The ACL allow of one door. One that is gone already is no error.
+drop_door_rule() {   # drop_door_rule <ip> <port>
+  local said
+  said="$(incus network acl rule remove "${remote}box-isolate" ingress \
+    action=allow "destination=$1/32" "destination_port=$2" protocol=tcp 2>&1)" && return 0
+  [[ "$said" != *"No matching rule"* ]] || return 0
+  echo "box: the rule that lets the host reach $1:$2 is still in the ACL box-isolate: $said" >&2
+  return 1
+}
+
+unpin() {
+  incus config device unset "$inst" eth0 ipv4.address \
+    || die "the address stays fixed; to free it: box incus ${inst#"$remote"} -- config device unset {} eth0 ipv4.address"
+}
+
 cmd_expose() {
   local box="${args[0]}" a2="${args[1]:-}" a3="${args[2]:-}"
 
@@ -4626,17 +4641,25 @@ cmd_expose() {
     die "box expose edits the daemon-global ACL and firewall, which the restricted tier cannot modify — ask an incus-admin. (see #74)"
   fi
 
+  # Read once, before anything is changed. eth0 is listed only where the box has
+  # one of its own, which is where a fixed address can be.
+  local devices pin=""
+  devices="$(incus config device list "$inst")" || die "could not read $box's devices, incus said why above"
+  if grep -qx eth0 <<<"$devices"; then
+    pin="$(incus config device get "$inst" eth0 ipv4.address)" || die "could not read $box's address, incus said why above"
+  fi
+
   # --list
   if [ "$a2" = "--list" ]; then
     local found=0 d listen connect
     while IFS= read -r d; do
       case "$d" in expose-*) : ;; *) continue ;; esac
-      listen="$(incus config device get "$inst" "$d" listen 2>/dev/null)"
-      connect="$(incus config device get "$inst" "$d" connect 2>/dev/null)"
+      listen="$(incus config device get "$inst" "$d" listen)"
+      connect="$(incus config device get "$inst" "$d" connect)"
       [ "$found" = 0 ] && echo "EXPOSURES for $box"
       found=1
       printf '  %-14s %s → %s\n' "${d#expose-}" "$listen" "$connect"
-    done < <(incus config device list "$inst" 2>/dev/null)
+    done <<<"$devices"
     [ "$found" = 0 ] && echo "box: $box has no exposed ports"
     return 0
   fi
@@ -4644,32 +4667,18 @@ cmd_expose() {
   # --remove <port>
   if [ "$a2" = "--remove" ]; then
     local port="$a3"; [ -n "$port" ] || usage_error "usage: box expose $box --remove <port>"
-    local dev; dev="$(exposure_dev "$port")"
-    incus config device get "$inst" "$dev" listen >/dev/null 2>&1 \
-      || die "$box has no exposure on port $port (see 'box expose $box --list')"
-    incus config device remove "$inst" "$dev" >/dev/null || exit 1
+    local dev others; dev="$(exposure_dev "$port")"
+    grep -qxF -e "$dev" <<<"$devices" || die "$box has no exposure on port $port (see 'box expose $box --list')"
+    # The pin is the only record of the address in the door's rule, and it is
+    # there while the box is stopped. So it goes last, and the device after the
+    # rule: what fails before the end can be asked for again.
+    [ -n "$pin" ] || die "$box has no fixed address, so the ACL rule of this door cannot be found; nothing was changed (see: incus network acl show ${remote}box-isolate)"
+    drop_door_rule "$pin" "$port" || die "the door on port $port is still there"
+    incus config device remove "$inst" "$dev" >/dev/null || die "the door on port $port could not be closed"
     echo "box: closed the door on port $port"
-    # Remove the scoped ACL allow. A rule that is gone already is no error; one
-    # that could not be removed is said, and is the exit status.
-    local ip said rc=0; ip="$(box_net_ip "$inst" || true)"
-    if [ -n "$ip" ] && ! said="$(incus network acl rule remove box-isolate ingress \
-         action=allow "destination=$ip/32" "destination_port=$port" protocol=tcp 2>&1)" \
-       && [[ "$said" != *"No matching rule"* ]]; then
-      echo "box: the rule that lets the host reach $ip:$port is still in the ACL box-isolate: $said" >&2
-      rc=1
-    fi
-    # If that was the last door, unpin the static address it required. Only
-    # then — other exposures still lean on the pin. Best-effort, like the ACL.
-    # Capture first, then decide. `incus config device list` can write more
-    # than grep needs; a direct `| grep -q` lets grep close the pipe on the
-    # first exposure, turning incus's SIGPIPE into a false "no doors left"
-    # under pipefail and unpinning the address another exposure still uses
-    # (#134).
-    local devices; devices="$(incus config device list "$inst" 2>/dev/null || true)"
-    if ! grep -q '^expose-' <<<"$devices"; then
-      incus config device unset "$inst" eth0 ipv4.address >/dev/null 2>&1 || true
-    fi
-    return "$rc"
+    others="$(grep '^expose-' <<<"$devices" | grep -vxF -e "$dev" || true)"
+    [ -n "$others" ] || unpin
+    return 0
   fi
 
   # expose <port> [<host-port>]
@@ -4682,14 +4691,9 @@ cmd_expose() {
   [ "$rc" -eq 0 ] || die "$box has no boxnet address yet — is it running? (box info $box)"
 
   local dev; dev="$(exposure_dev "$port")"
-  if incus config device get "$inst" "$dev" listen >/dev/null 2>&1; then
+  if grep -qxF -e "$dev" <<<"$devices"; then
     die "$box already exposes port $port (change or remove it: box expose $box --remove $port)"
   fi
-
-  # The scoped ACL allow FIRST, so the door is open by the time the proxy uses
-  # it. Scoped to this box's IP and this port — it does not widen any other box.
-  incus network acl rule add box-isolate ingress action=allow \
-    "destination=$ip/32" "destination_port=$port" protocol=tcp >/dev/null 2>&1 || true
 
   # A VM's proxy device must be NAT mode — Incus supports proxy on containers in
   # both modes, but on VMs "NAT mode only" (the userspace forkproxy is a
@@ -4705,18 +4709,29 @@ cmd_expose() {
   # Same address the box already holds, so nothing about its networking moves —
   # the lease just becomes official. Left in place across exposures; unpinned
   # when the last door closes.
-  local err; err="$(mktemp)"
-  if [ -z "$(incus config device get "$inst" eth0 ipv4.address 2>/dev/null)" ]; then
+  local err pinned=""; err="$(mktemp)"
+  if [ -n "$pin" ]; then
+    ip="$pin"
+  else
     # override copies the profile NIC into the instance with the key set; if a
     # local eth0 already exists, override refuses and set is the right verb.
     if ! incus config device override "$inst" eth0 "ipv4.address=$ip" >/dev/null 2>"$err" \
        && ! incus config device set "$inst" eth0 "ipv4.address=$ip" >/dev/null 2>"$err"; then
       echo "box: could not pin $box's boxnet address ($ip) as static — the NAT proxy requires one:" >&2
       sed 's/^/  /' "$err" >&2; rm -f "$err"
-      incus network acl rule remove box-isolate ingress action=allow \
-        "destination=$ip/32" "destination_port=$port" protocol=tcp >/dev/null 2>&1
       die "expose failed"
     fi
+    pinned=1
+  fi
+  # The scoped ACL allow, before the proxy uses it and after the pin, so that its
+  # address is on record. This box's IP and this port: it widens no other box.
+  if ! incus network acl rule add "${remote}box-isolate" ingress action=allow \
+         "destination=$ip/32" "destination_port=$port" protocol=tcp >/dev/null 2>"$err" \
+     && ! grep -q 'Duplicate of ingress rule' "$err"; then
+    echo "box: incus refused the ACL rule for the door:" >&2
+    sed 's/^/  /' "$err" >&2; rm -f "$err"
+    [ -z "$pinned" ] || unpin
+    die "expose failed"
   fi
   # connect=0.0.0.0 is deliberate: Incus resolves it to the instance's static
   # IPv4 (the pin above). Naming an address here would work too, but 0.0.0.0
@@ -4740,8 +4755,9 @@ cmd_expose() {
     # "could not add the proxy device" and told the drill nothing.
     echo "box: incus refused the proxy device:" >&2
     sed 's/^/  /' "$err" >&2; rm -f "$err"
-    incus network acl rule remove box-isolate ingress action=allow \
-      "destination=$ip/32" "destination_port=$port" protocol=tcp >/dev/null 2>&1
+    # The pin stays where the rule does: it names the rule's address.
+    drop_door_rule "$ip" "$port" || die "expose failed"
+    [ -z "$pinned" ] || unpin
     die "expose failed"
   fi
 }
