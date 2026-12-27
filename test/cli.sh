@@ -2129,7 +2129,7 @@ check "pristine: the mark is gated on nothing at all (#104, #214)" 1 "" bash -c 
   awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
     | grep -B4 "snapshot_pristine " | grep -qE "^[[:space:]]*if \["'
 
-# THE CLONE TRAP. --from skips cloud-init entirely, so the
+# THE CLONE TRAP. --from starts from a disk the source has used, so the
 # pristine moment never happens on that path. A mark taken there would be
 # "whatever the source was" — converged, worked-in — wearing a label that
 # promises pristine Debian, which is strictly worse than no mark. Pin the
@@ -3425,6 +3425,7 @@ check "restore: ...and the refusal reached incus with no restore (#105)" 1 "" \
 check "restore: the prompt names what is lost, not a deletion (#105)" \
   2 "discard everything in the box since it was taken" \
   runbox "$CWORK/r2.log" restore work authed
+check "restore: the help says not to restore what a clone inherited (#311)" 0 "box new --name fresh --from feature/pristine" "$BOX" help restore
 check "restore: the prompt does NOT offer to delete the box (#105)" 1 "" \
   grep -qF 'delete work' "$CWORK/r2.log.out"
 
@@ -3457,7 +3458,8 @@ check "rm --force: ...via 'incus delete -f'" 0 "" \
 
 # --- rm while Incus is still starting the box (#307) ------------------------
 # The stub refuses the first FAKE_REFUSE deletes the way Incus does, and lists
-# the box until a delete went through (or until FAKE_GONE_AFTER tries).
+# the box until a delete went through (or until FAKE_GONE_AFTER tries). From the
+# FAKE_REMADE_AFTER'th try on, another program's new box has the name.
 RDIR="$(mktemp -d)"
 cat > "$RDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
@@ -3470,9 +3472,12 @@ case "$*" in
     if [ "$n" -le "${FAKE_REFUSE:-0}" ]; then
       echo "Error: ${FAKE_REASON:-Instance is busy running a \"start\" operation}" >&2; exit 1
     fi
-    [ -n "${FAKE_LIES:-}" ] || : > "$RSTATE/gone" ;;
-  list*) [ -z "${FAKE_LIST_DEAD:-}" ] || exit 1
-         case "$2" in "${FAKE_REMOTE:-}^work\$") [ -e "$RSTATE/gone" ] || echo work ;; esac ;;
+    : > "$RSTATE/gone" ;;
+  list*) n="$(cat "$RSTATE/tries")"
+         [ "${FAKE_LIST_DEAD:-999}" -gt "$n" ] || exit 1
+         [ "$2" = "${FAKE_REMOTE:-}^work\$" ] || exit 0
+         if [ "$n" -ge "${FAKE_REMADE_AFTER:-999}" ]; then echo work,uuid-2
+         elif [ ! -e "$RSTATE/gone" ]; then echo work,uuid-1; fi ;;
 esac
 exit 0
 SHIM
@@ -3490,7 +3495,7 @@ rms() {   # rms [VAR=val ...] -- <args...>
 }
 check "rm: a delete refused while the box starts is tried again (#307)" 0 "removed work" \
   rms FAKE_REFUSE=2 -- work --force
-check "rm: ...three tries, the third went through (#307)" 0 "3" cat "$RDIR/tries"
+check "rm: ...three tries, the third went through (#307)" 0 "" grep -qx 3 "$RDIR/tries"
 rm_notes() { rms FAKE_REFUSE=3 -- work --force | grep -c 'incus said .*busy running.*trying again'; }
 check "rm: ...and the first refusal is said, once (#307)" 0 "1" rm_notes
 rm_short() { echo 0 > "$RDIR/tries"; rm -f "$RDIR/gone"
@@ -3498,21 +3503,33 @@ rm_short() { echo 0 > "$RDIR/tries"; rm -f "$RDIR/gone"
 check "rm: ...at once, so a caller with a shorter limit has the reason (#307)" 124 "busy running" rm_short
 check "rm: a failed try after which the box is gone is a success (#307)" 0 "removed work" \
   rms FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
-check "rm: ...after that one try (#307)" 0 "1" cat "$RDIR/tries"
+check "rm: ...after that one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance is protected" \
   rms FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force
-check "rm: ...one try (#307)" 0 "1" cat "$RDIR/tries"
+check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: a box that is never removed fails within the bound, naming the last error (#307)" 1 \
   "busy running" timeout 20 env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 "$RDIR/box" rm work --force
 check "rm: ...a bound of 30 seconds, which the copy above really shortened (#307)" 1 "" cmp -s "$BOX" "$RDIR/box"
 check "rm: an unreadable list is no proof that a refused delete worked (#307)" 1 "is protected" \
   rms FAKE_REFUSE=99 FAKE_LIST_DEAD=1 FAKE_REASON="Instance is protected" -- work --force
+check "rm: ...nor a reason to delete again without knowing what (#307)" 1 "busy running" \
+  rms FAKE_REFUSE=99 FAKE_LIST_DEAD=1 -- work --force
+check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: ...and does not fail a delete Incus reported done (#307)" 0 "removed work" \
   rms FAKE_LIST_DEAD=1 -- work --force
+check "rm: a list that cannot be read at all removes nothing (#307)" 1 "nothing was removed" \
+  rms FAKE_LIST_DEAD=0 -- work --force
+check "rm: ...no try (#307)" 0 "" grep -qx 0 "$RDIR/tries"
+check "rm: a new box that took the name after the delete is left alone (#307)" 0 "removed work" \
+  rms FAKE_REMADE_AFTER=1 -- work --force
+check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
+check "rm: ...also when the delete was refused first (#307)" 0 "removed work" \
+  rms FAKE_REFUSE=99 FAKE_REMADE_AFTER=1 -- work --force
+check "rm: ...one try there too (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm --remote: the list is read on that remote, not here (#307)" 1 "is protected" \
   rms FAKE_REMOTE=lab: FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force --remote lab
 check "rm: a second name is refused, never deleted unchecked (#307)" 2 "takes one box" rms -- work other --force
-check "rm: ...and nothing was deleted (#307)" 0 "0" cat "$RDIR/tries"
+check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
 rm -rf "$RDIR"
 
 # --- wait-ready (#310) ------------------------------------------------------
@@ -3523,14 +3540,21 @@ cat > "$WRDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$WRLOG"
 case "$*" in
-  "config get --expanded work user.box") echo 1 ;;
-  "list "*) echo "${FAKE_STATE:-RUNNING}" ;;
-  "exec work -- true") [ "$(grep -cx 'exec work -- true' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ;;
+  "config get --expanded work user.box")
+    if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
+    echo "${FAKE_TAG-1}" ;;
+  "list "*) case "${FAKE_STATE:-RUNNING}" in
+      GONE) ;; DEAD) exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
+      *) echo "${FAKE_STATE:-RUNNING}" ;; esac ;;
+  "exec work -- true")
+    if [ -n "${FAKE_AGENT_HANGS:-}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
+    [ "$(grep -cx 'exec work -- true' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ;;
   "exec work -- systemctl is-system-running --wait")
     # shellcheck disable=SC2206
     w=(${FAKE_SYSTEM:-running}); n="$(grep -c is-system-running "$WRLOG")"
     [ "$n" -le "${#w[@]}" ] || n="${#w[@]}"; w="${w[$((n - 1))]}"
     [ "$w" != CUT ] || exit 1
+    if [ "$w" = MUTE ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
     if [ "$w" = HANG ]; then echo starting; echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
     echo "$w"; [ "$w" = running ] ;;
 esac
@@ -3551,8 +3575,8 @@ check "wait-ready: time running out is exit 3 (#310)" 3 "not ready within 1 seco
 check "wait-ready: a box that is stopped is exit 4 (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED --
 check "wait-ready: ...so is one in error (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --
 check "wait-ready: ...and it was not started (#310)" 0 "" wr_lacks '^start'
-check "wait-ready: a box still stopped when a short time runs out is 3, and the message says so (#310)" 3 "within 1 seconds (it is stopped or failed)" \
-  env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_AFTER=99999 FAKE_STATE=STOPPED "$BOX" wait-ready work --timeout 1
+check "wait-ready: a box still stopped when a short time runs out is 3, and the message says so (#310)" 3 "within 3 seconds (it is stopped or failed)" \
+  env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_AFTER=99999 FAKE_STATE=STOPPED "$BOX" wait-ready work --timeout 3
 wr_slow() { wready FAKE_AGENT_AFTER=99 -- --timeout 1 | grep -c 'stopped or failed'; }
 check "wait-ready: ...and does not say it of a slow one (#310)" 1 "0" wr_slow
 check "wait-ready: the help says what 4 needs (#310)" 0 "4 needs a --timeout above 30" "$BOX" help wait-ready
@@ -3576,8 +3600,8 @@ check "wait-ready --booted: a degraded system has booted, and is named (#310)" 0
 check "wait-ready --booted: a guest that reboots meanwhile is waited for again (#310)" 0 "ready: work" \
   wready FAKE_SYSTEM="CUT running" -- --booted
 check "wait-ready --booted: a system that never gets there is exit 3, with its word (#310)" 3 "its system says: maintenance" \
-  wready FAKE_SYSTEM=maintenance -- --booted --timeout 1
-wr_word() { wready FAKE_SYSTEM="$1" -- --booted --timeout 1; }
+  wready FAKE_SYSTEM=maintenance -- --booted --timeout 3
+wr_word() { wready FAKE_SYSTEM="$1" -- --booted --timeout 3; }
 check "wait-ready --booted: only a short word of the guest's answer is printed (#310)" 3 "its system says: mmainten)" \
   wr_word $'\033[1mMAINmainten'
 wr_long() { local o; o="$(wr_word "$(printf 'a%.0s' {1..5000})")"; [ "${#o}" -lt 200 ]; }
@@ -3589,6 +3613,44 @@ wr_left() {   # the calls still alive once box has given its answer
   echo "asked $([ "$(wc -l < "$WRDIR/log.pids")" -ge 2 ] && echo often), left $n"
 }
 check "wait-ready --booted: a guest that answers and hangs leaves no call behind (#310)" 0 "asked often, left 0" wr_left
+# Each call of the wait is held open in turn, and a caller stops box meanwhile:
+# box ends at once, with the signal's status, and takes its call along.
+wr_stopped() {   # wr_stopped <signal> [VAR=val ...] -- [flags]
+  local sig="$1" p i n=0 rc=0 t; shift
+  local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  : > "$WRDIR/log"; : > "$WRDIR/log.pids"
+  # A script's background job ignores INT, which a job in a terminal does not.
+  env --default-signal=INT PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "${e[@]+"${e[@]}"}" \
+    "$WRDIR/box" wait-ready work --timeout 25 "$@" </dev/null >/dev/null 2>&1 & p=$!
+  for i in {1..100}; do [ ! -s "$WRDIR/log.pids" ] || break; /bin/sleep 0.1; done
+  t=$SECONDS; kill -s "$sig" "$p"; wait "$p" || rc=$?
+  [ $((SECONDS - t)) -lt 10 ] || echo "box took $((SECONDS - t)) seconds"
+  for i in {1..50}; do   # the call has a moment to go
+    n=0; while read -r p; do if kill -0 "$p" 2>/dev/null; then n=$((n + 1)); fi; done < "$WRDIR/log.pids"
+    [ "$n" -gt 0 ] || break; /bin/sleep 0.1
+  done
+  echo "asked $(wc -l < "$WRDIR/log.pids"), exit $rc, left $n"
+}
+check "wait-ready: ^C ends it and its call to the guest (#310)" 0 "asked 1, exit 130, left 0" wr_stopped INT FAKE_AGENT_HANGS=1 --
+check "wait-ready: ...so does the caller's TERM (#310)" 0 "asked 1, exit 143, left 0" wr_stopped TERM FAKE_AGENT_HANGS=1 --
+check "wait-ready: ...and a terminal that closes (#310)" 0 "asked 1, exit 129, left 0" wr_stopped HUP FAKE_AGENT_HANGS=1 --
+check "wait-ready --booted: ^C ends the call that waits for the boot (#310)" 0 "asked 1, exit 130, left 0" \
+  wr_stopped INT FAKE_SYSTEM=MUTE -- --booted
+check "wait-ready --booted: ...so does TERM (#310)" 0 "asked 1, exit 143, left 0" wr_stopped TERM FAKE_SYSTEM=MUTE -- --booted
+wr_bounded() {   # an Incus that never answers, against --timeout 2: 'timeout' would give 124
+  timeout 15 env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "$@" "$WRDIR/box" wait-ready work --timeout 2 </dev/null 2>&1
+}
+check "wait-ready: an Incus that hangs on the first question is exit 3 in time (#310)" 3 "within 2 seconds (Incus did not answer)" \
+  wr_bounded FAKE_INCUS_HANGS=1
+check "wait-ready: ...so is one that hangs on the state (#310)" 3 "within 2 seconds (Incus did not answer)" \
+  wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG
+check "wait-ready: an Incus that fails is named at the end (#310)" 3 "(Incus did not answer)" \
+  wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=DEAD
+check "wait-ready: ...and a box that is gone (#310)" 3 "(there is no box of that name any more)" \
+  wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=GONE
+check "wait-ready: somebody else's instance is refused (#310)" 1 "no such box: work" wready FAKE_TAG= --
+check "wait-ready: an empty --timeout is refused (#310)" 2 "--timeout needs a value" wready -- --timeout ""
+check "wait-ready: no name is a usage error (#310)" 2 "usage: box wait-ready" "$BOX" wait-ready
 check "wait-ready: --timeout wants seconds (#310)" 2 "whole seconds" wready -- --timeout 5m
 check "wait-ready: ...at least one (#310)" 2 "whole seconds" wready -- --timeout 0
 check "wait-ready: a second name is a usage error (#310)" 2 "usage: box wait-ready" wready -- other
@@ -3622,7 +3684,7 @@ case "$*" in
   "config get --expanded work user.box"|"config get --expanded rm user.box") echo 1 ;;
   "snapshot list work --format csv --columns n")
     [ -z "${FAKE_LIST_DEAD:-}" ] || { echo "Error: no daemon" >&2; exit 1; }
-    printf 'pristine\nauthed\nauthed-2\n' ;;
+    printf 'pristine\nauthed\nauthed-2\n"a,b"\n"say""hi"""\n' ;;
 esac
 SHIM
 chmod +x "$SDIR/incus"
@@ -3634,6 +3696,8 @@ check "snapshot rm: a label the box does not have is refused (#308)" 1 "no snaps
 check "snapshot rm: ...a part of a label is no match (#308)" 1 "" snap_deleted
 check "snapshot rm --force: ...and a success with --force (#308)" 0 "nothing to delete" snap rm work gone --force
 check "snapshot rm --force: ...with no call to delete (#308)" 1 "" snap_deleted
+check "snapshot rm: a label that the list puts in quotes is found (#308)" 0 "deleted snapshot a,b of work" snap rm work a,b
+check "snapshot rm: ...and one with quotes of its own (#308)" 0 'deleted snapshot say"hi" of work' snap rm work 'say"hi"'
 check "snapshot rm: 'pristine' needs --force (#308)" 2 "without --force" snap rm work pristine
 check "snapshot rm: ...and stayed (#308)" 1 "" snap_deleted
 check "snapshot rm --force: 'pristine' goes (#308)" 0 "deleted snapshot pristine" snap rm work pristine --force
@@ -3645,6 +3709,10 @@ check "snapshot rm: a fourth word is a usage error (#308)" 2 "usage: box snapsho
 check "snapshot: a box called 'rm' is still snapshotted (#308)" 0 "l1" snap rm l1
 check "snapshot: ...under that label (#308)" 0 "" grep -qxF 'snapshot create rm l1' "$SDIR/log"
 check "snapshot: the ordinary form is unchanged (#308)" 0 "l1" snap work l1
+no_rm_box() { sed -i 's/|"config get --expanded rm user.box"//' "$SDIR/incus"; snap "$@"; }
+check "snapshot rm: a forgotten label is a usage error, with no box called 'rm' (#308)" 2 "usage: box snapshot rm" no_rm_box rm work
+check "snapshot rm: ...so is a forgotten box (#308)" 2 "usage: box snapshot rm" no_rm_box rm
+check "snapshot rm: ...and no snapshot was made (#308)" 1 "" grep '^snapshot create' "$SDIR/log"
 check "snapshot rm: is in the help (#308)" 0 "box snapshot rm work authed" "$BOX" help snapshot
 rm -rf "$SDIR"
 
@@ -3901,6 +3969,13 @@ case "$*" in
     fi
     [ -z "$hit" ] || printf '%s\n' "$hit" ;;
   "snapshot list "*)     printf '%s' "${FAKE_SNAPS-}" ;;
+  # A clone's machine-id (#311): the metadata a template can be put in, and a
+  # guest that has the id it was given unless FAKE_OLD_ID is set.
+  "config metadata show "*)    [ -z "${FAKE_IDSTATE:-}" ] || echo 'templates: {}' ;;
+  "config template create "*)  [ -z "${FAKE_IDSTATE:-}" ] || cat > "$FAKE_IDSTATE" ;;
+  "exec "*" /run/box-identity-not-booted")
+    [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] ;
+    exit ;;
   "config device get "*) printf '%s\n' "${FAKE_ROOT_SIZE-}" ;;
   "config show "*)       printf '%s\n' "${FAKE_SHOW-}"; exit "${FAKE_SHOW_RC:-0}" ;;
   *"--columns nstS") printf '%s\n' "${FAKE_ROW-}" ;;
@@ -4277,6 +4352,16 @@ check "clone: re-stamps the origin as a clone, not a mint (#103)" 0 "" \
 # shellcheck disable=SC2016  # awk's fields
 check "clone: gets its machine-id template before its first start (#311)" 0 "" \
   awk '/^incus config metadata show w2/ { t = NR } /^incus start w2/ && !s { s = NR } END { exit !(t && s && t < s) }' "$CLONELOG"
+# Driven to the end, for what cmd_new does with the answer (#311): restarted
+# only when the guest does not have the id it was given.
+IDCLONE="$MWORK/id-clone.log"
+idclone() { FAKE_IDSTATE="$MWORK/id" mintbox "$IDCLONE" new --name w2 --from work/authed; }
+idclone_old() { FAKE_OLD_ID=1 idclone; }
+check "clone: a guest that has its new machine-id is handed over (#311)" 0 "taken at its first boot" idclone
+check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
+check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
+check "clone: ...by a restart (#311)" 0 "" grep -q '^incus restart -f w2' "$IDCLONE"
+check "clone: says how to wait for cloud-init, which runs again (#311)" 0 "box wait-ready w2 --booted" idclone
 check "clone: names the source it was taken from — one hop (#103)" 0 "" \
   grep -qF 'user.box.origin.from=work/authed' "$CLONELOG"
 check "clone: re-stamps the box version that made THIS instance (#103)" 0 "" \
@@ -4654,6 +4739,8 @@ check "new --help: the disk handle demands a stopped box (#171 D5)" 0 \
   "STOP THE BOX" "$BOX" help new
 check "new --help: ...and names the pools that defer the quota (#171 D5)" 0 \
   "'dir' or 'btrfs'" "$BOX" help new
+check "new --help: says a clone runs cloud-init again, and how to wait (#311)" 0 "box wait-ready feature --booted" "$BOX" help new
+check "new --help: names the one extra start and what it may cost (#307)" 0 "is started once more (#307)" "$BOX" help new
 check "new --help: ...and that no local driver shrinks a root (#171 D7)" 0 \
   "will shrink one" "$BOX" help new
 # Every 'box incus' line box prints, RUN back through cmd_incus — the help's
@@ -4745,6 +4832,8 @@ export FAKE_SNAPS='pristine,2026-08-30 11:02 UTC,NO,NO
 '
 check "clone paths: a running-source clone inherits the snapshots, and says so (#266)" \
   0 "it inherited the source's snapshots, 'pristine' among them" \
+  mintbox "$INSTCLONE" new --name s2 --from work
+check "clone paths: ...and says to clone one, not to restore it here (#311)" 0 "box new --name <new> --from s2/pristine" \
   mintbox "$INSTCLONE" new --name s2 --from work
 export FAKE_SNAPS=''
 check "clone paths: a snapshot-derived clone has none, and says THAT instead (#266)" \
@@ -5122,7 +5211,7 @@ waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
     set -euo pipefail
     die() { echo "box: $*" >&2; exit 1; }
     agent_forensics() { echo "FORENSICS: $2 NEXT: ${3:-}" >&2; echo FORENSICS >> "$WSTATE/log"; }
-    started_again=0
+    started_again=0 only_stopped=0
     for f in box_state exact_state instance_is_running stays_down start_again wait_agent; do
       eval "$(awk "/^$f\(\) \{/,/^\}/" "$1")"
     done
@@ -5155,6 +5244,9 @@ check "wait_agent: ...the last line too (#307)" 1 "box: instance not running" \
 check "wait_agent: ...after ONE extra start, never a second (#307)" 0 "1" starts_made
 check "wait_agent: an extra start that Incus refuses fails the same way (#307)" 1 \
   "stopped while box waited for its agent" waits "STOPPED" FAKE_START_FAILS=1
+check "wait_agent: one that read ERROR during those 30 seconds is not started (#307)" 1 "box: instance not running" \
+  waits "$(printf 'ERROR %.0s' {1..17})STOPPED"
+check "wait_agent: ...not once (#307)" 1 "0" starts_made
 check "wait_agent: a box in ERROR is not started again (#307)" 1 "box: instance not running" waits "ERROR"
 check "wait_agent: ...not once (#307)" 1 "0" starts_made
 rm -rf "$WDIR"
