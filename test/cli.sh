@@ -8099,6 +8099,7 @@ case "$1 $2" in
   "network get")
     f="$(key_file "$4")"; [ -f "$f" ] && cat "$f"; exit 0 ;;
   "network set")
+    [ -z "${FAKE_DOC_SET_FAIL:-}" ] || { printf '%b\n' "$FAKE_DOC_SET_FAIL" >&2; exit 1; }
     shift 3
     for kv; do printf '%s' "${kv#*=}" > "$(key_file "${kv%%=*}")"; done
     exit 0 ;;

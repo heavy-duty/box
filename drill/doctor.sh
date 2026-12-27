@@ -917,12 +917,13 @@ fi
 
 if [ "$PIN" = 1 ]; then
   head_ "Pinning boxnet's resolver (issue #33)"
-  if network_set boxnet raw.dnsmasq "$(printf 'no-resolv\nserver=1.1.1.1\nserver=8.8.8.8\n')" 2>/tmp/pin.err; then
+  if err="$(network_set boxnet raw.dnsmasq "$(printf 'no-resolv\nserver=1.1.1.1\nserver=8.8.8.8\n')" 2>&1)"; then
     ok "set raw.dnsmasq: no-resolv + 1.1.1.1 + 8.8.8.8 — dnsmasq now ignores /etc/resolv.conf"
     inf "a box's DNS no longer depends on the host's VPN state, and MagicDNS is out of the path"
     inf "re-run the drill; if the cold mint now succeeds, issue #33 is confirmed and the fix belongs in setup-host.sh"
   else
-    no "incus rejected raw.dnsmasq: $(tail -1 /tmp/pin.err 2>/dev/null)"
+    no "incus rejected raw.dnsmasq:"
+    while IFS= read -r line; do inf "$line"; done <<<"$err"
     inf "then raw.dnsmasq is the wrong lever and #33 needs a different mechanism — say so on the issue"
   fi
 fi
