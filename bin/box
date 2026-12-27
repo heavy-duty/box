@@ -3289,6 +3289,21 @@ ask() {
   [ -n "$said" ] || return "$rc"
 }
 
+# The box's line in Incus's list, whole: a name alone can be 63 characters. When
+# the list cannot be read, 'said' is the last line of what Incus said about it.
+look() {   # look <columns>
+  local left=$((end - SECONDS)) answer line rc=0
+  [ "$left" -ge 1 ] || left=1
+  said=""
+  exec {answer}< <(exec timeout -k 5 "$left" incus list "$remote^$box\$" --format csv --columns "$1" </dev/null 2>&1)
+  call=$!
+  while IFS= read -r -u "$answer" line; do said="${line//[[:cntrl:]]/}"; done
+  exec {answer}<&-
+  wait "$call" 2>/dev/null || rc=$?
+  call=""
+  return "$rc"
+}
+
 # One call that returns when the box can be used (#310). Inside it asks once a
 # second: the Incus that Debian ships has no event for an agent that has
 # connected, so there is nothing to wait on. When it has one, this is the only
@@ -3298,6 +3313,7 @@ cmd_wait_ready() {
   local box="${args[0]}" limit="${wait_timeout:-300}" end known="" down="" why="" said="" call=""
   [ ${#args[@]} -eq 1 ] || usage_error "usage: $(synopsis_of wait-ready)"
   [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || usage_error "--timeout takes whole seconds, at least 1 (got '$limit')"
+  command -v incus >/dev/null || die "there is no incus command here, so nothing to wait for"
   end=$((SECONDS + limit)); inst="$(iname_of "$box")"
   # 'timeout' has a process group of its own, so neither ^C nor a signal from
   # the program that called box reaches the Incus call: end it from here.
@@ -3308,8 +3324,8 @@ cmd_wait_ready() {
     # resolve_box's question, asked here because an Incus that hangs or restarts
     # has to count against --timeout: only a list that was read says "no box".
     if [ -z "$known" ]; then
-      if ! ask list "$remote^$box\$" --format csv --columns n,user.box; then
-        why="Incus did not answer"; sleep 1; continue
+      if ! look n,user.box; then
+        why="Incus did not answer${said:+: $said}"; sleep 1; continue
       fi
       [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list')"
       known=1 why=""
@@ -3328,8 +3344,8 @@ cmd_wait_ready() {
                   return 0 ;;
         ?*)       why="its system says: $said" ;;
       esac
-    elif ! ask list "$remote^$box\$" --format csv --columns s; then
-      down="" why="Incus did not answer"
+    elif ! look s; then
+      down="" why="Incus did not answer${said:+: $said}"
     else
       case "$said" in
         STOPPED|ERROR)

@@ -3557,7 +3557,7 @@ case "$*" in
     [ "$(grep -c 'n,user.box$' "$WRLOG")" -gt "${FAKE_REFUSED:-0}" ] || exit 1
     [ -n "${FAKE_ABSENT:-}" ] || echo "work,${FAKE_TAG-1}" ;;
   "list "*) case "${FAKE_STATE:-RUNNING}" in
-      GONE) ;; DEAD) exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
+      GONE) ;; DEAD) printf 'a warning\nError: no \033[1mdaemon\n' >&2; exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
       *) echo "${FAKE_STATE:-RUNNING}" ;; esac ;;
   "exec work -- true")
     if [ -n "${FAKE_AGENT_HANGS:-}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
@@ -3657,10 +3657,20 @@ check "wait-ready: an Incus that hangs on the first question is exit 3 in time (
   wr_bounded FAKE_INCUS_HANGS=1
 check "wait-ready: ...so is one that hangs on the state (#310)" 3 "within 2 seconds (Incus did not answer)" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG
-check "wait-ready: an Incus that fails is named at the end (#310)" 3 "(Incus did not answer)" \
+check "wait-ready: an Incus that fails is named at the end, with its last line (#310)" 3 "(Incus did not answer: Error: no [1mdaemon)" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=DEAD
 check "wait-ready: ...and a box that is gone (#310)" 3 "(there is no box of that name any more)" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=GONE
+check "wait-ready: TERM ends the call for the state too (#310)" 0 "asked 1, exit 143, left 0" \
+  wr_stopped TERM FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG --
+mkdir "$WRDIR/l" "$WRDIR/none"; LONG="$(printf 'a%.0s' {1..63})"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\ncase "$1" in list) echo "%s,1" ;; esac\n' "$LONG" > "$WRDIR/l/incus"; chmod +x "$WRDIR/l/incus"
+check "wait-ready: a name of 63 characters, Incus's longest, is found (#310)" 0 "ready: $LONG" \
+  env PATH="$WRDIR/l:$PATH" "$BOX" wait-ready "$LONG" --timeout 3
+ln -s /usr/bin/* "$WRDIR/none/"; rm -f "$WRDIR/none/incus"
+check "wait-ready: no incus command ends it at once (#310)" 1 "there is no incus command here" \
+  timeout 15 env PATH="$WRDIR/none" "$BOX" wait-ready work
 check "wait-ready: somebody else's instance is refused (#310)" 1 "no such box: work" wready FAKE_TAG= --
 check "wait-ready: ...and a name that the list does not have (#310)" 1 "no such box: work" wready FAKE_ABSENT=1 --
 check "wait-ready: an Incus that refuses the connection first is waited for (#310)" 0 "ready: work" wready FAKE_REFUSED=2 --
