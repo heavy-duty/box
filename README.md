@@ -520,7 +520,7 @@ it somewhere the tenant owns once: `npm config set prefix ~/.local`) — and
 anything genuinely needing `apt` is one `box root` away. A staging box's
 `ops` gets its passwordless sudo from rig-templates' `staging-box` role
 (`USER_SUDO`), not from box: box has no templates since 0.11.0 (#288).
-This is **mint-time only** — cloud-init runs once, so boxes minted before this
+This is **mint-time only** — the seed is fixed at the mint, so boxes minted before this
 change still have their sudoers entry.
 
 **Anything that joins or admits stays yours, and now so does everything
@@ -592,6 +592,14 @@ asks first, since a rollback discards everything since the snapshot (`--force`
 skips the prompt, and scripts must pass it: with no terminal to ask on, box
 refuses rather than assuming yes).
 
+cloud-init runs its first-boot steps again in a clone (Incus gives every copy a
+new instance-id): the package update, the packages and the seed's commands.
+`box new --from` returns while they run, so wait for them before you use `apt`:
+
+```sh
+box wait-ready feature --booted
+```
+
 Forgotten what you called a checkpoint? `box info work` prints the box's
 snapshot labels and the `--from` line to clone one.
 
@@ -621,12 +629,15 @@ Three things it deliberately does not do:
 - **It cannot reach off-box state.** A tailnet join, a GitHub runner
   registration, a pushed commit: those are records held somewhere else, and
   no filesystem rollback undoes them.
-- **A `--from` clone gets no `pristine` of its own.** A clone skips
-  cloud-init entirely, so it has no pristine moment to capture, and
+- **A `--from` clone gets no `pristine` of its own.** It starts from a disk
+  the source has used, so it has no pristine moment to capture, and
   box will not label a source's worked-in state as one. Cloning a _box_
   inherits the source's snapshots (a real `pristine` among them, if the
   source had one); cloning a _snapshot_ starts with none. `box new` says
-  which of the two you got.
+  which of the two you got. Do not `box restore` an inherited snapshot: Incus
+  puts the source's network identity and box id back with it, and refuses to
+  start the clone while the source exists. Clone it instead:
+  `box new --name fresh --from feature/pristine`.
 
 On a host whose storage pool uses the `dir` driver, a snapshot is a full
 multi-GB copy rather than a near-free copy-on-write mark, so the mint

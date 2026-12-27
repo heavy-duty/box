@@ -496,6 +496,17 @@ the next start — which reads exactly like it worked. zfs and lvm apply it live
 Growing a VM's root still leaves the guest filesystem to grow inside the box,
 and no local driver will shrink one: for a smaller box, mint a smaller box.
 
+A new box that stops during its first boot, and stays stopped for 30 seconds,
+is started once more (#307). It then gets another five minutes to answer, so a
+mint can take that much longer.
+
+A clone is handed over while cloud-init runs its first-boot steps again in it:
+the package update, the packages and the seed's commands. Wait for them before
+you use apt in it:
+
+  box new --name feature --from work/authed
+  box wait-ready feature --booted
+
 BOX_LAUNCH_TIMEOUT=<seconds> (default 600) bounds the 'incus launch' call —
 a launch that overruns it fails loudly instead of hanging forever (#93).
 
@@ -778,8 +789,13 @@ GitHub runner registration, a pushed commit. Those are off-box records a
 filesystem rollback cannot reach. And 'pristine' is not
 a backup — it dies with the box on 'box rm'; 'box export' is what survives.
 
-A box minted with --from has no 'pristine' of its own unless it inherited
-one from its source, because a clone has no pristine moment to capture.
+A box minted with --from has no 'pristine' of its own, because a clone has no
+pristine moment to capture. It may have inherited its source's. Do not restore
+a snapshot that a clone inherited: Incus puts the source's network identity and
+box id back with it, and while the source exists it refuses to start the clone.
+box does not repair that. Clone the snapshot instead:
+
+  box new --name fresh --from feature/pristine
 
 Destructive, so it asks first — naming the snapshot it is rolling back to,
 because the whole risk is picking the wrong label. --force (-f) skips the
@@ -2720,8 +2736,11 @@ cmd_new() {
       reset_identity "$instance"
     fi
     echo "box: cloned $srcref — isolation and auth state carry over from the source."
-    # A clone gets NO 'pristine' of its own (#104). It skips cloud-init
-    # entirely, so the pristine MOMENT never happens here —
+    echo "box: cloud-init runs its first-boot steps again in a clone. To wait until it has finished:"
+    echo "box:   box wait-ready $name --booted"
+    # A clone gets NO 'pristine' of its own (#104). cloud-init does run its
+    # first-boot steps again, because Incus gives a copy a new instance-id, but
+    # on a disk the source has used, so the pristine MOMENT never happens here —
     # anything box marked at clone time would be "whatever the source was",
     # converged and worked-in, wearing a label that promises pristine Debian.
     # That is worse than no mark at all, so the mint-path snapshot lives
@@ -2732,7 +2751,12 @@ cmd_new() {
     # a 'pristine' hands the clone a real one — the true pristine state of
     # the disk this clone descends from. Copying a SNAPSHOT ('--from box/snap')
     # carries no snapshot list, so that clone starts with none. Both are
-    # honest; neither is invented. Say which one this is rather than leaving
+    # honest; neither is invented. But an inherited one is for cloning, not for
+    # restoring here (#311): Incus restores the instance's whole config with the
+    # disk, so the clone would take its source's MAC, volatile.uuid and box id.
+    # With the source still there Incus refuses to start it, and reset_identity
+    # would not help a VM, whose new machine-id is derived from volatile.uuid.
+    # Cloning the inherited snapshot gives the same disk with all of that new. Say which one this is rather than leaving
     # the operator to run 'box info' to find out.
     # Capture first, THEN read (#124's class). Piping a multi-line incus
     # writer straight into an early-exit reader lets grep close the pipe on
@@ -2742,7 +2766,9 @@ cmd_new() {
     # the assignment costs nothing and does not depend on that staying true.
     local snaps; snaps="$(incus snapshot list "$instance" --format csv 2>/dev/null || true)"
     if printf '%s\n' "$snaps" | grep -q '^pristine,'; then
-      echo "box: it inherited the source's snapshots, 'pristine' among them (box restore $name pristine)."
+      echo "box: it inherited the source's snapshots, 'pristine' among them. Clone one rather than"
+      echo "box: restoring it here, where it would bring the source's network identity along:"
+      echo "box:   box new --name <new> --from $name/pristine"
     else
       echo "box: no 'pristine' mark here — a clone has no pristine moment to capture, and box"
       echo "box: will not label the source's state as one. 'box info $name' lists what it did inherit."

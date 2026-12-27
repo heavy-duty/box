@@ -2129,7 +2129,7 @@ check "pristine: the mark is gated on nothing at all (#104, #214)" 1 "" bash -c 
   awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
     | grep -B4 "snapshot_pristine " | grep -qE "^[[:space:]]*if \["'
 
-# THE CLONE TRAP. --from skips cloud-init entirely, so the
+# THE CLONE TRAP. --from starts from a disk the source has used, so the
 # pristine moment never happens on that path. A mark taken there would be
 # "whatever the source was" — converged, worked-in — wearing a label that
 # promises pristine Debian, which is strictly worse than no mark. Pin the
@@ -3376,6 +3376,7 @@ check "restore: ...and the refusal reached incus with no restore (#105)" 1 "" \
 check "restore: the prompt names what is lost, not a deletion (#105)" \
   2 "discard everything in the box since it was taken" \
   runbox "$CWORK/r2.log" restore work authed
+check "restore: the help says not to restore what a clone inherited (#311)" 0 "box new --name fresh --from feature/pristine" "$BOX" help restore
 check "restore: the prompt does NOT offer to delete the box (#105)" 1 "" \
   grep -qF 'delete work' "$CWORK/r2.log.out"
 
@@ -3919,6 +3920,13 @@ case "$*" in
     fi
     [ -z "$hit" ] || printf '%s\n' "$hit" ;;
   "snapshot list "*)     printf '%s' "${FAKE_SNAPS-}" ;;
+  # A clone's machine-id (#311): the metadata a template can be put in, and a
+  # guest that has the id it was given unless FAKE_OLD_ID is set.
+  "config metadata show "*)    [ -z "${FAKE_IDSTATE:-}" ] || echo 'templates: {}' ;;
+  "config template create "*)  [ -z "${FAKE_IDSTATE:-}" ] || cat > "$FAKE_IDSTATE" ;;
+  "exec "*" /run/box-identity-not-booted")
+    [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] ;
+    exit ;;
   "config device get "*) printf '%s\n' "${FAKE_ROOT_SIZE-}" ;;
   "config show "*)       printf '%s\n' "${FAKE_SHOW-}"; exit "${FAKE_SHOW_RC:-0}" ;;
   *"--columns nstS") printf '%s\n' "${FAKE_ROW-}" ;;
@@ -4295,6 +4303,16 @@ check "clone: re-stamps the origin as a clone, not a mint (#103)" 0 "" \
 # shellcheck disable=SC2016  # awk's fields
 check "clone: gets its machine-id template before its first start (#311)" 0 "" \
   awk '/^incus config metadata show w2/ { t = NR } /^incus start w2/ && !s { s = NR } END { exit !(t && s && t < s) }' "$CLONELOG"
+# Driven to the end, for what cmd_new does with the answer (#311): restarted
+# only when the guest does not have the id it was given.
+IDCLONE="$MWORK/id-clone.log"
+idclone() { FAKE_IDSTATE="$MWORK/id" mintbox "$IDCLONE" new --name w2 --from work/authed; }
+idclone_old() { FAKE_OLD_ID=1 idclone; }
+check "clone: a guest that has its new machine-id is handed over (#311)" 0 "taken at its first boot" idclone
+check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
+check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
+check "clone: ...by a restart (#311)" 0 "" grep -q '^incus restart -f w2' "$IDCLONE"
+check "clone: says how to wait for cloud-init, which runs again (#311)" 0 "box wait-ready w2 --booted" idclone
 check "clone: names the source it was taken from — one hop (#103)" 0 "" \
   grep -qF 'user.box.origin.from=work/authed' "$CLONELOG"
 check "clone: re-stamps the box version that made THIS instance (#103)" 0 "" \
@@ -4672,6 +4690,8 @@ check "new --help: the disk handle demands a stopped box (#171 D5)" 0 \
   "STOP THE BOX" "$BOX" help new
 check "new --help: ...and names the pools that defer the quota (#171 D5)" 0 \
   "'dir' or 'btrfs'" "$BOX" help new
+check "new --help: says a clone runs cloud-init again, and how to wait (#311)" 0 "box wait-ready feature --booted" "$BOX" help new
+check "new --help: names the one extra start and what it may cost (#307)" 0 "is started once more (#307)" "$BOX" help new
 check "new --help: ...and that no local driver shrinks a root (#171 D7)" 0 \
   "will shrink one" "$BOX" help new
 # Every 'box incus' line box prints, RUN back through cmd_incus — the help's
@@ -4763,6 +4783,8 @@ export FAKE_SNAPS='pristine,2026-08-30 11:02 UTC,NO,NO
 '
 check "clone paths: a running-source clone inherits the snapshots, and says so (#266)" \
   0 "it inherited the source's snapshots, 'pristine' among them" \
+  mintbox "$INSTCLONE" new --name s2 --from work
+check "clone paths: ...and says to clone one, not to restore it here (#311)" 0 "box new --name <new> --from s2/pristine" \
   mintbox "$INSTCLONE" new --name s2 --from work
 export FAKE_SNAPS=''
 check "clone paths: a snapshot-derived clone has none, and says THAT instead (#266)" \
