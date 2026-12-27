@@ -4767,6 +4767,10 @@ check "mint: does NOT stamp the tier — it describes the asker, not the box (#1
 # the launch and records what it landed on; box reads that back and pins it.
 check "mint: pins the RESOLVED image fingerprint after the launch (#103)" 0 "" \
   grep -qF "config set w1 user.box.image.fingerprint=$FAKE_BASE_IMAGE" "$MLOG"
+# shellcheck disable=SC2016  # expands in the child shell
+check "mint: ...only once the agent has answered, or a VM may reboot without end (#317)" 0 "" bash -c '
+  a="$(grep -n "exec w1 -- true" "$1" | head -1 | cut -d: -f1)"; s="$(grep -n "config set w1 user.box.image" "$1" | cut -d: -f1)"
+  [ -n "$a" ] && [ -n "$s" ] && [ "$a" -lt "$s" ]' _ "$MLOG"
 check "mint: ...and it is a SECOND call, not something the launch could know" 1 "" \
   launch_has "$MLOG" 'image\.fingerprint'
 # The load-bearing half of that design: a box that exists and boots must never

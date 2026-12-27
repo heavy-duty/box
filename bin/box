@@ -3057,9 +3057,14 @@ cmd_new() {
     # and boots must never be failed over a provenance field. Every failure
     # here is silent and leaves the alias standing as the honest partial answer
     # — a stamp with no fingerprint, which is exactly how cmd_info renders it.
+    #
+    # Only once the agent answers (#317). A 'config set' on a running VM makes
+    # Incus 7 rebuild the VM at its next reboot. When that is the one of its first
+    # boot, the rebuilt VM can get its first-boot files again, and then it reboots
+    # without end.
+    wait_agent "$instance"
     local fp; fp="$(bounded 60 incus config get "$instance" volatile.base_image 2>/dev/null || true)"
     [ -z "$fp" ] || bounded 60 incus config set "$instance" user.box.image.fingerprint="$fp" >/dev/null 2>&1 || true
-    wait_agent "$instance"
     seed_arrived "$instance"
     echo "box: waiting for phase-1 (cloud-init)..."
     echo "box: (its full narration, live:  incus exec $name -- tail -f /var/log/cloud-init-output.log)"
