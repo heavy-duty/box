@@ -3639,12 +3639,14 @@ cmd_tmux() {
 # found" would have to be told from every other failure by its words, and an
 # unreadable list must never pass for "already gone" under --force.
 snapshot_rm() {
-  local box="${args[0]}" label="${args[1]}" snaps
+  local box="${args[0]}" label="${args[1]}" cell snaps
   [ "${#args[@]}" -eq 2 ] || usage_error "usage: box snapshot rm <box> <label> [--force]"
   case "$label" in ''|*/*) usage_error "not a snapshot label: '$label'" ;; esac
   snaps="$(incus snapshot list "$inst" --format csv --columns n </dev/null)" \
     || die "could not read $box's snapshots, incus said why above"
-  if ! grep -qxF -e "$label" <<<"$snaps"; then
+  # CSV puts a label with a comma or a quote in it in quotes, and doubles its own.
+  cell="$label"; case "$label" in *[,\"]*) cell="\"${label//\"/\"\"}\"" ;; esac
+  if ! grep -qxF -e "$cell" <<<"$snaps"; then
     [ "$force" -eq 1 ] || die "$box has no snapshot '$label' (see 'box info $box')"
     echo "box: $box has no snapshot '$label', nothing to delete"
     return 0
@@ -4600,8 +4602,12 @@ case ",$pre," in *,newname,*) refuse_fleet_word "${args[1]:-}" ;; esac
 # it always had. The word comes off here, and <box> then meets the same 'box'
 # precondition as everywhere else.
 snap_rm=0
-if [ "$cmd" = snapshot ] && [ "${args[0]:-}" = rm ] && [ "${#args[@]}" -ge 3 ]; then
-  snap_rm=1; args=("${args[@]:1}")
+if [ "$cmd" = snapshot ] && [ "${args[0]:-}" = rm ]; then
+  if [ "${#args[@]}" -ge 3 ]; then
+    snap_rm=1; args=("${args[@]:1}")
+  elif ! (resolve_box rm) >/dev/null 2>&1; then
+    usage_error "usage: box snapshot rm <box> <label> [--force]"
+  fi
 fi
 
 # 'all' short-circuits the resolve and nothing else: the name is still

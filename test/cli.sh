@@ -3589,7 +3589,7 @@ case "$*" in
   "config get --expanded work user.box"|"config get --expanded rm user.box") echo 1 ;;
   "snapshot list work --format csv --columns n")
     [ -z "${FAKE_LIST_DEAD:-}" ] || { echo "Error: no daemon" >&2; exit 1; }
-    printf 'pristine\nauthed\nauthed-2\n' ;;
+    printf 'pristine\nauthed\nauthed-2\n"a,b"\n"say""hi"""\n' ;;
 esac
 SHIM
 chmod +x "$SDIR/incus"
@@ -3601,6 +3601,8 @@ check "snapshot rm: a label the box does not have is refused (#308)" 1 "no snaps
 check "snapshot rm: ...a part of a label is no match (#308)" 1 "" snap_deleted
 check "snapshot rm --force: ...and a success with --force (#308)" 0 "nothing to delete" snap rm work gone --force
 check "snapshot rm --force: ...with no call to delete (#308)" 1 "" snap_deleted
+check "snapshot rm: a label that the list puts in quotes is found (#308)" 0 "deleted snapshot a,b of work" snap rm work a,b
+check "snapshot rm: ...and one with quotes of its own (#308)" 0 'deleted snapshot say"hi" of work' snap rm work 'say"hi"'
 check "snapshot rm: 'pristine' needs --force (#308)" 2 "without --force" snap rm work pristine
 check "snapshot rm: ...and stayed (#308)" 1 "" snap_deleted
 check "snapshot rm --force: 'pristine' goes (#308)" 0 "deleted snapshot pristine" snap rm work pristine --force
@@ -3612,6 +3614,10 @@ check "snapshot rm: a fourth word is a usage error (#308)" 2 "usage: box snapsho
 check "snapshot: a box called 'rm' is still snapshotted (#308)" 0 "l1" snap rm l1
 check "snapshot: ...under that label (#308)" 0 "" grep -qxF 'snapshot create rm l1' "$SDIR/log"
 check "snapshot: the ordinary form is unchanged (#308)" 0 "l1" snap work l1
+no_rm_box() { sed -i 's/|"config get --expanded rm user.box"//' "$SDIR/incus"; snap "$@"; }
+check "snapshot rm: a forgotten label is a usage error, with no box called 'rm' (#308)" 2 "usage: box snapshot rm" no_rm_box rm work
+check "snapshot rm: ...so is a forgotten box (#308)" 2 "usage: box snapshot rm" no_rm_box rm
+check "snapshot rm: ...and no snapshot was made (#308)" 1 "" grep '^snapshot create' "$SDIR/log"
 check "snapshot rm: is in the help (#308)" 0 "box snapshot rm work authed" "$BOX" help snapshot
 rm -rf "$SDIR"
 

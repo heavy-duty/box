@@ -699,6 +699,7 @@ box root <box>               # enter as root through the host's Incus authorizat
 box exec [--user <u>] <box> -- <cmd...>   # run a command in the box (root by default)
 box cp [--user <u>] <src> <dst>           # copy files host ↔ box, scp-style (<box>:<path>)
 box snapshot <box> [label]   # checkpoint (label defaults to manual-<epoch>)
+box snapshot rm <box> <label> [--force]   # delete one checkpoint
 box restore <box> <snap> [--force]
                              # roll back to a snapshot — destructive, asks first
                              # 'pristine' is auto-marked at mint: back to
