@@ -400,6 +400,7 @@ jobs:
         run: |
           uname -r; grep -m1 'model name' /proc/cpuinfo; ls -l /dev/kvm /dev/vhost-vsock || true
           dmesg | tail -n 60
+          grep -H '^accel' /tmp/box-forensics-*/qemu.conf || true
           for f in /tmp/box-forensics-*/*; do
             if [ -f "$f" ]; then echo "=== $f"; tail -n 80 "$f"; fi
           done
