@@ -33,7 +33,6 @@ up() {
   printf '%s\n' '#cloud-config' 'users:' '  - name: ci' '    shell: /bin/bash' \
     '    sudo: ALL=(ALL) NOPASSWD:ALL' "    ssh_authorized_keys: ['$(cat key.pub)']" > user-data
   cloud-localds seed.img user-data
-  # 'host' hands the runner's KVM on, so that the VM can run boxes as VMs too.
   sudo qemu-system-x86_64 -enable-kvm -cpu host -smp "$(nproc)" -m 12G \
     -drive "file=$img,if=virtio,cache=unsafe" -drive file=seed.img,if=virtio,format=raw \
     -nic user,model=virtio-net-pci,ipv6=off,hostfwd=tcp:127.0.0.1:2222-:22 \
@@ -48,7 +47,7 @@ up() {
   done
   vm 'cloud-init status --wait' || true
   tar -C "$root" -cz . | vm 'mkdir box && tar -C box -xz'
-  vm '. /etc/os-release; echo "$PRETTY_NAME, kernel $(uname -r)"; free -h; df -h /; ls -l /dev/kvm' || true
+  vm '. /etc/os-release; echo "$PRETTY_NAME, kernel $(uname -r)"; free -h; df -h /' || true
 }
 
 case "${1:-}" in

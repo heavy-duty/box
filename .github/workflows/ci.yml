@@ -247,14 +247,6 @@ jobs:
       - name: doctor — the baseline is provable before anything is judged
         shell: bash test/debian-vm.sh run {0}
         run: sudo BOX_TIER=admin bash /opt/box/current/drill/doctor.sh
-      # The main risk of an Incus 7.0 build: a new VM reboots once on its first
-      # boot, and a build that loses that reboot loses every new box. Containers do
-      # not show it, so these are VMs, inside the VM.
-      - name: new VMs come up, several at once (#317)
-        shell: bash test/debian-vm.sh run {0}
-        run: |
-          test -e /dev/kvm
-          sudo bash /opt/box/current/drill/parallel-new.sh 2 3
       # What the nightly update does to a host with running boxes. The reinstall
       # runs the same package scripts as an upgrade, and the load is there because
       # an idle host hides the fault: without incus-startup-box.conf, a daemon that
@@ -380,6 +372,37 @@ jobs:
           sudo test ! -L /usr/local/bin/box
           sudo test ! -e /usr/local/bin/claudebox
           sudo test ! -L /usr/local/bin/claudebox
+
+  # The main risk of an Incus 7.0 build: a new VM reboots once on its first boot,
+  # and a build that loses that reboot loses every new box (#307, #317).
+  # Containers do not show it, so these are VMs. In a container on the runner and
+  # not in the rehearsal's VM, because VMs a level deeper come up on some of
+  # GitHub's machines and hang on others. A job of its own, so that a failure
+  # here does not hide the rehearsal's.
+  new-vms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: start a Debian 13 container
+        run: bash test/debian-ctr.sh up
+      - name: install and setup-host
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          BOX_YES=1 BOX_SKIP_SETUP_HOST=1 BOX_INSTALL_SOURCE="$GITHUB_WORKSPACE" bash install.sh
+          bash /opt/box/current/host/setup-host.sh
+      - name: new VMs come up, three at once, ten times
+        shell: bash test/debian-ctr.sh run {0}
+        run: bash /opt/box/current/drill/parallel-new.sh 10 3
+      - name: what the boxes that failed left behind
+        if: failure()
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          uname -r; grep -m1 'model name' /proc/cpuinfo; ls -l /dev/kvm /dev/vhost-vsock || true
+          dmesg | tail -n 60
+          for f in /tmp/box-forensics-*/*; do
+            if [ -f "$f" ]; then echo "=== $f"; tail -n 80 "$f"; fi
+          done
 
   # NOT run here: the full drill (drill/drill.sh). It rehearses the whole
   # surface — cold template mints, expose, migration — and wants a real host
