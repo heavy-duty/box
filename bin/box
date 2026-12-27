@@ -344,6 +344,8 @@ OPTIONS
   --container           Force container mode: weaker isolation,       (new)
                           dev/test only. Default where /dev/kvm is absent.
   --json                Emit Incus JSON instead of a table     (list, info)
+  --booted              Until its system has finished starting too  (wait-ready)
+  --timeout <seconds>   How long to wait; 300 unless given    (wait-ready)
   --instance-only       Export the live state only, no snapshots   (export)
   --force, -f           Destroy without asking (rm, restore); pull the plug on
                           a box that will not stop gracefully (down); overwrite
@@ -389,6 +391,7 @@ EXIT STATUS
   0  ok
   1  it went wrong (Incus failed, no such box, aborted at a prompt)
   2  you asked wrong (unknown command, bad flag, destructive act without --force)
+  3, 4  'box wait-ready' only: not ready in time; stopped or failed
 
 THE MODEL
   A box carries NO credentials — and a fresh box carries no tooling to hold
@@ -636,7 +639,8 @@ answers, for a container when it runs. With --booted it goes on until the
 guest's systemd has finished starting, and a system that started with failed
 units counts as booted, with a line that says so. --timeout is in seconds, 300
 unless given. The answer can come up to 12 seconds later than that, because a
-call to Incus that hangs is given time to end.
+call to Incus that hangs is given time to end. A --remote that Incus does not
+know counts as one that does not answer, and is waited for until then.
 
 Exit status: 0 ready, 3 not ready in time, 4 the box is stopped or failed. The
 4 is given once the box has been down for 30 seconds: a box that restarts
@@ -1489,24 +1493,40 @@ resolve_box() {
   [ "$tag" = "1" ] || tag="$(incus config get "$i" user.claudebox 2>/dev/null || true)"
   if [ "$tag" != "1" ]; then
     # An Incus that does not answer gave no tag either, and that is no absence.
-    timeout 10 incus list ${remote:+"$remote"} >/dev/null 2>&1 </dev/null \
+    timeout 10 incus list ${remote:+"$remote"} --format csv --columns n >/dev/null 2>&1 </dev/null \
       || die "the incus daemon is not answering — diagnose it: box doctor"
     die "no such box: $box (see 'box list')"
   fi
   echo "$i"
 }
 
-box_state() {
-  local states
-  states="$(incus list "$1" --format csv --columns s 2>/dev/null)" || return
-  head -n1 <<<"$states"
+# The one way to look an instance up by its name in Incus's list (#309): Incus
+# takes a bare name as the beginning of one, so 'work' would find 'work2' too.
+exact_list() {   # exact_list <instance, with its remote in front if it has one> <columns>
+  local r=""
+  case "$1" in *:*) r="${1%%:*}:" ;; esac
+  # The remote stays outside the anchor: Incus reads '^r:name$' as a remote '^r'.
+  timeout -k 5 15 incus list "$r^${1#"$r"}\$" --format csv --columns "$2" </dev/null
+}
+
+exact_state() { exact_list "$1" s 2>/dev/null | tr -d '" '; }
+
+# What 'new' and 'import' ask of Incus between making an instance and handing it
+# over has a limit (#307), so an Incus that stops answering ends the run and not
+# the caller's day. Not limited: the copy and the import themselves, and the
+# wait for cloud-init, which last as long as the disk or the mirrors need.
+bounded() {   # bounded <seconds> <command...>, and says so when the time was up
+  local limit="$1" rc=0; shift
+  timeout -k 5 "$limit" "$@" || rc=$?
+  case "$rc" in 124|137) echo "box: '$1 $2' was ended: it had not finished after $limit seconds" >&2; rc=1 ;; esac
+  return "$rc"
 }
 
 # $3, when given, replaces the default "why" — the table's 'stopped' rows are
 # stopped because INCUS insists (rename), but export is stopped by OUR
 # decision (a consistent artifact), and the refusal should say the true reason.
 require_stopped() {
-  local i="$1" box="$2" why="${3:-Incus needs it stopped for this}" st; st="$(box_state "$i")"
+  local i="$1" box="$2" why="${3:-Incus needs it stopped for this}" st; st="$(exact_state "$i")" || st=""
   case "$st" in
     STOPPED|Stopped|stopped) return 0 ;;
     *) die "box '$box' is ${st:-not stopped} — $why. Stop it: box down $box" ;;
@@ -1955,19 +1975,6 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding, $3 = what come
 # Positive read only: an unreadable state is NOT a stopped instance. This cuts a
 # wait short, so it fails open — a daemon that hiccups for one poll must not be
 # allowed to end a boot that was going to succeed.
-#
-# box_state does the reading (it already captures before it reads, #134's
-# class), and the ANCHOR is the only thing this adds: incus matches a bare name
-# as a substring, which is what box_state's other callers want and is wrong
-# here, where 'work2' answering for 'work' would end work's wait on a state
-# that was never work's.
-exact_state() {   # $1 = instance, with its remote in front if it has one
-  local r=""
-  case "$1" in *:*) r="${1%%:*}:" ;; esac
-  # The remote stays outside the anchor: Incus reads '^r:name$' as a remote '^r'.
-  box_state "$r^${1#"$r"}\$" | tr -d '" '
-}
-
 instance_is_running() {   # $1 = instance. False only on a state that says so.
   local st
   st="$(exact_state "$1")" || st=""
@@ -2014,7 +2021,7 @@ start_again() {   # $1 = instance. True when there is something to wait for.
   started_again=1
   # Evidence first: the start below moves this boot's qemu.log aside.
   agent_forensics "$1" "$1 stopped during its first boot and stayed stopped. Starting it once more (#307)." "the second start"
-  incus start "$1" </dev/null >&2 || instance_is_running "$1"
+  bounded 600 incus start "$1" </dev/null >&2 || instance_is_running "$1"
 }
 
 # The extra start brings up what is on the disk, and that can be too little
@@ -2057,7 +2064,8 @@ wait_agent() {
   local n="$1" i end=$((SECONDS + 300))
   echo "box: waiting for instance agent..."
   for i in $(seq 1 150); do
-    # The clock ends it too: calls that hang take 15 seconds each, not none.
+    # The clock ends it too, because a call that hangs takes 15 seconds. It is
+    # read only here, so everything called in this loop needs a limit of its own.
     [ "$SECONDS" -lt "$end" ] || break
     if timeout -k 5 15 incus exec "$n" -- true </dev/null >/dev/null 2>&1; then return; fi
     # An instance that is no longer running will never answer, and sitting out
@@ -2099,7 +2107,7 @@ reset_identity() {
   # derives from the DMI product UUID, which is the instance's volatile.uuid.
   # So that one has to be new too: Incus draws one for a copy, but not for an
   # import, where cmd_import does it.
-  incus exec "$i" -- sh -c '
+  bounded 60 incus exec "$i" -- sh -c '
     rm -f /etc/machine-id /var/lib/dbus/machine-id
     systemd-machine-id-setup >/dev/null 2>&1 || dbus-uuidgen > /etc/machine-id
     ln -sf /etc/machine-id /var/lib/dbus/machine-id
@@ -2112,7 +2120,7 @@ reset_identity() {
   # clone that keeps its source's DHCP lease is worse than an unclean stop of a
   # box that booted 30 seconds ago.
   timeout -k 5 60 incus exec "$i" -- sync </dev/null >/dev/null 2>&1 || true
-  incus restart -f "$i"
+  bounded 600 incus restart -f "$i" </dev/null
   wait_agent "$i"
 }
 
@@ -2139,7 +2147,7 @@ template_identity() {   # $1 = the clone, not started yet
   local i="$1" id meta
   id="$(box_id)" || return 1
   id="${id//-/}"
-  meta="$(incus config metadata show "$i" </dev/null 2>/dev/null)" || return 1
+  meta="$(timeout -k 5 60 incus config metadata show "$i" </dev/null 2>/dev/null)" || return 1
   # Our own entries out first (the source may be a clone itself), then in again.
   # Anything but the plain shape Incus prints leaves the metadata alone.
   meta="$(awk -v tpl="$IDENTITY_TPL" -v mark="$IDENTITY_MARK" '
@@ -2154,8 +2162,8 @@ template_identity() {   # $1 = the clone, not started yet
     { print }
     END { exit !seen }' <<<"$meta")" || return 1
   # The template first: metadata naming a file that is not there stops the start.
-  printf '%s\n' "$id" | incus config template create "$i" "$IDENTITY_TPL" >/dev/null 2>&1 || return 1
-  printf '%s\n' "$meta" | incus config metadata edit "$i" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$id" | timeout -k 5 60 incus config template create "$i" "$IDENTITY_TPL" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$meta" | timeout -k 5 60 incus config metadata edit "$i" >/dev/null 2>&1 || return 1
   new_machine_id="$id"
 }
 
@@ -2331,7 +2339,7 @@ box_id() {
 # Prints the driver, or nothing when neither probe answers.
 storage_driver() {
   local pool driver pools
-  pool="$(incus profile device get box-profile root pool 2>/dev/null || true)"
+  pool="$(timeout -k 5 60 incus profile device get box-profile root pool 2>/dev/null || true)"
   [ -n "$pool" ] || pool=default
   # '|| true' on all three probes, not just the first. A refusal here is an
   # ANSWER ("this tier cannot read the pool"), never an error — this function
@@ -2342,10 +2350,10 @@ storage_driver() {
   # robustness tweak #107 describes sailing through review — and that accident
   # reverses into a fatal abort mid-mint, inside the function whose contract
   # is NEVER fatal. Make the three probes read alike and depend on nothing.
-  pools="$(incus storage show "$pool" 2>/dev/null || true)"
+  pools="$(timeout -k 5 60 incus storage show "$pool" 2>/dev/null || true)"
   driver="$(awk '/^driver:/ {print $2; exit}' <<<"$pools")"
   if [ -z "$driver" ]; then
-    pools="$(incus storage list --format csv 2>/dev/null || true)"
+    pools="$(timeout -k 5 60 incus storage list --format csv 2>/dev/null || true)"
     driver="$(awk -F, -v p="$pool" '$1 == p {print $2; exit}' <<<"$pools")"
   fi
   printf '%s' "$driver"
@@ -2389,7 +2397,7 @@ snapshot_mark() {
   [ -n "$driver" ] || echo "box: could not read the storage driver — taking '$label' anyway," \
     "assuming copy-on-write ($knob=0 to skip)." >&2
   echo "box: marking '$label' — $what"
-  if ! incus snapshot create "$instance" "$label" </dev/null; then
+  if ! bounded 600 incus snapshot create "$instance" "$label" </dev/null; then
     # An undo is not the mint's product: a mint that worked must not be
     # failed by a checkpoint that didn't.
     echo "box: WARNING — could not take the '$label' snapshot (incus said why above)." >&2
@@ -2445,13 +2453,7 @@ inst_type_of() {   # inst_type_of <instance>
   # Capture first, THEN read (#124's class): a multi-line writer piped straight
   # into an early-exit reader can hand pipefail a 141, which here would read as
   # "not a container" and take the wrong branch of the decision above.
-  #
-  # ANCHORED, for the reason bin/box:2854 records at its own call: a bare name
-  # filter PREFIX-matches, so asking for 'work' also returns 'work2'. 'head -n1'
-  # happens to save this one — any name with 'work' as a proper prefix sorts
-  # after 'work' — but that is the sort order doing the work, not the query,
-  # and it costs nothing to ask the question box actually means.
-  rows="$(incus list "^$1\$" --format csv --columns t 2>/dev/null </dev/null || true)"
+  rows="$(exact_list "$1" t 2>/dev/null || true)"
   printf '%s\n' "$rows" | head -n1 | tr -d '"' | tr '[:upper:]' '[:lower:]'
 }
 
@@ -2595,9 +2597,9 @@ clone_disk_refusal() {   # clone_disk_refusal <source-ref> <1 = no local root | 
 # quietly wrong the moment a signature says one thing and a body does another.
 narrate_resources() {   # narrate_resources <instance> <box-name>
   local inst="$1" box="$2" c m d parts=()
-  c="$(incus config get --expanded "$inst" limits.cpu 2>/dev/null </dev/null || true)"
-  m="$(incus config get --expanded "$inst" limits.memory 2>/dev/null </dev/null || true)"
-  d="$(incus config device get "$inst" root size 2>/dev/null </dev/null || true)"
+  c="$(timeout -k 5 60 incus config get --expanded "$inst" limits.cpu 2>/dev/null </dev/null || true)"
+  m="$(timeout -k 5 60 incus config get --expanded "$inst" limits.memory 2>/dev/null </dev/null || true)"
+  d="$(timeout -k 5 60 incus config device get "$inst" root size 2>/dev/null </dev/null || true)"
   [ -z "$c" ] || parts+=("cpu=$c")
   [ -z "$m" ] || parts+=("mem=$m")
   [ -z "$d" ] || parts+=("disk=$d")
@@ -2759,21 +2761,21 @@ cmd_new() {
     )
     local bid; bid="$(box_id || true)"
     [ -z "$bid" ] || restamp+=(user.box.id="$bid")
-    incus config set "$instance" "${restamp[@]}"
+    bounded 60 incus config set "$instance" "${restamp[@]}"
     # Cleared, not set-to-empty: an empty value is still a key, and a reader
     # that greps the config would find it. Tolerated failure because the source
     # may predate the stamp and never have carried the key at all — a clone
     # must not die over a key that was already absent.
-    incus config unset "$instance" user.box.mode.asked >/dev/null 2>&1 || true
+    timeout -k 5 60 incus config unset "$instance" user.box.mode.asked >/dev/null 2>&1 || true
     # The degraded clone: no id could be drawn, so the source's rides in on the
     # copy. Take it off — with an id, "these are the same box" is a claim
     # something acts on, and the clone is not that box.
     if [ -z "$bid" ]; then
-      incus config unset "$instance" user.box.id >/dev/null 2>&1 || true
+      timeout -k 5 60 incus config unset "$instance" user.box.id >/dev/null 2>&1 || true
       echo "box: note — no host UUID source, so this clone gets no stable id (#181)" >&2
     fi
     template_identity "$instance" || true
-    incus start "$instance"
+    bounded 600 incus start "$instance" </dev/null
     wait_agent "$instance"
     seed_arrived "$instance"
     if identity_took "$instance"; then
@@ -2812,7 +2814,7 @@ cmd_new() {
     # would read as "no pristine" and narrate the WRONG inheritance shape on a
     # clone that actually has one. Un-racy today at this writer's size, but
     # the assignment costs nothing and does not depend on that staying true.
-    local snaps; snaps="$(incus snapshot list "$instance" --format csv 2>/dev/null || true)"
+    local snaps; snaps="$(timeout -k 5 60 incus snapshot list "$instance" --format csv 2>/dev/null || true)"
     if printf '%s\n' "$snaps" | grep -q '^pristine,'; then
       echo "box: it inherited the source's snapshots, 'pristine' among them. Clone one rather than"
       echo "box: restoring it here, where it would bring the source's network identity along:"
@@ -2984,8 +2986,8 @@ cmd_new() {
     # and boots must never be failed over a provenance field. Every failure
     # here is silent and leaves the alias standing as the honest partial answer
     # — a stamp with no fingerprint, which is exactly how cmd_info renders it.
-    local fp; fp="$(incus config get "$instance" volatile.base_image 2>/dev/null || true)"
-    [ -z "$fp" ] || incus config set "$instance" user.box.image.fingerprint="$fp" >/dev/null 2>&1 || true
+    local fp; fp="$(timeout -k 5 60 incus config get "$instance" volatile.base_image 2>/dev/null || true)"
+    [ -z "$fp" ] || timeout -k 5 60 incus config set "$instance" user.box.image.fingerprint="$fp" >/dev/null 2>&1 || true
     wait_agent "$instance"
     seed_arrived "$instance"
     echo "box: waiting for phase-1 (cloud-init)..."
@@ -3006,12 +3008,12 @@ cmd_new() {
       echo >&2
       echo "box: cloud-init FAILED in $name. What it says:" >&2
       local cloud_status
-      cloud_status="$(incus exec "$instance" -- cloud-init status --long </dev/null 2>&1 || true)"
+      cloud_status="$(timeout -k 5 60 incus exec "$instance" -- cloud-init status --long </dev/null 2>&1 || true)"
       printf '  %s\n' "${cloud_status//$'\n'/$'\n  '}" >&2
       echo >&2
       echo "box: the errors, from the box's log:" >&2
       local cloud_errors
-      cloud_errors="$(incus exec "$instance" -- sh -c \
+      cloud_errors="$(timeout -k 5 60 incus exec "$instance" -- sh -c \
         "grep -iE '^(E:|Err:)|Temporary failure|Could not resolve|Unable to fetch' /var/log/cloud-init-output.log | tail -8" \
         </dev/null 2>/dev/null || true)"
       printf '  %s\n' "${cloud_errors//$'\n'/$'\n  '}" >&2
@@ -3065,11 +3067,11 @@ cmd_new() {
   # The user.box.role arm went with the key (#214): box no longer stamps it,
   # and it is not box's key to read.
   local eff
-  eff="$(incus config get "$instance" user.box.template 2>/dev/null || true)"
-  [ -z "$eff" ] && [ "$(incus config get "$instance" user.claudebox 2>/dev/null || true)" = 1 ] && eff=claude-box
+  eff="$(timeout -k 5 60 incus config get "$instance" user.box.template 2>/dev/null || true)"
+  [ -z "$eff" ] && [ "$(timeout -k 5 60 incus config get "$instance" user.claudebox 2>/dev/null || true)" = 1 ] && eff=claude-box
   # A legacy clone still carries its tenant's name; since #291 a bare 'box
   # shell' is root, so the hint names the user to enter as.
-  local lu; lu="$(incus config get "$instance" user.box.user 2>/dev/null || true)"
+  local lu; lu="$(timeout -k 5 60 incus config get "$instance" user.box.user 2>/dev/null || true)"
   if [ -z "$lu" ] && { [ "$eff" = claude-box ] || [ "$eff" = claude ]; }; then lu=claude; fi
   if [ "$eff" = claude-box ] || [ "$eff" = claude ]; then
     echo "box: ready — 'box shell --user $lu $name'. Log into Claude inside: run 'claude' then /login."
@@ -3101,7 +3103,7 @@ boxes_csv() {
 }
 
 box_ipv4() {   # first address only; strips Incus's " (iface)" suffix. "-" if none.
-  local addresses; addresses="$(incus list "$1" --format csv --columns 4 2>/dev/null || true)"
+  local addresses; addresses="$(exact_list "$1" 4 2>/dev/null || true)"
   printf '%s\n' "$addresses" \
     | tr -d '"' | sed 's/ (.*//' | grep -v '^[[:space:]]*$' | head -n1 \
     | grep . || echo "-"
@@ -3118,7 +3120,7 @@ box_net_ip() {
   local pfx addresses
   pfx="$(incus network get boxnet ipv4.address 2>/dev/null | cut -d/ -f1 | cut -d. -f1-3)"
   [ -n "$pfx" ] || return 1
-  addresses="$(incus list "$1" --format csv --columns 4 2>/dev/null || true)"
+  addresses="$(exact_list "$1" 4 2>/dev/null || true)"
   printf '%s\n' "$addresses" \
     | tr -d '"' | tr ' ,' '\n' | grep -E "^${pfx//./\\.}\.[0-9]+$" | head -n1 | grep .
 }
@@ -3798,7 +3800,7 @@ cmd_snapshot() {
 # those that box did not mint, and it changes only in 'box import', before the
 # box's first start.
 name_and_uuid() {   # empty when no instance has the name
-  incus list "$remote^${args[0]}\$" --format csv --columns n,volatile.uuid </dev/null
+  exact_list "$inst" n,volatile.uuid
 }
 cmd_rm() {
   local err first now said="" end=$((SECONDS + 30))
@@ -3810,7 +3812,7 @@ cmd_rm() {
     case "$err" in
       *"Instance is protected"*) end=0 ;;
       *) # At once, not after the 30 seconds: the caller may have less patience.
-         [ -n "$said" ] || echo "box: incus said \"${err%%$'\n'*}\"; trying again for up to 30 seconds" >&2
+         [ -n "$said" ] || echo "box: incus said \"${err##*$'\n'}\"; trying again for up to 30 seconds" >&2
          said=1
          sleep 2 ;;
     esac
@@ -4100,9 +4102,9 @@ cmd_import() {
   # carrying NEITHER tag is stamped user.box=1 now — importing is minting,
   # and a minted box is ours to manage.
   local tag
-  tag="$(incus config get "$target" user.box 2>/dev/null || true)"
-  [ "$tag" = 1 ] || tag="$(incus config get "$target" user.claudebox 2>/dev/null || true)"
-  [ "$tag" = 1 ] || incus config set "$target" user.box=1
+  tag="$(timeout -k 5 60 incus config get "$target" user.box 2>/dev/null || true)"
+  [ "$tag" = 1 ] || tag="$(timeout -k 5 60 incus config get "$target" user.claudebox 2>/dev/null || true)"
+  [ "$tag" = 1 ] || bounded 60 incus config set "$target" user.box=1
   # The import EVENT (#131). Everything above either restores the ARTIFACT's
   # truth or re-establishes THIS host's boundary; none of it records that the
   # trip happened. The mint stamp (#103) rides inside the artifact verbatim —
@@ -4134,8 +4136,8 @@ cmd_import() {
   # First-wins alone cannot answer "when did this land on THIS host", which is
   # the question an operator actually asks.
   local first_at prev_n n now
-  first_at="$(incus config get "$target" user.box.imported 2>/dev/null || true)"
-  prev_n="$(incus config get "$target" user.box.imported.count 2>/dev/null || true)"
+  first_at="$(timeout -k 5 60 incus config get "$target" user.box.imported 2>/dev/null || true)"
+  prev_n="$(timeout -k 5 60 incus config get "$target" user.box.imported.count 2>/dev/null || true)"
   # A count that is absent (the first trip) or not an integer (a hand-edited
   # config, a foreign user.box.imported.count) must never fail an import that
   # has already happened — arithmetic on it under 'set -e' would. Same side the
@@ -4186,12 +4188,12 @@ cmd_import() {
   # Before the start, like the clone re-stamp and for the same reason: an
   # imported box is never observable — not for a second, not by a concurrent
   # 'box info' — without the record of how it got here.
-  incus config set "$target" "${istamp[@]}"
+  bounded 60 incus config set "$target" "${istamp[@]}"
   # No id could be drawn, so the artifact's rode in unchallenged. Unset it for
   # the reason the clone path unsets its inherited one: the source box may be
   # alive, and an id two boxes share is worse than an id one box lacks.
   if [ -z "$bid" ]; then
-    incus config unset "$target" user.box.id >/dev/null 2>&1 || true
+    timeout -k 5 60 incus config unset "$target" user.box.id >/dev/null 2>&1 || true
     echo "box: note — no host UUID source, so this box gets no stable id (#181), and while the box" >&2
     echo "box: it was exported from is on this host too, the two may share a network identity (#311)" >&2
   fi
@@ -4227,9 +4229,9 @@ cmd_import() {
   # multiple profiles with newlines, so join the whole (quoted, multi-line)
   # cell back into one comparable token instead of trusting the first line.
   local profs
-  profs="$(incus list "^${target}\$" --format csv --columns P 2>/dev/null | tr -d '" ' | paste -sd, -)"
+  profs="$(exact_list "$target" P 2>/dev/null | tr -d '" ' | paste -sd, -)" || profs=""
   if [ "$profs" != box-profile ]; then
-    incus profile assign "$target" box-profile
+    bounded 60 incus profile assign "$target" box-profile
     echo "box: re-homed onto the box-profile profile (the artifact said '${profs:-none}')"
   fi
   # The artifact's volatile.* config comes back verbatim too — including the
@@ -4241,11 +4243,11 @@ cmd_import() {
   # identity, the same reasoning as the in-guest machine-id reset below. The
   # vsock CID goes the same way: a program on the host knows a VM by it (#309).
   local k config
-  config="$(incus config show "$target" 2>/dev/null || true)"
+  config="$(timeout -k 5 60 incus config show "$target" 2>/dev/null || true)"
   while IFS= read -r k; do
-    incus config unset "$target" "$k"
+    bounded 60 incus config unset "$target" "$k" </dev/null
   done < <(awk -F: '/^ *volatile\.(.*\.hwaddr|vsock_id):/ { gsub(/ /, "", $1); print $1 }' <<<"$config")
-  incus start "$target"
+  bounded 600 incus start "$target" </dev/null
   wait_agent "$target"
   # The same trust boundary as a clone: the artifact's machine-id rides in
   # its disk, and the box it was exported from may still exist somewhere. A
