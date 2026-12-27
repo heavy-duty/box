@@ -498,8 +498,7 @@ else
     no "the box-to-box drop is MISSING — boxes can reach each other"
     inf "an L3 ACL never sees frames switched between two ports of one bridge;"
     inf "the drop is an nft BRIDGE-family rule, and without it siblings are wide open."
-    inf "fix:  sudo /usr/local/sbin/box-firewall"
-    inf "      (or: sudo systemctl restart box-firewall.service)"
+    inf "fix:  sudo systemctl restart box-firewall"
   fi
 
   # What a box may reach on the host itself ends in a drop, with UFW or
