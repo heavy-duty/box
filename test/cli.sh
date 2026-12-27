@@ -3982,6 +3982,7 @@ case "$*" in
   # A clone's machine-id (#311): the metadata a template can be put in, and a
   # guest that has the id it was given unless FAKE_OLD_ID is set.
   "config metadata show "*)    [ -z "${FAKE_IDSTATE:-}" ] || echo 'templates: {}' ;;
+  "config metadata edit "*)    cat >/dev/null ;;   # unread, box's printf dies of SIGPIPE
   "config template create "*)  [ -z "${FAKE_IDSTATE:-}" ] || cat > "$FAKE_IDSTATE" ;;
   "exec "*" /run/box-identity-not-booted")
     [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] ;
@@ -5551,7 +5552,9 @@ case "$*" in
     done ;;
   # Nothing exists under that name: the collision guard passes. The same call
   # enumerates volatile hwaddrs later, where an empty answer is also correct.
-  "config show "*) exit 1 ;;
+  "config show "*)
+    [ -n "${FAKE_VOLATILE:-}" ] && grep -q '^incus import ' "$FAKE_INCUS_LOG" || exit 1
+    printf 'config:\n  volatile.eth0.hwaddr: 00:16:3e:2f:11:aa\n  volatile.vsock_id: "77"\n' ;;
   "config get "*)
     [ -n "${FAKE_CFG:-}" ] || exit 0
     key="$*"; key="${key##* }"
@@ -5697,6 +5700,20 @@ check "import: re-mints the id — importing is minting (#181)" 0 "" \
   import_set "$ILOG" 'user\.box\.id=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 check "import: ...so the artifact's id does not survive the trip (#181)" 1 "" \
   import_set "$ILOG" 'user\.box\.id=11111111-1111-4111-8111-111111111111'
+# A VM's new machine-id is derived from volatile.uuid, which Incus restores as it
+# was (#311): without a new one, an import beside its source shares its lease.
+UUIDRE='[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+uuid_of() { grep -oE "$2=$UUIDRE" "$1" | head -1 | cut -d= -f2; }
+import_uuids() {   # the generation follows the uuid, and neither is the box id
+  local u g b; u="$(uuid_of "$1" ' volatile\.uuid')"; g="$(uuid_of "$1" 'volatile\.uuid\.generation')"; b="$(uuid_of "$1" 'user\.box\.id')"
+  [ -n "$u" ] && [ "$u" = "$g" ] && [ "$u" != "$b" ]
+}
+check "import: draws a new volatile.uuid, before the start (#311)" 0 "" \
+  awk '/config set .* volatile\.uuid=/ && !u { u = NR } /^incus start / && !s { s = NR } END { exit !(u && s && u < s) }' "$ILOG"
+check "import: ...for the VM generation too, and not the box id (#311)" 0 "" import_uuids "$ILOG"
+FAKE_VOLATILE=1 importbox "$IWORK/volatile.log" "$MINTED_ART" >/dev/null 2>&1
+check "import: the source's vsock CID goes (#309)" 0 "" grep -q '^incus config unset work volatile.vsock_id' "$IWORK/volatile.log"
+check "import: ...and its MAC (#309)" 0 "" grep -q '^incus config unset work volatile.eth0.hwaddr' "$IWORK/volatile.log"
 # It rides the same pre-start 'config set' as the import record, so an imported
 # box is never observable wearing the identity of the box it came from.
 import_id_precedes_start() {

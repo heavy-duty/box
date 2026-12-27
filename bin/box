@@ -794,7 +794,9 @@ A box minted with --from has no 'pristine' of its own, because a clone has no
 pristine moment to capture. It may have inherited its source's. Do not restore
 a snapshot that a clone inherited: Incus puts the source's network identity and
 box id back with it, and while the source exists it refuses to start the clone.
-box does not repair that. Clone the snapshot instead:
+box does not repair that. The same holds for a snapshot that came with an
+import, while the box it was exported from is on this host. Clone the snapshot
+instead:
 
   box new --name fresh --from feature/pristine
 
@@ -2057,7 +2059,9 @@ reset_identity() {
   # down cleanly, so the graceful stop hangs and the reboot never happens —
   # leaving the clone on its source's identity, which is the bug we are here to
   # fix. 'systemd-machine-id-setup' writes a fresh VALID id instead; in a VM it
-  # derives from the DMI product UUID, which Incus makes unique per instance.
+  # derives from the DMI product UUID, which is the instance's volatile.uuid.
+  # So that one has to be new too: Incus draws one for a copy, but not for an
+  # import, where cmd_import does it.
   incus exec "$i" -- sh -c '
     rm -f /etc/machine-id /var/lib/dbus/machine-id
     systemd-machine-id-setup >/dev/null 2>&1 || dbus-uuidgen > /etc/machine-id
@@ -4103,6 +4107,13 @@ cmd_import() {
   # origin.from) and this key only owes the identity itself.
   local bid; bid="$(box_id || true)"
   [ -z "$bid" ] || istamp+=(user.box.id="$bid")
+  # And the instance's own uuid (#311): Incus keeps the artifact's, and a VM's
+  # new machine-id is derived from it, so without this an import beside its
+  # source would get the source's DHCP lease. Set, not unset: Incus draws a
+  # missing one at the start, but only after it was needed for the vsock CID. A
+  # draw of its own, because a guest can read this one and not the box id.
+  local uuid; uuid="$(box_id || true)"
+  [ -z "$uuid" ] || istamp+=(volatile.uuid="$uuid" volatile.uuid.generation="$uuid")
   # No 'user.box.schema' is written here, on either path. "Absent schema means
   # pre-stamp" is load-bearing for the MINTED line, and stamping schema=1 onto
   # a legacy artifact that carries no mint stamp would claim a shape it does
@@ -4119,7 +4130,8 @@ cmd_import() {
   # alive, and an id two boxes share is worse than an id one box lacks.
   if [ -z "$bid" ]; then
     incus config unset "$target" user.box.id >/dev/null 2>&1 || true
-    echo "box: note — no host UUID source, so this box gets no stable id (#181)" >&2
+    echo "box: note — no host UUID source, so this box gets no stable id (#181), and while the box" >&2
+    echo "box: it was exported from is on this host too, the two may share a network identity (#311)" >&2
   fi
   # Placement: the artifact carries its profile list, but the isolation
   # contract is THIS host's box-profile profile. An export from this release
@@ -4164,12 +4176,13 @@ cmd_import() {
   # another NIC" (measured live), and the second box is left half-imported.
   # 'incus copy' regenerates the MAC on clone; import does not — so unset
   # every volatile hwaddr and let incus mint fresh ones at start. Host-side
-  # identity, the same reasoning as the in-guest machine-id reset below.
+  # identity, the same reasoning as the in-guest machine-id reset below. The
+  # vsock CID goes the same way: a program on the host knows a VM by it (#309).
   local k config
   config="$(incus config show "$target" 2>/dev/null || true)"
   while IFS= read -r k; do
     incus config unset "$target" "$k"
-  done < <(awk -F: '/^ *volatile\..*\.hwaddr:/ { gsub(/ /, "", $1); print $1 }' <<<"$config")
+  done < <(awk -F: '/^ *volatile\.(.*\.hwaddr|vsock_id):/ { gsub(/ /, "", $1); print $1 }' <<<"$config")
   incus start "$target"
   wait_agent "$target"
   # The same trust boundary as a clone: the artifact's machine-id rides in
