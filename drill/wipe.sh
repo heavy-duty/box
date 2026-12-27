@@ -53,7 +53,7 @@ PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su
 
 read_projects() {
   local inventory
-  if ! inventory="$(incus project list --format csv --columns n 2>/dev/null)" \
+  if ! inventory="$(timeout -k 5 30 incus project list --format csv --columns n </dev/null 2>/dev/null)" \
     || [ -z "$inventory" ]; then
     say "project inventory FAILED — cannot wipe or verify every project"
     return 1
@@ -80,9 +80,15 @@ EOF
   case "$reply" in y|Y|yes) ;; *) echo "stopped."; exit 1 ;; esac
 fi
 
-command -v incus >/dev/null || { say "incus is not installed — nothing box-shaped can exist; only firewall crumbs checked."; }
+# As in teardown-host: a sudo that refuses is found out before the boxes are
+# gone, and an Incus that never answers does not hold the run up (#312).
+$SUDO true || { say "root is needed, and sudo refused. Nothing was removed."; exit 1; }
+has_incus=""; ! command -v incus >/dev/null || has_incus=1
+incus() { timeout -k 5 120 incus "$@" </dev/null; }
 
-if command -v incus >/dev/null; then
+[ -n "$has_incus" ] || { say "incus is not installed — nothing box-shaped can exist; only firewall crumbs checked."; }
+
+if [ -n "$has_incus" ]; then
   read_projects || exit 1
   # --- instances: both tags, then every name the drill has ever used --------
   # One delete at a time — a multi-name 'incus delete' aborts at the first
@@ -141,7 +147,7 @@ fi
 
 # Whatever still holds boxnet may be running: its firewall stays (#312). An Incus
 # that stopped answering has not said that boxnet is gone.
-if command -v incus >/dev/null && ! timeout -k 5 30 incus --project default network list -f csv >/dev/null 2>&1; then
+if [ -n "$has_incus" ] && ! timeout -k 5 30 incus --project default network list -f csv >/dev/null 2>&1; then
   say "NOT clean — Incus does not answer, so box's firewall was left in place"
   exit 1
 fi
@@ -167,7 +173,8 @@ done
 # deleted by its own text, which UFW takes on or off. Captured, not piped (#102).
 ufw_rules() {
   local added
-  added="$($SUDO ufw show added 2>/dev/null)" || return 0
+  command -v ufw >/dev/null || return 0
+  added="$($SUDO ufw show added 2>/dev/null)" || return 1
   sed -nE "/^ufw [^']* on (boxnet|claudenet)( |\$)/{s/^ufw /delete /;s/^delete route /route delete /;p}" <<<"$added"
 }
 while IFS= read -r rule; do
@@ -184,7 +191,7 @@ fi
 
 # --- verdict: assert the ABSENCE, don't trust the removals' exit codes -------
 left=""
-if command -v incus >/dev/null; then
+if [ -n "$has_incus" ]; then
   read_projects || exit 1
   for project in $projects; do
     for tag in "user.box=1" "user.claudebox=1"; do
@@ -196,11 +203,18 @@ if command -v incus >/dev/null; then
   done
   for net in boxnet claudenet; do incus --project default network show "$net" >/dev/null 2>&1 && left="$left $net"; done
 fi
-for t in "inet box" "bridge box" "inet claudebox" "bridge claudebox"; do
-  # shellcheck disable=SC2086
-  $SUDO nft list table $t >/dev/null 2>&1 && left="$left nft:${t// /-}"
-done
-[ -z "$(ufw_rules)" ] || left="$left ufw-rules"
+# Rules that cannot be read are not gone.
+if ! command -v nft >/dev/null; then
+  :
+elif tables="$($SUDO nft list tables 2>/dev/null)"; then
+  for t in "inet box" "bridge box" "inet claudebox" "bridge claudebox"; do
+    grep -qxF "table $t" <<<"$tables" && left="$left nft:${t// /-}"
+  done
+else
+  left="$left nft(cannot be read)"
+fi
+if ! rules="$(ufw_rules)"; then left="$left ufw(cannot be read)"
+elif [ -n "$rules" ]; then left="$left ufw-rules"; fi
 if [ -n "$left" ]; then
   say "NOT clean — still present:$left"
   exit 1

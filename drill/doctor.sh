@@ -104,6 +104,12 @@ gw_squat_signature() {
 # chain is interface-scoped (no gateway address to go stale).
 ufw_dns_findings() {
   local status="$1" net="$2" gw="$3" allows stale
+  # What boxes send on to the internet is routed, whatever the default for
+  # incoming is, and UFW denies that too unless told otherwise.
+  if ! grep -qE '^Default: .*allow \(routed\)' <<<"$status" \
+     && ! grep -qE "^Anywhere +ALLOW FWD +Anywhere on $net *\$" <<<"$status"; then
+    printf 'UFW is active with NO route allow for %s — boxes have no internet\n' "$net"
+  fi
   # A default of allow lets DNS through without a rule.
   if grep -q '^Default: allow (incoming)' <<<"$status"; then return 0; fi
   allows="$(printf '%s\n' "$status" | awk -v net="$net" '
@@ -588,7 +594,7 @@ if command -v ufw >/dev/null 2>&1; then
       inf "the bridge moved (#80's escape hatch), or UFW was turned on or reset, since box-firewall last ran"
       inf "fix:  sudo systemctl restart box-firewall   (it converges the UFW allows off the live bridge)"
     else
-      ok "box DNS to the gateway ($ufw_gw) survives UFW"
+      ok "box DNS to the gateway ($ufw_gw) survives UFW, and so does what boxes send on"
     fi
   fi
 fi

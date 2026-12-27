@@ -2828,6 +2828,14 @@ rs_reset; mkdir -p "$RS/sudoers.d" "$RS/shares"; echo rule >"$RS/sudoers.d/box-s
 check "revoke: a shared tenant's sudoers rule and record go with the revoke (#287)" 0 "share: removed" \
   env BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc
 check "revoke: ...the rule file is gone" 1 "" test -e "$RS/sudoers.d/box-share-svc"
+# A purge that stops at processes it cannot end has taken the rule that lets
+# members start them (#318).
+rs_reset; : >"$RS/state/service"; : >"$RS/state/pool"; echo rule >"$RS/sudoers.d/box-share-svc"; echo staging >"$RS/shares/svc"
+mkdir "$RS/alive"; printf '#!/bin/sh\n' >"$RS/alive/pgrep"; for c in pkill loginctl sleep; do cp "$RS/alive/pgrep" "$RS/alive/$c"; done; chmod +x "$RS/alive"/*
+check "revoke --purge: refuses under processes that stay (#318)" 1 "refusing to purge under them" \
+  env BOX_YES=1 BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/alive:$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc --purge
+check "revoke --purge: ...with the share rule gone already (#318)" 1 "" test -e "$RS/sudoers.d/box-share-svc"
+rm -f "$RS/sudoers.d/box-share-svc"
 rs_reset; mkdir "$RS/sudoers.d/box-share-svc"; echo staging >"$RS/shares/svc"   # a rule that rm refuses
 check "revoke: a share rule that cannot be removed fails the revoke (#318)" 1 "" \
   env BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc
@@ -8476,7 +8484,8 @@ check "doctor: ...and nothing is called missing (#312)" 1 "" docfw_unread
 D_UFW=$'Status: active\nLogging: on (low)\nDefault: deny (incoming), allow (outgoing), deny (routed)\n'
 check "doctor: a UFW turned on after host setup drops the boxes' DNS (#312)" 1 "NO DNS allow for boxnet" docfw FAKE_DOC_UFW="$D_UFW"
 check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart box-firewall" docfw FAKE_DOC_UFW="$D_UFW"
-check "doctor: ...but not one that allows incoming (#312)" 0 "survives UFW" docfw FAKE_DOC_UFW="${D_UFW/deny (incoming)/allow (incoming)}"
+check "doctor: ...and one that allows incoming, which still keeps boxes off the internet (#312)" 1 "NO route allow for boxnet" docfw FAKE_DOC_UFW="${D_UFW/deny (incoming)/allow (incoming)}"
+check "doctor: ...but not with box's route rule (#312)" 0 "survives UFW" docfw FAKE_DOC_UFW="${D_UFW/deny (incoming)/allow (incoming)}Anywhere                   ALLOW FWD   Anywhere on boxnet"
 check "doctor: a boxnet that came up after box-firewall has dead doors (#312)" 1 "DIRTY route_localnet is off on boxnet" docfw FAKE_DOC_LOCALNET=0
 docfw_down() { ( export FAKE_DOC_CHAINS=none; DOC_LIVE=""; rundoctor "$DFW" ) | grep -qF "MISSING"; }
 check "doctor: ...nor while boxnet is not up (#312)" 1 "" docfw_down
@@ -8800,12 +8809,12 @@ U_OLDGW="$U_HDR
 10.88.0.1 53/tcp on boxnet ALLOW       Anywhere
 10.88.0.1 53/udp on boxnet ALLOW       Anywhere
 67/udp on boxnet           ALLOW       Anywhere
-Anywhere on boxnet         ALLOW FWD   Anywhere"
+Anywhere                   ALLOW FWD   Anywhere on boxnet"
 U_LIVEGW="$U_HDR
 10.89.0.1 53/tcp on boxnet ALLOW       Anywhere
 10.89.0.1 53/udp on boxnet ALLOW       Anywhere
 67/udp on boxnet           ALLOW       Anywhere
-Anywhere on boxnet         ALLOW FWD   Anywhere"
+Anywhere                   ALLOW FWD   Anywhere on boxnet"
 BX88='5: boxnet    inet 10.88.0.1/24 scope global boxnet'
 BX89='5: boxnet    inet 10.89.0.1/24 scope global boxnet'
 
@@ -8927,6 +8936,7 @@ nft add table inet box
 nft add chain inet box input { type filter hook input priority -5 ; }
 nft flush chain inet box input
 nft add rule inet box input iifname boxnet ct state established,related ct direction reply accept
+nft add rule inet box input iifname boxnet fib daddr . iif type != { local, broadcast } drop
 nft add rule inet box input iifname boxnet udp dport { 53, 67 } accept
 nft add rule inet box input iifname boxnet tcp dport 53 accept
 nft add rule inet box input iifname boxnet drop
@@ -9089,7 +9099,13 @@ check "ufw findings: ...naming the address it points at" \
 check "ufw findings: an active UFW with none of box's rules is a drop (#312)" \
   0 "NO DNS allow" ufwsig "$U_FRESH" boxnet 10.89.0.1
 U_ALLOW="${U_FRESH/active/active$'\n'Default: allow (incoming), allow (outgoing), deny (routed)}"
-check "ufw findings: ...but not one that allows incoming (#312)" 0 "" noufwsig "$U_ALLOW" boxnet 10.89.0.1
+check "ufw findings: ...one that allows incoming still denies what is routed (#312)" 0 "NO route allow" ufwsig "$U_ALLOW" boxnet 10.89.0.1
+check "ufw findings: ...and with a route allow for another bridge (#312)" 0 "NO route allow" ufwsig "$U_ALLOW
+Anywhere                   ALLOW FWD   Anywhere on boxnet9       " boxnet 10.89.0.1
+check "ufw findings: ...but not with box's (#312)" 0 "" noufwsig "$U_ALLOW
+Anywhere                   ALLOW FWD   Anywhere on boxnet        " boxnet 10.89.0.1
+check "ufw findings: ...nor where routed is allowed by default (#312)" 0 "" noufwsig "${U_ALLOW/deny (routed)/allow (routed)}" boxnet 10.89.0.1
+check "ufw findings: a lost route allow is said beside a DNS allow that is there (#312)" 0 "NO route allow" ufwsig "${U_LIVEGW%$'\n'*}" boxnet 10.89.0.1
 # A stale allow left BESIDE the live one still gets named (residue, not a drop).
 U_BOTH="$U_LIVEGW
 10.88.0.1 53/tcp on boxnet ALLOW       Anywhere"
@@ -11719,7 +11735,7 @@ cat > "$TDR/nft" <<'SHIM'
 #!/bin/sh
 echo "${0##*/} $*" >> "$TD_LOG"
 case "${0##*/} $*" in
-  "ufw show added") [ -n "${TD_NOUFW:-}" ] || { [ -z "${TD_KEEPUFW:-}" ] && grep -q '^ufw delete' "$TD_LOG"; } || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
+  "ufw show added") [ -z "${TD_BADUFW:-}" ] || exit 1; [ -n "${TD_NOUFW:-}" ] || { [ -z "${TD_KEEPUFW:-}" ] && grep -q '^ufw delete' "$TD_LOG"; } || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
   "nft list table inet box") [ -n "${TD_NFT:-}" ] ;;
   "nft list tables") [ -z "${TD_NONFT:-}" ] || exit 1; echo "table inet incus"; [ -z "${TD_NFT:-}" ] || echo "table inet box" ;;
   "nft list table "*) exit 1 ;;
@@ -11736,6 +11752,7 @@ done
 check "teardown-host: is not complete with a table of box's left (#312)" 1 "still there: table inet box" nosudo 0 host/teardown-host.sh TD_NFT=1
 check "teardown-host: ...or a UFW rule (#312)" 1 "still there: UFW rules" nosudo 0 host/teardown-host.sh TD_KEEPUFW=1
 check "teardown-host: ...or rules that cannot be read (#312)" 1 "cannot read the nft rules" nosudo 0 host/teardown-host.sh TD_NONFT=1
+check "teardown-host: ...or UFW's that cannot (#312)" 1 "cannot read UFW's rules" nosudo 0 host/teardown-host.sh TD_BADUFW=1
 purge() { TDARG=--purge-incus nosudo 0 host/teardown-host.sh "$@"; }
 check "teardown-host: --purge-incus uninstalls an Incus with nothing in it (#312)" 0 "Teardown complete" purge
 check "teardown-host: ...really (#312)" 0 "" grep -qx 'apt-get purge -y incus' "$TDW/log"
@@ -11758,12 +11775,17 @@ cat > "$TDR/incus" <<'SHIM'
 case "$*" in
   "project list --format csv --columns n") echo default ;;
   *"network list -f csv") [ -z "${TD_DIES:-}" ] ;;
+  *" list "*) [ -z "${TD_HANG:-}" ] || { sleep 3; echo slept >> "$TD_LOG"; } ;;
   *) exit 1 ;;
 esac
 SHIM
 check "wipe: root without sudo finds a clean host clean (#312)" 0 "clean — no trace" nosudo 0 drill/wipe.sh TD_NOUFW=1
 check "wipe: ...and one with box's rules left not (#312)" 1 "still present: nft:inet-box ufw-rules" nosudo 0 drill/wipe.sh TD_NFT=1 TD_KEEPUFW=1
 check "wipe: ...having tried to remove them (#312)" 0 "" grep -qxF 'nft delete table inet box' "$TDW/log"
+check "wipe: nft rules that cannot be read are not clean (#312)" 1 "nft(cannot be read)" nosudo 0 drill/wipe.sh TD_NOUFW=1 TD_NONFT=1
+check "wipe: ...nor UFW's (#312)" 1 "ufw(cannot be read)" nosudo 0 drill/wipe.sh TD_BADUFW=1
+nosudo 0 drill/wipe.sh TD_NOUFW=1 TD_HANG=1 >/dev/null
+check "wipe: does not wait for an Incus that never answers (#312)" 1 "" grep slept "$TDW/log"
 check "wipe: an Incus that stops answering keeps the firewall (#312)" 1 "firewall was left in place" nosudo 0 drill/wipe.sh TD_DIES=1
 check "wipe: ...all of it (#312)" 1 "" grep -E '^(nft|systemctl) ' "$TDW/log"
 # The drill's note that host setup has nftables to install (#313): UFW does not
@@ -11816,10 +11838,13 @@ cat > "$WIPEWORK/sudo" <<'SHIM'
 #!/bin/sh
 [ -z "${WIPE_UFW:-}" ] || [ "$*" != "ufw show added" ] || { echo "$WIPE_UFW"; exit 0; }
 # Never execute a privileged command from this host-independent fixture.
+[ -z "${WIPE_NOSUDO:-}" ] || exit 1
+case "$*" in true|"nft list tables"|"ufw show added") exit 0 ;; esac
 exit 1
 SHIM
+printf '#!/bin/sh\nexit 1\n' > "$WIPEWORK/ufw"   # there; it is asked through sudo
 printf '#!/bin/sh\nexit 1\n' > "$WIPEWORK/ip"   # no boxnet link
-chmod +x "$WIPEWORK/incus" "$WIPEWORK/sudo" "$WIPEWORK/ip"
+chmod +x "$WIPEWORK/incus" "$WIPEWORK/sudo" "$WIPEWORK/ip" "$WIPEWORK/ufw"
 WIPELOG="$WIPEWORK/incus.log"
 WIPE_LOG="$WIPELOG" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" \
   bash "$ROOT/drill/wipe.sh" --yes >"$WIPEWORK/out" 2>&1
@@ -11838,6 +11863,10 @@ check "wipe: deletes profiles before the shared network" 0 "" \
 check "wipe: never deletes an unrelated profile" 1 "" grep -q 'profile delete default' "$WIPELOG"
 wipe_held() { WIPE_BOXNET=1 WIPE_LOG="$WIPEWORK/held.log" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
 check "wipe: a boxnet that stays keeps its firewall (#312)" 1 "its firewall was left in place" wipe_held
+wipe_nosudo() { WIPE_NOSUDO=1 WIPE_LOG="$WIPEWORK/nosudo.log" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
+: > "$WIPEWORK/nosudo.log"
+check "wipe: a sudo that refuses is found out first (#312)" 1 "Nothing was removed" wipe_nosudo
+check "wipe: ...before Incus is asked for anything (#312)" 0 "" test ! -s "$WIPEWORK/nosudo.log"
 wipe_ufw() { WIPE_UFW='ufw deny in on boxnet' WIPE_LOG="$WIPEWORK/ufw.log" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
 check "wipe: a UFW rule that stays is not clean (#312)" 1 "still present: ufw-rules" wipe_ufw
 
