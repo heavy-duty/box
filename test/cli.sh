@@ -3572,7 +3572,7 @@ case "$*" in
       GONE) ;; DEAD) printf 'a warning\nError: no \033[1mdaemon\n' >&2; exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
       *) echo "${FAKE_STATE:-RUNNING}" ;; esac ;;
   "exec work -- true")
-    if [ -n "${FAKE_AGENT_HANGS:-}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
+    if [ "$(grep -cx 'exec work -- true' "$WRLOG")" -le "${FAKE_AGENT_HANGS:-0}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
     [ "$(grep -cx 'exec work -- true' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ;;
   "exec work -- systemctl is-system-running --wait")
     # shellcheck disable=SC2206
@@ -3585,7 +3585,7 @@ case "$*" in
 esac
 SHIM
 chmod +x "$WRDIR/incus"
-sed 's/SECONDS - down)) -ge 30/SECONDS - down)) -ge 1/' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
+sed 's/SECONDS - down)) -ge 30/SECONDS - down)) -ge 1/; s/SECONDS + 15/SECONDS + 5/g' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
 wready() {   # wready [VAR=val ...] -- [flags]
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   : > "$WRDIR/log"
@@ -3596,6 +3596,8 @@ check "wait-ready: a box that takes exec is ready (#310)" 0 "ready: work" wready
 check "wait-ready: ...and its boot was not asked about (#310)" 0 "" wr_lacks is-system-running
 check "wait-ready: one whose agent answers later is waited for (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=3 --
 check "wait-ready: ...asked until then (#310)" 0 "3" grep -cx 'exec work -- true' "$WRDIR/log"
+check "wait-ready: one call that hangs is given up, and the next one answers (#310)" 0 "ready: work" wready FAKE_AGENT_HANGS=1 -- --timeout 20
+check "wait-ready: ...within the time that was asked for, when that is shorter (#310)" 3 "within 2 seconds" wready FAKE_AGENT_HANGS=9 -- --timeout 2
 check "wait-ready: time running out is exit 3 (#310)" 3 "not ready within 1 seconds" wready FAKE_AGENT_AFTER=99 -- --timeout 1
 check "wait-ready: a box that is stopped is exit 4 (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED --
 check "wait-ready: ...so is one in error (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --

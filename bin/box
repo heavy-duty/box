@@ -3348,7 +3348,8 @@ cmd_wait_ready() {
       [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list')"
       known=1 why=""
     fi
-    if ask exec "$inst" -- true; then
+    # 15 seconds at most: one call that hangs must not use up the whole wait.
+    if end=$((end < SECONDS + 15 ? end : SECONDS + 15)) ask exec "$inst" -- true; then
       [ -n "$booted" ] || { echo "ready: $box"; return 0; }
       down="" why=""
       # A guest that reboots here breaks the call, and the loop starts again.
