@@ -719,8 +719,8 @@ colon is written ./a:b.
 A shared tenant's members (box --as) use the same grammar, directories too: box
 reads and writes the host side AS THE MEMBER, before sudo, and hands the service
 only a tar stream, so the service never touches a host path for them (#287). A
-pulled stream is checked before it lands: one top entry, no absolute or '..'
-path, no symlink pointing outside the copied tree.
+pulled stream is checked before it lands: one top entry, itself no symlink, no
+absolute or '..' path, no symlink pointing outside the copied tree.
 
   box cp ./notes.md work:                  # → /root/notes.md
   box cp --user ops ./dist work:proj/dist  # → ~ops/proj/dist, owned by ops
@@ -1330,12 +1330,19 @@ as_cp() {
       *) echo "box: refusing the archive: '$n' is outside '$top'" >&2; return 1 ;;
     esac
   done <<<"$names"
-  if [ -n "$want" ] && [ "$top" != "$want" ]; then
-    echo "box: refusing the archive: it holds '$top', not '$want' — to take it anyway, name a destination that does not exist yet" >&2; return 1
-  fi
   mkdir -- "$tmp/x"
   # --no-same-permissions: no setuid or setgid bits, also when root copies.
   tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner --no-same-permissions || { echo "box: could not unpack what the box sent" >&2; return 1; }
+  # From here the name as it is on disk: tar's listing escapes an ñ in LC_ALL=C.
+  top="$(find "$tmp/x" -mindepth 1 -maxdepth 1 -printf '%f')"
+  [ -n "$top" ] || { echo "box: refusing the archive: no single top entry" >&2; return 1; }
+  if [ -n "$want" ] && [ "$top" != "$want" ]; then
+    echo "box: refusing the archive: it holds ${top@Q}, not '$want' — to take it anyway, name a destination that does not exist yet" >&2; return 1
+  fi
+  # Its target would be looked up beside it, among the member's own files.
+  if [ -L "$tmp/x/$top" ]; then
+    echo "box: refusing the archive: $bside is itself a symlink — copy what it points to" >&2; return 1
+  fi
   # Read whole, then judged: piped into grep -q, find dies of the first match
   # and the bad link passes. A directory that cannot be read is refused too.
   local links special
@@ -1352,7 +1359,13 @@ as_cp() {
   if [ -d "$final" ] && [ ! -L "$final" ]; then
     echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
   fi
+  # Only a directory that its owner may write to can be moved; its mode is put back.
+  local mode=""
+  if [ -d "$tmp/x/$top" ] && [ ! -w "$tmp/x/$top" ]; then
+    mode="$(stat -c %a -- "$tmp/x/$top")"; chmod u+w -- "$tmp/x/$top"
+  fi
   mv -fT -- "$tmp/x/$top" "$final" || return 1
+  [ -z "$mode" ] || chmod "$mode" -- "$final" || return 1
   echo "box: copied $bside → $final"
 }
 

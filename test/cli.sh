@@ -3359,6 +3359,9 @@ sent = {
     "through": top + [("e/l", L, "../../..", 0o777), ("e/l/landed", F, "", 0o644)],
     "hardlink": top + [("e/h", tarfile.LNKTYPE, "../../notes.md", 0o644)],
     "renamed": [(".bashrc", F, "", 0o644)],
+    "toplink": [("notes.md", L, ".bashrc", 0o777)],
+    "accent": [("informe-ñ.txt", F, "", 0o644)],
+    "closed": [("e", D, "", 0o500), ("e/f", F, "", 0o644)],
     "readonly": [("e", D, "", 0o755), ("e/d", D, "", 0o500), ("e/d/f", F, "", 0o400), ("e/l", L, "/etc", 0o777)],
 }
 with tarfile.open(out, "w") as t:
@@ -3386,6 +3389,15 @@ check "cp --as: a file sent through an earlier link is refused" 1 "could not unp
 check "cp --as: a hard link to a file outside is refused"       1 "could not unpack" evilcp hardlink work:e out1
 check "cp --as: a name nobody asked for does not land in a directory" 1 "it holds '.bashrc', not 'notes.md'" \
   evilcp renamed work:notes.md .
+check "cp --as: a symlink as the entry itself is refused in a directory" 1 "work:notes.md is itself a symlink" \
+  evilcp toplink work:notes.md .
+check "cp --as: ...and under a new name" 1 "work:notes.md is itself a symlink" evilcp toplink work:notes.md out1
+check "cp --as: ...the member's own notes.md is untouched" 0 "hello" cat "$AC/host/notes.md"
+accentcp() { LC_ALL=C evilcp accent work:informe-ñ.txt .; }
+check "cp --as: a name with an ñ arrives in LC_ALL=C" 0 "copied" accentcp
+check "cp --as: ...under that name" 0 "" test -f "$AC/host/informe-ñ.txt"
+check "cp --as: a read-only directory arrives" 0 "copied" evilcp closed work:e closed
+check "cp --as: ...whole, and still read-only" 0 "[500]" stat -c '[%a]' "$AC/host/closed" "$AC/host/closed/f"
 check "cp --as: a refused read-only tree is cleaned up too"     1 "points outside" evilcp readonly work:e out1
 check "cp --as: ...nothing of all these landed" 1 "" \
   bash -c "ls -A '$AC/host' | grep -E '^(out1|landed|\.bashrc|\.box-cp)'"
