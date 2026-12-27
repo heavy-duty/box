@@ -97,7 +97,7 @@ if [ -n "$has_incus" ]; then
 fi
 
 bash "$(dirname "$0")/../host/teardown-host.sh" --yes \
-  || { say "NOT clean — teardown-host.sh did not get to its end, see above"; exit 1; }
+  || { say "NOT clean — teardown-host.sh stopped, see above. What this script deleted before it is gone"; exit 1; }
 
 [ -n "$has_incus" ] || { say "clean — Incus is not installed, so no box can exist"; exit 0; }
 

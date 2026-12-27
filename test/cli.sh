@@ -11740,14 +11740,18 @@ case "$*" in
   "network list -f csv") echo 'eth0,physical,NO,,,,0,'; ! there || echo 'boxnet,bridge,YES,10.88.0.1/24,none,,2,CREATED' ;;
   "network show boxnet")
     there || exit 1
-    printf 'used_by:\n- /1.0/instances/mine\n- /1.0/profiles/box-profile\n'
+    printf 'used_by:\n- /1.0/profiles/box-profile\n'
+    grep -q '^incus.* delete -f mine' "$TD_LOG" || printf -- '- /1.0/instances/mine\n'
+    [ -z "${TD_USES:-}" ] || printf -- '- /1.0/%s\n' "$TD_USES"
     [ -z "${TD_GRANT:-}" ] || printf -- '- /1.0/instances/web?project=user-0\n- /1.0/profiles/box-profile?project=user-0\n'
     [ -z "${TD_LAB:-}" ] || printf -- '- /1.0/instances/web?project=root\n'
     [ -z "${TD_GONE:-}" ] || printf -- '- /1.0/profiles/box-profile?project=user-%s\n' "$TD_GONE" ;;
+  "network acl show box-isolate")
+    printf 'ingress:\n- action: drop\nused_by:\n- /1.0/networks/boxnet\n'; [ -z "${TD_ACL:-}" ] || printf -- '- /1.0/networks/labbr\n' ;;
   "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || [ "$p" != "${TD_PROFILE_IN:-default}" ] || echo 'box-profile,,1' ;;
   "project show "*) [ -n "${TD_NONAME:-}" ] || echo 'description: User restricted project for "gig" (4000000001)' ;;
   "list user.box=1 "*) [ -z "${TD_NOLIST:-}" ] || exit 1; [ "$p" != default ] || grep -q '^incus.* delete -f mine' "$TD_LOG" || echo mine ;;
-  "list user.claudebox=1 "*) ;;
+  "list user.claudebox=1 "*) [ -z "${TD_OLD:-}" ] || printf 'mine\nold\n' ;;
   "info twin") [ "$p" = "${TD_TWIN:-}" ] && ! grep -q '^incus.* delete -f twin' "$TD_LOG" ;;
   "info "*) exit 1 ;;
   "delete -f twin") [ -z "${TD_TWINSTAYS:-}" ] ;;
@@ -11772,23 +11776,32 @@ check "teardown-host: ...or, for an account that is gone, the two that work (#31
 check "teardown-host: ...also where Incus has no name for it (#312)" 1 \
   "sudo useradd -M -u 4000000001 <its old name>; box revoke" teardown TD_GONE=4000000001 TD_NONAME=1
 check "teardown-host: ...before anything is removed (#312)" 1 "" grep -E 'delete|sudo' "$TDW/log"
+# Nor is the admin's own to lose: named, with box's boxes still there (#312).
+for k in TD_USES=instances/web TD_USES=instances/mine2 TD_USES=profiles/lab TD_USES=profiles/box-profile2 TD_USES=networks/vlan5 TD_ACL=networks/labbr; do
+  check "teardown-host: what is not box's refuses it, by name (#312): $k" 1 "  ${k#*=}   (not of box: take boxnet" teardown "$k"
+  check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -E 'delete|sudo' "$TDW/log"
+done
+refused() { grep -c "^  " "$TDW/refused"; }
+teardown TD_USES=instances/web TD_GRANT=1 > "$TDW/refused"
+check "teardown-host: ...beside a granted user's project, and nothing of box's own (#312)" 0 "2" refused
+check "teardown-host: a box is one by either tag, and deleted once (#312)" 0 "Teardown complete" teardown TD_OLD=1 TD_USES=instances/old
+td_deleted() { sed -n 's/^incus delete -f //p' "$TDW/log" | paste -sd' '; }
+check "teardown-host: ...really (#312)" 0 "" test "$(td_deleted)" = "mine old"
 for k in TD_KEEP TD_LINK; do
   check "teardown-host: a boxnet that stays ends it (#312): $k" 1 "its firewall was left in place" teardown $k=1
   check "teardown-host: ...with the firewall still there (#312): $k" 1 "" grep 'sudo [^t]' "$TDW/log"
 done
 teardown TD_LAB=1 > "$TDW/lab"
-check "teardown-host: a project that box grant did not make is only named (#312)" 0 "" grep -qx '  root' "$TDW/lab"
+check "teardown-host: a project that box grant did not make is only named (#312)" 0 "" grep -qx '  project root' "$TDW/lab"
 # What Incus does not say is not a "no" (#312).
-for k in TD_DEAD=1 TD_HANG=1 TD_PROJECT=user-1000; do
+for k in TD_DEAD=1 TD_HANG=1 TD_NOLIST=1 TD_PROJECT=user-1000; do
   check "teardown-host: an Incus that does not answer, or not to this user, ends it (#312): $k" 1 "Nothing was removed" teardown $k
   check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -E 'delete|sudo' "$TDW/log"
 done
 check "teardown-host: a sudo that refuses is found out first (#312)" 1 "Nothing was removed" teardown TD_NORIGHT=1
 check "teardown-host: ...with the boxes still there (#312)" 1 "" grep delete "$TDW/log"
-for k in TD_NOLIST TD_DIES; do
-  check "teardown-host: an Incus that stops answering keeps the firewall (#312): $k" 1 "firewall was left in place" teardown $k=1
-  check "teardown-host: ...all of it (#312): $k" 1 "" grep 'sudo [^t]' "$TDW/log"
-done
+check "teardown-host: an Incus that stops answering keeps the firewall (#312)" 1 "firewall was left in place" teardown TD_DIES=1
+check "teardown-host: ...all of it (#312)" 1 "" grep 'sudo [^t]' "$TDW/log"
 check "teardown-host: a profile that stays is named (#312)" 1 "Incus still has: box-profile" teardown TD_PROFILE=1
 check "teardown-host: goes through where the admin's boxes are all there is (#312)" 0 "Teardown complete" teardown TD_NONE=1
 check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'sudo nft delete table inet box' "$TDW/log"
@@ -11860,6 +11873,7 @@ for k in 'incus network delete claudenet' 'incus network acl delete claude-isola
 done
 wipe_unclean() { local o rc; o="$(wipe "$@")"; rc=$?; echo "$o"; [ "$rc" = 1 ] && ! grep -q "clean — " <<<"${o//NOT clean — }"; }
 check "wipe: a teardown-host that refuses is passed on (#312)" 0 "NOT clean — teardown-host.sh" wipe_unclean TD_LAB=1
+check "wipe: ...also for a container of the admin's own (#312)" 0 "deleted before it is gone" wipe_unclean TD_USES=instances/web
 check "wipe: ...with the firewall still there (#312)" 1 "" grep -E '^(nft|systemctl) ' "$TDW/log"
 check "wipe: a box that stays is not clean" 0 "still present: twin@user-1000" wipe_unclean TD_TWIN=user-1000 TD_TWINSTAYS=1
 check "wipe: ...nor a profile in another project" 0 "still present: box-profile@user-1001" wipe_unclean TD_PROFILE=1 TD_PROFILE_IN=user-1001
