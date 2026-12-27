@@ -635,7 +635,8 @@ It returns when 'box exec' works: for a VM that is when its guest agent
 answers, for a container when it runs. With --booted it goes on until the
 guest's systemd has finished starting, and a system that started with failed
 units counts as booted, with a line that says so. --timeout is in seconds, 300
-unless given.
+unless given. The answer can come up to 12 seconds later than that, because a
+call to Incus that hangs is given time to end.
 
 Exit status: 0 ready, 3 not ready in time, 4 the box is stopped or failed. The
 4 is given once the box has been down for 30 seconds: a box that restarts
@@ -3288,7 +3289,7 @@ ask() {
 # place that changes. Callers get the exit status either way.
 cmd_wait_ready() {
   need_name
-  local box="${args[0]}" limit="${wait_timeout:-300}" end down="" why="" said="" call=""
+  local box="${args[0]}" limit="${wait_timeout:-300}" end known="" down="" why="" said="" call=""
   [ ${#args[@]} -eq 1 ] || usage_error "usage: $(synopsis_of wait-ready)"
   [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || usage_error "--timeout takes whole seconds, at least 1 (got '$limit')"
   end=$((SECONDS + limit)); inst="$(iname_of "$box")"
@@ -3297,14 +3298,16 @@ cmd_wait_ready() {
   trap 'kill "$call" 2>/dev/null || true; exit 129' HUP
   trap 'kill "$call" 2>/dev/null || true; exit 130' INT
   trap 'kill "$call" 2>/dev/null || true; exit 143' TERM
-  # resolve_box's question, asked here because an Incus that hangs has to count
-  # against --timeout.
-  ask config get --expanded "$inst" user.box || true
-  if [ "$said" != 1 ]; then
-    [ "$SECONDS" -ge "$end" ] || die "no such box: $box (see 'box list')"
-    why="Incus did not answer"
-  fi
   while [ "$SECONDS" -lt "$end" ]; do
+    # resolve_box's question, asked here because an Incus that hangs or restarts
+    # has to count against --timeout: only a list that was read says "no box".
+    if [ -z "$known" ]; then
+      if ! ask list "$remote^$box\$" --format csv --columns n,user.box; then
+        why="Incus did not answer"; sleep 1; continue
+      fi
+      [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list')"
+      known=1 why=""
+    fi
     if ask exec "$inst" -- true; then
       [ -n "$booted" ] || { echo "ready: $box"; return 0; }
       down="" why=""

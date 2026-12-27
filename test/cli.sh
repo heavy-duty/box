@@ -3542,7 +3542,12 @@ printf '%s\n' "$*" >> "$WRLOG"
 case "$*" in
   "config get --expanded work user.box")
     if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
+    [ -z "${FAKE_REFUSED:-}" ] || exit 1
     echo "${FAKE_TAG-1}" ;;
+  "list ^work$ --format csv --columns n,user.box")
+    if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
+    [ "$(grep -c 'n,user.box$' "$WRLOG")" -gt "${FAKE_REFUSED:-0}" ] || exit 1
+    [ -n "${FAKE_ABSENT:-}" ] || echo "work,${FAKE_TAG-1}" ;;
   "list "*) case "${FAKE_STATE:-RUNNING}" in
       GONE) ;; DEAD) exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
       *) echo "${FAKE_STATE:-RUNNING}" ;; esac ;;
@@ -3585,7 +3590,7 @@ check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310
 mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
 #!/bin/sh
 case "$*" in
-  "config get --expanded lab:work user.box") echo 1 ;;
+  'list lab:^work$ '*user.box) echo work,1 ;;
   'list lab:^work$ '*) echo STOPPED ;;
   "exec "*) exit 1 ;;
 esac
@@ -3649,6 +3654,11 @@ check "wait-ready: an Incus that fails is named at the end (#310)" 3 "(Incus did
 check "wait-ready: ...and a box that is gone (#310)" 3 "(there is no box of that name any more)" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=GONE
 check "wait-ready: somebody else's instance is refused (#310)" 1 "no such box: work" wready FAKE_TAG= --
+check "wait-ready: ...and a name that the list does not have (#310)" 1 "no such box: work" wready FAKE_ABSENT=1 --
+check "wait-ready: an Incus that refuses the connection first is waited for (#310)" 0 "ready: work" wready FAKE_REFUSED=2 --
+check "wait-ready: ...and one that never takes it is exit 3, not 'no such box' (#310)" 3 "(Incus did not answer)" \
+  wready FAKE_REFUSED=999 -- --timeout 2
+check "wait-ready: the help says that the answer can be late (#310)" 0 "12 seconds later" "$BOX" help wait-ready
 check "wait-ready: an empty --timeout is refused (#310)" 2 "--timeout needs a value" wready -- --timeout ""
 check "wait-ready: no name is a usage error (#310)" 2 "usage: box wait-ready" "$BOX" wait-ready
 check "wait-ready: --timeout wants seconds (#310)" 2 "whole seconds" wready -- --timeout 5m
