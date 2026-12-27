@@ -36,6 +36,8 @@ else
   exit 1
 fi
 PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su'
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
 
 echo "This removes ALL boxes (uncommitted work in them is lost), the"
 echo "boxnet/claudenet networks, ACLs, profiles, and the box firewall rules"

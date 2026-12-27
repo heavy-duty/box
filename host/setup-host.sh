@@ -53,6 +53,8 @@ else
   exit 1
 fi
 PATH="$PATH:/usr/sbin:/sbin"   # nft and usermod, for a root who came by a plain 'su'
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
 # This host's Incus, in its default project, whatever the client has saved (#312).
 export INCUS_PROJECT=default INCUS_REMOTE=local
 
@@ -252,6 +254,10 @@ case "$BOX_STORAGE_SOURCE" in
      echo "       Nothing was changed." >&2
      exit 1 ;;
 esac
+
+# A sudo that refuses is found out here. Every run needs it further down, where a
+# failure would read as something else, as firewall rules that are gone (#312).
+$SUDO true || { echo "ERROR: host setup needs root, and sudo refused. Nothing was changed." >&2; exit 1; }
 
 # apt, unattended-safe. install.sh now runs us without a human watching, and
 # a fresh cloud image has apt-daily/unattended-upgrades holding the dpkg lock

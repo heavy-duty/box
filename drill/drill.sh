@@ -145,6 +145,8 @@ SELF="$(readlink -f "$0")"
 # anywhere else must still drill the tree the script belongs to rather than
 # whichever directory the operator happened to be standing in.
 CHECKOUT="$(cd -- "$(dirname -- "$SELF")/.." && pwd)"
+# shellcheck source=SCRIPTDIR/../host/interrupt.sh
+. "$CHECKOUT/host/interrupt.sh"
 # A full drill is an admin rehearsal of the host stack, and that stack lives in
 # the default project. INCUS_PROJECT overrides the client's saved project
 # without rewriting ~/.config/incus/config.yml, so an admin who was last using
@@ -1539,7 +1541,7 @@ EOF
   # Say what we are waiting for, and give up rather than hang forever.
   if ! command -v incus >/dev/null 2>&1; then
     inf "installing incus (waiting for the apt lock if a background upgrade holds it)…"
-    if ! sudo DEBIAN_FRONTEND=noninteractive timeout 600 \
+    if ! sudo DEBIAN_FRONTEND=noninteractive timeout --foreground 600 \
            apt-get -o DPkg::Lock::Timeout=300 install -y incus; then
       echo "drill: 'apt-get install incus' failed or timed out." >&2
       echo "  a background apt job usually holds the lock. check with:" >&2
@@ -1670,7 +1672,7 @@ left="$(incus list --format csv --columns n 2>/dev/null | tr '\n' ' ')"
 # proves is idempotency: a second run over a cleaned host is a no-op that
 # restores the stack rather than a fresh build.
 inf "running setup-host.sh (post-clean convergence: restores dns.mode and any reverted mutations)…"
-if ! timeout -k 10 300 "$BOX_SHARE/current/host/setup-host.sh"; then
+if ! timeout --foreground -k 10 300 "$BOX_SHARE/current/host/setup-host.sh"; then
   echo "drill: setup-host.sh failed or timed out (>5 min)." >&2
   echo "  it should take seconds on a host that already has incus. usual causes:" >&2
   echo "    · instances still attached to boxnet while its ACLs are reconfigured" >&2

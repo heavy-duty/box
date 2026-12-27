@@ -41,6 +41,9 @@ case "${1:-}" in
   *) echo "usage: doctor.sh [--fix | --pin-dns]"; exit 2 ;;
 esac
 
+# shellcheck source=SCRIPTDIR/../host/interrupt.sh
+. "$(dirname "$0")/../host/interrupt.sh"
+
 bad=0
 # Colour resolved once, and dropped for NO_COLOR (set, any value, per the
 # convention) or a stdout that is not a terminal (#152). A doctor report is
@@ -250,8 +253,8 @@ pool_findings() {
 # bridge and the captured gateway exist only in the guest's kernel.
 probe_sig() {
   local b="$1" routes addrs sig line
-  routes="$(timeout -k 5 20 incus exec "$b" -- ip -4 route show </dev/null 2>/dev/null)"
-  addrs="$(timeout -k 5 20 incus exec "$b" -- ip -4 -o addr show </dev/null 2>/dev/null)"
+  routes="$(timeout --foreground -k 5 20 incus exec "$b" -- ip -4 route show </dev/null 2>/dev/null)"
+  addrs="$(timeout --foreground -k 5 20 incus exec "$b" -- ip -4 -o addr show </dev/null 2>/dev/null)"
   if [ -z "$routes" ]; then
     inf "could not read routes inside '$b' — the #80 signature was not probed"
     return 0
@@ -289,7 +292,7 @@ if [ -n "$sig" ]; then
 else
   ok "the default gateway is not held locally, and the uplink subnet has one connected route"
 fi
-timeout 10 incus list >/dev/null 2>&1 || {
+timeout --foreground 10 incus list >/dev/null 2>&1 || {
   echo "doctor: the incus daemon is not answering (see issue #26 for recovery):"
   echo "  sudo pkill -9 -f 'incusd shutdown'"
   echo "  sudo systemctl stop incus.service incus.socket"
@@ -353,12 +356,12 @@ if [ "$TIER" = restricted ]; then
            | awk -F, '$2 == "RUNNING" { print $1; exit }')"
   if [ -n "$probe" ]; then
     inf "probing inside '$probe':"
-    if timeout -k 5 25 incus exec "$probe" -- curl -sS -m 10 -o /dev/null https://1.1.1.1 </dev/null 2>/dev/null; then
+    if timeout --foreground -k 5 25 incus exec "$probe" -- curl -sS -m 10 -o /dev/null https://1.1.1.1 </dev/null 2>/dev/null; then
       routing=1; ok "reaches 1.1.1.1 by address — egress routing is fine"
     else
       routing=0; no "cannot reach 1.1.1.1 by address — egress routing is broken (an admin problem: box doctor as admin)"
     fi
-    if timeout -k 5 25 incus exec "$probe" -- getent hosts deb.debian.org </dev/null >/dev/null 2>&1; then
+    if timeout --foreground -k 5 25 incus exec "$probe" -- getent hosts deb.debian.org </dev/null >/dev/null 2>&1; then
       ok "resolves deb.debian.org — DNS works"
       # Egress broken while DNS resolves is #80's fingerprint: an impostor
       # dnsmasq on a captured gateway address answers names happily (it
@@ -968,19 +971,19 @@ if [ -n "$probe" ] && [ "$FIX" != 1 ]; then
   # timeout's TERM never takes (hence -k), and ^C is forwarded INTO the box
   # instead of killing the script. The drill learned this in #22; same rule here.
   inf "probing inside '$probe' — this separates DNS from routing, which is the whole question:"
-  inf "its resolv.conf: $(timeout -k 5 20 incus exec "$probe" -- sh -c 'grep -m2 nameserver /etc/resolv.conf' </dev/null 2>/dev/null | tr '\n' ' ')"
+  inf "its resolv.conf: $(timeout --foreground -k 5 20 incus exec "$probe" -- sh -c 'grep -m2 nameserver /etc/resolv.conf' </dev/null 2>/dev/null | tr '\n' ' ')"
 
   # Routing is probed by ADDRESS against the public internet, NOT by pinging
   # the gateway: box-firewall.sh drops everything from a box to the host
   # except DNS/DHCP, so ICMP to 10.88.0.1 fails BY DESIGN on a healthy host.
   # A gateway ping here is a check that can only ever lie.
-  if timeout -k 5 25 incus exec "$probe" -- curl -sS -m 10 -o /dev/null https://1.1.1.1 </dev/null 2>/dev/null; then
+  if timeout --foreground -k 5 25 incus exec "$probe" -- curl -sS -m 10 -o /dev/null https://1.1.1.1 </dev/null 2>/dev/null; then
     routing=1; ok "reaches 1.1.1.1 by address — egress routing is fine"
   else
     routing=0; no "cannot reach 1.1.1.1 by address — egress routing is broken (this is not DNS)"
   fi
 
-  if timeout -k 5 25 incus exec "$probe" -- getent hosts deb.debian.org </dev/null >/dev/null 2>&1; then
+  if timeout --foreground -k 5 25 incus exec "$probe" -- getent hosts deb.debian.org </dev/null >/dev/null 2>&1; then
     ok "resolves deb.debian.org — DNS works"
     # The OTHER split from the one below: egress broken while DNS resolves is
     # #80's fingerprint — an impostor dnsmasq on a captured gateway address

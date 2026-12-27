@@ -137,6 +137,8 @@ else
   exit 1
 fi
 PATH="$PATH:/usr/sbin:/sbin"   # usermod and visudo, for a root who came by a plain 'su'
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
 # This host's Incus, in its default project, whatever the client has saved (#312).
 export INCUS_PROJECT=default INCUS_REMOTE=local
 
@@ -380,7 +382,7 @@ if ! incus project show "$project" >/dev/null 2>&1 </dev/null; then
   touch_rc=0
   for attempt in 1 2 3; do
     touch_rc=0
-    touch_err="$(run_as_incus timeout 60 incus project list 2>&1 >/dev/null)" || touch_rc=$?
+    touch_err="$(run_as_incus timeout --foreground 60 incus project list 2>&1 >/dev/null)" || touch_rc=$?
     if [ "$touch_rc" -eq 0 ] || [ "$touch_rc" -eq 124 ]; then break; fi
     if incus project show "$project" >/dev/null 2>&1 </dev/null; then break; fi
     [ "$attempt" -eq 3 ] || sleep 2
@@ -567,10 +569,10 @@ fi
 # would answer from the shared default project — a green that proves the
 # convergence nothing at all.
 if [ -n "$user_socket" ]; then
-  run_as_incus timeout 30 incus --project "$project" profile show box-profile >/dev/null 2>&1 \
+  run_as_incus timeout --foreground 30 incus --project "$project" profile show box-profile >/dev/null 2>&1 \
     || { echo "box grant: converged, but $user cannot reach $project's box-profile profile through incus-user — check journalctl -u incus-user" >&2; exit 1; }
 else
-  run_as "$user" timeout 30 incus profile show box-profile >/dev/null 2>&1 \
+  run_as "$user" timeout --foreground 30 incus profile show box-profile >/dev/null 2>&1 \
     || { echo "box grant: converged, but $user cannot see the box-profile profile through incus-user — check journalctl -u incus-user" >&2; exit 1; }
 fi
 
