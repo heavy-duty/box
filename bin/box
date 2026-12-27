@@ -722,7 +722,8 @@ A shared tenant's members (box --as) use the same grammar, directories too: box
 reads and writes the host side AS THE MEMBER, before sudo, and hands the service
 only a tar stream, so the service never touches a host path for them (#287). A
 pulled stream is checked before it lands: one top entry, itself no symlink, no
-absolute or '..' path, no symlink pointing outside the copied tree.
+absolute or '..' path, no symlink that is absolute or has '..' in it, also where
+that would stay inside the tree.
 
   box cp ./notes.md work:                  # → /root/notes.md
   box cp --user ops ./dist work:proj/dist  # → ~ops/proj/dist, owned by ops
@@ -1296,11 +1297,14 @@ as_cp() {
     [ -e "$h" ] || [ -L "$h" ] || { echo "box: no such file on the host: $h" >&2; return 1; }
     local hd hb; hd="$(cd -- "$(dirname -- "$h")" && pwd)" || return 1; hb="$(basename -- "$h")"
     case "$hb" in /|.|..) echo "box: name a file or directory to copy, not '$h'" >&2; return 2 ;; esac
+    [ -L "$h" ] || [ -r "$h" ] || { echo "box: could not read $h" >&2; return 1; }
     local rcs=(0 0)
     tar -C "$hd" -cf - -- "$hb" | "${svc[@]}" --tar-in "$bside" || rcs=("${PIPESTATUS[@]}")
-    # 141: tar was cut off, because the other half refused and said why.
-    case "${rcs[0]}" in 0|141) ;; *) echo "box: could not read $h" >&2; return 1 ;; esac
-    return "${rcs[1]}"
+    # The other half first: when it refuses and leaves, tar fails too, cut off
+    # in the middle of a write, and ends as it does for a file it cannot read.
+    [ "${rcs[1]}" -eq 0 ] || return "${rcs[1]}"
+    [ "${rcs[0]}" -eq 0 ] || { echo "box: could not read all of $h" >&2; return 1; }
+    return 0
   fi
   # pull: box → host
   local bside="${pos[0]}" dest="${pos[1]}" parent final=""
@@ -1361,7 +1365,7 @@ as_cp() {
     echo "box: refusing the archive: it holds a device, a fifo or a socket" >&2; return 1
   fi
   if LC_ALL=C grep -qE '^/|(^|/)\.\.(/|$)' <<<"$links"; then
-    echo "box: refusing the archive: a symlink in it points outside the copied tree" >&2; return 1
+    echo "box: refusing the archive: a symlink in it is absolute or has '..' in it, and may point outside the copied tree" >&2; return 1
   fi
   if [ -d "$final" ] && [ ! -L "$final" ]; then
     echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
@@ -2145,7 +2149,7 @@ leave_devices() {   # leave_devices <instance> <clone|import>
   done <<<"$devices"
   [ "${#drop[@]}" -gt 0 ] || return 0
   bounded 60 incus config device remove "$i" -- "${drop[@]}" </dev/null >/dev/null || exit 1
-  echo "box: not taken along: ${drop[*]}"
+  d="${drop[*]}"; echo "box: not taken along: ${d//[[:cntrl:]]/}"
 }
 
 # A clone must not BE its source. Incus regenerates the MAC, but /etc/machine-id
@@ -3744,7 +3748,7 @@ cp_stream_mode() {
   if [ "$cp_stream" = out ]; then
     local rsrc="${abs%/}"; [ -n "$rsrc" ] || usage_error "cp: refusing to copy a box's whole / to the host"
     # shellcheck disable=SC2016  # expands inside the guest
-    incus exec "$inst" -- sh -c '[ -e "$1" ] || { echo "no such path in the box: $1" >&2; exit 3; }; cd "$(dirname "$1")" && exec tar -cf - -- "$(basename "$1")"' sh "$rsrc"
+    incus exec "$inst" -- sh -c '[ -e "$1" ] || { echo "no such path in the box: $1" >&2; exit 3; }; cd "$(dirname "$1")" && exec tar -cf - -- "$(basename "$1")"' sh "$rsrc" || exit 1
     return
   fi
   # shellcheck disable=SC2016  # expands inside the guest

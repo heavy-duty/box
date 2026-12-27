@@ -3330,7 +3330,7 @@ check "cp --as: ...and leaves no private temp dir behind" 0 "[]" bash -c "printf
 # A box is untrusted: a stream that would land outside the copy is refused,
 # and nothing is written to the destination.
 mkdir -p "$AC/root/root/evil"; ln -s /etc "$AC/root/root/evil/escape"
-check "cp --as: an archive with a symlink pointing outside the tree is refused" 1 "points outside the copied tree" \
+check "cp --as: an archive with a symlink pointing outside the tree is refused" 1 "a symlink in it is absolute or has '..' in it" \
   acp work:evil evilout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/evilout"
 # Lists longer than a pipe holds, so that a reader that stops early ends the
@@ -3338,13 +3338,25 @@ check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/e
 mkdir -p "$AC/root/root/links" "$AC/root/root/files"
 for i in {1..60}; do ln -s "/etc/$(printf '%04000d' "$i" | sed 's/.\{100\}/&\//g')x" "$AC/root/root/links/$i"; done
 (cd "$AC/root/root/files" && printf '%040d\0' {1..5000} | xargs -0 touch)
-check "cp --as: many symlinks pointing outside are refused like one" 1 "points outside the copied tree" \
+check "cp --as: many symlinks pointing outside are refused like one" 1 "a symlink in it is absolute or has '..' in it" \
   acp work:links linksout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/linksout"
 check "cp --as: a big folder that the service refuses is its refusal, not tar's (#318)" 2 "'~name' paths are not expanded" \
   acp "$AC/root/root/files" "work:~x/y"
 echo s > "$AC/host/secret"; chmod 000 "$AC/host/secret"
 check "cp --as: a host file that cannot be read is exit 1, and named (#318)" 1 "box: could not read secret" acp secret work:
+# Cut off in the middle of a write, tar does not die of SIGPIPE: it ends with 2.
+cat > "$AC/bin/tar" <<'SHIM'
+#!/bin/sh
+[ -z "${TAR_CUT:-}" ] || [ "$1" != -C ] || { echo "tar: -: Wrote only 4096 of 10240 bytes" >&2; exit 2; }
+exec /usr/bin/tar "$@"
+SHIM
+chmod +x "$AC/bin/tar"
+cutcp() { local o rc=0; o="$(TAR_CUT=1 acp notes.md "work:~x/y" 2>&1)" || rc=$?; echo "$o"; [[ "$o" != *"could not read"* ]] || return 99; return "$rc"; }
+check "cp --as: ...also when tar is cut off in a write (#318)" 2 "'~name' paths are not expanded" cutcp
+mkdir -p "$AC/host/part"; echo s > "$AC/host/part/secret"; chmod 000 "$AC/host/part/secret"
+check "cp --as: a folder with a file that cannot be read is exit 1 (#318)" 1 "box: could not read all of part" acp part work:
+check "cp --as: a path that the box does not have is exit 1, not wait-ready's 3 (#318)" 1 "no such path in the box" acp work:nowhere .
 check "cp --as: a folder with 5000 files arrives" 0 "copied work:files" acp work:files filesout
 check "cp --as: ...whole" 0 "5000" bash -c "ls '$AC/host/filesout' | wc -l"
 
@@ -3386,8 +3398,8 @@ evilcp() { # evilcp <kind> <box side> <host side>
     BOX_SHARE_BIN="$BOX" BOX_SHARE_DIR="$AC/shares" "$BOX" --as svc cp "$2" "$3")
 }
 check "cp --as: a link hidden in a directory that cannot be read is refused" 1 "could not read all of it" evilcp hidden work:e out1
-check "cp --as: a link target with a newline before the .. is refused" 1 "points outside" evilcp newline work:e out1
-check "cp --as: a link target that is not text is refused"      1 "points outside" evilcp bytes work:e out1
+check "cp --as: a link target with a newline before the .. is refused" 1 "is absolute or has" evilcp newline work:e out1
+check "cp --as: a link target that is not text is refused"      1 "is absolute or has" evilcp bytes work:e out1
 check "cp --as: a fifo is refused"                              1 "a device, a fifo or a socket" evilcp fifo work:e out1
 check "cp --as: a file sent through an earlier link is refused" 1 "could not unpack" evilcp through work:e out1
 check "cp --as: a hard link to a file outside is refused"       1 "could not unpack" evilcp hardlink work:e out1
@@ -3402,7 +3414,7 @@ check "cp --as: a name with an ñ arrives in LC_ALL=C" 0 "copied" accentcp
 check "cp --as: ...under that name" 0 "" test -f "$AC/host/informe-ñ.txt"
 check "cp --as: a read-only directory arrives" 0 "copied" evilcp closed work:e closed
 check "cp --as: ...whole, and still read-only" 0 "[500]" stat -c '[%a]' "$AC/host/closed" "$AC/host/closed/f"
-check "cp --as: a refused read-only tree is cleaned up too"     1 "points outside" evilcp readonly work:e out1
+check "cp --as: a refused read-only tree is cleaned up too"     1 "is absolute or has" evilcp readonly work:e out1
 check "cp --as: ...nothing of all these landed" 1 "" \
   bash -c "ls -A '$AC/host' | grep -E '^(out1|landed|\.bashrc|\.box-cp)'"
 check "cp --as: a setuid file arrives" 0 "" evilcp setuid work:e out2
@@ -6169,6 +6181,8 @@ import_devices() {
   FAKE_VOLATILE=1 FAKE_DEVICES=$'expose-3000\neth0\nroot\nx:root\nx:\n-hostdisk' importbox "$IWORK/devices.log" "$MINTED_ART"
 }
 check "import: takes only the root disk along, and names the rest (#311)" 0 "box: not taken along: expose-3000 eth0 x:root x: -hostdisk" import_devices
+import_odd_name() { FAKE_VOLATILE=1 FAKE_DEVICES=$'a\033[31mb' importbox "$IWORK/odd.log" "$MINTED_ART"; }
+check "import: ...without a name's control characters (#311)" 0 "not taken along: a[31mb" import_odd_name
 import_devices_order() {   # Incus refuses the change while the source's MAC is there
   awk '/config unset work volatile.eth0.hwaddr/ { m = NR } /config device remove work -- expose-3000 eth0 x:root x: -hostdisk/ { d = NR }
        /^incus start / { s = NR } END { exit !(m && d && s && m < d && d < s) }' "$IWORK/devices.log"

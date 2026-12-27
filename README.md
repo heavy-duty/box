@@ -695,7 +695,8 @@ devices only the root disk is taken along; import names the ones it leaves
 behind, such as the doors of `box expose` or a disk that was added. If the
 artifact names a profile this host lacks, Incus refuses it before box is
 consulted. An imported box can therefore never collide with the box it was
-exported from. Import also refuses a name any existing instance already holds.
+exported from, unless you restore a snapshot that came with it. Import also
+refuses a name any existing instance already holds.
 `--instance-only` exports the live state without the snapshots.
 
 **The file is a credential.** A box's disk carries everything inside it —
