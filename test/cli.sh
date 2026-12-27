@@ -4403,6 +4403,48 @@ check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
 check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
 check "clone: ...by a restart (#311)" 0 "" grep -q '^incus restart -f w2' "$IDCLONE"
 check "clone: says how to wait for cloud-init, which runs again (#311)" 0 "box wait-ready w2 --booted" idclone
+# A box that needed the extra start, driven to the end (#307). Incus reads
+# STOPPED until that start; then box's own look into the guest runs for real,
+# with $MWORK/seed as the guest's seed directory. 'sleep' is a no-op.
+LOST="$(mktemp -d)"
+printf '#!/bin/sh\nexit 0\n' > "$LOST/sleep"
+cat > "$LOST/incus" <<'SHIM'
+#!/usr/bin/env bash
+up() { [ "$(grep -c '^incus start w5' "$FAKE_INCUS_LOG")" -ge "$FAKE_UP_AT" ]; }
+case "$*" in
+  "list ^w5$ "*"--columns s") if up; then echo RUNNING; else echo STOPPED; fi; exit ;;
+  "exec w5 -- true") up; exit ;;
+  "exec w5 -- sh -c "*nocloud-net*)
+    printf 'seed looked for\n' >> "$FAKE_INCUS_LOG"
+    shift 5; s="$1"; shift
+    exec sh -c "${s//\/var\/lib\/cloud\/seed\/nocloud-net/$SEED}" "$@" ;;
+esac
+exec "$MSHIM/incus" "$@"
+SHIM
+chmod +x "$LOST/incus" "$LOST/sleep"
+lost() {   # lost <the extra start's number> <name in the seed, or none> <args of new...>
+  local at="$1" seed="$2"; shift 2
+  rm -rf "$MWORK/seed"; mkdir "$MWORK/seed"
+  if [ "$seed" != none ]; then
+    printf 'instance-id: %s\nlocal-hostname: %s\n' "$seed" "$seed" > "$MWORK/seed/meta-data"
+    echo '#cloud-config' > "$MWORK/seed/user-data"
+  fi
+  [ -z "${NO_USERDATA:-}" ] || : > "$MWORK/seed/user-data"
+  TMPDIR="$MWORK" MSHIM="$MSHIM" SEED="$MWORK/seed" FAKE_UP_AT="$at" SHIM_PREFIX="$LOST" FAKE_IDSTATE="$MWORK/id" \
+    mintbox "$MWORK/lost.log" new --name w5 "$@"
+}
+lost_said() { grep -qF -- "$1" "$MWORK/lost.log"; }
+check "mint: a box that lost its first boot after the seed arrived is handed over (#307)" 0 "ready" lost 1 w5 --container
+check "mint: ...and the seed was looked for (#307)" 0 "" lost_said "seed looked for"
+check "mint: one that stopped before the seed arrived is not (#307)" 1 "the box is incomplete" lost 1 none --container
+check "mint: ...the evidence is kept (#307)" 0 "" grep -qF "forensics kept in" "$MWORK/lost.log.out"
+check "mint: ...and nothing of it is called pristine (#307)" 1 "" lost_said "snapshot create"
+lost_half() { NO_USERDATA=1 lost 1 w5 --container; }
+check "mint: ...so is one whose user-data is empty (#307)" 1 "the box is incomplete" lost_half
+check "clone: one that has its own seed after the extra start is handed over (#307)" 0 "cloned" lost 2 w5 --from work/authed
+check "clone: one that still has its source's is not (#307)" 1 "the box is incomplete" lost 2 work --from work/authed
+check "mint: without an extra start nobody looks for the seed (#307)" 1 "" grep -q nocloud-net "$MLOG"
+rm -rf "$LOST"
 check "clone: names the source it was taken from — one hop (#103)" 0 "" \
   grep -qF 'user.box.origin.from=work/authed' "$CLONELOG"
 check "clone: re-stamps the box version that made THIS instance (#103)" 0 "" \

@@ -2012,6 +2012,22 @@ start_again() {   # $1 = instance. True when there is something to wait for.
   incus start "$1" </dev/null >&2 || instance_is_running "$1"
 }
 
+# The extra start brings up what is on the disk, and that can be too little
+# (#307). Incus hands a VM its cloud-init seed at the first start only, and its
+# agent writes it to the disk before it takes any exec. A VM that stopped before
+# that has no seed: cloud-init finds nothing to do and calls it success, and a
+# clone still holds its source's. So look for the seed with this box's name, as
+# the image's templates write it for a new box and for a copy.
+seed_arrived() {   # $1 = an instance 'new' made, its agent answering
+  [ "$started_again" -eq 1 ] || return 0
+  # shellcheck disable=SC2016  # $1 is the guest shell's
+  if timeout -k 5 15 incus exec "$1" -- sh -c '
+    cd /var/lib/cloud/seed/nocloud-net && [ -s user-data ] && grep -qxF "local-hostname: $1" meta-data
+  ' _ "${1##*:}" </dev/null >/dev/null 2>&1; then return 0; fi
+  agent_forensics "$1" "$1 runs after its second start, but box found no cloud-init seed of its own in it: it stopped too early in its first boot." "its removal"
+  die "the box is incomplete, so refusing to hand it over. Remove it (box rm ${1##*:}) and make it again (#307)"
+}
+
 # Five minutes, not three: the first VM launch on a fresh pool unpacks the
 # image into a pool volume and takes the coldest possible boot — measured
 # live, an agent can need past the 3-minute mark exactly once per pool while
@@ -2737,6 +2753,7 @@ cmd_new() {
     template_identity "$instance" || true
     incus start "$instance"
     wait_agent "$instance"
+    seed_arrived "$instance"
     if identity_took "$instance"; then
       echo "box: the instance has its own identity (machine-id, DHCP lease), taken at its first boot."
     else
@@ -2948,6 +2965,7 @@ cmd_new() {
     local fp; fp="$(incus config get "$instance" volatile.base_image 2>/dev/null || true)"
     [ -z "$fp" ] || incus config set "$instance" user.box.image.fingerprint="$fp" >/dev/null 2>&1 || true
     wait_agent "$instance"
+    seed_arrived "$instance"
     echo "box: waiting for phase-1 (cloud-init)..."
     echo "box: (its full narration, live:  incus exec $name -- tail -f /var/log/cloud-init-output.log)"
     # A failed cloud-init used to print a screen of dots and the word "error",
@@ -3754,7 +3772,8 @@ cmd_snapshot() {
 # Before a new try the name is looked up again. Another program may have deleted
 # the box meanwhile and made a new one of that name, and that one is not ours to
 # force-delete. volatile.uuid tells them apart: every instance has one, also
-# those that box did not mint, and it stays the same for the instance's life.
+# those that box did not mint, and it changes only in 'box import', before the
+# box's first start.
 name_and_uuid() {   # empty when no instance has the name
   incus list "$remote^${args[0]}\$" --format csv --columns n,volatile.uuid </dev/null
 }
