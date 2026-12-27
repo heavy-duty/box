@@ -3633,6 +3633,8 @@ for c in "rm work --force" "info work" "snapshot rm work authed --force" "down w
   check "an Incus that does not answer is not a missing box: box $c (#307)" 1 "the incus daemon is not answering" \
     env PATH="$RDIR/down:$PATH" "$BOX" $c
 done
+check "...and Incus's own line is in the message, as for a mistyped --remote (#307)" 1 "not answering (Error: no daemon) — diagnose it" \
+  env PATH="$RDIR/down:$PATH" "$BOX" info work --remote nope
 check "...and with a --remote it is that remote that is asked (#307)" 1 "no such box: work" \
   env PATH="$RDIR/down/lab:$PATH" "$BOX" info work --remote lab
 for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work" "info lab:work --json"; do
@@ -3739,11 +3741,13 @@ wr_stopped() {   # wr_stopped <signal> [VAR=val ...] -- [flags]
   local sig="$1" p i n=0 rc=0 t; shift
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   : > "$WRDIR/log"; : > "$WRDIR/log.pids"
+  # The caller reads box's stderr to its end: a call left behind must not hold it.
+  rm -f "$WRDIR/err"; mkfifo "$WRDIR/err"; cat "$WRDIR/err" >/dev/null & local reader=$!
   # A script's background job ignores INT, which a job in a terminal does not.
   setsid env --default-signal=INT PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "${e[@]+"${e[@]}"}" \
-    "$WRDIR/box" wait-ready work --timeout 25 "$@" </dev/null >/dev/null 2>&1 & p=$!
+    "$WRDIR/box" wait-ready work --timeout 25 "$@" </dev/null >/dev/null 2>"$WRDIR/err" & p=$!
   for i in {1..100}; do [ ! -s "$WRDIR/log.pids" ] || break; /bin/sleep 0.1; done
-  t=$SECONDS; kill -s "$sig" -- "${WR_ALONE--}$p"; wait "$p" || rc=$?
+  t=$SECONDS; kill -s "$sig" -- "${WR_ALONE--}$p"; wait "$p" || rc=$?; wait "$reader"
   [ $((SECONDS - t)) -lt 10 ] || echo "box took $((SECONDS - t)) seconds"
   for i in {1..50}; do   # the call has a moment to go
     n=0; while read -r p; do if kill -0 "$p" 2>/dev/null; then n=$((n + 1)); fi; done < "$WRDIR/log.pids"
@@ -3754,8 +3758,11 @@ wr_stopped() {   # wr_stopped <signal> [VAR=val ...] -- [flags]
 check "wait-ready: ^C ends it and its call to the guest (#310)" 0 "asked 1, exit 130, left 0" wr_stopped INT FAKE_AGENT_HANGS=1 --
 check "wait-ready: ...so does the caller's TERM (#310)" 0 "asked 1, exit 143, left 0" wr_stopped TERM FAKE_AGENT_HANGS=1 --
 check "wait-ready: ...and a terminal that closes (#310)" 0 "asked 1, exit 129, left 0" wr_stopped HUP FAKE_AGENT_HANGS=1 --
-wr_alone() { WR_ALONE="" wr_stopped TERM FAKE_AGENT_HANGS=1 --; }
-check "wait-ready: TERM to box alone ends it as fast (#310)" 0 "exit 143" wr_alone
+wr_alone() {   # and the caller, who reads stderr to its end, is free as fast
+  local o; o="$(WR_ALONE="" wr_stopped TERM "$@")"; echo "$o"; [[ "$o" != *"box took"* ]]
+}
+check "wait-ready: TERM to box alone ends it as fast (#310)" 0 "exit 143" wr_alone FAKE_AGENT_HANGS=1 --
+check "wait-ready --booted: ...and there too (#310)" 0 "exit 143" wr_alone FAKE_SYSTEM=MUTE -- --booted
 check "wait-ready --booted: ^C ends the call that waits for the boot (#310)" 0 "asked 1, exit 130, left 0" \
   wr_stopped INT FAKE_SYSTEM=MUTE -- --booted
 check "wait-ready --booted: ...so does TERM (#310)" 0 "asked 1, exit 143, left 0" wr_stopped TERM FAKE_SYSTEM=MUTE -- --booted
@@ -5901,8 +5908,8 @@ case "$*" in
   # Nothing exists under that name: the collision guard passes. The same call
   # enumerates volatile hwaddrs later, where an empty answer is also correct.
   "config show "*)
-    [ -n "${FAKE_VOLATILE:-}" ] && grep -q '^incus import ' "$FAKE_INCUS_LOG" || exit 1
-    printf 'config:\n  volatile.eth0.hwaddr: 00:16:3e:2f:11:aa\n  volatile.vsock_id: "77"\n' ;;
+    grep -q '^incus import ' "$FAKE_INCUS_LOG" || exit 1
+    [ -z "${FAKE_VOLATILE:-}" ] || printf 'config:\n  volatile.eth0.hwaddr: 00:16:3e:2f:11:aa\n  volatile.vsock_id: "77"\n' ;;
   "config get "*)
     [ -n "${FAKE_CFG:-}" ] || exit 0
     key="$*"; key="${key##* }"
@@ -6062,6 +6069,16 @@ check "import: ...for the VM generation too, and not the box id (#311)" 0 "" imp
 FAKE_VOLATILE=1 importbox "$IWORK/volatile.log" "$MINTED_ART" >/dev/null 2>&1
 check "import: the source's vsock CID goes (#309)" 0 "" grep -q '^incus config unset work volatile.vsock_id' "$IWORK/volatile.log"
 check "import: ...and its MAC (#309)" 0 "" grep -q '^incus config unset work volatile.eth0.hwaddr' "$IWORK/volatile.log"
+# A config that cannot be read is no config without them.
+mkdir "$IWORK/mute"; cat > "$IWORK/mute/incus" <<SHIM
+#!/bin/sh
+[ "\$1 \$2" != "config show" ] || { echo "Error: no config today" >&2; exit 1; }
+exec "$ISHIM/incus" "\$@"
+SHIM
+chmod +x "$IWORK/mute/incus"
+import_mute() { SHIM_PREFIX="$IWORK/mute" importbox "$IWORK/mute.log" "$MINTED_ART"; }
+check "import: a config that cannot be read ends it, with Incus's reason (#309)" 1 "Error: no config today" import_mute
+check "import: ...before the start (#309)" 1 "" grep '^incus start' "$IWORK/mute.log"
 # It rides the same pre-start 'config set' as the import record, so an imported
 # box is never observable wearing the identity of the box it came from.
 import_id_precedes_start() {

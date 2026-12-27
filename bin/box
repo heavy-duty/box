@@ -1519,13 +1519,14 @@ iname_of() { echo "$remote$1"; }   # instance name = box name
 # The boundary, enforced: a box is an Incus instance WE tagged. Anything else is
 # somebody's VM, and box will not stop, rename or delete it by accident.
 resolve_box() {
-  local box="$1" i
+  local box="$1" i said
   i="$(iname_of "$box")"
   if ! has_box_tag "$i"; then
     # An Incus that does not answer gave no tag either, and that is no absence.
     # Once it answers it is asked again: the first question may have come too early.
-    bounded 10 incus list ${remote:+"$remote"} --format csv --columns n >/dev/null 2>&1 </dev/null \
-      || die "the incus daemon is not answering — diagnose it: box doctor"
+    # Its own last line goes along: a mistyped --remote ends here too.
+    said="$(bounded 10 incus list ${remote:+"$remote"} --format csv --columns n 2>&1 >/dev/null </dev/null)" \
+      || { said="${said##*$'\n'}"; die "the incus daemon is not answering${said:+ (${said//[[:cntrl:]]/})} — diagnose it: box doctor"; }
     has_box_tag "$i" || die "no such box: $box (see 'box list')"
   fi
   echo "$i"
@@ -3357,7 +3358,9 @@ cmd_wait_ready() {
       down="" why="" left=$((end - SECONDS))
       # A guest that reboots here breaks the call, and the loop starts again. Its
       # answer is the guest's own, so one short word is all that is taken of it.
-      said="$(bounded $((left < 1 ? 1 : left)) incus exec "$inst" -- systemctl is-system-running --wait </dev/null 2>/dev/null | tail -c 64)" || true
+      # The exec: a TERM to box alone leaves this running, and then no part of it
+      # may hold the caller's stderr open.
+      said="$(exec 2>/dev/null; bounded $((left < 1 ? 1 : left)) incus exec "$inst" -- systemctl is-system-running --wait </dev/null | tail -c 64)" || true
       said="${said//[^a-z-]/}"
       case "$said" in
         running)  echo "ready: $box"; return 0 ;;
@@ -4230,7 +4233,7 @@ cmd_import() {
   # identity, the same reasoning as the in-guest machine-id reset below. The
   # vsock CID goes the same way: a program on the host knows a VM by it (#309).
   local k config
-  config="$(bounded 60 incus config show "$target" 2>/dev/null || true)"
+  config="$(bounded 60 incus config show "$target")" || exit 1
   while IFS= read -r k; do
     bounded 60 incus config unset "$target" "$k" </dev/null || exit 1
   done < <(awk -F: '/^ *volatile\.(.*\.hwaddr|vsock_id):/ { gsub(/ /, "", $1); print $1 }' <<<"$config")
