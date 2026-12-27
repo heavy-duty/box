@@ -3,14 +3,15 @@
 # is wrong? Users reach it as 'box doctor'; the drill runs it directly.
 #
 #   bash drill/doctor.sh          # report
-#   bash drill/doctor.sh --fix    # report, then restore what is missing, delete leftovers
+#   bash drill/doctor.sh --fix    # report, then restore what is missing
 #
 # --fix has two halves because a host goes wrong in two ways.
 #
 #   · A RUN LEFT THINGS BEHIND. An aborted drill leaves its boxes (drill,
 #     clone, archive, peer, twin, payroll, cbprobe, cbcopy, cbnotours), and an
 #     interrupted multiuser.sh leaves its rehearsal users and their projects.
-#     --fix deletes the boxes and names the users' own cleanup.
+#     This names them and how to remove them. It deletes no instance: a box
+#     with a name of the drill's may be somebody's work (#312).
 #   · THE HOST IS MISSING SHIPPED STACK PIECES. dns.mode=none, the box-isolate
 #     ACL and a gateway carve-out that tracks the live bridge,
 #     security.port_isolation on the NIC, a dnsmasq actually serving boxnet.
@@ -268,6 +269,7 @@ probe_sig() {
 }
 
 command -v incus >/dev/null || { echo "doctor: incus is not installed on this host."; exit 1; }
+export INCUS_REMOTE=local   # this host's, whatever the client has saved (#312)
 
 # THIS MACHINE first, both tiers, before anything that needs the daemon: the
 # #80 signature is a fact about the kernel's routing tables, not about incus —
@@ -384,6 +386,7 @@ fi
 # set up? setup-host creates all of it, and the drill runs setup-host itself —
 # a bare host went 84/84 green minutes after this doctor called it unfit.
 FRESH=0
+export INCUS_PROJECT=default   # not in the restricted tier above, which has its own
 
 # shellcheck source=SCRIPTDIR/../host/network-set.sh
 . "$(dirname "$0")/../host/network-set.sh"
@@ -457,7 +460,7 @@ if incus network show boxnet >/dev/null 2>&1; then
   else
     no "NO dnsmasq is serving boxnet — the bridge is up and incus says 'Created', but nothing hands out leases"
     inf "every box minted now gets no address, no DNS, and dies in cloud-init"
-    inf "fix:  timeout 60 incus delete -f <any boxes>; sudo systemctl restart incus"
+    inf "fix:  sudo systemctl restart incus   (boxes keep running; open sessions of granted users end)"
     inf "      (if it does not come back: teardown-host.sh, then re-run the drill)"
     [ "$FIX" = 1 ] && {
       inf "restarting incus to respawn it…"
@@ -543,7 +546,7 @@ else
     done <<<"$doors"
   else
     no "Incus's rules for boxnet are MISSING — no NAT, so boxes have no internet"
-    inf "fix:  sudo systemctl restart incus   (boxes keep running; box restart <box> puts back a door of box expose)"
+    inf "fix:  sudo systemctl restart incus   (boxes keep running; open sessions of granted users end; box restart <box> puts back a door of box expose)"
     inf "      still missing after that:  box setup-host"
   fi
   # Set on the bridge by box-firewall, and lost where boxnet came up after it.
@@ -854,11 +857,10 @@ fi
 head_ "Instances"
 left="$(incus list --format csv --columns ns 2>/dev/null)"
 [ -z "$left" ] && inf "(none)" || printf '        %s\n' "$left"
-for b in drill clone archive peer twin payroll cbprobe cbcopy cbnotours; do
-  if incus config show "$b" >/dev/null 2>&1; then
-    no "leftover drill box: $b"
-    [ "$FIX" = 1 ] && { timeout 60 incus delete -f "$b" >/dev/null 2>&1 && inf "reverted: deleted $b"; }
-  fi
+for b in drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl codex grok; do
+  incus config show "$b" >/dev/null 2>&1 || continue
+  rm_b="box rm $b"; [ "$(incus config get "$b" user.box 2>/dev/null)" = 1 ] || rm_b="incus delete local:$b"
+  inf "$b has a name that the drill uses. If the drill left it: $rm_b"
 done
 # An interrupted multiuser.sh leaves its users (and their projects) behind —
 # and nothing else on this host will ever mention them. Its own cleanup is

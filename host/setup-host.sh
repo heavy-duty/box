@@ -53,6 +53,8 @@ else
   exit 1
 fi
 PATH="$PATH:/usr/sbin:/sbin"   # nft and usermod, for a root who came by a plain 'su'
+# This host's Incus, in its default project, whatever the client has saved (#312).
+export INCUS_PROJECT=default INCUS_REMOTE=local
 
 # --- The subnet: never build on one something already owns ------------------
 # (#80.) The stack's subnet was hardcoded, and running setup-host INSIDE a box

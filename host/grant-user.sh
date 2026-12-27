@@ -137,6 +137,8 @@ else
   exit 1
 fi
 PATH="$PATH:/usr/sbin:/sbin"   # usermod and visudo, for a root who came by a plain 'su'
+# This host's Incus, in its default project, whatever the client has saved (#312).
+export INCUS_PROJECT=default INCUS_REMOTE=local
 
 # Run a command as the granted user. 'runuser' when we are root (sudo may not
 # exist there), sudo -u otherwise. -H so incus's client state lands in THEIR
@@ -147,6 +149,8 @@ PATH="$PATH:/usr/sbin:/sbin"   # usermod and visudo, for a root who came by a pl
 svc_home=""
 run_as() {
   local u="$1"; shift
+  # Their own project is Incus's choice, and 'default' is closed to them.
+  set -- env -u INCUS_PROJECT INCUS_REMOTE=local "$@"
   if [ -n "$svc_home" ]; then set -- env HOME="$svc_home" INCUS_CONF="$svc_home/incus" "$@"; fi
   if [ -n "$SUDO" ]; then $SUDO -u "$u" -H -- "$@" </dev/null
   else runuser -u "$u" -- "$@" </dev/null
@@ -466,10 +470,9 @@ if [ -n "$pool" ]; then
     fi
     echo "pool: $pool already exists ($have, btrfs, $user's)"
   else
-    if ! err="$(incus storage create "$pool" btrfs size="$pool_size" </dev/null 2>&1)"; then
+    if ! err="$(incus storage create "$pool" btrfs size="$pool_size" user.box.grant="$user" </dev/null 2>&1)"; then
       echo "box grant --pool: could not create pool '$pool': $err" >&2; exit 1
     fi
-    incus storage set "$pool" user.box.grant "$user" </dev/null
     echo "pool: created $pool ($pool_size btrfs loop file) for $user"
   fi
   # Incus enforces per-pool limits ONLY when the project also sets limits.disk

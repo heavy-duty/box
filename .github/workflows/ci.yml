@@ -302,6 +302,7 @@ jobs:
           # passes --yes through under --force/BOX_YES).
           sudo /usr/local/bin/box uninstall --all --purge-host --force
           # zero residue: the daemon's state...
+          sudo incus project list >/dev/null   # an Incus that is down is not "gone"
           gone incus network show boxnet
           gone incus profile show box-profile
           gone incus network acl show box-isolate

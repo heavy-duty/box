@@ -40,7 +40,7 @@ PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su
 echo "This removes ALL boxes (uncommitted work in them is lost), the"
 echo "boxnet/claudenet networks, ACLs, profiles, and the box firewall rules"
 echo "(both current and pre-0.4.0 names)."
-$purge && echo "Incus itself will also be uninstalled (--purge-incus)."
+$purge && echo "Incus itself will also be uninstalled, with every image that it has (--purge-incus)."
 if [ "$yes" -eq 1 ]; then
   echo "(confirmed non-interactively: --yes/BOX_YES)"
 else
@@ -198,11 +198,20 @@ rules="$(ufw_rules)" || fail "cannot read UFW's rules (ufw show added), so box's
 [ -z "$left" ] || fail "still there: $left. Remove that, then run this again."
 
 if $purge && [ -n "$has_incus" ]; then
-  # In every project: a purge can take all of /var/lib/incus with it (#312).
-  if ! others="$(incus list --all-projects -f csv -c n)"; then
-    echo "NOTE: could not read which instances remain on this host — leaving Incus installed."
+  # In every project, and volumes too: a purge deletes /var/lib/incus (#312).
+  volumes=""; read_all=1
+  others="$(incus list --all-projects -f csv -c n)" && pools="$(incus storage list -f csv -c n)" || read_all=""
+  for pool in ${read_all:+$pools}; do
+    list="$(incus storage volume list "$pool" --all-projects -f csv -c tn)" || { read_all=""; break; }
+    volumes+="$(sed -n "s|^custom,|$pool/|p" <<<"$list") "
+  done
+  volumes="$(xargs <<<"$volumes")"
+  if [ -z "$read_all" ]; then
+    echo "NOTE: could not read which instances and volumes remain on this host — leaving Incus installed."
   elif [ -n "$others" ]; then
     echo "NOTE: $(wc -l <<<"$others") non-box instance(s) remain on this host, in all projects — leaving Incus installed."
+  elif [ -n "$volumes" ]; then
+    echo "NOTE: storage volumes remain on this host, and removing Incus would delete them — leaving Incus installed: $volumes"
   else
     $SUDO apt-get purge -y incus
     $SUDO apt-get autoremove -y

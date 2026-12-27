@@ -2465,7 +2465,8 @@ gs_stub chown 'exit 0'
 gs_stub timeout 'shift; exec "$@"'
 gs_stub sleep 'echo "sleep $*" >>"$GS/log"'
 gs_stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
-gs_stub incus 'st="$GS/state"; log() { echo "incus $*" >>"$GS/log"; }
+gs_stub incus '[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
+st="$GS/state"; log() { echo "incus $*" >>"$GS/log"; }
 p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 case "$*" in
   "network show boxnet") exit 0 ;;
@@ -2482,7 +2483,7 @@ case "$*" in
   "storage show "*) [ -e "$st/pool-$3" ] || exit 1; echo "driver: $(cat "$st/pool-$3")" ;;
   "storage get "*) cat "$st/pool-$3.$4" 2>/dev/null; exit 0 ;;
   "storage create "*) [ -z "${GS_CREATE_FAIL:-}" ] || { echo "Error: no space"; exit 1; }
-    echo btrfs >"$st/pool-$3"; echo "${5#size=}" >"$st/pool-$3.size"; log "$*" ;;
+    echo btrfs >"$st/pool-$3"; echo "${5#size=}" >"$st/pool-$3.size"; echo "${6#user.box.grant=}" >"$st/pool-$3.user.box.grant"; log "$*" ;;
   "storage set "*) echo "$5" >"$st/pool-$3.$4"; log "$*" ;;
   "$GS_NOREAD") echo "Error: connection refused" >&2; exit 1 ;;
   "project get user-1500 "*) cat "$st/proj.$4" 2>/dev/null; exit 0 ;;
@@ -2496,11 +2497,22 @@ gs_reset() { rm -rf "$GS/state" "$GS/log"; mkdir -p "$GS/state"; : >"$GS/log"; }
 gs_grant() { env PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" "$@"; }
 gs_log() { cat "$GS/log"; }
 
+# The scripts that change or delete act on this host's Incus, also where the client
+# has another default remote (#312). The stubs write what they are asked with.
+LABLOG="$(mktemp)"
+here_only() {   # here_only <command...>: it asked Incus, and never another host's
+  : >"$LABLOG"; ( export INCUS_REMOTE=lab LABLOG; "$@" ) >/dev/null 2>&1
+  [ -s "$LABLOG" ] && ! grep -v '^local ' "$LABLOG"
+}
+gs_reset
+check "grant: with another default remote, asks this host (#312)" 0 "" here_only gs_grant --service svc
+# shellcheck disable=SC2016  # expands in the child shell
+check "grant: ...in the default project, but not as the user, whose own Incus picks (#312)" 0 "2" bash -c 'sort -u "$1" | grep -c .' _ "$LABLOG"
 gs_reset
 check "grant --pool: creates the btrfs pool, marks it, confines and roots the project" 0 "pool: created gig (200GiB btrfs loop file) for svc" \
   gs_grant --service --pool gig --pool-size 200GiB svc
 check "grant --pool: the pool is created at the asked size" 0 "storage create gig btrfs size=200GiB" gs_log
-check "grant --pool: the pool is marked as this user's" 0 "storage set gig user.box.grant svc" gs_log
+check "grant --pool: the pool is marked as this user's" 0 "storage create gig btrfs size=200GiB user.box.grant=svc" gs_log
 check "grant --pool: every other pool is limited to 0" 0 "project set user-1500 limits.disk.pool.default 0" gs_log
 check "grant --pool: its own pool is never limited" 1 "" grep -q "limits.disk.pool.gig 0" "$GS/log"
 check "grant --pool: limits.disk is the pool size — Incus enforces per-pool limits only under it" 0 "project set user-1500 limits.disk 200GiB" gs_log
@@ -2747,7 +2759,8 @@ rs_stub getent '[ "$2" = svc ]'
 rs_stub gpasswd 'echo "gpasswd $*" >>"$RS/log"'
 rs_stub pgrep 'exit 1'
 rs_stub ps 'cat "$RS/state/units" 2>/dev/null; exit 0'
-rs_stub incus 'st="$RS/state"; log() { echo "incus $*" >>"$RS/log"; }
+rs_stub incus '[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
+st="$RS/state"; log() { echo "incus $*" >>"$RS/log"; }
 p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 # state/hang never answers; state/dies holds a call, and from it on none is answered.
 [ ! -e "$st/hang" ] || exec /usr/bin/sleep 5
@@ -2782,6 +2795,8 @@ rs_reset() { rm -rf "$RS/state" "$RS/log"; mkdir -p "$RS/state"; : >"$RS/log"; e
 rs_revoke() { env PATH="$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" "$@"; }
 rs_log() { cat "$RS/log"; }
 
+rs_reset
+check "revoke --purge: with another default remote, deletes on this host (#312)" 0 "" here_only rs_revoke svc --purge
 rs_reset; printf 'garm.service\nuser@1500.service\n' >"$RS/state/units"
 check "revoke: refuses a service whose unit still runs, naming it" 1 "garm.service" rs_revoke svc
 check "revoke: the refusal says to stop it first" 1 "stop them first, so it drains" rs_revoke svc
@@ -6979,6 +6994,7 @@ rm -f "$PICKFN"
 SETUPSHIM="$(mktemp -d)"
 cat > "$SETUPSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 # Fake incus for the driven setup-host: records every call (and, for the
 # stdin verbs, the stdin) to $FAKE_INCUS_LOG, answers the existence probes
 # from FAKE_HAVE_*, and never goes near a daemon.
@@ -7392,6 +7408,7 @@ for u in box-firewall box-firewall-early; do
   check "setup-host: ...and starts it now (#312)" 0 "" grep -qE "systemctl restart( .*)? $u.service( |\$)" "$W313/done"
 done
 check "setup-host: ...and hooks both to nftables (#312)" 0 "" grep -qE 'sudo install .*/nftables-box.conf /etc/systemd/system/nftables.service.d/box.conf$' "$W313/done"
+check "setup-host: with another default remote, sets up this host (#312)" 0 "" here_only runsetup "${READY[@]}"
 check "setup-host: waits for a box that is busy when it updates box-profile (#318)" 0 "Host ready" \
   runsetup "${READY[@]}" FAKE_BUSY="$W313/busy" FAKE_INCUS_LOG="$W313/busylog"
 check "setup-host: ...with a second try (#318)" 0 "2" grep -c 'profile edit box-profile' "$W313/busylog"
@@ -8684,9 +8701,6 @@ check "doctor: --fix still restores dns.mode=none" 0 "" \
   grep -qF 'network_set boxnet dns.mode=none' "$ROOT/drill/doctor.sh"
 check "doctor: --fix still removes an @internal ACL rule" 0 "" \
   grep -qF 'incus network acl rule remove box-isolate' "$ROOT/drill/doctor.sh"
-check "doctor: --fix still deletes all nine leftover drill boxes" 0 "" \
-  grep -qF 'for b in drill clone archive peer twin payroll cbprobe cbcopy cbnotours; do' \
-    "$ROOT/drill/doctor.sh"
 # The #16 incident is the file's best argument for running it at all, and D2
 # re-attributes it to the fault rather than deleting it with the phase. Carried
 # prose, not new, so this case passes on both sides of the rewrite too.
@@ -8712,6 +8726,7 @@ DOCSHIM="$(mktemp -d)"
 DOCSTATE="$(mktemp -d)"
 cat > "$DOCSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 # Fake incus for the driven doctor: a healthy host except for boxnet's keys,
 # which live in $FAKE_NET_STATE as one file per key so a 'set' is visible to
 # the next 'get'. Everything else answers the way a clean stack does.
@@ -8762,7 +8777,9 @@ case "$*" in
     case " ${FAKE_DOC_STALE:-} " in *" $p "*) exit 0 ;; esac
     exit 1 ;;
   "storage show default") printf 'config: {}\ndriver: dir\nname: default\n' ;;
-  "config show "*)        exit 1 ;;   # no leftover drill boxes
+  "config show "*)        [[ " ${FAKE_DOC_LEFT:-} " == *" $3 "* ]] || exit 1 ;;   # instances with a name of the drill's
+  "config get archive user.box") echo 1 ;;
+  "delete "*)             echo "$*" >> "$FAKE_NET_STATE/deleted" ;;
   # One box with a door on 8000 (#312).
   "--project default list user.box=1 -f csv -c n") [ "${FAKE_DOC_DOOR:-}" != FAIL ] || exit 1; [ -z "${FAKE_DOC_DOOR:-}" ] || echo web ;;
   "--project default list -f csv -c ns")            printf 'web,%s\nweb2,RUNNING\n' "${FAKE_DOC_STATE:-STOPPED}" ;;
@@ -8871,6 +8888,14 @@ DFW="$DOCSTATE/fw"; mkdir -p "$DFW"; printf '10.88.0.1/24' > "$DFW/ipv4.address"
 printf 'none' > "$DFW/ipv6.address"; printf 'none' > "$DFW/dns.mode"; printf 'no-resolv;server=1.1.1.1' > "$DFW/raw.dnsmasq"
 # shellcheck disable=SC2163  # the arguments are assignments
 docfw() { ( export "$@"; rundoctor "$DFW" ); }   # docfw VAR=val
+check "doctor: with another default remote, looks at this host (#312)" 0 "" here_only docfw FAKE_DOC_UNIT=
+for a in "" --fix; do
+  docleft() { FAKE_DOC_LEFT="archive payroll" rundoctor "$DFW" ${a:+"$a"}; }
+  check "doctor $a: a box with a name of the drill's is no fault (#312)" 0 "clean" docleft
+  check "doctor $a: ...it is named, with how to remove it (#312)" 0 "archive has a name that the drill uses. If the drill left it: box rm archive" docleft
+  check "doctor $a: ...and so is one that box did not make (#312)" 0 "If the drill left it: incus delete local:payroll" docleft
+  check "doctor $a: ...and none is deleted (#312)" 1 "" test -e "$DFW/deleted"
+done
 check "doctor: with both units up and Incus's rules loaded, the host is clean (#312)" 0 "clean" docfw FAKE_DOC_UNIT=
 check "doctor: ...and says that Incus's rules are (#312)" 0 "OK    Incus's rules for boxnet are loaded" docfw FAKE_DOC_UNIT=
 for h in none gone; do
@@ -11916,6 +11941,14 @@ check "uninstall: removes a non-current version" 0 "removed version" \
 check "uninstall: that version dir is gone" 1 "" test -e "$H1/versions/9.9.9-drill"
 check "uninstall: the current version still answers" 0 "box $VER" ibox "$B1/box" --version
 
+# --- what is not box's stays (#312) ---
+mkdir -p "$WORK/hx" "$WORK/bx" "$FAKEHOME/.local/share/claudebox"; echo other >"$WORK/bx/box"; ln -s /elsewhere "$WORK/bx/claudebox"
+check "install: does not replace another program named box (#312)" 1 "may be another program" inst "$WORK/hx" "$WORK/bx"
+check "install: ...which is still there (#312)" 0 "other" cat "$WORK/bx/box"
+rm "$WORK/bx/box"
+check "install: goes through once it is moved (#312)" 0 "installing" inst "$WORK/hx" "$WORK/bx"
+check "install: ...and leaves what is named claudebox (#312)" 0 "" test -L "$WORK/bx/claudebox" -a -d "$FAKEHOME/.local/share/claudebox"
+
 # --- box uninstall: everything, in the safe order ---------------------------
 check "uninstall: refuses while boxes exist, naming them" 1 "wedged" \
   ibox FAKE_BOXES=wedged "$B1/box" uninstall --all --force
@@ -12111,6 +12144,7 @@ rm -rf "$UFWDEL"
 TDW="$(mktemp -d)"
 cat > "$TDW/incus" <<'SHIM'
 #!/usr/bin/env bash
+[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 echo "incus $*" >> "$TD_LOG"
 p=default; [ "$1" != --project ] || { p="$2"; shift 2; }   # drill/wipe.sh names one
 # TD_DEAD never answers, TD_HANG neither and takes its time, TD_DIES stops with
@@ -12145,7 +12179,9 @@ case "$*" in
   "info twin") [ "$p" = "${TD_TWIN:-}" ] && ! grep -q '^incus.* delete -f twin' "$TD_LOG" ;;
   "info "*) exit 1 ;;
   "delete -f twin") [ -z "${TD_TWINSTAYS:-}" ] ;;
-  "list -f csv -c n") [ -z "${TD_TWINSTAYS:-}" ] || [ "$p" != "$TD_TWIN" ] || echo twin ;;
+  "list -f csv -c n") [ "$p" != "${TD_TWIN:-}" ] || { [ -z "${TD_TWINSTAYS:-}" ] && grep -q '^incus.* delete -f twin' "$TD_LOG"; } || echo twin ;;
+  "storage list -f csv -c n") echo default ;;
+  "storage volume list default --all-projects -f csv -c tn") [ -z "${TD_NOVOL:-}" ] || exit 1; echo image,abc; [ -z "${TD_VOL:-}" ] || echo custom,photos ;;
   "storage delete default") [ -z "${TD_POOL:-}" ] ;;
   # An instance of the admin's own, in another project and not on boxnet.
   "list "*) [ -z "${TD_NOCOUNT:-}" ] || exit 1; case "$*" in *--all-projects*) [ -z "${TD_OTHER:-}" ] || echo mydb ;; esac ;;
@@ -12231,8 +12267,12 @@ check "teardown-host: --purge-incus uninstalls an Incus with nothing in it (#312
 check "teardown-host: ...really (#312)" 0 "" grep -qx 'apt-get purge -y incus' "$TDW/log"
 check "teardown-host: ...not one with an instance in another project (#312)" 0 "1 non-box instance(s) remain" purge TD_OTHER=1
 check "teardown-host: ...really not (#312)" 1 "" grep apt-get "$TDW/log"
-check "teardown-host: ...nor one whose instances cannot be read (#312)" 0 "could not read which instances remain" purge TD_NOCOUNT=1
+check "teardown-host: ...nor one whose instances cannot be read (#312)" 0 "could not read which instances and volumes remain" purge TD_NOCOUNT=1
 check "teardown-host: ...really not (#312): unread" 1 "" grep apt-get "$TDW/log"
+check "teardown-host: ...nor one with a volume, which would be deleted (#312)" 0 "leaving Incus installed: default/photos" purge TD_VOL=1
+check "teardown-host: ...really not (#312): volume" 1 "" grep apt-get "$TDW/log"
+check "teardown-host: ...nor one whose volumes cannot be read (#312)" 0 "could not read which instances and volumes remain" purge TD_NOVOL=1
+check "teardown-host: with another default remote, deletes on this host (#312)" 0 "" here_only purge
 mv "$TDR/incus" "$TDW/away"
 check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardown complete" purge
 check "teardown-host: ...taking box's rules (#312)" 0 "" grep -qx 'nft delete table inet box' "$TDW/log"
@@ -12285,8 +12325,36 @@ mv "$TDR/incus" "$TDW/away"
 check "wipe: works on a host without Incus" 0 "clean — Incus is not installed" nosudo 0 drill/wipe.sh
 check "wipe: ...taking box's rules" 0 "" wiped 'nft delete table inet box'
 mv "$TDW/away" "$TDR/incus"
-wipe_asks() { FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$ROOT/drill/wipe.sh" </dev/null; }
-check "wipe: asks with the names that it deletes, and not without a terminal (#312)" 2 "archive peer twin payroll" wipe_asks
+wipe_asks() { : > "$TDW/log"; env TD_LOG="$TDW/log" TD_PROJECT="$P3" TD_TWIN=user-1001 FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$ROOT/drill/wipe.sh" </dev/null; }
+check "wipe: asks with the names that it deletes, and not without a terminal (#312)" 2 "default mine (a box)" wipe_asks
+check "wipe: ...also what only has a name of the drill's (#312)" 2 "user-1001 twin (NOT a box" wipe_asks
+check "wipe: ...before it deletes one (#312)" 1 "" grep delete "$TDW/log"
+check "wipe: with another default remote, deletes on this host (#312)" 0 "" here_only wipe
+# The drill deletes what box installed and what the run made, and nothing else (#312).
+mkdir -p "$TDW/dc/bin" "$TDW/dc/share/versions" "$TDW/dc/path"
+sed -n '/^  # >>> drill claims/,/^  # <<< drill claims/p' "$ROOT/drill/drill.sh" > "$TDW/dc/part"
+sed -n '/^DRILL_NAMES=/p' "$ROOT/drill/drill.sh" > "$TDW/dc/names"
+sed -n '/^# Criterion (p) runs/,/^fi$/p' "$ROOT/drill/multiuser.sh" > "$TDW/dc/multi"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\n[ -z "$DC_DOWN" ] || exit 1\nprintf "$DC_LIST"\n' > "$TDW/dc/path/incus"
+printf '#!/bin/sh\nexec "$@"\n' > "$TDW/dc/path/sudo"; chmod +x "$TDW/dc/path"/*
+# shellcheck disable=SC2016  # expands in the child shell
+claims() { env DC_DOWN= DC_LIST= ADMINBOX=drill-admin BOX_SHARE="$TDW/dc/share" BOX_BINDIR="$TDW/dc/bin" PATH="$TDW/dc/path:$PATH" "$@" \
+  bash -c 'set -u; . "$1/names"; . "$1/${PART:-part}"; echo through' _ "$TDW/dc" 2>&1; }
+check "drill: starts beside boxes with other names (#312)" 0 "through" claims DC_LIST='web\nmy-archive\n'
+check "drill: does not start where a box has a name that it deletes (#312)" 1 "uses and deletes: archive tpl" claims DC_LIST='web\ntpl\narchive\n'
+check "drill: ...nor where Incus does not say (#312)" 1 "Nothing was changed" claims DC_DOWN=1
+touch "$TDW/dc/share/thesis.txt"
+check "drill: does not delete a directory with more in it than box (#312)" 1 "holds what is not box's: thesis.txt" claims A=1
+rm "$TDW/dc/share/thesis.txt"; touch "$TDW/dc/bin/box"
+check "drill: does not delete another program named box (#312)" 1 "may be another program" claims A=1
+check "multiuser: starts beside stopped boxes (#312)" 0 "through" claims PART=multi DC_LIST='web,STOPPED\n'
+check "multiuser: does not start where it would stop a box (#312)" 1 "there are: web" claims PART=multi DC_LIST='web,RUNNING\nold,STOPPED\n'
+check "multiuser: ...or delete one (#312)" 1 "there are: drill-admin" claims PART=multi DC_LIST='drill-admin,STOPPED\n'
+for f in drill multiuser; do
+  check "$f: pins this host's Incus (#312)" 0 "" grep -qx 'export INCUS_PROJECT=default INCUS_REMOTE=local' "$ROOT/drill/$f.sh"
+done
+rm -f "$LABLOG"
 # The drill's note that host setup has nftables to install (#313): UFW does not
 # count, and an nft in a sbin directory does. That directory is $1 here.
 drill_nonft() {

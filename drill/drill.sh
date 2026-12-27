@@ -150,7 +150,8 @@ CHECKOUT="$(cd -- "$(dirname -- "$SELF")/.." && pwd)"
 # without rewriting ~/.config/incus/config.yml, so an admin who was last using
 # their restricted user-<uid> project cannot accidentally drill that weaker
 # surface (the failed 0.10.0 cut did exactly that, #263).
-export INCUS_PROJECT=default
+# INCUS_REMOTE likewise: the drill deletes, and only on this host (#312).
+export INCUS_PROJECT=default INCUS_REMOTE=local
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -1327,6 +1328,8 @@ mint_box() {   # mint_box <log> <box-new args...> → box new's exit code
   wait "$pid"
 }
 
+DRILL_NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl codex grok"
+
 # --- stage 1: consent, install, then re-enter inside the incus-admin group ---
 if [ "${IN_GROUP:-0}" != 1 ]; then
   if [ "$YES" -ne 1 ]; then
@@ -1335,7 +1338,8 @@ This will, ON THIS HOST ($(hostname)):
   · install Incus and a systemd unit
   · create a network (boxnet), an ACL, and a profile
   · rewrite firewall rules (nft or UFW, and Docker's DOCKER-USER chain)
-  · create and destroy instances named: drill, clone, archive, peer, twin, payroll, cbprobe, cbcopy, tpl, codex, grok
+  · delete the box installation at $BOX_SHARE, every version of it, and $BOX_BINDIR/box
+  · create and destroy instances named: ${DRILL_NAMES// /, }
 Only do this on a machine you can format.
 EOF
     [ -t 0 ] || { echo "drill: no TTY to confirm on — pass --yes if you mean it." >&2; exit 2; }
@@ -1368,6 +1372,33 @@ EOF
   # terminal it fails, although every command below would run without a
   # password. 'sudo -v' remains the interactive fallback.
   sudo -n true 2>/dev/null || sudo -v || { echo "drill: need sudo (the host setup installs packages and firewall rules)"; exit 1; }
+
+  # >>> drill claims — extracted by test/cli.sh and DRIVEN.
+  # What the drill deletes has to be box's, or made by this run (#312). An instance
+  # with one of its names may be somebody's work, so it is never deleted unasked.
+  if command -v incus >/dev/null 2>&1; then
+    have="$(sudo env INCUS_REMOTE=local timeout -k 5 60 incus --project default list -f csv -c n </dev/null)" \
+      || { echo "drill: Incus does not answer (see: sudo incus list). Nothing was changed." >&2; exit 1; }
+    taken=""
+    for n in $DRILL_NAMES; do ! grep -qxF "$n" <<<"$have" || taken="$taken $n"; done
+    if [ -n "$taken" ]; then
+      echo "drill: there are instances with names that the drill uses and deletes:$taken" >&2
+      echo "  Nothing was changed. If an earlier drill left them, delete them: sudo env INCUS_REMOTE=local incus --project default delete -f$taken" >&2
+      echo "  If one is yours, give it another name first: box rename <old> <new>" >&2
+      exit 1
+    fi
+  fi
+  others="$(find "$BOX_SHARE/" -mindepth 1 -maxdepth 1 ! -name versions ! -name current ! -name host-setup-incomplete -printf '%f ' 2>/dev/null)" || true
+  if [ -n "$others" ]; then
+    echo "drill: $BOX_SHARE is deleted by the drill, and holds what is not box's: $others" >&2
+    echo "  Nothing was changed. Move that away, or set BOX_HOME to another directory." >&2
+    exit 1
+  fi
+  if [ -e "$BOX_BINDIR/box" ] && [ ! -L "$BOX_BINDIR/box" ]; then
+    echo "drill: $BOX_BINDIR/box is no link of box's, so it may be another program. Nothing was changed." >&2
+    exit 1
+  fi
+  # <<< drill claims
 
   # Pre-setup observations must be READ BEFORE install.sh, because install.sh
   # is now what runs setup-host. Read after it and setup has already had its
@@ -1599,8 +1630,8 @@ fi
 # set' then has to push the change onto every live NIC, which is how run 6
 # stalled. An aborted run also leaves the D-phase mutations (dns.mode=none, NIC
 # filtering) in place, so setup would be converging against a moving target.
-# Take the boxes down and revert the mutations FIRST; then the host is a
-# clean-ish slate and setup-host is the no-op it should be.
+# So stage 1 wants its boxes gone, and the mutations are reverted FIRST; then the
+# host is a clean-ish slate and setup-host is the no-op it should be.
 # A host still carrying a previous run's phase-D mutations mints boxes with no
 # DNS, and then reports the resulting breakage as a finding. Refuse to run.
 # NOTE: dns.mode=none is now part of the SHIPPED stack (it closes the sibling
@@ -1617,12 +1648,8 @@ if [ -n "$dirty" ]; then
   incus profile device unset box-profile eth0 security.ipv4_filtering >/dev/null 2>&1
 fi
 
-inf "clearing anything a previous run left behind…"
-# One name at a time — 'incus delete -f a b c' aborts at the first MISSING name,
-# which is how run 2 inherited run 1's boxes and cascaded five false FAILs.
-for n in drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl codex grok; do
-  timeout -k 5 60 incus delete -f "$n" >/dev/null 2>&1
-done
+# No box of a previous run is left here: stage 1 refuses to start with one (#312).
+inf "reverting anything a previous run left on the network and the profile…"
 if incus network show boxnet >/dev/null 2>&1; then
   timeout -k 5 30 incus network unset boxnet dns.mode >/dev/null 2>&1
 fi
