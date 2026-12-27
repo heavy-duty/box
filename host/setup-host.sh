@@ -13,11 +13,12 @@ here="$(dirname "$(dirname "$self")")"
 # so they cannot drift.
 box_tier() {
   [ "$(id -u)" -eq 0 ] && { printf 'admin\n'; return; }
-  local groups; groups="$(id -nG 2>/dev/null | tr ' ' '\n')"
-  if   printf '%s\n' "$groups" | grep -qx incus-admin; then printf 'admin\n'
-  elif printf '%s\n' "$groups" | grep -qx incus;       then printf 'restricted\n'
-  else printf 'none\n'
-  fi
+  local groups; groups="$(id -nG 2>/dev/null)"
+  case " $groups " in
+    *" incus-admin "*) printf 'admin\n' ;;
+    *" incus "*)       printf 'restricted\n' ;;
+    *)                 printf 'none\n' ;;
+  esac
 }
 
 # A restricted (incus-group) user cannot build daemon-global state, and
@@ -288,7 +289,7 @@ if [ "$(id -u)" -eq 0 ]; then
   # about someone else's account, which is the only thing it can be asked.
   login_user="${SUDO_USER:-}"
   if [ -n "$login_user" ] && [ "$login_user" != root ]; then
-    if ! id -nG "$login_user" | grep -qw incus-admin; then
+    if [[ " $(id -nG "$login_user") " != *" incus-admin "* ]]; then
       usermod -aG incus-admin "$login_user"
       echo "added $login_user to incus-admin — log out and back in for your shell to pick it up"
     fi
@@ -302,7 +303,7 @@ if [ "$(id -u)" -eq 0 ]; then
 # permission error that named neither the group nor the re-login. Argless
 # 'id -nG' asks the process what it actually holds, which is what incus checks
 # when it opens /var/lib/incus/unix.socket.
-elif ! id -nG | grep -qw incus-admin; then
+elif [[ " $(id -nG) " != *" incus-admin "* ]]; then
   $SUDO usermod -aG incus-admin "$USER"
   # Then finish the job rather than adjourning it. Exiting 0 here was a
   # success-shaped no-op: no boxnet, no ACL, no box-profile profile, no firewall —

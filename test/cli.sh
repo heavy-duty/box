@@ -2331,7 +2331,7 @@ check "box_tier: the extracted function is valid bash"    0 "" bash -n "$TIERFN"
 tier() { # tier <uid> <groups...>
   local uid="$1"; shift
   FAKE_UID="$uid" FAKE_GROUPS="$*" PATH="$SHIMDIR:$PATH" \
-    bash -c ". '$TIERFN'; box_tier"
+    bash -c "set -euo pipefail; . '$TIERFN'; box_tier"   # as bin/box runs
 }
 check "box_tier: uid 0 → admin"                    0 "admin"      tier 0
 check "box_tier: incus-admin → admin"              0 "admin"      tier 1000 "users incus-admin"
@@ -2339,6 +2339,8 @@ check "box_tier: incus only → restricted"          0 "restricted" tier 1000 "u
 check "box_tier: both groups → admin (membership wins at the socket)" \
                                                     0 "admin"      tier 1000 "users incus incus-admin"
 check "box_tier: neither → none"                   0 "none"       tier 1000 "users dialout"
+# More than a pipe holds: the reader stopped at the match and the answer was lost.
+check "box_tier: incus-admin among thousands of groups → admin" 0 "admin" tier 1000 "incus-admin $(seq -s ' ' 20000)"
 rm -f "$TIERFN"
 
 # setup-host.sh must decide the tier BEFORE any install tree exists, so it
@@ -11806,6 +11808,15 @@ check "no multi-line writer is piped into a line reader under host/, drill/, or 
     done
     [ -z "$bad" ] || { printf "racing reads in:%s\n" "$bad"; exit 1; }' \
     _ "$ROOT"
+
+# The same race with bash's printf, which writes line by line, and with 'id',
+# whose groups can outgrow one write: a user in many groups read as not in
+# 'incus'. For these two only the readers that stop early are banned (#315).
+# shellcheck disable=SC2016  # expands in the child
+check "no printf or id is piped into a reader that stops early, in bin/box, install.sh and host/" 0 "" \
+  bash -c 'bad="$(grep -hE "(printf|id -nG)[^|]*\| *(tr [^|]*\| *)?(head|grep +-[a-zA-Z]*[qm])" \
+      "$1/bin/box" "$1/install.sh" "$1"/host/*.sh | grep -v "^ *#" || true)"
+    [ -z "$bad" ] || { printf "%s\n" "$bad"; exit 1; }' _ "$ROOT"
 
 # What teardown-host takes out of UFW, driven against a ufw that is off, whose rules
 # only 'show added' lists (#312). Every other command is swallowed.

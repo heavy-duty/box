@@ -162,11 +162,12 @@ check_grant_caps() {
 
 box_tier() {
   [ "$(id -u)" -eq 0 ] && { printf 'admin\n'; return; }
-  local groups; groups="$(id -nG 2>/dev/null | tr ' ' '\n')"
-  if   printf '%s\n' "$groups" | grep -qx incus-admin; then printf 'admin\n'
-  elif printf '%s\n' "$groups" | grep -qx incus;       then printf 'restricted\n'
-  else printf 'none\n'
-  fi
+  local groups; groups="$(id -nG 2>/dev/null)"
+  case " $groups " in
+    *" incus-admin "*) printf 'admin\n' ;;
+    *" incus "*)       printf 'restricted\n' ;;
+    *)                 printf 'none\n' ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -2466,7 +2467,7 @@ inst_type_of() {   # inst_type_of <instance>
   # into an early-exit reader can hand pipefail a 141, which here would read as
   # "not a container" and take the wrong branch of the decision above.
   rows="$(exact_list "$1" t 2>/dev/null || true)"
-  printf '%s\n' "$rows" | head -n1 | tr -d '"' | tr '[:upper:]' '[:lower:]'
+  printf '%s\n' "${rows%%$'\n'*}" | tr -d '"' | tr '[:upper:]' '[:lower:]'
 }
 
 # THREE answers, not two, and the third is the one this helper exists for:
@@ -2826,7 +2827,7 @@ cmd_new() {
     # clone that actually has one. Un-racy today at this writer's size, but
     # the assignment costs nothing and does not depend on that staying true.
     local snaps; snaps="$(bounded 60 incus snapshot list "$instance" --format csv 2>/dev/null || true)"
-    if printf '%s\n' "$snaps" | grep -q '^pristine,'; then
+    if grep -q '^pristine,' <<<"$snaps"; then
       echo "box: it inherited the source's snapshots, 'pristine' among them. Clone one rather than"
       echo "box: restoring it here, where it would bring the source's network identity along:"
       echo "box:   box new --name <new> --from $name/pristine${remote:+ --remote ${remote%:}}"
@@ -3424,10 +3425,11 @@ require_guest_user() {
   # nologin/false shell would poison anything that spawns $SHELL, so those
   # (and an empty field) become /bin/sh. Stdout only, first line only.
   if [ "$rc" -eq 0 ]; then
-    guest_shell="$(printf '%s\n' "$pwline" | head -n1 | cut -d: -f7)"
+    pwline="${pwline%%$'\n'*}"
+    guest_shell="$(cut -d: -f7 <<<"$pwline")"
     # uid, primary gid and home for 'box cp --user' (#278): read from the
     # guest's own passwd line, never assumed to be /home/<user>.
-    IFS=: read -r _ _ guest_uid guest_gid _ guest_home _ <<<"$(printf '%s\n' "$pwline" | head -n1)"
+    IFS=: read -r _ _ guest_uid guest_gid _ guest_home _ <<<"$pwline"
     case "$guest_shell" in ""|*/nologin|*/false) guest_shell=/bin/sh ;; esac
     return 0
   fi
