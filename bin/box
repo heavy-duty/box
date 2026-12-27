@@ -641,7 +641,7 @@ It returns when 'box exec' works: for a VM that is when its guest agent
 answers, for a container when it runs. With --booted it goes on until the
 guest's systemd has finished starting, and a system that started with failed
 units counts as booted, with a line that says so. --timeout is in seconds, 300
-unless given. The answer can come up to 12 seconds later than that, because a
+unless given. The answer can come up to 30 seconds later than that, because a
 call to Incus that hangs is given time to end. A --remote that Incus does not
 know counts as one that does not answer, and is waited for until then.
 
@@ -1838,11 +1838,10 @@ forensic_line() {   # $1 = path, $2 = what it is, $3 = its stderr file or ''
 # name: box PRINTS it, and drill's finding reads it back out of that mint's own
 # log (drill/drill.sh, mint_evidence).
 #
-# QEMU'S OWN FILES (#307) come too, and before anything is torn down or started
-# again: a start moves qemu.log aside, and a delete takes the lot. The API
-# serves the three logs and refuses qemu.conf, so that one is copied only where
-# the caller may read the daemon's run directory. 'incus query' takes no
-# project from the client's config, so it is named. All of it best effort: a
+# QEMU'S OWN FILES (#307) come too: a start moves qemu.log aside, and a delete
+# takes the lot. The API serves the three logs and refuses qemu.conf, so that one
+# is copied where the caller may read the daemon's run directory. 'incus query'
+# takes no project from the client's config, so it is named. Best effort: a
 # container has none of these files, and a remote's are not asked for.
 keep_qemu_logs() {   # $1 = instance, $2 = the bundle
   local n="$1" dir="$2" q proj run
@@ -1860,8 +1859,8 @@ keep_qemu_logs() {   # $1 = instance, $2 = the bundle
   cp "/run/incus/$run/qemu.conf" "$dir/qemu.conf" 2>/dev/null || true
 }
 
-agent_forensics() {   # $1 = instance, $2 = the one-line finding, $3 = what comes next
-  local n="$1" what="$2" next="${3:-the teardown this failure triggers}" dir="" clog crc=0 origin
+agent_forensics() {   # $1 = instance, $2 = the one-line finding
+  local n="$1" what="$2" dir="" clog crc=0 origin
   echo "box: $what" >&2
   # Never fatal, any of it. This runs on the way to 'die' and its whole job is
   # to leave evidence; a diagnostic that can itself kill the run replaces the
@@ -1869,8 +1868,8 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding, $3 = what come
   dir="$(mktemp -d "${TMPDIR:-/tmp}/box-forensics-$n.XXXXXX" 2>/dev/null)" || dir=""
   if [ -z "$dir" ]; then
     echo "box: NO FORENSICS COULD BE KEPT — box could not create a private" >&2
-    echo "box: directory under ${TMPDIR:-/tmp}. Read the guest by hand, before" >&2
-    echo "box: $next takes it:" >&2
+    echo "box: directory under ${TMPDIR:-/tmp}. Read the guest by hand, while" >&2
+    echo "box: it is there:" >&2
     echo "box:   incus console $n --show-log" >&2
     echo "box:   incus info $n --show-log" >&2
     return 0
@@ -1889,8 +1888,8 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding, $3 = what come
       && : >"$dir/state.txt" ) 2>/dev/null; then
     echo "box: THE BUNDLE COULD NOT BE WRITTEN — $dir would not take the" >&2
     echo "box: capture files (no space left? read-only filesystem?), so box" >&2
-    echo "box: kept nothing. Read the guest by hand before" >&2
-    echo "box: $next:" >&2
+    echo "box: kept nothing. Read the guest by hand while" >&2
+    echo "box: it is there:" >&2
     echo "box:   incus console $n --show-log" >&2
     echo "box:   incus info $n --show-log" >&2
     return 0
@@ -1907,7 +1906,7 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding, $3 = what come
   bounded 15 incus info "$n" </dev/null >"$dir/state.txt" 2>&1 || true
   keep_qemu_logs "$n" "$dir"
 
-  echo "box: forensics kept in $dir — they outlive $next:" >&2
+  echo "box: forensics kept in $dir — they stay when the box is gone:" >&2
   # The console is always named: empty or not, the analysis below says which
   # empty it is, and that IS the finding. The other three are named only when
   # they hold something, because a line pointing at an empty file is the same
@@ -1995,26 +1994,15 @@ instance_is_running() {   # $1 = instance. False only on a state that says so.
 
 # STOPPED once is not stopped (#307). Incus reads as STOPPED for the whole of a
 # start and between the two halves of a guest's own reboot, and every new VM
-# reboots itself once on its first boot. One look that fell into that gap gave
-# up a box Incus was already starting again. So: down only when every look over
-# 30 seconds says so. A number, because Incus shows nothing better: a restart
-# the guest began has no entry in 'incus operation list', and the instance's own
-# record says STOPPED in it as after a real stop. And not a short one: a second
-# start inside that restart is not refused, it runs beside the first.
-#
-# ERROR on the way is down too, but not the stop that start_again is for.
-only_stopped=0
-stays_down() {   # $1 = instance. only_stopped: every look said STOPPED.
-  local look st
-  only_stopped=1
+# reboots itself once on its first boot. So: down only when every look over 30
+# seconds says so. A number, because Incus shows nothing better: a restart that
+# the guest began has no entry in 'incus operation list'. And not a short one: a
+# second start inside that restart is not refused, it runs beside the first.
+stays_down() {   # $1 = instance
+  local look
   for look in {0..15}; do
     [ "$look" -eq 0 ] || sleep 2
-    st="$(exact_state "$1")" || st=""
-    case "$st" in
-      STOPPED) ;;
-      ERROR)   only_stopped=0 ;;
-      *)       return 1 ;;
-    esac
+    ! instance_is_running "$1" || return 1
   done
 }
 
@@ -2026,20 +2014,18 @@ stays_down() {   # $1 = instance. only_stopped: every look said STOPPED.
 started_again=0
 start_again() {   # $1 = instance. True when there is something to wait for.
   [ "$started_again" -eq 0 ] || return 1
-  [ "$only_stopped" -eq 1 ] || return 1
   started_again=1
   # Evidence first: the start below moves this boot's qemu.log aside.
-  agent_forensics "$1" "$1 stopped during its first boot and stayed stopped. Starting it once more (#307)." "the second start"
+  agent_forensics "$1" "$1 stopped during its first boot and stayed stopped. Starting it once more (#307)."
   bounded 600 incus start "$1" </dev/null >&2 || instance_is_running "$1"
 }
 
 # The extra start brings up what is on the disk, and that can be too little
-# (#307). Incus hands a VM its cloud-init seed at the first start only, and its
-# agent writes it to the disk before it takes any exec. A VM that stopped before
-# that has no seed: cloud-init finds nothing to do and calls it success, and a
-# clone still holds its source's. So look for the seed with this box's name, as
-# the image's templates write it for a new box and for a copy. The guest answers
-# with a word: a call that brings none has not looked, and is made again.
+# (#307): Incus hands a VM its cloud-init seed at the first start only. A VM that
+# stopped before its agent wrote it down has none, which cloud-init calls
+# success, and a clone still has its source's. So look for the seed with this
+# box's name. The guest answers with a word: a call that brings none has not
+# looked, and is made again.
 seed_arrived() {   # $1 = an instance 'new' made, its agent answering
   local said="" try
   local what="box could not look for its cloud-init seed: three calls into it brought no answer."
@@ -2059,7 +2045,7 @@ seed_arrived() {   # $1 = an instance 'new' made, its agent answering
     what="box found no cloud-init seed of its own in it: it stopped too early in its first boot."
     end="the box is incomplete"
   fi
-  agent_forensics "$1" "$1 runs after its second start, but $what" "its removal"
+  agent_forensics "$1" "$1 runs after its second start, but $what"
   die "$end, so refusing to hand it over. Remove it (box rm ${1##*:}${remote:+ --remote ${remote%:}}) and make it again (#307)"
 }
 
@@ -2085,7 +2071,7 @@ wait_agent() {
     # Polled every 30 seconds and not every 2, deliberately. The first seconds
     # of a start are legitimately not RUNNING yet, and 150 extra list calls to
     # catch a case this rare is the worse trade.
-    if [ $((i % 15)) -eq 0 ] && ! instance_is_running "$n" && stays_down "$n"; then
+    if [ $((i % 15)) -eq 0 ] && stays_down "$n"; then
       # A fresh five minutes for the second start, not what the first left over.
       if start_again "$n"; then wait_agent "$n"; return; fi
       agent_forensics "$n" "$n stopped while box waited for its agent — it was never going to answer."
@@ -2122,25 +2108,19 @@ reset_identity() {
     ln -sf /etc/machine-id /var/lib/dbus/machine-id
     test -s /etc/machine-id
   ' </dev/null || die "could not reset the clone's machine-id"
-  # The new id only takes effect at boot. This used to ask the guest to stop and
-  # give it 60 seconds; measured, most of them were spent (#311), on a guest
-  # nobody has worked in yet. In a clone cloud-init may be at its package steps
-  # by now. So write out what it holds, then restart it outright: a
-  # clone that keeps its source's DHCP lease is worse than an unclean stop of a
-  # box that booted 30 seconds ago.
+  # The new id only takes effect at boot. Asking the guest to stop takes up to a
+  # minute (#311), and nobody has worked in it yet: so write out what it holds,
+  # and restart it outright.
   bounded 60 incus exec "$i" -- sync </dev/null >/dev/null 2>&1 || true
   bounded 600 incus restart -f "$i" </dev/null || exit 1
   wait_agent "$i"
 }
 
-# THE CLONE'S IDENTITY, WRITTEN BEFORE ANYTHING ELSE RUNS (#311). A clone booted
-# three times: once to be told its new name (Incus's own agent writes the
-# cloud-init seed on a copy's first boot and then runs 'reboot', before it lets
-# anyone in), once for reset_identity's restart, and once to be used. Incus can
-# write a file into a copy at that same first boot, from a template in the
-# instance's metadata. Given the machine-id that way, the agent's own reboot is
-# the boot that takes it, and box needs none of its own. A container's templates
-# are written before it starts at all, so it needs one boot.
+# The clone's identity, written before anything else runs (#311). On a copy's
+# first boot Incus's agent writes the instance's templates into the guest and
+# reboots it, before it lets anyone in. A machine-id that comes as a template is
+# taken by that same reboot, so box needs no restart of its own. A container's
+# templates are written before it starts at all.
 #
 # Only the clone's own metadata is touched, never the source's or a snapshot's.
 # The entry stays there: a later 'box new --from' this clone replaces it, and it
@@ -2810,10 +2790,9 @@ cmd_new() {
     # carries no snapshot list, so that clone starts with none. Both are
     # honest; neither is invented. But an inherited one is for cloning, not for
     # restoring here (#311): Incus restores the instance's whole config with the
-    # disk, so the clone would take its source's MAC, volatile.uuid and box id.
-    # With the source still there Incus refuses to start it, and reset_identity
-    # would not help a VM, whose new machine-id is derived from volatile.uuid.
-    # Cloning the inherited snapshot gives the same disk with all of that new.
+    # disk, so the clone would take its source's MAC, volatile.uuid and box id,
+    # and does not start while the source is there. Cloning the inherited
+    # snapshot gives the same disk with all of that new.
     #
     # Say which of the two this clone got, rather than leaving the operator to
     # run 'box info' to find out.
@@ -3316,80 +3295,32 @@ cmd_info() {
   echo "Clone one:  box new --name <new> --from $box/${first:-<snapshot>}"
 }
 
-# Guest fitness is a different question from host fitness (#258). The probe is
-# shipped as a standalone, testable reader and streamed over stdin: nothing is
-# copied into the guest, no config is set, and no temporary file is created.
-# Incus exec enters as root, which is essential evidence rather than privilege
-# for mutation — the incident's unprivileged journalctl returned an empty
-# answer indistinguishable from "no OOM". The probe still treats an explicit
-# read failure as unknown, never clean.
-# One Incus call of 'box wait-ready', ended when the wait's time is up. A guest
-# that answers and then hangs would leave the call open, so the first line is
-# the answer and the call is ended after it. True when there was an answer;
-# without one, the call's own exit status. Uses the caller's end, said and call.
-ask() {
-  local left=$((end - SECONDS)) answer rc=0
-  # Never 0, which 'timeout' takes for "no limit".
-  [ "$left" -ge 1 ] || left=1
-  said=""
-  exec {answer}< <(exec timeout -k 5 "$left" incus "$@" </dev/null 2>/dev/null)
-  call=$!
-  IFS= read -r -n 64 -u "$answer" said || true
-  exec {answer}<&-
-  [ -z "$said" ] || kill "$call" 2>/dev/null || true
-  wait "$call" 2>/dev/null || rc=$?
-  call=""
-  [ -n "$said" ] || return "$rc"
-}
-
-# The box's line in Incus's list, whole: a name alone can be 63 characters. When
-# the list cannot be read, 'said' is the last line of what Incus said about it.
-look() {   # look <columns>
-  local left=$((end - SECONDS)) answer line rc=0
-  [ "$left" -ge 1 ] || left=1
-  said=""
-  exec {answer}< <(exec timeout -k 5 "$left" incus list "$remote^$box\$" --format csv --columns "$1" </dev/null 2>&1)
-  call=$!
-  while IFS= read -r -u "$answer" line; do said="${line//[[:cntrl:]]/}"; done
-  exec {answer}<&-
-  wait "$call" 2>/dev/null || rc=$?
-  call=""
-  return "$rc"
-}
-
-# One call that returns when the box can be used (#310). Inside it asks once a
-# second: the Incus that Debian ships has no event for an agent that has
-# connected, so there is nothing to wait on. When it has one, this is the only
-# place that changes. Callers get the exit status either way.
+# One call that returns when the box can be used (#310). It asks once a second:
+# the Incus that Debian ships has no event for an agent that has connected.
 cmd_wait_ready() {
   need_name
-  local box="${args[0]}" limit="${wait_timeout:-300}" end known="" down="" why="" said="" call=""
+  local box="${args[0]}" limit="${wait_timeout:-300}" end left known="" down="" why="" said
   [ ${#args[@]} -eq 1 ] || usage_error "usage: $(synopsis_of wait-ready)"
   [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || usage_error "--timeout takes whole seconds, at least 1 (got '$limit')"
   command -v incus >/dev/null || die "there is no incus command here, so nothing to wait for"
   end=$((SECONDS + limit)); inst="$(iname_of "$box")"
-  # 'timeout' has a process group of its own, so neither ^C nor a signal from
-  # the program that called box reaches the Incus call: end it from here.
-  trap 'kill "$call" 2>/dev/null || true; exit 129' HUP
-  trap 'kill "$call" 2>/dev/null || true; exit 130' INT
-  trap 'kill "$call" 2>/dev/null || true; exit 143' TERM
-  while [ "$SECONDS" -lt "$end" ]; do
+  while left=$((end - SECONDS)); [ "$left" -ge 1 ]; do
     # resolve_box's question, asked here because an Incus that hangs or restarts
     # has to count against --timeout: only a list that was read says "no box".
     if [ -z "$known" ]; then
-      if ! look n,user.box; then
+      if ! said="$(last_line_of_list "$inst" n,user.box)"; then
         why="Incus did not answer${said:+: $said}"; sleep 1; continue
       fi
       [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list')"
       known=1 why=""
     fi
     # 15 seconds at most: one call that hangs must not use up the whole wait.
-    if end=$((end < SECONDS + 15 ? end : SECONDS + 15)) ask exec "$inst" -- true; then
+    if bounded $((left < 15 ? left : 15)) incus exec "$inst" -- true </dev/null >/dev/null 2>&1; then
       [ -n "$booted" ] || { echo "ready: $box"; return 0; }
-      down="" why=""
-      # A guest that reboots here breaks the call, and the loop starts again.
-      ask exec "$inst" -- systemctl is-system-running --wait || true
-      # The guest's own answer, so one short word is all that is taken of it.
+      down="" why="" left=$((end - SECONDS))
+      # A guest that reboots here breaks the call, and the loop starts again. Its
+      # answer is the guest's own, so one short word is all that is taken of it.
+      said="$(bounded $((left < 1 ? 1 : left)) incus exec "$inst" -- systemctl is-system-running --wait </dev/null 2>/dev/null | tail -c 64)" || true
       said="${said//[^a-z-]/}"
       case "$said" in
         running)  echo "ready: $box"; return 0 ;;
@@ -3398,7 +3329,7 @@ cmd_wait_ready() {
                   return 0 ;;
         ?*)       why="its system says: $said" ;;
       esac
-    elif ! look s; then
+    elif ! said="$(last_line_of_list "$inst" s)"; then
       down="" why="Incus did not answer${said:+: $said}"
     else
       case "$said" in
@@ -3418,6 +3349,16 @@ cmd_wait_ready() {
   return 3
 }
 
+# exact_list, and when it fails the last line of what Incus said about it.
+last_line_of_list() { exact_list "$1" "$2" 2>&1 | tail -n1 | tr -d '[:cntrl:]'; }
+
+# Guest fitness is a different question from host fitness (#258). The probe is
+# shipped as a standalone, testable reader and streamed over stdin: nothing is
+# copied into the guest, no config is set, and no temporary file is created.
+# Incus exec enters as root, which is essential evidence rather than privilege
+# for mutation — the incident's unprivileged journalctl returned an empty
+# answer indistinguishable from "no OOM". The probe still treats an explicit
+# read failure as unknown, never clean.
 cmd_checkup() {
   local script="$root/guest/checkup.sh" type seed swap_policy
   [ -f "$script" ] || die "guest checkup script not found at $script — re-run install.sh"
@@ -3799,24 +3740,19 @@ cmd_snapshot() {
   echo "$label"
 }
 
-# Incus refuses a delete while the instance is starting: it reads as STOPPED,
-# so the client skips the stop, and by the time of the delete it is busy or
-# running (#307). So a refused delete is tried again for as long as a start may
-# need. No new try after 30 seconds; one under way is left to finish, because a
-# large box on a pool without copy-on-write takes its time.
+# Incus refuses to delete an instance that is starting (#307), so a refused
+# delete is tried again for as long as a start may need. No new try after 30
+# seconds; one under way is left to finish, because a large box on a pool without
+# copy-on-write takes its time.
 #
-# Before a new try the name is looked up again. Another program may have deleted
-# the box meanwhile and made a new one of that name, and that one is not ours to
-# force-delete. volatile.uuid tells them apart: every instance has one, also
-# those that box did not mint, and it changes only in 'box import', before the
-# box's first start.
-name_and_uuid() {   # empty when no instance has the name
-  exact_list "$inst" n,volatile.uuid
-}
+# Before a new try the name is looked up again: another program may have deleted
+# the box meanwhile and made a new one of that name, which is not ours to
+# delete. volatile.uuid tells them apart: every instance has one, and it changes
+# only in 'box import', before the first start.
 cmd_rm() {
   local err first now said="" end=$((SECONDS + 30))
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
-  first="$(name_and_uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
+  first="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
   # An absence counts only for a box that was seen.
   [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list')"
   while ! err="$(incus delete -f "$inst" </dev/null 2>&1)"; do
@@ -3829,12 +3765,11 @@ cmd_rm() {
     esac
     # An unreadable list is not an absence, and no reason to delete unseen: the
     # daemon may be restarting, so it is read again until the time is up.
-    until now="$(name_and_uuid 2>/dev/null)"; do
+    until now="$(exact_list "$inst" n,volatile.uuid 2>/dev/null)"; do
       if [ "$SECONDS" -ge "$end" ]; then now="$first"; break; fi
       sleep 2
     done
-    # 0 in both cases: the name no longer stands for the box that was asked for,
-    # so there is nothing left here for the caller to try again. But only what
+    # 0 in both cases: the caller has nothing left to try again. But only what
     # was seen is said: the box may have been renamed.
     if [ -z "$now" ]; then
       echo "box: there is no ${args[0]} any more: it was removed or renamed"; return 0
@@ -4766,14 +4701,11 @@ if [ "$cmd" = snapshot ] && [ "${args[0]:-}" = rm ]; then
   fi
 fi
 
-# rm, wait-ready and info look the name up in Incus's list, where a snapshot's name or
-# a 'remote:' matches nothing, while 'incus config get' takes both (#307).
-# 'snapshot rm' takes the same names as they do.
+# These look the name up in Incus's list, where a snapshot's name or a 'remote:'
+# matches nothing, while 'incus config get' takes both (#307).
 if [ "$cmd" = rm ] || [ "$cmd" = wait-ready ] || [ "$cmd" = info ] || [ "$snap_rm" -eq 1 ]; then
   case "${args[0]:-}" in
-    */*) instead="name the box alone: ${args[0]%%/*}"
-         if [ "$cmd" = rm ] || [ "$snap_rm" -eq 1 ]; then instead="to delete one: box snapshot rm <box> <label>"; fi
-         usage_error "'${args[0]}' is a snapshot, not a box — $instead" ;;
+    */*) usage_error "'${args[0]}' is a snapshot, not a box — name the box alone, or to delete the snapshot: box snapshot rm <box> <label>" ;;
     *:*) usage_error "'${args[0]}' has a remote in it — name the box alone and add: --remote ${args[0]%%:*}" ;;
   esac
 fi
