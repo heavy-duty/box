@@ -3341,6 +3341,10 @@ for i in {1..60}; do ln -s "/etc/$(printf '%04000d' "$i" | sed 's/.\{100\}/&\//g
 check "cp --as: many symlinks pointing outside are refused like one" 1 "points outside the copied tree" \
   acp work:links linksout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/linksout"
+check "cp --as: a big folder that the service refuses is its refusal, not tar's (#318)" 2 "'~name' paths are not expanded" \
+  acp "$AC/root/root/files" "work:~x/y"
+echo s > "$AC/host/secret"; chmod 000 "$AC/host/secret"
+check "cp --as: a host file that cannot be read is exit 1, and named (#318)" 1 "box: could not read secret" acp secret work:
 check "cp --as: a folder with 5000 files arrives" 0 "copied work:files" acp work:files filesout
 check "cp --as: ...whole" 0 "5000" bash -c "ls '$AC/host/filesout' | wc -l"
 
@@ -3775,7 +3779,7 @@ check "wait-ready: ...so is one that hangs on the state (#310)" 3 "within 2 seco
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG
 check "wait-ready: an Incus that fails is named at the end, with its last line (#310)" 3 "(Incus did not answer: Error: no [1mdaemon)" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=DEAD
-check "wait-ready: ...and a box that is gone (#310)" 3 "(there is no box of that name any more)" \
+check "wait-ready: a box that is deleted meanwhile is exit 1, as at the start (#310)" 1 "there is no box called work any more" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=GONE
 check "wait-ready: TERM ends the call for the state too (#310)" 0 "asked 1, exit 143, left 0" \
   wr_stopped TERM FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG --
@@ -3821,8 +3825,10 @@ case "$*" in
   "config get --expanded "*" user.box")
     [ "$(grep -c 'user.box$' "$PXDIR/log")" -gt "${FAKE_TAG_BLINKS:-0}" ] || exit 1
     echo 1 ;;
-  "network get boxnet ipv4.address") echo 10.1.2.1/24 ;;
-  "config device get work expose-3000 listen") [ -n "${FAKE_DOOR:-}" ] ;;
+  "network get boxnet ipv4.address") [ -z "${FAKE_NET_FAILS:-}" ] || exit 1; echo 10.1.2.1/24 ;;
+  "config device get work"*" expose-3000 listen") [ -n "${FAKE_DOOR:-}" ] ;;
+  "config device remove "*) [ -z "${FAKE_STAYS:-}" ] || { echo "Error: device is busy" >&2; exit 1; } ;;
+  "network acl rule remove "*) [ -z "${FAKE_RULE:-}" ] || { echo "Error: $FAKE_RULE" >&2; exit 1; } ;;
   "config device get "*) exit 1 ;;
   "list user."*) [[ "$*" != *user.box=1* ]] || printf 'work,STOPPED,CONTAINER,0\nwork2,RUNNING,CONTAINER,0\n' ;;
   "list "*)
@@ -3849,6 +3855,16 @@ check "a box whose tag could not be read once is asked for again (#307)" 0 "STAT
 px_close() { FAKE_DOOR=1 px expose work --remove 3000; }
 check "expose --remove: the door is closed (#309)" 0 "closed the door on port 3000" px_close
 check "expose --remove: ...and the other box's rule stays (#309)" 1 "" grep -q "acl rule remove" "$PXDIR/log"
+px_rule() { FAKE_DOOR=1 FAKE_RULE="$1" px expose work2 --remove 3000; }
+px_unpinned() { grep -qxF "config device unset work2 eth0 ipv4.address" "$PXDIR/log"; }
+check "expose --remove: a rule that is gone already is no error (#309)" 0 "closed the door on port 3000" px_rule "No matching rule(s) found"
+check "expose --remove: ...and the address is unpinned (#309)" 0 "" px_unpinned
+check "expose --remove: a rule that could not be removed is said (#309)" 1 "is still in the ACL box-isolate: Error: no daemon" px_rule "no daemon"
+check "expose --remove: ...and the address is unpinned too (#309)" 0 "" px_unpinned
+px_stays() { FAKE_DOOR=1 FAKE_STAYS=1 px expose work2 --remove 3000; }
+check "expose --remove: a door that could not be closed is an error (#309)" 1 "device is busy" px_stays
+px_nonet() { FAKE_NET_FAILS=1 px expose work2 3000; }
+check "expose: a network that cannot be read is Incus not answering (#309)" 1 "the incus daemon is not answering" px_nonet
 check "checkup --remote: the type is read on that remote (#309)" 0 "" px checkup work --remote lab
 px_hung() { PATH="$PXDIR/quick:$PATH" FAKE_LIST_HANGS=1 px rm work --force; }
 check "rm: a list that hangs is ended, and nothing is removed (#307)" 1 "could not read work from Incus" px_hung
@@ -3884,7 +3900,7 @@ case "$*" in
   "config get --expanded work user.box"|"config get --expanded rm user.box") echo 1 ;;
   "snapshot list work --format csv --columns n")
     [ -z "${FAKE_LIST_DEAD:-}" ] || { echo "Error: no daemon" >&2; exit 1; }
-    printf 'pristine\nauthed\nauthed-2\n"a,b"\n"say""hi"""\n' ;;
+    printf 'pristine\nauthed\nauthed-2\n"a,b"\n"say""hi"""\n" x"\n' ;;
 esac
 SHIM
 chmod +x "$SDIR/incus"
@@ -3898,6 +3914,7 @@ check "snapshot rm --force: ...and a success with --force (#308)" 0 "nothing to 
 check "snapshot rm --force: ...with no call to delete (#308)" 1 "" snap_deleted
 check "snapshot rm: a label that the list puts in quotes is found (#308)" 0 "deleted snapshot a,b of work" snap rm work a,b
 check "snapshot rm: ...and one with quotes of its own (#308)" 0 'deleted snapshot say"hi" of work' snap rm work 'say"hi"'
+check "snapshot rm --force: ...and one that begins with a space (#308)" 0 'deleted snapshot  x of work' snap rm work " x" --force
 check "snapshot rm: 'pristine' needs --force (#308)" 2 "without --force" snap rm work pristine
 check "snapshot rm: ...and stayed (#308)" 1 "" snap_deleted
 check "snapshot rm --force: 'pristine' goes (#308)" 0 "deleted snapshot pristine" snap rm work pristine --force
@@ -4179,6 +4196,9 @@ case "$*" in
     [ -z "${FAKE_ID_HANGS:-}" ] || /bin/sleep 6
     [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] ;
     exit ;;
+  "config device list "*)
+    [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
+    printf '%s\n' "${FAKE_DEVICES-}" ;;
   "config device get "*) printf '%s\n' "${FAKE_ROOT_SIZE-}" ;;
   "config show "*)       printf '%s\n' "${FAKE_SHOW-}"; exit "${FAKE_SHOW_RC:-0}" ;;
   *"--columns nstS") printf '%s\n' "${FAKE_ROW-}" ;;
@@ -4678,6 +4698,27 @@ unlimited_count() { unlimited | wc -l; }
 limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |if \[ -n .*incus import |if ! incus exec .*cloud-init status --wait)'; }
 check "new, import: every other call on the way to the handover has a limit (#307)" 1 "" limits_missing
 check "new, import: ...and those four are the ones the source has (#307)" 0 "4" unlimited_count
+# The doors of 'box expose' stay with the source (#311).
+DOORLOG="$MWORK/doors.log"
+doors() { FAKE_DEVICES="$1" mintbox "$DOORLOG" new --name w2 --from work/authed "${@:2}"; }
+before_start() {   # before_start <log> <the call, whole>
+  awk -v c="incus $2 " '$0 == c { c_at = NR } /^incus start / && !s { s = NR } END { exit !(c_at && s && c_at < s) }' "$1"
+}
+check "clone: its source's doors are not taken along, and named (#311)" 0 "box: not taken along: expose-3000 expose-80" \
+  doors $'expose-3000\neth0\ndata\nroot\nexpose-80'
+check "clone: ...they go before the first start, other devices stay (#311)" 0 "" \
+  before_start "$DOORLOG" "config device remove w2 -- expose-3000 expose-80"
+check "clone: ...and the fixed address with them (#311)" 0 "" \
+  before_start "$DOORLOG" "config device unset w2 eth0 ipv4.address"
+check "clone: the address of a door closed since goes too (#311)" 0 "cloned" doors $'eth0\nroot'
+check "clone: ...before the start (#311)" 0 "" before_start "$DOORLOG" "config device unset w2 eth0 ipv4.address"
+check "clone: without doors nothing is changed (#311)" 0 "cloned" doors ""
+check "clone: ...no device is touched (#311)" 1 "" grep -E 'config device (remove|unset)' "$DOORLOG"
+check "clone --remote: the doors go on that remote (#311)" 0 "not taken along: expose-3000" doors expose-3000 --remote lab
+check "clone: ...that one (#311)" 0 "" before_start "$DOORLOG" "config device remove lab:w2 -- expose-3000"
+doors_dead() { FAKE_DEVICES_DEAD=1 doors ""; }
+check "clone: devices that cannot be read end it (#311)" 1 "Error: no devices today" doors_dead
+check "clone: ...before the start (#311)" 1 "" grep '^incus start' "$DOORLOG"
 check "clone: says how to wait for cloud-init, which runs again (#311)" 0 "box wait-ready w2 --booted" idclone
 # A box that needed the extra start, driven to the end (#307). Incus reads
 # STOPPED until that start; then box's own look into the guest runs for real,
@@ -5905,6 +5946,9 @@ case "$*" in
            exit 1 ;;
       esac
     done ;;
+  "config device list "*)
+    [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
+    printf '%s\n' "${FAKE_DEVICES-}" ;;
   # Nothing exists under that name: the collision guard passes. The same call
   # enumerates volatile hwaddrs later, where an empty answer is also correct.
   "config show "*)
@@ -6069,6 +6113,17 @@ check "import: ...for the VM generation too, and not the box id (#311)" 0 "" imp
 FAKE_VOLATILE=1 importbox "$IWORK/volatile.log" "$MINTED_ART" >/dev/null 2>&1
 check "import: the source's vsock CID goes (#309)" 0 "" grep -q '^incus config unset work volatile.vsock_id' "$IWORK/volatile.log"
 check "import: ...and its MAC (#309)" 0 "" grep -q '^incus config unset work volatile.eth0.hwaddr' "$IWORK/volatile.log"
+# Of a file's devices only the root disk comes along (#311): a file may be a
+# stranger's, whose names may look like what box skips.
+import_devices() {
+  FAKE_VOLATILE=1 FAKE_DEVICES=$'expose-3000\neth0\nroot\nx:root\nx:\n-hostdisk' importbox "$IWORK/devices.log" "$MINTED_ART"
+}
+check "import: takes only the root disk along, and names the rest (#311)" 0 "box: not taken along: expose-3000 eth0 x:root x: -hostdisk" import_devices
+import_devices_order() {   # Incus refuses the change while the source's MAC is there
+  awk '/config unset work volatile.eth0.hwaddr/ { m = NR } /config device remove work -- expose-3000 eth0 x:root x: -hostdisk/ { d = NR }
+       /^incus start / { s = NR } END { exit !(m && d && s && m < d && d < s) }' "$IWORK/devices.log"
+}
+check "import: ...after the source's MAC and before the start (#311)" 0 "" import_devices_order
 # A config that cannot be read is no config without them.
 mkdir "$IWORK/mute"; cat > "$IWORK/mute/incus" <<SHIM
 #!/bin/sh
