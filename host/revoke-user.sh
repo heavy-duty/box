@@ -112,6 +112,8 @@ if [ "$service" -eq 1 ]; then
   fi
 fi
 
+# What uses a pool, a line each, from its 'incus storage show'.
+pool_refs() { sed -n 's|^ *- /1\.0/|/1.0/|p'; }
 if [ "$purge_pool" -eq 1 ] && [ -z "$grant_pool" ] && ! has_project; then
   echo "purge: $user has no grant pool any more"; purge_pool=0   # a second run
 fi
@@ -125,7 +127,7 @@ if [ "$purge_pool" -eq 1 ]; then
   # volume there, and every project holding that image fingerprint lists it
   # (measured in the rehearsal). They are dropped before the pool goes.
   pool_show="$(incus storage show "$grant_pool")" || { echo "box revoke: cannot read pool $grant_pool. Nothing was purged." >&2; exit 1; }
-  pool_used="$(awk '/^used_by:/{u=1;next} u&&/^- /{print $2;next} u&&!/^- /{u=0}' <<<"$pool_show")"
+  pool_used="$(pool_refs <<<"$pool_show")"
   foreign="$(grep -v "project=$project\(&\|\$\)" <<<"$pool_used" | grep -v '^/1\.0/images/' || true)"
   if [ -n "$foreign" ]; then
     echo "box revoke: pool $grant_pool is used outside $project — refusing --purge-pool:" >&2
@@ -324,8 +326,7 @@ if [ -n "$grant_pool" ]; then
       case "$ref" in /1.0/images/*) ;; *) continue ;; esac
       fp="${ref#/1.0/images/}"; fp="${fp%%\?*}"
       incus storage volume delete "$grant_pool" "image/$fp" >/dev/null 2>&1 || true
-    done < <(incus storage show "$grant_pool" \
-      | awk '/^used_by:/{u=1;next} u&&/^- /{print $2;next} u&&!/^- /{u=0}' | sort -u)
+    done < <(incus storage show "$grant_pool" | pool_refs | sort -u)
     incus storage delete "$grant_pool" \
       || stopped "could not delete pool $grant_pool (incus storage show $grant_pool)"
     echo "purge: grant pool $grant_pool removed"

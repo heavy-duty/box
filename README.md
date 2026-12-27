@@ -264,9 +264,8 @@ So keep nftables rules of your own in a file you load by itself.
 Debian cloud images skip as a Recommends (#280).
 
 Exit status: `0` the host is ready (or you are in the restricted tier, for whom
-it checks nothing and says so), `3` Incus has to get off the xtables
-firewall first and the message says how. Any other status is a fault, `1` for
-most. (`install.sh` exits `3` whenever the host setup it was asked for did not
+it checks nothing and says so), any other status is a fault, `1` for most.
+(`install.sh` exits `3` whenever the host setup it was asked for did not
 finish, whatever the reason.)
 
 The stack's subnet is `10.88.0.0/24` when free. setup-host **never builds on

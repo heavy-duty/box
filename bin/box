@@ -493,8 +493,8 @@ rather than writing a device that is not a root disk.
 
 To change a box's resources after it exists, the escape hatch is the path:
 
-  box incus <box> -- config set {} limits.cpu 4
-  box incus <box> -- config set {} limits.memory 8GiB
+  box incus <box> -- config set {} limits.cpu=4
+  box incus <box> -- config set {} limits.memory=8GiB
   box incus <box> -- config device set {} root size=60GiB
 
 The {} is where the box name goes ('box help incus'). STOP THE BOX before that
@@ -2683,7 +2683,7 @@ narrate_resources() {   # narrate_resources <instance> <box-name>
   # attached — and test/cli.sh runs these lines verbatim, so a trailing clause
   # is not a style question here, it is arguments.
   echo "box: to change them ({} is where the box name goes, 'box help incus'):"
-  echo "box:   box incus $box -- config set {} limits.cpu <n>"
+  echo "box:   box incus $box -- config set {} limits.cpu=<n>"
 }
 
 # Resolve the public fresh-mint arguments to one internal seed. Kept before the
@@ -3377,7 +3377,8 @@ cmd_info() {
 }
 
 # One call that returns when the box can be used (#310). It asks once a second:
-# the Incus that Debian ships has no event for an agent that has connected.
+# the event that Incus has for an agent, 'instance-agent-started', is for VMs only
+# and is sent once.
 cmd_wait_ready() {
   need_name
   local box="${args[0]}" limit="${wait_timeout:-300}" end left known="" down="" why="" said
@@ -3988,8 +3989,8 @@ artifact_profile_names() {
     }
     in_instance && /^  [^[:space:]]/ { exit }
     in_instance && /^    profiles:[[:space:]]*$/ { in_profiles = 1; next }
-    in_profiles && /^    -[[:space:]]+/ {
-      sub(/^    -[[:space:]]+/, "")
+    in_profiles && /^     *- / {
+      sub(/^ *- /, "")
       gsub(/^['\''"]|['\''"]$/, "")
       print
       next

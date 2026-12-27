@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-time host setup: install Incus, create the isolated network + ACL and
-# the box-profile profile. Idempotent. Ubuntu 24.04 / Debian 13.
+# the box-profile profile. Idempotent. Debian 13 only.
 set -euo pipefail
 
 # -P: run through the 'current' symlink, this still is the tree in versions/ (#313).
@@ -160,7 +160,7 @@ choose_subnet() {
       echo "       Re-run with the bridge's own subnet (a bare 'box setup-host'" >&2
       echo "       converges on it automatically):" >&2
       echo "         BOX_SUBNET=$have_sub box setup-host" >&2
-      echo "       (or move the bridge first:  incus network set boxnet ipv4.address ${pin%.0/24}.1/24)" >&2
+      echo "       (or move the bridge first:  incus network set boxnet ipv4.address=${pin%.0/24}.1/24)" >&2
       return 1
     fi
     printf '%s\n' "$pin"
@@ -172,7 +172,7 @@ choose_subnet() {
       echo "ERROR: boxnet lives on $have_sub, but that subnet is ALSO claimed here" >&2
       echo "       by $hit — the #80 poisoned state. Converging would rebuild on it." >&2
       echo "       Move the bridge off the claimed subnet first:" >&2
-      echo "         incus network set boxnet ipv4.address 10.89.0.1/24" >&2
+      echo "         incus network set boxnet ipv4.address=10.89.0.1/24" >&2
       echo "       then re-run:  box setup-host" >&2
       return 1
     fi
@@ -214,7 +214,7 @@ BOX_GW="${BOX_SUBNET%.0/24}.1"
 # Where the pool goes, decided here beside the subnet and for the same reason:
 # both gates say "Nothing was changed", and that is only true above the apt
 # calls. This one used to sit down by the pool, where a FRESH host had already
-# been sent through 'apt-get update' and 'apt-get install -y incus' before the
+# been sent through 'apt-get update' and the install of Incus before the
 # gate ever ran — harmless (the install is what setup-host came to do) but the
 # sentence overstated, and the check guarding it could not see the difference
 # because the suite's shim pre-installs incus. It is pure shell with no
@@ -259,6 +259,37 @@ esac
 # failure would read as something else, as firewall rules that are gone (#312).
 $SUDO true || { echo "ERROR: host setup needs root, and sudo refused. Nothing was changed." >&2; exit 1; }
 
+# The host: Debian 13 with Incus 7.0 LTS, or none yet (#317). Decided here with
+# the other gates, before anything is written. BOX_OS_RELEASE is for the tests.
+# shellcheck disable=SC1090
+os="$(. "${BOX_OS_RELEASE:-/etc/os-release}" 2>/dev/null && printf '%s' "${ID:-} ${VERSION_ID:-}")" || os=""
+if [ "$os" != "debian 13" ]; then
+  echo "ERROR: box runs on Debian 13 hosts only, and this one says '${os:-nothing}'." >&2
+  echo "       Nothing was changed." >&2
+  exit 1
+fi
+
+# The version of the Incus server, or nothing if none answers.
+server_version() {
+  $SUDO incus info </dev/null 2>/dev/null \
+    | awk '$1 == "server_version:" { gsub(/"/, "", $2); v = $2 } END { print v }' || true
+}
+if command -v incus >/dev/null; then
+  have="$(server_version)"
+  case "$have" in
+    7.0|7.0.*) ;;
+    "") echo "ERROR: Incus is installed, but its server does not say which version it is." >&2
+        echo "       box needs 7.0. See: sudo incus info ; sudo journalctl -u incus -n 50" >&2
+        echo "       Nothing was changed." >&2
+        exit 1 ;;
+    *)  echo "ERROR: this host runs Incus $have, and box needs Incus 7.0." >&2
+        echo "       box does not migrate a host. Keep what you need ('box export', with" >&2
+        echo "       the box version you have), then recreate the host as a fresh Debian 13." >&2
+        echo "       Nothing was changed." >&2
+        exit 1 ;;
+  esac
+fi
+
 # apt, unattended-safe. install.sh now runs us without a human watching, and
 # a fresh cloud image has apt-daily/unattended-upgrades holding the dpkg lock
 # for the first minutes of its life — plain 'apt-get install' then waits on it
@@ -271,25 +302,32 @@ apt_get() {
   $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"
 }
 
-# nft, before Incus and whatever else is installed (#313). box-firewall.sh uses
-# it on every host, a UFW one too: the bridge table that keeps boxes apart is
-# nft. And Incus picks its firewall driver when it starts: with no nft it takes
-# xtables, which refuses the address ranges in the ACL below, so installing nft
-# after it is too late.
-if ! command -v nft >/dev/null || ! command -v incus >/dev/null; then
+# Incus 7.0 LTS comes from Debian's backports, and the pin takes nothing else
+# from there (#317). The source is written only where the host has none: Debian's
+# cloud images bring it. apt names a source only after its first update.
+command -v incus >/dev/null || apt_get update
+# shellcheck disable=SC2016  # apt fills it in
+suites="$(apt-get indextargets --format '$(RELEASE)' 'Created-By: Packages' 2>/dev/null || true)"
+if ! grep -qx trixie-backports <<<"$suites"; then
+  $SUDO install -m 644 "$here/host/box-backports.sources" /etc/apt/sources.list.d/box-backports.sources
   apt_get update
 fi
-command -v nft >/dev/null || apt_get install -y nftables
-command -v incus >/dev/null || apt_get install -y incus
+$SUDO install -m 644 "$here/host/box-incus.pref" /etc/apt/preferences.d/box-incus.pref
+# With the version, so that apt stops here when backports has no 7.0 any more.
+command -v incus >/dev/null || apt_get install -y 'incus=7.0.*'
+have="$(server_version)"
+case "$have" in
+  7.0|7.0.*) echo "incus: server $have" ;;
+  *) echo "ERROR: box needs an Incus 7.0 server, and this one says '${have:-nothing}'." >&2
+     echo "       See: sudo incus info ; sudo journalctl -u incus -n 50" >&2
+     exit 1 ;;
+esac
 
 # dnsmasq-base serves boxnet's DHCP and DNS (#280). The incus package only
 # Recommends it, and Debian cloud images skip Recommends — so a fresh host
 # built a bridge with no dnsmasq, and 'box doctor' flagged what nothing had
-# installed. Before the bridge exists, where apt is the package manager, and a
-# no-op once it is there.
-if [ ! -x /usr/sbin/dnsmasq ] && command -v apt-get >/dev/null 2>&1; then
-  apt_get install -y dnsmasq-base
-fi
+# installed. Before the bridge exists, and a no-op once it is there.
+[ -x /usr/sbin/dnsmasq ] || apt_get install -y dnsmasq-base
 
 if [ "$(id -u)" -eq 0 ]; then
   # Root needs no group: UID 0 opens /var/lib/incus/unix.socket regardless of
@@ -332,37 +370,6 @@ elif [[ " $(id -nG) " != *" incus-admin "* ]]; then
   echo "ERROR: still not in incus-admin after usermod + sg." >&2
   echo "       log out and back in, then re-run: box setup-host" >&2
   exit 1
-fi
-
-# An Incus that was here before nft was still runs on xtables, and only a
-# restart makes it choose again (#313). Never under a running instance, box's or
-# anybody's: that is the operator's moment to pick. An unreadable list, and any
-# state but STOPPED, counts as running. Exit 3: nothing is broken, the host is
-# not ready.
-# box's rules go in before any restart, because Incus takes nftables only where
-# nft rules are in use already, or no xtables rules are: on a host with legacy
-# iptables rules it would choose xtables every time. '|| true': what the caller
-# reads next says whether it was enough.
-restart_incus() { $SUDO bash "$here/host/box-firewall.sh" || true; $SUDO systemctl restart incus; }
-incus_driver() { incus info </dev/null 2>/dev/null | awk '$1 == "firewall:" && !d { d = $2 } END { print d }'; }
-if [ "$(incus_driver)" = xtables ]; then
-  if ! running="$(incus list --all-projects --format csv --columns ns </dev/null 2>/dev/null)" \
-     || grep -qvE '^$|,STOPPED$' <<<"$running"; then
-    echo "ERROR: Incus runs with the xtables firewall driver, and box needs nftables." >&2
-    echo "       This run would restart Incus to change that, but instances are running" >&2
-    echo "       (or could not be listed: incus list --all-projects). Stop them, then:" >&2
-    echo "         box setup-host" >&2
-    exit 3
-  fi
-  echo "incus: restarting it, so that it uses nftables (no instance is running)"
-  restart_incus
-  if [ "$(incus_driver)" = xtables ]; then
-    echo "ERROR: Incus still runs with the xtables firewall driver after the restart, and" >&2
-    echo "       box needs nftables. box's own nft rules have to load for Incus to choose" >&2
-    echo "       it. See what stops them, then run this again:" >&2
-    echo "         sudo nft list table bridge box ; sudo journalctl -u incus -n 50" >&2
-    exit 3
-  fi
 fi
 
 # Storage pool + base config (safe to re-run: skipped once the pool exists).
@@ -470,7 +477,7 @@ yaml_value() {
 used_by_instances() {
   printf '%s\n' "$1" | awk '
     /^used_by:/ { in_list = 1; next }
-    in_list && /^-[[:space:]]/ {
+    in_list && /^ *- / {
       url = $2
       if (url !~ /^\/1\.0\/instances\//) next
       sub(/^\/1\.0\/instances\//, "", url)
@@ -784,7 +791,7 @@ else
       printf '%s\n' "$attached" | sed 's/^/           /' >&2
       echo "         Nothing was changed. Stop them, then converge it — either by" >&2
       echo "         re-running 'box setup-host' with nothing attached, or by hand:" >&2
-      echo "           incus network set boxnet ipv4.address $BOX_GW/24" >&2
+      echo "           incus network set boxnet ipv4.address=$BOX_GW/24" >&2
     fi
   fi
 
@@ -828,7 +835,9 @@ incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create b
 acl_loaded() { $SUDO nft list chain inet incus acl.boxnet >/dev/null 2>&1; }
 if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] && ! acl_loaded; then
   echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; open sessions of granted users end; a door of 'box expose' needs: box restart <box>)"
-  restart_incus
+  # box's own rules first: they went with Incus's, and this run can end just below.
+  $SUDO bash "$here/host/box-firewall.sh" || true
+  $SUDO systemctl restart incus
   # boxnet can lose a race for its address at that start (#314).
   if ! acl_loaded; then
     echo "ERROR: Incus did not bring boxnet up at this restart. It tries again by itself" >&2
@@ -884,8 +893,8 @@ network_set boxnet dns.mode=none
 # lever — the bridge has no first-class upstream key. Verified live on the
 # drill host: pin applied, box resolves, cold mint survives.
 BOX_DNS="${BOX_DNS:-1.1.1.1 8.8.8.8}"
-network_set boxnet raw.dnsmasq \
-  "$(printf 'no-resolv\n'; for s in $BOX_DNS; do printf 'server=%s\n' "$s"; done)"
+network_set boxnet \
+  "raw.dnsmasq=$(printf 'no-resolv\n'; for s in $BOX_DNS; do printf 'server=%s\n' "$s"; done)"
 
 # Sibling isolation itself is NOT an ACL rule — an L3 ACL never sees frames
 # switched between two ports of one bridge. It lives in box-firewall.sh
@@ -910,7 +919,13 @@ $SUDO install -m 644 "$here/host/box-firewall.service" \
   "$here/host/box-firewall-early.service" /etc/systemd/system/
 # nftables is on every host by now, on or off; this makes it call the two (#312).
 $SUDO install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
+# Incus updates itself, within 7.0 and nothing but Incus, and boxes keep running
+# through it (#317).
+$SUDO install -m 644 "$here/host/box-incus-update.service" \
+  "$here/host/box-incus-update.timer" /etc/systemd/system/
+$SUDO install -D -m 644 "$here/host/incus-startup-box.conf" /etc/systemd/system/incus-startup.service.d/box.conf
 $SUDO systemctl daemon-reload
+$SUDO systemctl enable --now box-incus-update.timer
 $SUDO systemctl enable box-firewall.service box-firewall-early.service
 # RESTART, not 'enable --now'. The unit is RemainAfterExit, so once it has run
 # it stays "active" forever — and 'enable --now' does nothing to an active unit.
@@ -929,10 +944,10 @@ if ! $SUDO systemctl restart box-firewall-early.service box-firewall.service; th
   exit 1
 fi
 
-# incus-user is what serves the restricted tier (box grant). Debian 13 and
-# Ubuntu 24.04 ship it inside the incus package; enabling it here makes the
-# host tier-ready, and costs a host that never grants anyone nothing. Failure
-# is a NOTE, not an error: the admin tier does not depend on it.
+# incus-user is what serves the restricted tier (box grant). The incus package
+# ships it; enabling it here makes the host tier-ready, and costs a host that
+# never grants anyone nothing. Failure is a NOTE, not an error: the admin tier
+# does not depend on it.
 $SUDO systemctl enable --now incus-user.socket 2>/dev/null \
   || echo "NOTE: could not enable incus-user.socket — 'box grant' (the restricted tier) needs it; this Incus may not ship incus-user (#74)." >&2
 
@@ -1040,10 +1055,9 @@ converge_profile_name() {
   # The ordinary upgrade: one rename, and every attached box keeps its
   # placement across it. That is measured, not assumed (#229 D6): Incus stores
   # the instance-profile association by profile id in instances_profiles, and
-  # the rename is an UPDATE of the name column alone, identical on main and on
-  # the stable-6.0 line this script's 'apt-get install -y incus' lands. So
-  # unlike the bridge's ipv4.address above, this convergence cannot move
-  # anything out from under a running fleet, and needs no reassignment pass.
+  # the rename is an UPDATE of the name column alone. So unlike the bridge's
+  # ipv4.address above, this convergence cannot move anything out from under a
+  # running fleet, and needs no reassignment pass.
   incus --project "$project" profile rename box-net box-profile
   echo "profile: renamed box-net -> box-profile in $label (#229)"
 }

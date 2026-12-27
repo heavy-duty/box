@@ -1406,9 +1406,9 @@ EOF
   # Pre-setup observations must be READ BEFORE install.sh, because install.sh
   # is now what runs setup-host. Read after it and setup has already had its
   # chance to act, so the observation says nothing.
-  # setup-host.sh installs nftables itself where there is no nft, with UFW or
-  # without (a stock Debian 13 cloud image ships neither). Looked for in the sbin
-  # directories too, which a Debian user's PATH leaves out.
+  # Where there is no nft (a stock Debian 13 cloud image has none), it comes with
+  # Incus's package. Looked for in the sbin directories too, which a Debian user's
+  # PATH leaves out.
   fw_absent_pre=0
   if ! PATH="$PATH:/usr/sbin:/sbin" command -v nft >/dev/null 2>&1; then
     fw_absent_pre=1
@@ -1532,7 +1532,7 @@ EOF
 
   phase - "Host setup (Incus, boxnet, ACL, profile, firewall)"
   if [ "$fw_absent_pre" = 1 ]; then
-    note "no nft pre-setup — setup-host.sh must install nftables itself (it fixed this once; watch that it still does)"
+    note "no nft pre-setup — it has to come with Incus"
   fi
 
   # apt's lock is held by apt-daily / unattended-upgrades on a fresh cloud
@@ -1852,7 +1852,7 @@ if mint_box /tmp/mint-tpl.log --name tpl --cpu 1 --memory 1GiB; then
                        || no "inline resource flags did not land — limits are $rc, expected 1/1GiB"
   [ -z "$(incus config get tpl user.box.user 2>/dev/null)" ] \
     && ok "no user stamped — box creates none since 0.11.0 (#291)" || no "a 0.11.0 mint stamped user.box.user"
-  incus config show tpl 2>/dev/null | grep -q '^- box-profile' \
+  incus config show tpl 2>/dev/null | grep -q '^ *- box-profile' \
     && ok "blank box launched with the box-profile profile — same placement contract" \
     || no "blank box is NOT on box-profile — a template picked its own placement?!"
   u="$(timeout -k 5 30 box exec tpl -- id -u </dev/null 2>/dev/null | tr -d '[:space:]')"

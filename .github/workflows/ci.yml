@@ -298,6 +298,9 @@ jobs:
           sudo useradd -m -s /bin/bash uninstdrill
           sudo BOX_YES=1 /usr/local/bin/box grant uninstdrill
           uid="$(id -u uninstdrill)"
+          # refused while a tenant is here, which teardown reads off Incus's own output
+          if out="$(sudo /usr/local/bin/box teardown-host --yes 2>&1)"; then exit 1; fi
+          grep -F 'box revoke uninstdrill --purge' <<<"$out"
           sudo BOX_YES=1 /usr/local/bin/box revoke uninstdrill --purge
           sudo test ! -e "/var/lib/incus/users/$uid"
           gone incus project show "user-$uid"

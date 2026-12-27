@@ -189,7 +189,7 @@ yaml_value() {
 used_by_instances() {
   printf '%s\n' "$1" | awk '
     /^used_by:/ { in_list = 1; next }
-    in_list && /^-[[:space:]]/ {
+    in_list && /^ *- / {
       url = $2
       if (url !~ /^\/1\.0\/instances\//) next
       sub(/^\/1\.0\/instances\//, "", url)
