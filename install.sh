@@ -125,10 +125,10 @@ if [ -z "${BOX_INSTALL_SOURCE:-}" ]; then
 fi
 command -v tar  >/dev/null 2>&1 || die "tar is required but was not found. Please install tar and re-run."
 
-# A 'box' that is a file and no link is not from here, and the link below would
+# A 'box' that is no link into $DEST is not from here, and the link below would
 # replace it: another program has that name too (#312).
-if [ -e "$BINDIR/box" ] && [ ! -L "$BINDIR/box" ]; then
-  die "$BINDIR/box is there and is no link of box's, so it may be another program. Move it away, or set BOX_BIN to another directory. Nothing was changed."
+if [ -e "$BINDIR/box" ] && { [ ! -L "$BINDIR/box" ] || [[ "$(readlink -m "$BINDIR/box")" != "$(readlink -m "$DEST")"/* ]]; }; then
+  die "$BINDIR/box is there and is no link into $DEST, so it may be another program. Move it away, or set BOX_BIN to another directory. If it is box's link from another BOX_HOME, remove it. Nothing was changed."
 fi
 
 # $VDIR/INSTALLED_FROM is a ONE-LINE file: it is written with printf '%s\n' and
@@ -371,9 +371,10 @@ else
 fi
 
 # --- put box on PATH -------------------------------------------------------
-# ln -sfn converges, and that includes HEALING: a stale or dangling
+# ln -sfn converges, and that includes HEALING: a dangling
 # $BINDIR/box (say, its tree half-removed by hand) must never block or wedge
 # an install — it gets repointed at the current chain, whatever it said before.
+# One that leads to a file outside $DEST was refused above (#312).
 mkdir -p "$BINDIR"
 ln -sfn "$DEST/current/bin/box" "$BINDIR/box"
 log "linked $BINDIR/box -> $DEST/current/bin/box"

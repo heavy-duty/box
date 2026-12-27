@@ -2948,7 +2948,7 @@ cat > "$GSHIM/incus" <<'SHIM'
 [ -n "${FAKE_INCUS_LOG:-}" ] && printf 'incus %s\n' "$*" >> "$FAKE_INCUS_LOG"
 case "$*" in *"profile edit"*) cat >/dev/null ;; esac
 case "$*" in
-  "network show boxnet")  [ -n "${FAKE_HAVE_BOXNET:-}" ] || exit 1 ;;
+  "network show boxnet")  [ -n "${FAKE_HAVE_BOXNET:-}" ] || { echo "Error: daemon is down" >&2; exit 1; } ;;
   "project list -f csv -c n")
     echo "default (current)"; [ -e "$FAKE_STATE/deleted" ] || [ -z "${FAKE_HAVE_PROJECT:-}" ] || echo user-1000 ;;
   "project show "*)
@@ -2999,6 +2999,7 @@ rungrant() { # rungrant <groups> <state-dir> [VAR=val ...] — the real grant, s
       PATH="$GSHIM:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/grant-user.sh" dev1
 }
 
+check "grant: says why Incus does not show boxnet (#312)" 1 "Error: daemon is down" rungrant "users incus-admin" "$W99/down" FAKE_HAVE_BOXNET=
 # --- the admin member: full convergence, no group change, honest caveat -----
 A="$W99/admin"
 check "grant: an incus-admin member CONVERGES (exit 0, no refusal)" 0 "granted:" \
@@ -11922,10 +11923,9 @@ ln -s "$WORK/nowhere/box" "$B5/box"                    # dangling
 check "heal: a DANGLING \$BINDIR/box does not wedge the install" 0 "done" inst "$H5" "$B5"
 check "heal: ...and got repointed" 0 "box $VER" ibox "$B5/box" --version
 H6="$WORK/h6"; B6="$WORK/b6"; mkdir -p "$B6"
-ln -s /bin/true "$B6/box"                              # stale, but resolvable
-check "heal: a STALE \$BINDIR/box with no tree does not fake 'installed'" 0 "installing $VER" \
-  inst "$H6" "$B6"
-check "heal: ...the install is real and answers" 0 "box $VER" ibox "$B6/box" --version
+ln -s /bin/true "$B6/box"                              # another program's, not dangling
+check "install: does not replace a link to another program (#312)" 1 "may be another program" inst "$H6" "$B6"
+check "install: ...which still leads there (#312)" 0 "/bin/true" readlink "$B6/box"
 
 # --- box uninstall: one version ---------------------------------------------
 check "uninstall: refuses to remove the CURRENT version" 1 "CURRENT" \
@@ -11947,6 +11947,7 @@ check "install: does not replace another program named box (#312)" 1 "may be ano
 check "install: ...which is still there (#312)" 0 "other" cat "$WORK/bx/box"
 rm "$WORK/bx/box"
 check "install: goes through once it is moved (#312)" 0 "installing" inst "$WORK/hx" "$WORK/bx"
+check "install: ...and again over its own link (#312)" 0 "already installed" inst "$WORK/hx" "$WORK/bx"
 check "install: ...and leaves what is named claudebox (#312)" 0 "" test -L "$WORK/bx/claudebox" -a -d "$FAKEHOME/.local/share/claudebox"
 
 # --- box uninstall: everything, in the safe order ---------------------------
@@ -12182,6 +12183,7 @@ case "$*" in
   "list -f csv -c n") [ "$p" != "${TD_TWIN:-}" ] || { [ -z "${TD_TWINSTAYS:-}" ] && grep -q '^incus.* delete -f twin' "$TD_LOG"; } || echo twin ;;
   "storage list -f csv -c n") echo default ;;
   "storage volume list default --all-projects -f csv -c tn") [ -z "${TD_NOVOL:-}" ] || exit 1; echo image,abc; [ -z "${TD_VOL:-}" ] || echo custom,photos ;;
+  "storage bucket list default --all-projects -f csv -c n") [ -z "${TD_NOBUCKET:-}" ] || exit 1; [ -z "${TD_BUCKET:-}" ] || echo backups ;;
   "storage delete default") [ -z "${TD_POOL:-}" ] ;;
   # An instance of the admin's own, in another project and not on boxnet.
   "list "*) [ -z "${TD_NOCOUNT:-}" ] || exit 1; case "$*" in *--all-projects*) [ -z "${TD_OTHER:-}" ] || echo mydb ;; esac ;;
@@ -12234,7 +12236,7 @@ check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'sudo
 # Docker changes the same tables; without -w a call that meets it just fails.
 check "teardown-host, box-firewall: iptables waits for its lock (#312)" 1 "" \
   grep -nE '^[^#]*iptables -[^w]' "$ROOT/host/teardown-host.sh" "$ROOT/host/box-firewall.sh"
-share_order() { sed -n "s|^sudo find $TDW/sudoers.d -maxdepth 1 -name box-share-\* -delete$|rule|p; s|^sudo rm -rf -- $TDW/shares$|record|p" "$TDW/log" | paste -sd' '; }
+share_order() { sed -n "s|^sudo find $TDW/sudoers.d -maxdepth 1 ( -name box-share-\* -o -name .box-share-\*.tmp ) -delete$|rule|p; s|^sudo rm -rf -- $TDW/shares$|record|p" "$TDW/log" | paste -sd' '; }
 check "teardown-host: ...the shares of box grant, the rule first (#318)" 0 "rule record" share_order
 for k in /run/box-firewall.lock /etc/systemd/system/box-firewall-early.service /etc/systemd/system/nftables.service.d/box.conf; do
   check "teardown-host: ...and $k (#312)" 0 "" grep -qE "^sudo rm .* $k( |\$)" "$TDW/log"
@@ -12247,6 +12249,7 @@ cat > "$TDR/nft" <<'SHIM'
 echo "${0##*/} $*" >> "$TD_LOG"
 case "${0##*/} $*" in
   "ufw show added") [ -z "${TD_BADUFW:-}" ] || exit 1; [ -n "${TD_NOUFW:-}" ] || { [ -z "${TD_KEEPUFW:-}" ] && grep -q '^ufw delete' "$TD_LOG"; } || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
+  "systemctl stop "*) [ -z "${TD_NOSTOP:-}" ]; exit ;;
   "nft list tables") [ -z "${TD_NONFT:-}" ] || exit 1; echo "table inet incus"; [ -z "${TD_NFT:-}" ] || echo "table inet box" ;;
 esac
 SHIM
@@ -12264,14 +12267,21 @@ check "teardown-host: ...or rules that cannot be read (#312)" 1 "cannot read the
 check "teardown-host: ...or UFW's that cannot (#312)" 1 "cannot read UFW's rules" nosudo 0 host/teardown-host.sh TD_BADUFW=1
 purge() { TDARG=--purge-incus nosudo 0 host/teardown-host.sh "$@"; }
 check "teardown-host: --purge-incus uninstalls an Incus with nothing in it (#312)" 0 "Teardown complete" purge
-check "teardown-host: ...really (#312)" 0 "" grep -qx 'apt-get purge -y incus' "$TDW/log"
+# The data is incus-base's, and its removal does not stop the daemon.
+purged() { sed -n 's/^systemctl stop .* incus\.service incus\.socket$/stop/p; s/^apt-get //p' "$TDW/log" | paste -sd,; }
+check "teardown-host: ...with its data, once it is stopped (#312)" 0 "stop,purge -y incus incus-base,autoremove -y" purged
+check "teardown-host: ...not one that does not stop (#312)" 1 "so it stays installed" purge TD_NOSTOP=1
+check "teardown-host: ...really not (#312): running" 1 "" grep apt-get "$TDW/log"
 check "teardown-host: ...not one with an instance in another project (#312)" 0 "1 non-box instance(s) remain" purge TD_OTHER=1
 check "teardown-host: ...really not (#312)" 1 "" grep apt-get "$TDW/log"
-check "teardown-host: ...nor one whose instances cannot be read (#312)" 0 "could not read which instances and volumes remain" purge TD_NOCOUNT=1
+check "teardown-host: ...nor one whose instances cannot be read (#312)" 0 "could not read which instances, volumes and buckets remain" purge TD_NOCOUNT=1
 check "teardown-host: ...really not (#312): unread" 1 "" grep apt-get "$TDW/log"
 check "teardown-host: ...nor one with a volume, which would be deleted (#312)" 0 "leaving Incus installed: default/photos" purge TD_VOL=1
 check "teardown-host: ...really not (#312): volume" 1 "" grep apt-get "$TDW/log"
-check "teardown-host: ...nor one whose volumes cannot be read (#312)" 0 "could not read which instances and volumes remain" purge TD_NOVOL=1
+check "teardown-host: ...nor one whose volumes cannot be read (#312)" 0 "could not read which instances, volumes and buckets remain" purge TD_NOVOL=1
+check "teardown-host: ...nor one with a bucket (#312)" 0 "leaving Incus installed: default/backups" purge TD_BUCKET=1
+check "teardown-host: ...really not (#312): bucket" 1 "" grep apt-get "$TDW/log"
+check "teardown-host: ...nor one whose buckets cannot be read (#312)" 0 "could not read which instances" purge TD_NOBUCKET=1
 check "teardown-host: with another default remote, deletes on this host (#312)" 0 "" here_only purge
 mv "$TDR/incus" "$TDW/away"
 check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardown complete" purge
@@ -12348,6 +12358,10 @@ touch "$TDW/dc/share/thesis.txt"
 check "drill: does not delete a directory with more in it than box (#312)" 1 "holds what is not box's: thesis.txt" claims A=1
 rm "$TDW/dc/share/thesis.txt"; touch "$TDW/dc/bin/box"
 check "drill: does not delete another program named box (#312)" 1 "may be another program" claims A=1
+ln -sf /bin/sh "$TDW/dc/bin/box"
+check "drill: ...nor a link to one (#312)" 1 "may be another program" claims A=1
+touch "$TDW/dc/share/versions/box"; ln -sf "$TDW/dc/share/versions/box" "$TDW/dc/bin/box"
+check "drill: starts over box's own link (#312)" 0 "through" claims A=1
 check "multiuser: starts beside stopped boxes (#312)" 0 "through" claims PART=multi DC_LIST='web,STOPPED\n'
 check "multiuser: does not start where it would stop a box (#312)" 1 "there are: web" claims PART=multi DC_LIST='web,RUNNING\nold,STOPPED\n'
 check "multiuser: ...or delete one (#312)" 1 "there are: drill-admin" claims PART=multi DC_LIST='drill-admin,STOPPED\n'

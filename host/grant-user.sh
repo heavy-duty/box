@@ -218,8 +218,9 @@ fi
 
 # The stack the tier converges ONTO must exist first. Checked via the daemon,
 # not config files: setup-host is the only thing that builds boxnet.
-incus network show boxnet >/dev/null 2>&1 </dev/null \
-  || { echo "box grant: no boxnet on this host — build the stack first: box setup-host" >&2; exit 1; }
+err="$(incus network show boxnet 2>&1 >/dev/null </dev/null)" \
+  || { echo "box grant: Incus does not show boxnet: ${err:-no reason given}" >&2
+       echo "           If this host has no box stack yet, build it first: box setup-host" >&2; exit 1; }
 
 # incus-user is the mechanism under the whole tier. Debian 13 and Ubuntu 24.04
 # ship it in the incus package; a host without it cannot hold this tier at all.
