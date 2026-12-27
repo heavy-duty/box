@@ -319,6 +319,7 @@ reboots itself once on its first boot, and Incus 7.0 can still lose that reboot
 (#307), now and then only. So this makes many, in parallel, and exits 0 when every
 one came up. How many needed box's own second start is printed beside that. It
 needs no drill host: it makes and removes boxes called `cbpar-*` and nothing else.
+CI runs it for every change, and every night on the newest Incus 7.0 build.
 
 ## The multi-user rehearsal (`multiuser.sh`)
 

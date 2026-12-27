@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # debian-ctr.sh — a Debian 13 system in a container on a CI runner, for boxes that
 # are VMs (#317). They run on the runner's own KVM. In debian-vm.sh's VM they
-# would be a level deeper, where many hang on their way up, with any Incus.
+# would be a level deeper, and hang there on GitHub's AMD machines.
 #
 #   test/debian-ctr.sh up             # start it, and copy this checkout into ~/box
 #   test/debian-ctr.sh run <script>   # run a script in it, from ~/box

@@ -376,9 +376,9 @@ jobs:
   # The main risk of an Incus 7.0 build: a new VM reboots once on its first boot,
   # and a build that loses that reboot loses every new box (#307, #317).
   # Containers do not show it, so these are VMs. In a container on the runner and
-  # not in the rehearsal's VM, because VMs a level deeper come up on some of
-  # GitHub's machines and hang on others. A job of its own, so that a failure
-  # here does not hide the rehearsal's.
+  # not in the rehearsal's VM: a level deeper they come up on GitHub's Intel
+  # machines and hang on its AMD ones. A job of its own, so that a failure here
+  # does not hide the rehearsal's.
   new-vms:
     runs-on: ubuntu-latest
     timeout-minutes: 40
