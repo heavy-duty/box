@@ -1487,7 +1487,12 @@ resolve_box() {
   # old boxes outlive the release that minted them — the legacy tag is honored
   # forever, or an old box stops being a box at all.
   [ "$tag" = "1" ] || tag="$(incus config get "$i" user.claudebox 2>/dev/null || true)"
-  [ "$tag" = "1" ] || die "no such box: $box (see 'box list')"
+  if [ "$tag" != "1" ]; then
+    # An Incus that does not answer gave no tag either, and that is no absence.
+    timeout 10 incus list ${remote:+"$remote"} >/dev/null 2>&1 </dev/null \
+      || die "the incus daemon is not answering — diagnose it: box doctor"
+    die "no such box: $box (see 'box list')"
+  fi
   echo "$i"
 }
 
@@ -2049,10 +2054,12 @@ seed_arrived() {   # $1 = an instance 'new' made, its agent answering
 # forensics: the VM's console says why, and the box is torn down by whoever
 # called us before anyone can read it.
 wait_agent() {
-  local n="$1" i
+  local n="$1" i end=$((SECONDS + 300))
   echo "box: waiting for instance agent..."
   for i in $(seq 1 150); do
-    if incus exec "$n" -- true </dev/null >/dev/null 2>&1; then return; fi
+    # The clock ends it too: calls that hang take 15 seconds each, not none.
+    [ "$SECONDS" -lt "$end" ] || break
+    if timeout -k 5 15 incus exec "$n" -- true </dev/null >/dev/null 2>&1; then return; fi
     # An instance that is no longer running will never answer, and sitting out
     # the remaining minutes buys nothing but a worse record: #266's two clones
     # each burned the full five before saying anything at all, and criterion 1
@@ -2157,7 +2164,7 @@ template_identity() {   # $1 = the clone, not started yet
 identity_took() {   # $1 = the clone, its agent answering
   [ -n "$new_machine_id" ] || return 1
   # shellcheck disable=SC2016  # $1/$2 are the guest shell's
-  incus exec "$1" -- sh -c '
+  timeout -k 5 15 incus exec "$1" -- sh -c '
     [ "$(cat /etc/machine-id)" = "$1" ] && [ ! -e "$2" ] || exit 1
     mkdir -p /var/lib/dbus && ln -sf /etc/machine-id /var/lib/dbus/machine-id
   ' _ "$new_machine_id" "$IDENTITY_MARK" </dev/null >/dev/null 2>&1
@@ -4747,7 +4754,9 @@ fi
 # 'snapshot rm' takes the same names as they do.
 if [ "$cmd" = rm ] || [ "$cmd" = wait-ready ] || [ "$cmd" = info ] || [ "$snap_rm" -eq 1 ]; then
   case "${args[0]:-}" in
-    */*) usage_error "'${args[0]}' is a snapshot, not a box — to delete one: box snapshot rm <box> <label>" ;;
+    */*) instead="name the box alone: ${args[0]%%/*}"
+         if [ "$cmd" = rm ] || [ "$snap_rm" -eq 1 ]; then instead="to delete one: box snapshot rm <box> <label>"; fi
+         usage_error "'${args[0]}' is a snapshot, not a box — $instead" ;;
     *:*) usage_error "'${args[0]}' has a remote in it — name the box alone and add: --remote ${args[0]%%:*}" ;;
   esac
 fi
