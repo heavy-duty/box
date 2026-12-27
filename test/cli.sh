@@ -3547,10 +3547,24 @@ check "rm --remote: the list is read on that remote, not here (#307)" 1 "is prot
 check "rm: a box that the list never had is no absence but an error (#307)" 1 "no such box: work" \
   rms FAKE_REMOTE=elsewhere: -- work --force
 check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
-for c in "rm work/authed --force" "snapshot rm work/authed x" "wait-ready work/authed" "info work/authed --json"; do
+for c in "rm work/authed --force" "snapshot rm work/authed x"; do
   # shellcheck disable=SC2086  # words of a command line
   check "a snapshot's name is refused, pointing to snapshot rm: box $c (#307)" 2 "box snapshot rm <box> <label>" "$BOX" $c
 done
+for c in "wait-ready work/authed" "info work/authed --json"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "a snapshot's name is refused, naming the box to use: box $c (#307)" 2 "name the box alone: work" "$BOX" $c
+done
+mkdir "$RDIR/down"; printf '#!/bin/sh\necho "Error: no daemon" >&2\nexit 1\n' > "$RDIR/down/incus"; chmod +x "$RDIR/down/incus"
+# shellcheck disable=SC2016  # expands in the stub
+mkdir "$RDIR/down/lab"; printf '#!/bin/sh\n[ "$*" = "list lab:" ]\n' > "$RDIR/down/lab/incus"; chmod +x "$RDIR/down/lab/incus"
+for c in "rm work --force" "info work" "snapshot rm work authed --force" "down work" "export work" "restore work authed --force"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "an Incus that does not answer is not a missing box: box $c (#307)" 1 "the incus daemon is not answering" \
+    env PATH="$RDIR/down:$PATH" "$BOX" $c
+done
+check "...and with a --remote it is that remote that is asked (#307)" 1 "no such box: work" \
+  env PATH="$RDIR/down/lab:$PATH" "$BOX" info work --remote lab
 for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work" "info lab:work --json"; do
   # shellcheck disable=SC2086  # words of a command line
   check "a remote in the name is refused, pointing to --remote: box $c (#307)" 2 "add: --remote lab" "$BOX" $c
@@ -3898,7 +3912,9 @@ rm -rf "$CSHIM" "$CWORK"
 # grep is a FAIL, so a deleted guard cannot ship green).
 # ---------------------------------------------------------------------------
 check "export without a box exits 2"           2 "usage: box export" "$BOX" export
-check "export of an unknown box exits 1"       1 "no such box"       "$BOX" export nosuchbox
+NOBOXES="$(mktemp -d)"; ln -s /bin/true "$NOBOXES/incus"   # an Incus that answers, and has no boxes
+check "export of an unknown box exits 1"       1 "no such box"       env PATH="$NOBOXES:$PATH" "$BOX" export nosuchbox
+rm -rf "$NOBOXES"
 check "import without a file exits 2"          2 "usage: box import" "$BOX" import
 check "import of a missing file exits 1"       1 "no such file"      "$BOX" import /nope/nothing.tar.gz
 check "import --name with no value exits 2"    2 "--name needs a value" "$BOX" import x.tar.gz --name
@@ -4028,6 +4044,7 @@ case "$*" in
   "config metadata edit "*)    cat >/dev/null ;;   # unread, box's printf dies of SIGPIPE
   "config template create "*)  [ -z "${FAKE_IDSTATE:-}" ] || cat > "$FAKE_IDSTATE" ;;
   "exec "*" /run/box-identity-not-booted")
+    [ -z "${FAKE_ID_HANGS:-}" ] || /bin/sleep 6
     [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] ;
     exit ;;
   "config device get "*) printf '%s\n' "${FAKE_ROOT_SIZE-}" ;;
@@ -4415,6 +4432,13 @@ check "clone: a guest that has its new machine-id is handed over (#311)" 0 "take
 check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
 check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
 check "clone: ...by a restart (#311)" 0 "" grep -q '^incus restart -f w2' "$IDCLONE"
+# The 15 seconds made 1, by a 'timeout' of its own.
+IDQUICK="$(mktemp -d)"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/bash\n[ "$3" != 15 ] || set -- -k 5 1 "${@:4}"\nexec /usr/bin/timeout "$@"\n' > "$IDQUICK/timeout"; chmod +x "$IDQUICK/timeout"
+idclone_hung() { FAKE_ID_HANGS=1 SHIM_PREFIX="$IDQUICK" idclone; }
+check "clone: a guest that hangs when asked for its id is reset, not waited for (#311)" 0 "giving the instance its own identity" idclone_hung
+rm -rf "$IDQUICK"
 check "clone: says how to wait for cloud-init, which runs again (#311)" 0 "box wait-ready w2 --booted" idclone
 # A box that needed the extra start, driven to the end (#307). Incus reads
 # STOPPED until that start; then box's own look into the guest runs for real,
@@ -5309,6 +5333,7 @@ case "$1" in
   start) [ -z "${FAKE_START_FAILS:-}" ] || { echo "Error: no" >&2; exit 1; }
          echo "${FAKE_AFTER_START:-RUNNING}" > "$WSTATE/states"; echo 0 > "$WSTATE/execs" ;;
   exec) n=$(( $(cat "$WSTATE/execs") + 1 )); echo "$n" > "$WSTATE/execs"
+        if [ "$n" -le "${FAKE_HANGS:-0}" ]; then /bin/sleep 6; echo "sat out" >> "$WSTATE/log"; exit 1; fi
         [ -n "${FAKE_ANSWERS:-}" ] && [ "$n" -ge "$FAKE_ANSWERS" ] && [ "$(cat "$WSTATE/now")" = RUNNING ] ;;
 esac
 SHIM
@@ -5324,7 +5349,7 @@ waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
     agent_forensics() { echo "FORENSICS: $2 NEXT: ${3:-}" >&2; echo FORENSICS >> "$WSTATE/log"; }
     started_again=0 only_stopped=0
     for f in box_state exact_state instance_is_running stays_down start_again wait_agent; do
-      eval "$(awk "/^$f\(\) \{/,/^\}/" "$1")"
+      eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/-k 5 15 /-k 5 1 /; s/SECONDS + 300/SECONDS + ${FAKE_MINUTES:-300}/")"
     done
     wait_agent "${NAME:-work}"
     echo ANSWERED' _ "$BOX" 2>&1
@@ -5338,6 +5363,12 @@ check "wait_agent: one that reads STOPPED for most of 30 seconds is too (#307)" 
   waits "$(printf 'STOPPED %.0s' {1..15})RUNNING" FAKE_ANSWERS=1
 check "wait_agent: ...with no extra start (#307)" 1 "0" starts_made
 check "wait_agent: the extra start gets five minutes of its own (#307)" 0 "ANSWERED" waits "STOPPED" FAKE_ANSWERS=145
+check "wait_agent: a call that hangs is ended, and the next one answers (#307)" 0 "ANSWERED" \
+  waits "RUNNING" FAKE_HANGS=1 FAKE_ANSWERS=2
+check "wait_agent: ...not sat out (#307)" 1 "" grep -q "sat out" "$WDIR/s/log"
+check "wait_agent: calls that all hang end with the five minutes, here 3 seconds (#307)" 1 "never came up after 5 minutes" \
+  waits "RUNNING" FAKE_HANGS=6 FAKE_MINUTES=3
+check "wait_agent: ...not after 150 of them (#307)" 0 "" awk '/^exec / { n++ } END { exit !(n >= 2 && n <= 5) }' "$WDIR/s/log"
 check "wait_agent: the evidence kept before it does not speak of a teardown (#307)" 0 "NEXT: the second start" \
   waits "STOPPED" FAKE_ANSWERS=1
 check "wait_agent: a box on a remote is looked up on that remote (#307)" 0 "ANSWERED" \
