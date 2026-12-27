@@ -8158,6 +8158,11 @@ cat > "$DOCSHIM/sudo" <<'SHIM'
 # ufw absent from its own answer. The doctor must never touch this machine.
 [ "$*" != "nft list chain bridge box forward" ] || [ -n "${FAKE_DOC_NO_DROP:-}" ] \
   || printf '\t\t%s\n' 'type filter hook forward priority -200; policy accept;' 'meta ibrname "boxnet" meta obrname "boxnet" drop'
+[ "$*" != "nft list chain inet box input" ] || case "${FAKE_DOC_HOST_DROP:-}" in
+  none) exit 1 ;;
+  gone) printf '\t\t%s\n' 'iifname "boxnet" tcp dport 53 accept' ;;
+  *)    printf '\t\t%s\n' 'iifname "boxnet" tcp dport 53 accept' 'iifname "boxnet" drop' ;;
+esac
 # Incus's chains for boxnet, as nft lists them (#312). FAKE_DOC_CHAINS=none is a
 # host whose rules were flushed; =unreadable is a reader without root.
 if [ "$*" = "nft list chains inet" ]; then
@@ -8236,6 +8241,13 @@ printf 'none' > "$DFW/ipv6.address"; printf 'none' > "$DFW/dns.mode"; printf 'no
 docfw() { ( export "$@"; rundoctor "$DFW" ); }   # docfw VAR=val
 check "doctor: with both units up and Incus's rules loaded, the host is clean (#312)" 0 "clean" docfw FAKE_DOC_UNIT=
 check "doctor: ...and says that Incus's rules are (#312)" 0 "OK    Incus's rules for boxnet are loaded" docfw FAKE_DOC_UNIT=
+for h in none gone; do
+  check "doctor: a host without the drop for its own services is a problem: $h (#312)" 1 "box's rules for the host itself are MISSING" docfw FAKE_DOC_HOST_DROP=$h
+done
+check "doctor: ...one problem (#312)" 1 "1 problem(s)" docfw FAKE_DOC_HOST_DROP=none
+docpin() { ( export FAKE_DOC_SET_FAIL='Error: Failed starting: The DNS and DHCP service exited prematurely\nsecond line'; DOC_SHOW="$UB_PROFILES"; rundoctor "$DFW" --pin-dns ); }
+check "doctor: --pin-dns gives Incus's own reason when it fails (#314)" 1 "Error: Failed starting" docpin
+check "doctor: ...all of it (#314)" 1 "second line" docpin
 for u in box-firewall-early box-firewall; do
   check "doctor: a $u that failed is a problem (#312)" 1 "DIRTY $u.service is failed" docfw "FAKE_DOC_UNIT=is-active $u.service failed"
   check "doctor: ...one that is not active too (#312)" 1 "DIRTY $u.service is inactive" docfw "FAKE_DOC_UNIT=is-active $u.service inactive"
@@ -8454,8 +8466,8 @@ unset DOC_SHOW
 # a fake ufw serves canned `ufw status` tables and logs every mutation, fake
 # nft/sysctl/iptables swallow the rest, and the shim ip answers the
 # live-bridge read. Stale gateway allows must converge to the live gateway,
-# a fresh UFW host must get exactly the rule set it always did, a no-UFW
-# host must keep its nft path, and the no-bridge-address boot window must
+# a fresh UFW host must get exactly the rule set it always did, every
+# host must get the nft chain, and the no-bridge-address boot window must
 # mutate NOTHING — the old GW=10.88.0.1 fallback built the carve-out for
 # the wrong gateway on every BOX_SUBNET host that hit it.
 # ---------------------------------------------------------------------------
@@ -8465,7 +8477,11 @@ cat > "$UFWSHIM/ufw" <<'SHIM'
 # Fake ufw: 'status' prints $FAKE_UFW_STATUS; every call is logged to
 # $FAKE_UFW_LOG. Mutations mutate nothing, of course.
 [ -n "${FAKE_UFW_LOG:-}" ] && printf 'ufw %s\n' "$*" >> "$FAKE_UFW_LOG"
-case "${1:-}" in status) printf '%s\n' "${FAKE_UFW_STATUS:-Status: inactive}" ;; esac
+case "${1:-}" in
+  status) printf '%s\n' "${FAKE_UFW_STATUS:-Status: inactive}" ;;
+  # As ufw 0.36.2 does: there is no position 1 in a list without rules (#312).
+  insert) grep -qE 'ALLOW|DENY' <<<"${FAKE_UFW_STATUS:-}" || { echo "ERROR: Invalid position '$2'" >&2; exit 1; } ;;
+esac
 exit 0
 SHIM
 cat > "$FWSHIM/nft" <<'SHIM'
@@ -8536,7 +8552,7 @@ fwlog_ready() {
     muts="$(grep -vc "^ufw status" "$log")"
     [ "$muts" -gt 0 ] && return 0
     echo "DIAGNOSIS: $log exists but logs no ufw MUTATION (only 'ufw status')."
-    echo "  => box-firewall.sh took its no-UFW branch; the UFW carve-out never ran."
+    echo "  => box-firewall.sh read UFW as not active; the UFW carve-out never ran."
   else
     echo "DIAGNOSIS: $log does not exist — the shimmed ufw was never invoked."
   fi
@@ -8584,9 +8600,9 @@ check "box-firewall: ...the stale tcp allow is deleted" 0 "" \
 check "box-firewall: ...and the stale udp allow" 0 "" \
   grep -qF 'ufw delete allow in on boxnet to 10.88.0.1 port 53 proto udp' "$WFW/remap.log"
 check "box-firewall: ...the live gateway gains its tcp allow" 0 "" \
-  grep -qF 'ufw insert 1 allow in on boxnet to 10.89.0.1 port 53 proto tcp' "$WFW/remap.log"
+  grep -qF 'ufw prepend allow in on boxnet to 10.89.0.1 port 53 proto tcp' "$WFW/remap.log"
 check "box-firewall: ...and its udp allow" 0 "" \
-  grep -qF 'ufw insert 1 allow in on boxnet to 10.89.0.1 port 53 proto udp' "$WFW/remap.log"
+  grep -qF 'ufw prepend allow in on boxnet to 10.89.0.1 port 53 proto udp' "$WFW/remap.log"
 check "box-firewall: ...the live gateway's rules are never deleted" 1 "" \
   grep -qF 'delete allow in on boxnet to 10.89.0.1' "$WFW/remap.log"
 
@@ -8606,16 +8622,19 @@ check "box-firewall: a fresh UFW host runs clean" 0 "" \
   runfw ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_UFW_LOG="$WFW/fresh.log"
 check "box-firewall: ...the run logged ufw mutations at all" 0 "" fwlog_ready "$WFW/fresh.log"
 check "box-firewall: ...the deny lands" 0 "" \
-  grep -qF 'ufw insert 1 deny in on boxnet' "$WFW/fresh.log"
+  grep -qF 'ufw prepend deny in on boxnet' "$WFW/fresh.log"
 check "box-firewall: ...the DNS allows aim at the live gateway" 0 "" \
-  grep -qF 'ufw insert 1 allow in on boxnet to 10.88.0.1 port 53 proto tcp' "$WFW/fresh.log"
+  grep -qF 'ufw prepend allow in on boxnet to 10.88.0.1 port 53 proto tcp' "$WFW/fresh.log"
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
 check "box-firewall: ...DHCP and the route allow land too" 0 "" bash -c '
-  grep -qF "ufw insert 1 allow in on boxnet to any port 67 proto udp" "$1" &&
+  grep -qF "ufw prepend allow in on boxnet to any port 67 proto udp" "$1" &&
   grep -qF "ufw route allow in on boxnet" "$1"' _ "$WFW/fresh.log"
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
 check "box-firewall: ...exactly the five historical mutations, no more" 0 "" \
   bash -c '[ "$(grep -vc "^ufw status" "$1")" -eq 5 ]' _ "$WFW/fresh.log"
+
+check "box-firewall: an active UFW without a single rule is set up too (#312)" 0 "" \
+  runfw ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="Status: active" FAKE_UFW_LOG="$WFW/empty.log"
 
 # The boot window (#86 review item 2): bridge not yet addressed → NO guessed
 # gateway, NO mutation at all — the persisted rules are left exactly as they
@@ -8629,9 +8648,8 @@ check "box-firewall: ...not one ufw mutation was issued" 0 "" \
 check "box-firewall: the hardcoded gateway fallback is GONE (comments aside)" 1 "" \
   grep -qE '^[^#]*GW=10' "$ROOT/host/box-firewall.sh"
 
-# The no-UFW host: untouched semantics — the nft input carve-out is
-# interface-scoped, so it needs no gateway and applies even in the boot
-# window where the UFW path now declines to guess.
+# box's own chain for the host itself: interface-scoped, so it needs no gateway
+# and applies even in the boot window where the UFW path declines to guess.
 check "box-firewall: a no-UFW host keeps its nft path" 0 "" \
   runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NFT_LOG="$WFW/nft.log"
 check "box-firewall: ...the DNS/DHCP accept is interface-scoped" 0 "" \
@@ -8777,17 +8795,11 @@ for f in host/setup-host.sh host/teardown-host.sh drill/wipe.sh; do
   check "$f knows the nftables drop-in (#312)" 0 "" grep -qE '^[^#]*/etc/systemd/system/nftables\.service\.d/box\.conf' "$ROOT/$f"
 done
 STD="$(mktemp -d)"
-for f in host/setup-host.sh drill/doctor.sh drill/drill.sh; do
-  awk '/^has_box_drop\(\) \{/,/^\}/' "$ROOT/$f" > "$STD/$(basename "$f").fn"
-done
-check "has_box_drop: extracted from setup-host.sh (guards the awk)" 0 "ibrname boxnet" cat "$STD/setup-host.sh.fn"
-check "has_box_drop: setup-host's and doctor's copies are byte-identical, and there (#312)" 0 "" same_fn "$STD/setup-host.sh.fn" "$STD/doctor.sh.fn"
-check "has_box_drop: ...and so is the drill's (#312)" 0 "" same_fn "$STD/setup-host.sh.fn" "$STD/drill.sh.fn"
 # The drill's own look at the stack, driven: the table with no rule in it is not one.
 awk '/^  missing=""$/ { p = 1 } /^  if \[ -n "\$missing" \]; then$/ { p = 0 } p' "$ROOT/drill/drill.sh" > "$STD/phase-i"
 # shellcheck disable=SC2016  # expands in the child shell
 drill_missing() { bash -c 'incus() { :; }; sudo() { printf "chain forward {\ntype filter hook forward priority -200;\n%s\n}\n" "$R"; }
-  R="$3"; . "$1"; . "$2"; echo "missing:$missing"' _ "$STD/drill.sh.fn" "$STD/phase-i" "$1"; }
+  R="$2"; . "$1"; echo "missing:$missing"' _ "$STD/phase-i" "$1"; }
 check "drill: a stack whose bridge table has no drop is incomplete (#312)" 0 "missing: nft-box-to-box-drop" drill_missing ''
 check "drill: ...and one with it is not (#312)" 0 "" test "$(drill_missing 'meta ibrname "boxnet" meta obrname "boxnet" drop')" = missing:
 # ...and what it says of an install.sh that ends in 3.
@@ -8797,36 +8809,25 @@ drill_install() { printf 'exit %s\n' "$1" > "$STD/install.sh"; CHECKOUT="$STD" b
 check "drill: install.sh's exit 3 is a host setup that did not finish (#313)" 1 "host setup did not finish" drill_install 3
 check "drill: ...any other failure is the install's (#313)" 1 "install failed" drill_install 1
 check "drill: ...and 0 goes on (#313)" 0 "went on" drill_install 0
-# shellcheck disable=SC2016  # expands in the child shell
-drop_in() { bash -c '. "$1"; printf "table bridge box {\n\tchain forward {\n\t\t%s\n%s\n\t}\n}\n" "$3" "$2" | has_box_drop' _ "$STD/setup-host.sh.fn" "$1" "${2-type filter hook forward priority -200; policy accept;}"; }
-for r in $'\t\tmeta ibrname "boxnet" meta obrname "boxnet" drop' '  ibrname "boxnet"  obrname "boxnet"  drop ' \
-         'meta obrname "boxnet" meta ibrname "boxnet" counter packets 3 bytes 180 drop # handle 2'; do
-  check "has_box_drop: takes '$r' (#312)" 0 "" drop_in "$r"
-done
-for r in '' 'meta ibrname "boxnet" meta obrname "boxnet" accept' 'meta ibrname "boxnet" drop' \
-         'meta ibrname "boxnet" meta obrname "boxnet2" drop' 'meta ibrname "boxnet" meta obrname != "boxnet" drop' \
-         'meta ibrname "boxnet" meta obrname "boxnet" tcp dport 22 drop' '# meta ibrname "boxnet" meta obrname "boxnet" drop'; do
-  check "has_box_drop: ...and not '$r' (#312)" 1 "" drop_in "$r"
-done
-r='meta ibrname "boxnet" meta obrname "boxnet" drop'
-check "has_box_drop: takes the priority by its name too (#312)" 0 "" drop_in "$r" "type filter hook forward priority filter; policy accept;"
-check "has_box_drop: ...and rules after the drop (#312)" 0 "" drop_in "$r"$'\naccept'
-check "has_box_drop: ...but not a drop behind another rule (#312)" 1 "" drop_in $'accept\n'"$r"
-check "has_box_drop: ...nor one in a chain without a hook (#312)" 1 "" drop_in "$r" ""
-check "has_box_drop: ...nor on another hook (#312)" 1 "" drop_in "$r" "type filter hook input priority -200; policy accept;"
 rm -rf "$STD"
-# UFW turned on after a run without it: that run's own chain goes (#312).
-check "box-firewall: with UFW active, the chain of a run without it is removed (#312)" 0 "" \
-  runfw ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/ufwchain.log"
-check "box-firewall: ...really (#312)" 0 "" grep -qxF 'nft delete chain inet box input' "$WFW/ufwchain.log"
+# With UFW active the same chain is there as without it, drop-ins and all: it
+# is what is left when UFW is turned off or refuses a rule (#312).
+FW_DROPINS="$FWD" runfw noufw FAKE_IP4_BOXNET="$BX88" FAKE_NFT_LOG="$WFW/chain-noufw.log" >/dev/null 2>&1
+check "box-firewall: with UFW active the host's own chain is loaded (#312)" 0 "" \
+  runfw_d ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/chain-ufw.log"
+check "box-firewall: ...down to its drop (#312)" 0 "" grep -qxF 'nft add rule inet box input iifname boxnet drop' "$WFW/chain-ufw.log"
+check "box-firewall: ...the same rules as without UFW (#312)" 0 "" cmp "$WFW/chain-noufw.log" "$WFW/chain-ufw.log"
+check "box-firewall: ...and in the boot window (#312)" 0 "" \
+  runfw ufw FAKE_IP4_BOXNET= FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/chain-boot.log"
+check "box-firewall: ...really (#312)" 0 "" grep -qxF 'nft add rule inet box input iifname boxnet drop' "$WFW/chain-boot.log"
 # UFW: the same ports, tagged, above the deny; tagged rules no longer listed go.
 check "box-firewall: drop-ins on a UFW host" 0 "" \
   runfw_d ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_UFW_LOG="$WFW/ufwdrop.log"
 check "box-firewall: ...each port is a tagged gateway-only allow" 0 "" \
-  grep -qF "ufw insert 1 allow in on boxnet to 10.88.0.1 port 9997 proto tcp comment box-firewall.d" "$WFW/ufwdrop.log"
+  grep -qF "ufw prepend allow in on boxnet to 10.88.0.1 port 9997 proto tcp comment box-firewall.d" "$WFW/ufwdrop.log"
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
 check "box-firewall: ...inserted after the deny, so they sit above it" 0 "" bash -c '
-  d="$(grep -n "insert 1 deny in on boxnet" "$1" | cut -d: -f1)"; a="$(grep -n "port 9997 proto tcp comment" "$1" | cut -d: -f1)"
+  d="$(grep -n "prepend deny in on boxnet" "$1" | cut -d: -f1)"; a="$(grep -n "port 9997 proto tcp comment" "$1" | cut -d: -f1)"
   [ -n "$d" ] && [ -n "$a" ] && [ "$d" -lt "$a" ]' _ "$WFW/ufwdrop.log"
 U_STALE="$(printf 'Status: active\n\n[ 1] 10.88.0.1 53/tcp on boxnet ALLOW IN Anywhere\n[ 2] 10.88.0.1 4444/tcp on boxnet ALLOW IN Anywhere # box-firewall.d\n[ 3] 10.88.0.1 9997/tcp on boxnet ALLOW IN Anywhere # box-firewall.d\n[ 4] 10.77.0.1 8080/tcp on boxnet ALLOW IN Anywhere # box-firewall.d\n[ 5] 10.88.0.1 3000/tcp on boxnet ALLOW IN Anywhere\n')"
 check "box-firewall: stale tagged drop-in rules converge away" 0 "" \

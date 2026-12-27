@@ -874,8 +874,8 @@ network_set boxnet raw.dnsmasq \
 # --- Firewall coexistence ---------------------------------------------------
 # Hosts running UFW (INPUT drop) and/or Docker (FORWARD drop) silently eat
 # boxnet traffic. Punch minimal, ordered holes; the Incus ACL still layers
-# on top. The trailing deny also blocks instance -> host's own (public) IPs,
-# which the RFC1918-only ACL cannot express. Rules live in
+# on top. box's own nft rules also block instance -> host's own (public) IPs,
+# with UFW or without, which the RFC1918-only ACL cannot express. Rules live in
 # box-firewall.sh; a boot-time systemd unit re-applies the runtime-only
 # parts (nft table, DOCKER-USER) after every reboot.
 $SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall

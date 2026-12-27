@@ -100,8 +100,8 @@ gw_squat_signature() {
 # box→gateway DNS. This reads UFW's own table. Pure text in (`ufw status`
 # output, the network, the live gateway), findings out (one per line,
 # silence is agreement) — the gw_squat_signature seam, so test/cli.sh drives
-# it against canned tables. Judged only where UFW is active: the no-UFW nft
-# carve-out is interface-scoped (no gateway address to go stale).
+# it against canned tables. Judged only where UFW is active: box's own nft
+# chain is interface-scoped (no gateway address to go stale).
 ufw_dns_findings() {
   local status="$1" net="$2" gw="$3" allows stale
   allows="$(printf '%s\n' "$status" | awk -v net="$net" '
@@ -499,24 +499,8 @@ fi
 
 head_ "Firewall — the box-to-box drop"
 # The rule itself, not only the table it belongs in (#312).
-# Is the drop between boxes in this chain, as 'nft list chain' prints it? One
-# rule of exactly these two names and 'drop', in either order and any spacing,
-# with or without a counter or a handle: what differs between nft versions. A
-# rule with a further condition is another rule. It has to be the first rule, in
-# a chain that hooks forwarding: an accept before it, or no hook, and it does
-# nothing. setup-host.sh, doctor.sh and drill.sh carry the same copy.
-has_box_drop() {
-  awk '
-    { gsub(/"/, ""); sub(/#.*/, "")
-      gsub(/counter( packets [0-9]+ bytes [0-9]+)?/, "")
-      gsub(/(^|[ \t])meta[ \t]/, " "); gsub(/[ \t]+/, " "); gsub(/^ | $/, "") }
-    /^type filter hook forward / { hook = 1; next }
-    hook && $0 != "" && !rule++ {
-      found = ($0 == "ibrname boxnet obrname boxnet drop" || $0 == "obrname boxnet ibrname boxnet drop") }
-    END { exit !found }'
-}
 sibling_drop="$(sudo nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
-if has_box_drop <<<"$sibling_drop"; then
+if grep -qF 'meta ibrname "boxnet" meta obrname "boxnet" drop' <<<"$sibling_drop"; then
   ok "nft bridge table 'box' is present — boxes cannot reach each other"
 elif [ "$FRESH" = 1 ]; then
   inf "not installed yet (a fresh host — setup-host.sh installs it)"
@@ -526,6 +510,16 @@ else
   inf "the drop is an nft BRIDGE-family rule, and without it siblings are wide open."
   inf "fix:  sudo /usr/local/sbin/box-firewall"
   inf "      (or: sudo systemctl restart box-firewall.service)"
+fi
+
+# What a box may reach on the host itself ends in a drop, with UFW or without
+# (#312): UFW can be turned off, and these rules stay.
+host_drop="$(sudo nft list chain inet box input 2>/dev/null)" || host_drop=""
+if grep -qE '^[[:space:]]*iifname "boxnet" drop$' <<<"$host_drop"; then
+  ok "the host takes only DNS, DHCP and the drop-in ports from boxes"
+elif [ "$FRESH" = 0 ]; then
+  no "box's rules for the host itself are MISSING — boxes may reach any service on it"
+  inf "fix:  sudo systemctl restart box-firewall.service"
 fi
 
 # Both units have work to do later, at a boot and when nftables loads its rules

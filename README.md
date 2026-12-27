@@ -239,20 +239,21 @@ Starting, restarting or reloading `nftables.service` loads
 `/etc/nftables.conf`, which on Debian first removes every rule on the host;
 stopping it removes them too. box's own rules are applied again right after
 each: `setup-host` puts a drop-in beside that service
-(`nftables.service.d/box.conf`) that restarts box's two units. Incus's rules
-are not: `sudo systemctl restart incus` puts back its network rules (NAT and
+(`nftables.service.d/box.conf`) that restarts box's two units. So starting
+nftables starts those units, and with them Incus. It does not put back Incus's
+rules: `sudo systemctl restart incus` does that for its network rules (NAT and
 the `box-isolate` ACL), which `box doctor` reports as missing until then, and
 `box restart <box>` the doors of a box that had some. So keep rules of your own
 in a file you load by itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 
-The stack's subnet is `10.88.0.0/24` when free. setup-host **never builds on
 Exit status: `0` the host is ready, `3` Incus has to get off the xtables
 firewall first and the message says how. Any other status is a fault, `1` for
 most. (`install.sh` exits `3` whenever the host setup it was asked for did not
 finish, whatever the reason.)
 
+The stack's subnet is `10.88.0.0/24` when free. setup-host **never builds on
 a subnet something else already claims** — most tellingly when this machine's
 own default gateway sits inside it, which means it is being run *inside a
 box*: a nested `boxnet` on the guest's own uplink subnet captures its gateway
@@ -961,16 +962,17 @@ tcp 9997
 ```
 
 Each non-comment line is `tcp PORT` or `udp PORT` (1–65535). Each port is
-accepted **from boxnet to the gateway address only**, before the final drop,
-so the host's other addresses on that port stay closed, and so does every
-other gateway port. On a UFW host the same rules are UFW allows tagged
-`box-firewall.d`, converged on every run. A malformed line is reported as
-`file:line` and **its whole file is skipped** (fail closed). The other files
-still apply. To apply an edit: `sudo systemctl restart box-firewall`. The
-files are re-read at every boot and every `setup-host` too. `box doctor` lists
-the active ports, and `teardown-host` leaves the directory alone, because the
-files belong to the tools that wrote them. To check that the installed
-firewall reads drop-ins: `box-firewall --supports dropins` (exit 0).
+accepted **from boxnet to the gateway address only**, before the final drop, so
+the host's other addresses on that port stay closed, and so does every other
+gateway port. On a UFW host the same ports are also UFW allows tagged
+`box-firewall.d`, converged on every run. A packet has to pass both, so a `ufw
+allow` of your own opens nothing to boxes without a drop-in. A malformed line
+is reported as `file:line` and **its whole file is skipped** (fail closed). The
+other files still apply. To apply an edit: `sudo systemctl restart
+box-firewall`. The files are re-read at every boot and every `setup-host` too.
+`box doctor` lists the active ports, and `teardown-host` leaves the directory
+alone, because the files belong to the tools that wrote them. To check that the
+installed firewall reads drop-ins: `box-firewall --supports dropins` (exit 0).
 
 ### From a VM to a program on the host: vsock (#309)
 

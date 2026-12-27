@@ -3,8 +3,8 @@
 # Invoked by setup-host.sh at install time and twice at every boot: by
 # box-firewall-early.service before Incus starts, and by box-firewall.service
 # after it, when the bridge has its address (#312). (UFW rules persist on their
-# own; the nft fallback table and Docker's DOCKER-USER rules are runtime-only
-# and need re-applying.)
+# own; the nft tables and Docker's DOCKER-USER rules are runtime-only and need
+# re-applying.)
 # NOT -e: a part that fails must not keep the parts after it out (#312). Every
 # failed command sets the exit status instead, so the unit still says it.
 set -uo pipefail
@@ -113,34 +113,64 @@ read_dropins
 # below is left alone rather than built for a guessed gateway: the old
 # GW=10.88.0.1 fallback was wrong on every BOX_SUBNET host that hit the
 # no-bridge window, a latent DNS drop (#86 review). Failing closed costs
-# nothing: UFW rules persist across boots on their own, and nothing else in
-# this script needs the gateway (the nft carve-out is interface-scoped).
+# nothing: UFW rules persist across boots on their own, and of the rest only
+# the drop-in ports need the gateway.
 # ('|| true': under pipefail an absent bridge would kill the script here.)
 GW="$(ip -4 -o addr show dev "$NET" 2>/dev/null | awk '{ split($4, a, "/"); print a[1]; exit }' || true)"
 
-# Read `ufw status` ONCE, into a variable, instead of piping it at a matcher.
-# The pipe it replaces — `ufw status | grep -q "Status: active"` — was a latent
-# branch-flipper, and the branch it flips is the whole firewall. "Status:
-# active" is the FIRST line ufw prints, so `grep -q` matches it and exits
-# immediately, closing the read end while ufw is still writing the rest of the
-# table; ufw then dies of SIGPIPE (141). `grep` reported 0, but under the
-# `set -o pipefail` at the top of this file the PIPELINE reports 141, so the
-# `if` reads false and a host with UFW plainly active takes the no-UFW branch
-# below — installing the nft fallback table and never building the DNS
-# carve-out its persisted rules are counting on. It is a pure scheduling race
-# between two processes, which is the worst possible property for a decision
-# this load-bearing: measured at ~2% per invocation under test/cli.sh's shims
-# (#102, where it surfaced as an intermittent four-assertions-red test and got
-# read as flakiness for exactly as long as it was cheaper to re-run than to
-# diagnose). Real ufw is a Python program with a slower, longer write than the
-# shim's single printf, so there is no reason to think production is safer.
-# A variable has no reader that can exit early, so the race cannot exist.
-# The capture doubles as the snapshot the converge loop below reads, so the
-# branch decision and the stale-rule scan are made against the same text
-# rather than two reads that could disagree across an intervening change.
-# ('|| true': ufw exits non-zero when it cannot read its config, and under
-# pipefail+errexit that would kill the script instead of falling through to
-# the nft branch, which is the correct answer for "ufw is not usable here".)
+# --- What a box may reach on the host itself ---------------------------------
+#
+# DNS, DHCP and the drop-in ports, on every host, with or without UFW (#312).
+# With UFW active a packet has to pass both this chain and UFW's rules. Built
+# only without UFW, as it was, it was missing when UFW was turned off or could
+# not take a rule, and the host was open to every box.
+#
+# Replaced on every run, not skipped when it is there, so that a rule changed by
+# a release lands.
+#
+# The established,related accept is load-bearing for 'box expose' (#55): the
+# door's traffic reaches the box masqueraded as the gateway, so the box's
+# REPLY arrives here as input on boxnet — a stateless drop eats it and the
+# door times out (drill-found). Boxes still cannot INITIATE toward the host:
+# a box-originated SYN is a NEW flow, and NEW is what the drop is for.
+#
+# ONE TRANSACTION (#312): 'nft -f' applies all of it or none, so a reload
+# goes from the old rules to the new ones, and a load that fails leaves the
+# rules that were there.
+input_rules="add table inet box
+add chain inet box input { type filter hook input priority -5 ; }
+flush chain inet box input
+add rule inet box input iifname $NET ct state established,related accept
+add rule inet box input iifname $NET udp dport { 53, 67 } accept
+add rule inet box input iifname $NET tcp dport 53 accept"
+# Drop-in ports (#279): to the gateway address only, so the host's other
+# addresses on the same port stay dropped. With no gateway yet (the boot
+# window above) they are left out — closed, not guessed — and the next run
+# once the bridge is addressed adds them.
+if [ "${#DROPINS[@]}" -gt 0 ]; then
+  if [ -n "$GW" ]; then
+    for e in "${DROPINS[@]}"; do
+      input_rules+="
+add rule inet box input iifname $NET ip daddr $GW ${e% *} dport ${e#* } accept"
+    done
+  else
+    echo "box-firewall: $NET has no address yet — drop-in ports left closed until the next run" >&2
+  fi
+fi
+input_rules+="
+add rule inet box input iifname $NET drop"
+nft -f - <<<"$input_rules"
+
+# --- UFW: the holes it needs -------------------------------------------------
+#
+# Read `ufw status` ONCE, into a variable, instead of piping it at a matcher
+# (#102). `ufw status | grep -q "Status: active"` exits at the first line and
+# closes the pipe while ufw still writes; ufw dies of SIGPIPE, and under
+# `pipefail` a host with UFW plainly active reads as one without it, about one
+# run in fifty under test/cli.sh's shims. The loop below reads the same text, so
+# the branch and the stale-rule scan cannot disagree.
+# ('|| true': a ufw that cannot read its config is not usable here, and that is
+# no failure of this run.)
 UFW_STATUS=""
 if command -v ufw >/dev/null; then
   UFW_STATUS="$(ufw status 2>/dev/null || true)"
@@ -166,7 +196,8 @@ if [[ "$UFW_STATUS" == *"Status: active"* ]]; then
       ufw delete allow in on "$NET" to "$stale" port 53 proto tcp || true
       ufw delete allow in on "$NET" to "$stale" port 53 proto udp || true
     done
-    ufw insert 1 deny in on "$NET"
+    # 'prepend', not 'insert 1', which UFW refuses while it has no rule yet.
+    ufw prepend deny in on "$NET"
     # Drop-in ports (#279), tagged with a comment so a later run can tell its
     # own rules from an operator's: any tagged rule no longer listed — or aimed
     # at an old gateway — is deleted, highest number first so the numbering
@@ -184,63 +215,13 @@ if [[ "$UFW_STATUS" == *"Status: active"* ]]; then
         }' | sort -rn)"
     for num in $stale_nums; do ufw --force delete "$num" || true; done
     for e in "${DROPINS[@]+"${DROPINS[@]}"}"; do
-      ufw insert 1 allow in on "$NET" to "$GW" port "${e#* }" proto "${e% *}" comment 'box-firewall.d'
+      ufw prepend allow in on "$NET" to "$GW" port "${e#* }" proto "${e% *}" comment 'box-firewall.d'
     done
-    ufw insert 1 allow in on "$NET" to "$GW" port 53 proto tcp
-    ufw insert 1 allow in on "$NET" to "$GW" port 53 proto udp
-    ufw insert 1 allow in on "$NET" to any port 67 proto udp
+    ufw prepend allow in on "$NET" to "$GW" port 53 proto tcp
+    ufw prepend allow in on "$NET" to "$GW" port 53 proto udp
+    ufw prepend allow in on "$NET" to any port 67 proto udp
     ufw route allow in on "$NET"
-    # UFW holds the host's side now. A run from before it was turned on left the
-    # chain below, whose drop would keep every later drop-in port shut (#312).
-    # Added first, because deleting a chain that is not there is an error.
-    nft -f - <<NFT
-add table inet box
-add chain inet box input
-flush chain inet box input
-delete chain inet box input
-NFT
   fi
-else
-  # No UFW: protect the host's own sockets with a dedicated nft table.
-  # Flush + rebuild rather than skip-if-present: a guard that only checks
-  # existence pins every host to the rule set of the release that FIRST ran
-  # here, and an upgraded rule never lands. 'add chain' with the same spec is
-  # a no-op, so this converges.
-  #
-  # The established,related accept is load-bearing for 'box expose' (#55): the
-  # door's traffic reaches the box masqueraded as the gateway, so the box's
-  # REPLY arrives here as input on boxnet — a stateless drop eats it and the
-  # door times out (drill-found). Boxes still cannot INITIATE toward the host:
-  # a box-originated SYN is a NEW flow, and NEW is what the drop is for.
-  # (UFW hosts get the same semantics from ufw's built-in RELATED,ESTABLISHED
-  # accept in before.rules — this branch must match it.)
-  #
-  # ONE TRANSACTION (#312): 'nft -f' applies all of it or none, so a reload
-  # goes from the old rules to the new ones, and a load that fails leaves the
-  # rules that were there.
-  input_rules="add table inet box
-add chain inet box input { type filter hook input priority -5 ; }
-flush chain inet box input
-add rule inet box input iifname $NET ct state established,related accept
-add rule inet box input iifname $NET udp dport { 53, 67 } accept
-add rule inet box input iifname $NET tcp dport 53 accept"
-  # Drop-in ports (#279): to the gateway address only, so the host's other
-  # addresses on the same port stay dropped. With no gateway yet (the boot
-  # window above) they are left out — closed, not guessed — and the next run
-  # once the bridge is addressed adds them.
-  if [ "${#DROPINS[@]}" -gt 0 ]; then
-    if [ -n "$GW" ]; then
-      for e in "${DROPINS[@]}"; do
-        input_rules+="
-add rule inet box input iifname $NET ip daddr $GW ${e% *} dport ${e#* } accept"
-      done
-    else
-      echo "box-firewall: $NET has no address yet — drop-in ports left closed until the next run" >&2
-    fi
-  fi
-  input_rules+="
-add rule inet box input iifname $NET drop"
-  nft -f - <<<"$input_rules"
 fi
 
 # --- The loopback door's missing half (box expose, #55) ----------------------
@@ -263,7 +244,7 @@ fi
 # route_localnet's known risk — it makes 127/8 a routable DESTINATION on the
 # interface, so a box could aim frames at the host's loopback services — is
 # covered by the ingress stance above: everything arriving on boxnet at the
-# host is dropped except DNS/DHCP (UFW 'deny in' or the inet-box input chain),
+# host is dropped except DNS/DHCP (the inet-box input chain),
 # and that drop fires regardless of the destination address.
 if [ -e "/proc/sys/net/ipv4/conf/$NET/route_localnet" ]; then
   sysctl -qw "net.ipv4.conf.$NET.route_localnet=1"
