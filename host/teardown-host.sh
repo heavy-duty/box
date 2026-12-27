@@ -7,8 +7,8 @@
 # a host torn down after an interrupted upgrade — the rename half-applied —
 # must be left with nothing, and it comes out in the release after this one.
 # Usage: ./host/teardown-host.sh [--purge-incus] [--yes]
-#   --purge-incus  also apt-purge Incus itself (skipped if non-box
-#                  instances still exist on this host)
+#   --purge-incus  also apt-purge Incus itself (skipped if instances,
+#                  volumes or buckets still exist on this host)
 #   --yes          skip the confirmation (BOX_YES=1 does the same) — for
 #                  automation: CI's uninstall drill and 'box uninstall
 #                  --purge-host' run this unattended
@@ -40,7 +40,7 @@ PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su
 echo "This removes ALL boxes (uncommitted work in them is lost), the"
 echo "boxnet/claudenet networks, ACLs, profiles, and the box firewall rules"
 echo "(both current and pre-0.4.0 names)."
-$purge && echo "Incus itself will also be uninstalled, with every image that it has (--purge-incus)."
+$purge && echo "Incus itself will also be uninstalled, with all that it still has: images, networks, profiles, settings (--purge-incus)."
 if [ "$yes" -eq 1 ]; then
   echo "(confirmed non-interactively: --yes/BOX_YES)"
 else
@@ -158,7 +158,7 @@ $SUDO systemctl daemon-reload
 # What 'box grant --share' wrote: with boxnet gone no tenant has a box left to
 # share. The rule before the record, as in box revoke (#318).
 sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/box/shares}"
-[ ! -d "$sudoers_d" ] || $SUDO find "$sudoers_d" -maxdepth 1 -name 'box-share-*' -delete
+[ ! -d "$sudoers_d" ] || $SUDO find "$sudoers_d" -maxdepth 1 '(' -name 'box-share-*' -o -name '.box-share-*.tmp' ')' -delete
 [ ! -d "$share_dir" ] || $SUDO rm -rf -- "$share_dir"
 
 # UFW's rules on either bridge, as 'ufw show added' has them: it lists the rules
@@ -198,22 +198,28 @@ rules="$(ufw_rules)" || fail "cannot read UFW's rules (ufw show added), so box's
 [ -z "$left" ] || fail "still there: $left. Remove that, then run this again."
 
 if $purge && [ -n "$has_incus" ]; then
-  # In every project, and volumes too: a purge deletes /var/lib/incus (#312).
+  # In every project, volumes and buckets too: a purge deletes /var/lib/incus (#312).
   volumes=""; read_all=1
   others="$(incus list --all-projects -f csv -c n)" && pools="$(incus storage list -f csv -c n)" || read_all=""
   for pool in ${read_all:+$pools}; do
     list="$(incus storage volume list "$pool" --all-projects -f csv -c tn)" || { read_all=""; break; }
-    volumes+="$(sed -n "s|^custom,|$pool/|p" <<<"$list") "
+    buckets="$(incus storage bucket list "$pool" --all-projects -f csv -c n)" || { read_all=""; break; }
+    volumes+="$(sed -n "s|^custom,|$pool/|p" <<<"$list") $(sed -n "s|.|$pool/&|p" <<<"$buckets") "
   done
   volumes="$(xargs <<<"$volumes")"
   if [ -z "$read_all" ]; then
-    echo "NOTE: could not read which instances and volumes remain on this host — leaving Incus installed."
+    echo "NOTE: could not read which instances, volumes and buckets remain on this host — leaving Incus installed."
   elif [ -n "$others" ]; then
     echo "NOTE: $(wc -l <<<"$others") non-box instance(s) remain on this host, in all projects — leaving Incus installed."
   elif [ -n "$volumes" ]; then
-    echo "NOTE: storage volumes remain on this host, and removing Incus would delete them — leaving Incus installed: $volumes"
+    echo "NOTE: storage volumes or buckets remain on this host, and removing Incus would delete them — leaving Incus installed: $volumes"
   else
-    $SUDO apt-get purge -y incus
+    # Debian's 'incus' is a metapackage: the data goes with incus-base, whose removal
+    # leaves the daemon running and skips what is mounted. So stop it first: that
+    # unmounts the pools (#312).
+    $SUDO systemctl stop incus-startup.service incus-user.service incus-user.socket incus.service incus.socket ||
+      fail "box is gone from this host, but Incus did not stop, so it stays installed. Run this again."
+    $SUDO apt-get purge -y incus incus-base
     $SUDO apt-get autoremove -y
   fi
 fi

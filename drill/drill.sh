@@ -1394,8 +1394,9 @@ EOF
     echo "  Nothing was changed. Move that away, or set BOX_HOME to another directory." >&2
     exit 1
   fi
-  if [ -e "$BOX_BINDIR/box" ] && [ ! -L "$BOX_BINDIR/box" ]; then
-    echo "drill: $BOX_BINDIR/box is no link of box's, so it may be another program. Nothing was changed." >&2
+  if [ -e "$BOX_BINDIR/box" ] && { [ ! -L "$BOX_BINDIR/box" ] || [[ "$(readlink -m "$BOX_BINDIR/box")" != "$(readlink -m "$BOX_SHARE")"/* ]]; }; then
+    echo "drill: $BOX_BINDIR/box is no link into $BOX_SHARE, so it may be another program. Nothing was changed." >&2
+    echo "  Move it away, or set BOX_BIN to another directory. If it is box's link from another BOX_HOME, remove it." >&2
     exit 1
   fi
   # <<< drill claims
