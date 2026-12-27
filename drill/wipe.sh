@@ -126,12 +126,18 @@ if command -v incus >/dev/null; then
   fi
 fi
 
+# Whatever still holds boxnet may be running: its firewall stays (#312).
+if incus --project default network show boxnet >/dev/null 2>&1 || ip link show boxnet >/dev/null 2>&1; then
+  say "NOT clean — boxnet could not be deleted, so its firewall was left in place: incus network show boxnet"
+  exit 1
+fi
+
 # --- firewall: units, scripts, nft tables, UFW and Docker crumbs -------------
 for unit in box-firewall-early box-firewall claudebox-firewall; do
   sudo systemctl disable --now "$unit.service" >/dev/null 2>&1 && say "disabled $unit.service"
   sudo rm -f "/etc/systemd/system/$unit.service" "/usr/local/sbin/$unit"
 done
-sudo rm -f /etc/systemd/system/nftables.service.d/box.conf
+sudo rm -f /etc/systemd/system/nftables.service.d/box.conf /run/box-firewall.lock
 sudo rmdir /etc/systemd/system/nftables.service.d 2>/dev/null   # not when it holds others' files
 sudo systemctl daemon-reload
 for t in "inet box" "bridge box" "inet claudebox" "bridge claudebox"; do

@@ -49,6 +49,17 @@ else
   case "$a" in y|Y) ;; *) echo "aborted"; exit 1 ;; esac
 fi
 
+# A granted user's boxes and profile are on boxnet too, and are not this
+# script's to delete: refused here, before anything is gone (#312).
+granted="$(incus network show boxnet 2>/dev/null </dev/null | sed -n 's|^- /1\.0/.*[?&]project=||p' | sort -u || true)"
+if [ -n "$granted" ]; then
+  echo "teardown-host: these projects still use boxnet, so nothing was removed:" >&2
+  for p in $granted; do
+    echo "  $p   (box revoke $(id -nu "${p#user-}" 2>/dev/null || echo '<user>') --purge)" >&2
+  done
+  exit 1
+fi
+
 # Instances — both tag generations, one delete at a time (a multi-name
 # 'incus delete' aborts at the first missing name).
 for tag in "user.box=1" "user.claudebox=1"; do
@@ -66,12 +77,19 @@ incus network delete claudenet 2>/dev/null || true     # legacy, pre-0.4.0
 incus network acl delete box-isolate 2>/dev/null || true
 incus network acl delete claude-isolate 2>/dev/null || true   # legacy
 
+# Whatever still holds boxnet may be running: its firewall stays (#312).
+if incus network show boxnet >/dev/null 2>&1 </dev/null || ip link show boxnet >/dev/null 2>&1; then
+  echo "teardown-host: boxnet could not be deleted, so its firewall was left in place. See" >&2
+  echo "       what uses it, remove that, then run this again: incus network show boxnet" >&2
+  exit 1
+fi
+
 # Boot-persistence units — both generations
 sudo systemctl disable --now box-firewall-early.service 2>/dev/null || true
 sudo systemctl disable --now box-firewall.service 2>/dev/null || true
 sudo systemctl disable --now claudebox-firewall.service 2>/dev/null || true
 sudo rm -f /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
-           /etc/systemd/system/box-firewall-early.service \
+           /etc/systemd/system/box-firewall-early.service /run/box-firewall.lock \
            /etc/systemd/system/nftables.service.d/box.conf \
            /etc/systemd/system/claudebox-firewall.service /usr/local/sbin/claudebox-firewall
 sudo rmdir /etc/systemd/system/nftables.service.d 2>/dev/null || true   # not when it holds others' files

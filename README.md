@@ -243,11 +243,12 @@ stopping it removes them too. box's own rules are applied again right after
 each: `setup-host` puts a drop-in beside that service
 (`nftables.service.d/box.conf`) that restarts box's two units. So starting
 nftables starts those units, and with them Incus, in a rescue boot too. It does
-not put back Incus's rules: `sudo systemctl restart incus` does that for its
-network rules (NAT and the `box-isolate` ACL), which `box doctor` reports as
-missing until then (`box setup-host` does the same), and `box restart <box>`
-the doors of a box that had some. So keep rules of your own in a file you load
-by itself.
+not put back Incus's rules: `sudo systemctl restart incus` (or `box
+setup-host`) does that for its network rules, which `box doctor` reports as
+missing until then, and `box restart <box>` for the doors of a box that had
+some. Until then boxes have no NAT, so no internet; box's own rules still keep
+them off private networks. So keep rules of your own in a file you load by
+itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 
@@ -935,6 +936,7 @@ enforces it, layer by layer:
   contract, not a default.
 - **`box-isolate` ACL** — drops all egress to private space (RFC1918,
   CGNAT, link-local), with a single carve-out to the gateway so DNS works.
+  The host firewall drops the same ranges, and every new connection into a box.
 - **Sibling isolation, at L2** — two boxes on one bridge are _switched_,
   never routed, so no L3 rule can separate them (learned the hard way; see
   below). `security.port_isolation` on every box NIC plus an nft

@@ -6902,6 +6902,10 @@ check "setup-host: ...no restart was issued (#313)" 1 "" grep -q 'restart incus'
 check "setup-host: an Incus on nftables is left alone (#313)" 0 "Host ready" \
   runsetup "${READY[@]}" FAKE_DRIVER=nftables FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/nft"
 check "setup-host: ...with no restart (#313)" 1 "" grep -q 'restart incus' "$W313/nft"
+runsetup "${READY[@]}" FAKE_INCUS_LOG="$W313/acl" >/dev/null 2>&1
+acl_drops() { sed -n '/^  | - action: drop/{n;s/.*: //p}' "$W313/acl" | paste -sd' '; }
+check "setup-host: the ACL drops every private range that box-firewall has (#312)" 0 \
+  "10.0.0.0-10.88.0.0,10.88.0.2-10.255.255.255 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10" acl_drops
 : > "$W313/flushed"
 check "setup-host: Incus's nft rules gone from under boxnet are repaired (#312)" 0 "incus: its firewall rules are gone" \
   runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/flush"
@@ -8243,6 +8247,9 @@ if [ "$*" = "nft list ruleset" ]; then
   if [ "${FAKE_DOC_HOST_DROP:-}" != none ]; then
     printf 'table inet box {\n\tchain input {\n\t\tiifname "boxnet" tcp dport 53 accept\n'
     [ -n "${FAKE_DOC_HOST_DROP:-}" ] || printf '\t\tiifname "boxnet" drop\n'
+    [ -z "${FAKE_DOC_PORT:-}" ] || printf '\t\tiifname "boxnet" ip daddr 10.88.0.1 tcp dport %s accept\n' "$FAKE_DOC_PORT"
+    printf '\t}\n\tchain forward {\n'
+    [ -n "${FAKE_DOC_NO_PRIVATE:-}" ] || printf '\t\tiifname "boxnet" ip daddr { 10.0.0.0/8, 100.64.0.0/10 } drop\n'
     printf '\t}\n}\n'
   fi
   # A drop of Incus's own in the same words is not the host's.
@@ -8321,7 +8328,13 @@ check "doctor: ...and says that Incus's rules are (#312)" 0 "OK    Incus's rules
 for h in none gone; do
   check "doctor: a host without the drop for its own services is a problem: $h (#312)" 1 "box's rules for the host itself are MISSING" docfw FAKE_DOC_HOST_DROP=$h
 done
-check "doctor: ...one problem (#312)" 1 "1 problem(s)" docfw FAKE_DOC_HOST_DROP=none
+check "doctor: ...one problem (#312)" 1 "1 problem(s)" docfw FAKE_DOC_HOST_DROP=gone
+check "doctor: ...and so is one without the drop for private networks (#312)" 1 "box's rules for private networks are MISSING" docfw FAKE_DOC_NO_PRIVATE=1
+check "doctor: ...one problem too (#312)" 1 "1 problem(s)" docfw FAKE_DOC_NO_PRIVATE=1
+mkdir "$DFW/d"; echo 'tcp 9997' > "$DFW/d/a.conf"
+check "doctor: a drop-in port that is open is accepted (#312)" 0 "accepted from boxnet to the gateway only: tcp 9997" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=9997
+check "doctor: ...and one that is only in its file is a problem (#312)" 1 "not open in the live rules: tcp/9997" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=99970
+check "doctor: ...or listed, where the rules cannot be read (#312)" 1 "listed, and not checked" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_CHAINS=unreadable
 docpin() { ( export FAKE_DOC_SET_FAIL='Error: Failed starting: The DNS and DHCP service exited prematurely\nsecond line'; DOC_SHOW="$UB_PROFILES"; rundoctor "$DFW" --pin-dns ); }
 check "doctor: --pin-dns gives Incus's own reason when it fails (#314)" 1 "Error: Failed starting" docpin
 check "doctor: ...all of it (#314)" 1 "second line" docpin
@@ -8781,7 +8794,7 @@ check "box-firewall: drop-ins are left CLOSED in the boot window (no gateway)" 0
   runfw_d noufw FAKE_IP4_BOXNET= FAKE_NFT_LOG="$WFW/dropboot.log"
 check "box-firewall: ...no drop-in rule in that window" 1 "" grep -qF 'dport 9997' "$WFW/dropboot.log"
 # No directory: the generated rules are byte-identical to the script before
-# drop-ins existed. The baseline is today's nft sequence as the pre-#279 script
+# drop-ins existed, but for the forward chain (#312). The baseline is today's nft sequence as the pre-#279 script
 # (839888e) emitted it under these same shims, recorded here rather than read
 # from git, so a shallow checkout cannot skip the comparison.
 cat >"$WFW/before.log" <<'NFT'
@@ -8796,6 +8809,11 @@ nft add rule inet box input iifname boxnet ct state established,related accept
 nft add rule inet box input iifname boxnet udp dport { 53, 67 } accept
 nft add rule inet box input iifname boxnet tcp dport 53 accept
 nft add rule inet box input iifname boxnet drop
+nft add chain inet box forward { type filter hook forward priority -5 ; }
+nft flush chain inet box forward
+nft add rule inet box forward ct state established,related accept
+nft add rule inet box forward iifname boxnet ip daddr { 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 } drop
+nft add rule inet box forward oifname boxnet drop
 nft add table inet box
 nft add chain inet box expose-snat { type nat hook postrouting priority 110 ; }
 nft flush chain inet box expose-snat
@@ -8803,7 +8821,7 @@ nft add rule inet box expose-snat oifname boxnet ip saddr 127.0.0.0/8 masquerade
 NFT
 check "box-firewall: with no firewall.d the run is clean" 0 "" \
   runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NFT_LOG="$WFW/after.log"
-check "box-firewall: ...and its nft rules are byte-identical to before #279" 0 "" \
+check "box-firewall: ...and its nft rules have nothing of a drop-in" 0 "" \
   diff "$WFW/before.log" "$WFW/after.log"
 # --- one transaction per chain, one run at a time, two runs at boot (#312) ----
 check "box-firewall: ...loaded as three transactions, no rule on its own (#312)" 0 "3" grep -c . "$WFW/after.log.calls"
@@ -8900,6 +8918,11 @@ FW_DROPINS="$FWD" runfw noufw FAKE_IP4_BOXNET="$BX88" FAKE_NFT_LOG="$WFW/chain-n
 check "box-firewall: with UFW active the host's own chain is loaded (#312)" 0 "" \
   runfw_d ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/chain-ufw.log"
 check "box-firewall: ...down to its drop (#312)" 0 "" grep -qxF 'nft add rule inet box input iifname boxnet drop' "$WFW/chain-ufw.log"
+check "box-firewall: every private range is dropped on its way through the host (#312)" 0 "" grep -qxF \
+  'nft add rule inet box forward iifname boxnet ip daddr { 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 } drop' "$WFW/chain-ufw.log"
+# shellcheck disable=SC2016  # expands in the child shell
+check "box-firewall: ...after the accept of replies, and before the drop of what comes in to a box (#312)" 0 \
+  "accept drop drop" bash -c 'sed -n "s/^nft add rule inet box forward .* //p" "$1" | paste -sd" "' _ "$WFW/chain-ufw.log"
 check "box-firewall: ...the same rules as without UFW (#312)" 0 "" cmp "$WFW/chain-noufw.log" "$WFW/chain-ufw.log"
 check "box-firewall: ...and in the boot window (#312)" 0 "" \
   runfw ufw FAKE_IP4_BOXNET= FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/chain-boot.log"
@@ -11512,6 +11535,36 @@ for f in host/teardown-host.sh drill/wipe.sh; do
 done
 rm -rf "$UFWDEL"
 
+# teardown-host, driven: every command it could change the host with is a stub.
+TDW="$(mktemp -d)"
+cat > "$TDW/incus" <<'SHIM'
+#!/usr/bin/env bash
+echo "incus $*" >> "$TD_LOG"
+case "$*" in
+  "network show boxnet")
+    [ -z "${TD_KEEP:-}" ] && grep -qx 'incus network delete boxnet' "$TD_LOG" && exit 1
+    printf 'used_by:\n- /1.0/instances/mine\n- /1.0/profiles/box-profile\n'
+    [ -z "${TD_GRANT:-}" ] || printf -- '- /1.0/instances/web?project=user-0\n- /1.0/profiles/box-profile?project=user-0\n' ;;
+  "list user.box=1 "*) echo mine ;;
+esac
+SHIM
+# shellcheck disable=SC2016  # expands in the child shell
+printf '#!/bin/sh\necho "sudo $*" >> "$TD_LOG"\n' > "$TDW/sudo"
+# shellcheck disable=SC2016  # expands in the child shell
+printf '#!/bin/sh\n[ -n "${TD_LINK:-}" ]\n' > "$TDW/ip"
+chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip"
+teardown() { : > "$TDW/log"; env TD_LOG="$TDW/log" PATH="$TDW:$PATH" "$@" bash "$ROOT/host/teardown-host.sh" --yes 2>&1; }
+check "teardown-host: a granted user's box refuses it, with the command (#312)" 1 "user-0   (box revoke root --purge)" teardown TD_GRANT=1
+check "teardown-host: ...before anything is removed (#312)" 1 "" grep -E 'delete|sudo' "$TDW/log"
+for k in TD_KEEP TD_LINK; do
+  check "teardown-host: a boxnet that stays ends it (#312): $k" 1 "its firewall was left in place" teardown $k=1
+  check "teardown-host: ...with the firewall still there (#312): $k" 1 "" grep sudo "$TDW/log"
+done
+check "teardown-host: goes through where the admin's boxes are all there is (#312)" 0 "Teardown complete" teardown TD_NONE=1
+check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'sudo nft delete table inet box' "$TDW/log"
+check "teardown-host: ...and its lock (#312)" 0 "" grep -q '^sudo rm .* /run/box-firewall.lock' "$TDW/log"
+rm -rf "$TDW"
+
 # wipe's shared network can be held by a profile in ANY project. The 0.10.0
 # release run found user-1001/box-net after the old current-project-only loop
 # claimed to have wiped the host (#263). Drive the real script against a fake
@@ -11530,6 +11583,7 @@ if [ "$*" = "project list --format csv --columns n" ]; then
   exit 0
 fi
 case "$*" in
+  "--project default network show boxnet") [ -n "${WIPE_BOXNET:-}" ] ;;
   *" profile delete box-profile"|*" profile delete box-net"|*" profile delete claude-dev") exit 0 ;;
   "--project default network delete "*|"--project default network acl delete "*) exit 0 ;;
   *) exit 1 ;;
@@ -11558,6 +11612,8 @@ check "wipe: deletes profiles before the shared network" 0 "" \
     n="$(grep -n -- "--project default network delete boxnet" "$1" | cut -d: -f1)"
     [ -n "$p" ] && [ -n "$n" ] && [ "$p" -lt "$n" ]' _ "$WIPELOG"
 check "wipe: never deletes an unrelated profile" 1 "" grep -q 'profile delete default' "$WIPELOG"
+wipe_held() { WIPE_BOXNET=1 WIPE_LOG="$WIPEWORK/held.log" PATH="$WIPEWORK:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
+check "wipe: a boxnet that stays keeps its firewall (#312)" 1 "its firewall was left in place" wipe_held
 wipe_ufw() { WIPE_UFW='ufw deny in on boxnet' WIPE_LOG="$WIPEWORK/ufw.log" PATH="$WIPEWORK:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
 check "wipe: a UFW rule that stays is not clean (#312)" 1 "still present: ufw-rules" wipe_ufw
 
