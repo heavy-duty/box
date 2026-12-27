@@ -234,17 +234,20 @@ Incus starts any box, and `box-firewall.service` after it, for what needs the
 bridge's address (the `firewall.d` ports and the doors of `box expose`). The
 second one starts the Incus daemon at every boot. If the first one fails, Incus
 still starts its boxes; the second one tries again, and `box doctor` says so.
+After you turn UFW on, or reset it, and after a restart of Docker, run `sudo
+systemctl restart box-firewall`: box's holes in those two are gone until then.
 
 Starting, restarting or reloading `nftables.service` loads
 `/etc/nftables.conf`, which on Debian first removes every rule on the host;
 stopping it removes them too. box's own rules are applied again right after
 each: `setup-host` puts a drop-in beside that service
 (`nftables.service.d/box.conf`) that restarts box's two units. So starting
-nftables starts those units, and with them Incus. It does not put back Incus's
-rules: `sudo systemctl restart incus` does that for its network rules (NAT and
-the `box-isolate` ACL), which `box doctor` reports as missing until then, and
-`box restart <box>` the doors of a box that had some. So keep rules of your own
-in a file you load by itself.
+nftables starts those units, and with them Incus, in a rescue boot too. It does
+not put back Incus's rules: `sudo systemctl restart incus` does that for its
+network rules (NAT and the `box-isolate` ACL), which `box doctor` reports as
+missing until then (`box setup-host` does the same), and `box restart <box>`
+the doors of a box that had some. So keep rules of your own in a file you load
+by itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 

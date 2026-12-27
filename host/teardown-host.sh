@@ -77,43 +77,19 @@ sudo rm -f /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall
 sudo rmdir /etc/systemd/system/nftables.service.d 2>/dev/null || true   # not when it holds others' files
 sudo systemctl daemon-reload
 
-# Firewall crumbs — UFW rules mentioning either network (numbers shift after
-# each delete, so re-scan and remove the first match until none remain)
-# Every ufw read is CAPTURED before it is matched, never piped into a reader
-# that can exit early — the same discipline box-firewall.sh now uses, and for
-# the same measured reason (#102). This file sets `pipefail` (line 12), so
-# `ufw status | grep -q "Status: active"` returns the WRITER's exit: grep
-# matches on the first line ufw prints, closes the pipe, ufw takes SIGPIPE,
-# and the pipeline yields 141. A plainly-active UFW then reads as inactive
-# and this entire block silently skips, leaving stale boxnet/claudenet rules
-# on a host the operator was told is clean. It is a branch condition, so
-# errexit never fires — there is no error to see, which is exactly why it
-# went unnoticed here while the same shape was being measured next door.
-#
-# The numbered loop had the same defect for a different reason: its condition
-# was also an early-exit reader, so it could end while rules remained. It now
-# reads one capture per iteration and breaks on absence — the re-scan is still
-# per-delete (numbers shift after each removal), just no longer racing.
-ufw_status=""
-if command -v ufw >/dev/null; then
-  # '|| true': ufw exits non-zero when it cannot read its config, and under
-  # pipefail+errexit that would kill a teardown instead of correctly deciding
-  # "no usable ufw here, nothing to clean".
-  ufw_status="$(sudo ufw status 2>/dev/null || true)"
-fi
-
-if [[ "$ufw_status" == *"Status: active"* ]]; then
-  for net in boxnet claudenet; do
-    while :; do
-      numbered="$(sudo ufw status numbered 2>/dev/null || true)"
-      line="$(printf '%s\n' "$numbered" | grep -m1 "on $net" || true)"
-      [ -n "$line" ] || break
-      n="$(printf '%s\n' "$line" | sed -E 's/^\[ *([0-9]+)\].*/\1/')"
-      [ -n "$n" ] || break
-      sudo ufw --force delete "$n"
-    done
-  done
-fi
+# UFW's rules on either bridge, as 'ufw show added' has them: it lists the rules
+# of a UFW that is off too, and those come back when it is turned on. Each is
+# deleted by its own text, which UFW takes on or off. Captured, not piped (#102).
+ufw_rules() {
+  local added
+  added="$(sudo ufw show added 2>/dev/null)" || return 0
+  sed -nE "/^ufw [^']* on (boxnet|claudenet)( |\$)/{s/^ufw /delete /;s/^delete route /route delete /;p}" <<<"$added"
+}
+while IFS= read -r rule; do
+  [ -n "$rule" ] || continue
+  # xargs, for the quotes UFW prints around a comment.
+  xargs sudo ufw <<<"$rule" || echo "NOTE: a UFW rule is still there. Remove it: sudo ufw $rule" >&2
+done <<<"$(ufw_rules)"
 sudo nft delete table inet box 2>/dev/null || true
 sudo nft delete table bridge box 2>/dev/null || true
 sudo nft delete table inet claudebox 2>/dev/null || true      # legacy

@@ -6565,6 +6565,11 @@ case "$*" in
   "network show boxnet")          [ -n "${FAKE_HAVE_BOXNET:-}" ]  || exit 1
                                   printf '%s\n' "${FAKE_BOXNET_SHOW:-}" ;;
   "network get boxnet ipv4.address") printf '%s\n' "${FAKE_BOXNET_IPV4:-}" ;;
+  # FAKE_FLUSHED names a file that stands for "Incus's nft rules are gone": the
+  # edit of an ACL in use then fails, until a restart of Incus (#312).
+  "network get boxnet security.acls") printf '%s\n' "${FAKE_BOXNET_ACLS:-}" ;;
+  "network acl edit box-isolate")
+    [ -z "${FAKE_BOXNET_ACLS:-}" ] || [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || { echo "Error: No such file or directory" >&2; exit 1; } ;;
   "network acl show box-isolate") [ -n "${FAKE_HAVE_ACL:-}" ]     || exit 1 ;;
   "profile show box-profile")         [ -n "${FAKE_HAVE_PROFILE:-}" ] || exit 1 ;;
 esac
@@ -6576,6 +6581,10 @@ cat > "$SETUPSHIM/sudo" <<'SHIM'
 # setup-host must never mutate the machine running this suite.
 [ -n "${FAKE_SUDO_LOG:-}" ] && printf 'sudo %s\n' "$*" >> "$FAKE_SUDO_LOG"
 [ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
+case "$*" in
+  *"nft list chain inet incus acl.boxnet") [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || exit 1 ;;
+  "systemctl restart incus") rm -f "${FAKE_FLUSHED:-/nonexistent}" ;;
+esac
 # A host with legacy xtables rules (#313): Incus takes nftables at a restart only
 # if nft rules are loaded by then, and here box-firewall alone loads some.
 if [ -n "${FAKE_DRIVER_STATE:-}" ]; then
@@ -6881,6 +6890,17 @@ check "setup-host: ...no restart was issued (#313)" 1 "" grep -q 'restart incus'
 check "setup-host: an Incus on nftables is left alone (#313)" 0 "Host ready" \
   runsetup "${READY[@]}" FAKE_DRIVER=nftables FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/nft"
 check "setup-host: ...with no restart (#313)" 1 "" grep -q 'restart incus' "$W313/nft"
+: > "$W313/flushed"
+check "setup-host: Incus's nft rules gone from under boxnet are repaired (#312)" 0 "incus: its firewall rules are gone" \
+  runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/flush"
+check "setup-host: ...by one restart of Incus (#312)" 0 "1" grep -cxF 'sudo systemctl restart incus' "$W313/flush"
+check "setup-host: ...and none where they are there (#312)" 0 "Host ready" \
+  runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_SUDO_LOG="$W313/noflush"
+check "setup-host: ...really (#312)" 1 "" grep -q 'restart incus' "$W313/noflush"
+: > "$W313/flushed"
+check "setup-host: ...nor on a first run, whose boxnet has no ACL yet (#312)" 0 "Host ready" \
+  runsetup "${READY[@]}" FAKE_FLUSHED="$W313/flushed" FAKE_SUDO_LOG="$W313/first"
+check "setup-host: ...really (#312)" 1 "" grep -q 'restart incus' "$W313/first"
 nofw() { runsetup "${READY[@]}" FAKE_SUDO_FAIL="systemctl restart box-firewall"; }
 check "setup-host: a firewall that could not be applied is a failure (#313)" 1 "the host firewall could not be applied" nofw
 notready() { local o; o="$(nofw 2>&1)"; ! grep -q "Host ready" <<<"$o"; }
@@ -8200,24 +8220,25 @@ cat > "$DOCSHIM/sudo" <<'SHIM'
 #!/usr/bin/env bash
 # nft table present (exit 0), 'bridge -d link show' empty (no attached taps),
 # ufw absent from its own answer. The doctor must never touch this machine.
-[ "$*" != "nft list chain bridge box forward" ] || [ -n "${FAKE_DOC_NO_DROP:-}" ] \
-  || printf '\t\t%s\n' 'type filter hook forward priority -200; policy accept;' 'meta ibrname "boxnet" meta obrname "boxnet" drop'
-[ "$*" != "nft list chain inet box input" ] || case "${FAKE_DOC_HOST_DROP:-}" in
-  none) exit 1 ;;
-  gone) printf '\t\t%s\n' 'iifname "boxnet" tcp dport 53 accept' ;;
-  *)    printf '\t\t%s\n' 'iifname "boxnet" tcp dport 53 accept' 'iifname "boxnet" drop' ;;
-esac
-# Incus's chains for boxnet, as nft lists them (#312). FAKE_DOC_CHAINS=none is a
-# host whose rules were flushed; =unreadable is a reader without root.
-if [ "$*" = "nft list chains inet" ]; then
-  case "${FAKE_DOC_CHAINS:-}" in
-    unreadable) echo "Operation not permitted (you must be root)" >&2; exit 1 ;;
-    none) printf 'table inet box {\n\tchain input {\n\t}\n}\n' ;;
-    *)    printf 'table inet incus {\n\tchain acl.boxnet {\n\t}\n}\n' ;;
-  esac
+[ "$*" != "ufw status verbose" ] || printf '%s\n' "${FAKE_DOC_UFW:-Status: inactive}"
+# The nft rules as one text (#312). FAKE_DOC_CHAINS=none is a host where Incus's
+# were flushed; =unreadable is a reader without root.
+if [ "$*" = "nft list ruleset" ]; then
+  [ "${FAKE_DOC_CHAINS:-}" != unreadable ] || { echo "Operation not permitted (you must be root)" >&2; exit 1; }
+  printf 'table bridge box {\n\tchain forward {\n'
+  [ -n "${FAKE_DOC_NO_DROP:-}" ] || printf '\t\t%s\n' 'meta ibrname "boxnet" meta obrname "boxnet" drop'
+  printf '\t}\n}\n'
+  if [ "${FAKE_DOC_HOST_DROP:-}" != none ]; then
+    printf 'table inet box {\n\tchain input {\n\t\tiifname "boxnet" tcp dport 53 accept\n'
+    [ -n "${FAKE_DOC_HOST_DROP:-}" ] || printf '\t\tiifname "boxnet" drop\n'
+    printf '\t}\n}\n'
+  fi
+  # A drop of Incus's own in the same words is not the host's.
+  [ "${FAKE_DOC_CHAINS:-}" = none ] || printf 'table inet incus {\n\tchain acl.boxnet {\n\t\tiifname "boxnet" drop\n\t}\n}\n'
 fi
 exit 0
 SHIM
+printf '#!/bin/sh\nexit 1\n' > "$DOCSHIM/ufw"   # there; what it says comes through sudo
 cat > "$DOCSHIM/systemctl" <<'SHIM'
 #!/bin/sh
 # Both firewall units are enabled and active, but for the one state named in
@@ -8226,7 +8247,7 @@ set -- "$1" "$2" ${FAKE_DOC_UNIT:-}
 if [ "$1 $2" = "${3:-} ${4:-}" ]; then echo "$5"; exit 3; fi
 case "$1" in is-enabled) echo enabled ;; is-active) echo active ;; esac
 SHIM
-chmod +x "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DOCSHIM/sudo" "$DOCSHIM/systemctl"
+chmod +x "$DOCSHIM/ufw" "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DOCSHIM/sudo" "$DOCSHIM/systemctl"
 
 rundoctor() { # rundoctor <state-dir> [--fix] — the real doctor, under shims
   local state="$1"; shift
@@ -8300,7 +8321,14 @@ done
 check "doctor: ...one problem each, with the fix (#312)" 1 "1 problem(s)" docfw "FAKE_DOC_UNIT=is-active box-firewall.service failed"
 check "doctor: Incus's rules gone from under boxnet are a problem (#312)" 1 "DIRTY Incus's rules for boxnet are MISSING" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart incus" docfw FAKE_DOC_CHAINS=none
-check "doctor: ...but not when the rules cannot be read (#312)" 0 "ACL was not checked" docfw FAKE_DOC_CHAINS=unreadable
+check "doctor: nft rules that cannot be read are said to be so (#312)" 1 "DIRTY cannot read the nft rules" docfw FAKE_DOC_CHAINS=unreadable
+check "doctor: ...once, as one problem (#312)" 1 "1 problem(s)" docfw FAKE_DOC_CHAINS=unreadable
+docfw_unread() { docfw FAKE_DOC_CHAINS=unreadable | grep -F MISSING; }
+check "doctor: ...and nothing is called missing (#312)" 1 "" docfw_unread
+D_UFW=$'Status: active\nLogging: on (low)\nDefault: deny (incoming), allow (outgoing), deny (routed)\n'
+check "doctor: a UFW turned on after host setup drops the boxes' DNS (#312)" 1 "NO DNS allow for boxnet" docfw FAKE_DOC_UFW="$D_UFW"
+check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart box-firewall" docfw FAKE_DOC_UFW="$D_UFW"
+check "doctor: ...but not one that allows incoming (#312)" 0 "survives UFW" docfw FAKE_DOC_UFW="${D_UFW/deny (incoming)/allow (incoming)}"
 docfw_down() { ( export FAKE_DOC_CHAINS=none; DOC_LIVE=""; rundoctor "$DFW" ) | grep -qF "MISSING"; }
 check "doctor: ...nor while boxnet is not up (#312)" 1 "" docfw_down
 check "doctor: ...ipv4.address is JUDGED now, not just printed" 1 "DIRTY ipv4.address = <unset>" \
@@ -8909,8 +8937,14 @@ U_DENYONLY="$U_HDR
 Anywhere on boxnet         DENY        Anywhere"
 check "ufw findings: a deny with NO DNS allow is a drop" \
   0 "NO DNS allow" ufwsig "$U_DENYONLY" boxnet 10.89.0.1
-# A UFW host box-firewall never touched has nothing to judge — clean.
-check "ufw findings: an untouched UFW host is CLEAN" 0 "" noufwsig "$U_FRESH" boxnet 10.89.0.1
+# UFW turned on or reset after host setup drops by default, without our deny (#312).
+check "ufw findings: an active UFW with none of box's rules is a drop (#312)" \
+  0 "NO DNS allow" ufwsig "$U_FRESH" boxnet 10.89.0.1
+U_ALLOW="${U_FRESH/active/active$'\n'Default: allow (incoming), allow (outgoing), deny (routed)}"
+check "ufw findings: ...but not one that allows incoming (#312)" 0 "" noufwsig "$U_ALLOW" boxnet 10.89.0.1
+check "ufw findings: ...unless our deny is in it (#312)" 0 "NO DNS allow" \
+  ufwsig "$U_ALLOW
+Anywhere on boxnet         DENY IN     Anywhere" boxnet 10.89.0.1
 # A stale allow left BESIDE the live one still gets named (residue, not a drop).
 U_BOTH="$U_LIVEGW
 10.88.0.1 53/tcp on boxnet ALLOW       Anywhere"
@@ -11432,17 +11466,39 @@ check "no multi-line writer is piped into a line reader under host/, drill/, or 
     [ -z "$bad" ] || { printf "racing reads in:%s\n" "$bad"; exit 1; }' \
     _ "$ROOT"
 
-# The other direction, per file that removes UFW rules: the capture present and
-# the delete loop breaking on absence, so the sweep above cannot be satisfied by
-# deleting the block instead of fixing it.
+# What both files take out of UFW, driven against a ufw that is off, whose rules
+# only 'show added' lists (#312). Every other command is swallowed.
+UFWDEL="$(mktemp -d)"
+cat > "$UFWDEL/sudo" <<'SHIM'
+#!/usr/bin/env bash
+[ "$1" = ufw ] || exit 0
+shift
+case "$*" in
+  "show added") echo "Added user rules (see 'ufw status' for running firewall):"; cat "$UFW_RULES" ;;
+  status*) echo "Status: inactive" ;;
+  *) [ -z "${UFW_REFUSES:-}" ] || exit 1
+     want="$*"; want="${want/route delete/route}"; want="ufw ${want#delete }"
+     while IFS= read -r l; do [ "${l//\'/}" = "$want" ] || printf '%s\n' "$l"; done < "$UFW_RULES" > "$UFW_RULES.new"
+     mv "$UFW_RULES.new" "$UFW_RULES" ;;
+esac
+SHIM
+chmod +x "$UFWDEL/sudo"
+cat > "$UFWDEL/kept" <<'RULES'
+ufw allow 22/tcp comment 'not on boxnet at all'
+ufw allow in on boxnet9 to any port 9
+RULES
 for f in host/teardown-host.sh drill/wipe.sh; do
-  # shellcheck disable=SC2016  # the $-strings are literals in the target files
-  check "$f: the UFW branch reads a captured snapshot" 0 "" \
-    grep -qF 'if [[ "$ufw_status" == *"Status: active"* ]]; then' "$ROOT/$f"
-  # shellcheck disable=SC2016  # ditto
-  check "$f: the numbered-delete loop breaks on absence, not on a pipe" 0 "" \
-    grep -qF '[ -n "$line" ] || break' "$ROOT/$f"
+  { cat "$UFWDEL/kept"; printf '%s\n' "ufw allow in on boxnet to 10.88.0.1 port 9997 proto tcp comment 'box-firewall.d'" \
+      'ufw deny in on boxnet' 'ufw route allow in on boxnet' 'ufw deny in on claudenet'; } > "$UFWDEL/rules"
+  sed -n '/^ufw_rules() {/,/^done/p' "$ROOT/$f" > "$UFWDEL/part"
+  # shellcheck disable=SC2016,SC2120  # expands in the child shell; one caller passes a variable
+  ufwdel() { env PATH="$UFWDEL:$PATH" UFW_RULES="$UFWDEL/rules" "$@" bash -c 'set -euo pipefail; say() { echo "$*"; }; . "$1"' _ "$UFWDEL/part" 2>&1; }
+  [ "$f" != host/teardown-host.sh ] || check "$f: a rule that UFW keeps is reported (#312)" 0 "sudo ufw route delete allow in on boxnet" ufwdel UFW_REFUSES=1
+  # shellcheck disable=SC2119
+  ufwdel >/dev/null
+  check "$f: takes box's rules out of a UFW that is off, and no other (#312)" 0 "" cmp "$UFWDEL/kept" "$UFWDEL/rules"
 done
+rm -rf "$UFWDEL"
 
 # wipe's shared network can be held by a profile in ANY project. The 0.10.0
 # release run found user-1001/box-net after the old current-project-only loop
@@ -11469,6 +11525,7 @@ esac
 SHIM
 cat > "$WIPEWORK/sudo" <<'SHIM'
 #!/bin/sh
+[ -z "${WIPE_UFW:-}" ] || [ "$*" != "ufw show added" ] || { echo "$WIPE_UFW"; exit 0; }
 # Never execute a privileged command from this host-independent fixture.
 exit 1
 SHIM
@@ -11489,6 +11546,8 @@ check "wipe: deletes profiles before the shared network" 0 "" \
     n="$(grep -n -- "--project default network delete boxnet" "$1" | cut -d: -f1)"
     [ -n "$p" ] && [ -n "$n" ] && [ "$p" -lt "$n" ]' _ "$WIPELOG"
 check "wipe: never deletes an unrelated profile" 1 "" grep -q 'profile delete default' "$WIPELOG"
+wipe_ufw() { WIPE_UFW='ufw deny in on boxnet' WIPE_LOG="$WIPEWORK/ufw.log" PATH="$WIPEWORK:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
+check "wipe: a UFW rule that stays is not clean (#312)" 1 "still present: ufw-rules" wipe_ufw
 
 WIPE_PROJECT_LIST_PARTIAL_AT=1 WIPE_LOG="$WIPEWORK/partial-removal.log" \
   PATH="$WIPEWORK:/usr/bin:/bin" \
