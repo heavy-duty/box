@@ -1561,7 +1561,7 @@ EOF
     # group yet. usermod ONLY: the stack build waits until after the clean
     # below, which is the entire reason for owning the sequence.
     inf "DRILL_OWNS_SETUP=1 — the drill owns the host setup"
-    id -nG | grep -qw incus-admin || sudo usermod -aG incus-admin "$USER"
+    id -nG | grep -qw incus-admin || sudo usermod -aG incus-admin "$(id -nu)"
   else
     inf "install.sh ran the host setup — asserting what it left, in-group, next"
   fi

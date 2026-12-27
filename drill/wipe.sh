@@ -49,7 +49,7 @@ has_incus=""; ! command -v incus >/dev/null || has_incus=1
 
 read_projects() {   # without the " (current)" that Incus puts behind one
   projects="$(incus project list -f csv -c n 2>/dev/null | sed 's/ .*//')" && [ -n "$projects" ] && return 0
-  say "project inventory FAILED — cannot wipe or verify every project"
+  say "project inventory FAILED — Incus does not answer, or not to you (see: incus project list), so this cannot wipe or verify every project"
   return 1
 }
 

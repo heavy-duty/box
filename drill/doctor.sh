@@ -385,7 +385,7 @@ fi
 # scream about a missing piece must first ask: missing from a stack, or never
 # set up? setup-host creates all of it, and the drill runs setup-host itself —
 # a bare host went 84/84 green minutes after this doctor called it unfit.
-FRESH=0
+FRESH=0; live=""   # without boxnet, too, the drop-in ports are looked at
 export INCUS_PROJECT=default   # not in the restricted tier above, which has its own
 
 # shellcheck source=SCRIPTDIR/../host/network-set.sh
@@ -531,8 +531,9 @@ else
     :
   elif grep -qF 'chain acl.boxnet {' <<<"$rules"; then
     ok "Incus's rules for boxnet are loaded, the box-isolate ACL among them"
+    states=""
     doors="$(doors)" && states="$(incus --project default list -f csv -c ns)" \
-      || no "cannot read the doors of box expose, so they were NOT checked"
+      || { doors=""; no "cannot read the doors of box expose, so they were NOT checked"; }
     while read -r ip port name; do
       [ -n "$ip" ] || continue
       if ! grep -qF "oifname \"boxnet\" ip daddr $ip tcp dport $port accept" <<<"$rules"; then

@@ -7151,6 +7151,8 @@ runsetup() { # runsetup [VAR=val ...] — the real setup-host, under shims
 }
 
 W80="$(mktemp -d)"
+nouser() { ( unset USER; runsetup FAKE_GROUPS=users BOX_SETUP_HOST_REEXEC=1 FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" ); }
+check "setup-host: adds to the group the user it runs as, without \$USER too (#312)" 1 "still not in incus-admin" nouser
 # Refusal 1: an EXPLICIT pin on the subnet the default gateway sits inside —
 # the inside of a box, and the operator said 10.88 out loud. A pin is never
 # silently overridden, so this refuses exactly as it did pre-autopick.
@@ -8732,6 +8734,10 @@ cat > "$DOCSHIM/incus" <<'SHIM'
 # which live in $FAKE_NET_STATE as one file per key so a 'set' is visible to
 # the next 'get'. Everything else answers the way a clean stack does.
 key_file() { printf '%s/%s' "$FAKE_NET_STATE" "$(printf '%s' "$1" | tr / _)"; }
+# FAKE_DOC_HOST: "down" is an Incus that does not answer, "bare" one without box's stack.
+case "${FAKE_DOC_HOST:-} $*" in
+  down*|"bare network show boxnet"|"bare network acl show box-isolate"|"bare profile show box-profile") exit 1 ;;
+esac
 case "$1 $2" in
   "network get")
     f="$(key_file "$4")"; [ -f "$f" ] && cat "$f"; exit 0 ;;
@@ -8782,7 +8788,8 @@ case "$*" in
   "config get archive user.box") echo 1 ;;
   "delete "*)             echo "$*" >> "$FAKE_NET_STATE/deleted" ;;
   # One box with a door on 8000 (#312).
-  "--project default list user.box=1 -f csv -c n") [ "${FAKE_DOC_DOOR:-}" != FAIL ] || exit 1; [ -z "${FAKE_DOC_DOOR:-}" ] || echo web ;;
+  "--project default list user.box=1 -f csv -c n") [ "${FAKE_DOC_DOOR:-}" != FAIL ] || exit 1; [ -z "${FAKE_DOC_DOOR:-}" ] || echo web; [ "${FAKE_DOC_DOOR:-}" != HALF ] || echo web2 ;;
+  "--project default config device list web2")      [ "${FAKE_DOC_DOOR:-}" != HALF ] || exit 1 ;;
   "--project default list -f csv -c ns")            printf 'web,%s\nweb2,RUNNING\n' "${FAKE_DOC_STATE:-STOPPED}" ;;
   "--project default config device list web")       printf 'eth0\nexpose-8000\n' ;;
   "--project default config device get web eth0 ipv4.address") echo 10.88.0.5 ;;
@@ -8932,6 +8939,9 @@ check "doctor: a running box's door without Incus's forward is a problem (#312)"
 check "doctor: ...and not with it, on whatever port of the host (#312)" 0 "clean" \
   docfw FAKE_DOC_DOOR=1 FAKE_DOC_STATE=RUNNING FAKE_DOC_RULE="$D_DOOR"'\t\tip daddr 127.0.0.1 tcp dport 80 dnat ip to 10.88.0.5:8000\n'
 check "doctor: ...and doors that cannot be read are said to be so (#312)" 1 "doors of box expose, so they were NOT checked" docfw FAKE_DOC_DOOR=FAIL
+dochalf() { docfw FAKE_DOC_DOOR=HALF FAKE_DOC_RULE="$D_DOOR" 2>&1 | grep -E 'unbound|NOT checked|problem\(s\)' | sed 's/^ *//; s/ —.*//' | paste -sd'|'; }
+check "doctor: ...also when only a later box's cannot be, and nothing else (#312)" 0 "DIRTY cannot read the doors of box expose, so they were NOT checked|1 problem(s)" dochalf
+check "doctor: ...without an error of its own (#312)" 1 "" grep unbound <(dochalf)
 check "doctor: Incus's rules gone from under boxnet are a problem (#312)" 1 "DIRTY Incus's rules for boxnet are MISSING" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart incus" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...with what it does not put back (#312)" 1 "box restart <box> puts back a door" docfw FAKE_DOC_CHAINS=none
@@ -8964,6 +8974,20 @@ check "doctor: ...or in a UFW that lets all in (#312)" 0 "accepted from boxnet t
   docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=9997 FAKE_DOC_UFW="${D_UFW_ON/deny (incoming)/allow (incoming)}"
 docfw_down() { ( export FAKE_DOC_CHAINS=none; DOC_LIVE=""; rundoctor "$DFW" ) | grep -qF "MISSING"; }
 check "doctor: ...nor while boxnet is not up (#312)" 1 "" docfw_down
+# Each state that a whole host can be in, to its last line (#312). A teardown leaves
+# firewall.d there, empty or with somebody's ports.
+D_BARE="$DOCSTATE/bare"; mkdir -p "$D_BARE/empty"
+docstate() { ( export "FAKE_DOC_HOST=$1" "BOX_FIREWALL_D=$2" "FAKE_DOC_UFW=${3:-}"; [ "$1" != bare ] || DOC_LIVE=""; rundoctor "${4:-$D_BARE}" ); }
+for u in "" "$D_UFW"; do
+  check "doctor: a host without a stack is fresh${u:+, with UFW} (#312)" 0 "fresh — no box stack" docstate bare "$D_BARE/none" "$u"
+  check "doctor: ...and with an empty firewall.d${u:+, with UFW} (#312)" 0 "fresh — no box stack" docstate bare "$D_BARE/empty" "$u"
+  check "doctor: ...and with a port in it${u:+, with UFW} (#312)" 0 "fresh — no box stack" docstate bare "$DFW/d" "$u"
+done
+check "doctor: ...which is listed (#312)" 0 "not checked in the live rules: tcp 9997" docstate bare "$DFW/d"
+check "doctor: a host with its stack is clean (#312)" 0 "clean" docstate "" "$D_BARE/empty" "" "$DFW"
+check "doctor: an Incus that does not answer is said to (#312)" 1 "the incus daemon is not answering" docstate down "$DFW/d"
+docnoincus() { env NO_COLOR=1 PATH="$SHIMDIR:$NOSUDO" bash "$ROOT/drill/doctor.sh"; }
+check "doctor: a host without Incus is told so (#312)" 1 "incus is not installed" docnoincus
 check "doctor: ...ipv4.address is JUDGED now, not just printed" 1 "DIRTY ipv4.address = <unset>" \
   rundoctor "$D1"
 check "doctor: ...naming what an unrecorded address costs" 1 "silently passes" rundoctor "$D1"
@@ -12319,6 +12343,7 @@ check "wipe: ...with the firewall still there (#312)" 1 "" grep -E '^(nft|system
 check "wipe: a box that stays is not clean" 0 "still present: twin@user-1000" wipe_unclean TD_TWIN=user-1000 TD_TWINSTAYS=1
 check "wipe: ...nor a profile in another project" 0 "still present: box-profile@user-1001" wipe_unclean TD_PROFILE=1 TD_PROFILE_IN=user-1001
 check "wipe: a partial project list ends it, before a delete" 0 "project inventory FAILED" wipe_unclean TD_PARTIAL_AT=1
+check "wipe: ...and says how to see why (#312)" 0 "or not to you (see: incus project list)" wipe_unclean TD_PARTIAL_AT=1
 check "wipe: ...really" 1 "" grep delete "$TDW/log"
 check "wipe: ...and one at the verdict is not clean" 0 "project inventory FAILED" wipe_unclean TD_PARTIAL_AT=3
 check "wipe: an Incus that stops answering is not clean (#312)" 0 "NOT clean" wipe_unclean TD_DIES=1
