@@ -311,7 +311,7 @@ if [ "$(id -u)" -eq 0 ]; then
 # 'id -nG' asks the process what it actually holds, which is what incus checks
 # when it opens /var/lib/incus/unix.socket.
 elif [[ " $(id -nG) " != *" incus-admin "* ]]; then
-  $SUDO usermod -aG incus-admin "$USER"
+  $SUDO usermod -aG incus-admin "$(id -nu)"
   # Then finish the job rather than adjourning it. Exiting 0 here was a
   # success-shaped no-op: no boxnet, no ACL, no box-profile profile, no firewall —
   # and the burden of knowing that on the reader of a NOTE (#63). 'sg' runs us
@@ -319,7 +319,7 @@ elif [[ " $(id -nG) " != *" incus-admin "* ]]; then
   # The guard makes that at most one hop: if sg somehow lands without the
   # group, we fail loudly instead of forking forever.
   if [ -z "${BOX_SETUP_HOST_REEXEC:-}" ]; then
-    echo "added $USER to incus-admin — re-running under the new group (no re-login needed)"
+    echo "added $(id -nu) to incus-admin — re-running under the new group (no re-login needed)"
     export BOX_SETUP_HOST_REEXEC=1
     exec sg incus-admin -c "$(printf '%q ' bash "$self" "$@")"
   fi
