@@ -2763,8 +2763,10 @@ cmd_new() {
     # disk, so the clone would take its source's MAC, volatile.uuid and box id.
     # With the source still there Incus refuses to start it, and reset_identity
     # would not help a VM, whose new machine-id is derived from volatile.uuid.
-    # Cloning the inherited snapshot gives the same disk with all of that new. Say which one this is rather than leaving
-    # the operator to run 'box info' to find out.
+    # Cloning the inherited snapshot gives the same disk with all of that new.
+    #
+    # Say which of the two this clone got, rather than leaving the operator to
+    # run 'box info' to find out.
     # Capture first, THEN read (#124's class). Piping a multi-line incus
     # writer straight into an early-exit reader lets grep close the pipe on
     # the first match, SIGPIPE incus, and hand pipefail a 141 — which here
