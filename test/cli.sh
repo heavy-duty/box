@@ -3330,7 +3330,7 @@ check "cp --as: ...and leaves no private temp dir behind" 0 "[]" bash -c "printf
 # A box is untrusted: a stream that would land outside the copy is refused,
 # and nothing is written to the destination.
 mkdir -p "$AC/root/root/evil"; ln -s /etc "$AC/root/root/evil/escape"
-check "cp --as: an archive with a symlink pointing outside the tree is refused" 1 "points outside the copied tree" \
+check "cp --as: an archive with a symlink pointing outside the tree is refused" 1 "a symlink in it is absolute or has '..' in it" \
   acp work:evil evilout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/evilout"
 # Lists longer than a pipe holds, so that a reader that stops early ends the
@@ -3338,13 +3338,25 @@ check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/e
 mkdir -p "$AC/root/root/links" "$AC/root/root/files"
 for i in {1..60}; do ln -s "/etc/$(printf '%04000d' "$i" | sed 's/.\{100\}/&\//g')x" "$AC/root/root/links/$i"; done
 (cd "$AC/root/root/files" && printf '%040d\0' {1..5000} | xargs -0 touch)
-check "cp --as: many symlinks pointing outside are refused like one" 1 "points outside the copied tree" \
+check "cp --as: many symlinks pointing outside are refused like one" 1 "a symlink in it is absolute or has '..' in it" \
   acp work:links linksout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/linksout"
 check "cp --as: a big folder that the service refuses is its refusal, not tar's (#318)" 2 "'~name' paths are not expanded" \
   acp "$AC/root/root/files" "work:~x/y"
 echo s > "$AC/host/secret"; chmod 000 "$AC/host/secret"
 check "cp --as: a host file that cannot be read is exit 1, and named (#318)" 1 "box: could not read secret" acp secret work:
+# Cut off in the middle of a write, tar does not die of SIGPIPE: it ends with 2.
+cat > "$AC/bin/tar" <<'SHIM'
+#!/bin/sh
+[ -z "${TAR_CUT:-}" ] || [ "$1" != -C ] || { echo "tar: -: Wrote only 4096 of 10240 bytes" >&2; exit 2; }
+exec /usr/bin/tar "$@"
+SHIM
+chmod +x "$AC/bin/tar"
+cutcp() { local o rc=0; o="$(TAR_CUT=1 acp notes.md "work:~x/y" 2>&1)" || rc=$?; echo "$o"; [[ "$o" != *"could not read"* ]] || return 99; return "$rc"; }
+check "cp --as: ...also when tar is cut off in a write (#318)" 2 "'~name' paths are not expanded" cutcp
+mkdir -p "$AC/host/part"; echo s > "$AC/host/part/secret"; chmod 000 "$AC/host/part/secret"
+check "cp --as: a folder with a file that cannot be read is exit 1 (#318)" 1 "box: could not read all of part" acp part work:
+check "cp --as: a path that the box does not have is exit 1, not wait-ready's 3 (#318)" 1 "no such path in the box" acp work:nowhere .
 check "cp --as: a folder with 5000 files arrives" 0 "copied work:files" acp work:files filesout
 check "cp --as: ...whole" 0 "5000" bash -c "ls '$AC/host/filesout' | wc -l"
 
@@ -3386,8 +3398,8 @@ evilcp() { # evilcp <kind> <box side> <host side>
     BOX_SHARE_BIN="$BOX" BOX_SHARE_DIR="$AC/shares" "$BOX" --as svc cp "$2" "$3")
 }
 check "cp --as: a link hidden in a directory that cannot be read is refused" 1 "could not read all of it" evilcp hidden work:e out1
-check "cp --as: a link target with a newline before the .. is refused" 1 "points outside" evilcp newline work:e out1
-check "cp --as: a link target that is not text is refused"      1 "points outside" evilcp bytes work:e out1
+check "cp --as: a link target with a newline before the .. is refused" 1 "is absolute or has" evilcp newline work:e out1
+check "cp --as: a link target that is not text is refused"      1 "is absolute or has" evilcp bytes work:e out1
 check "cp --as: a fifo is refused"                              1 "a device, a fifo or a socket" evilcp fifo work:e out1
 check "cp --as: a file sent through an earlier link is refused" 1 "could not unpack" evilcp through work:e out1
 check "cp --as: a hard link to a file outside is refused"       1 "could not unpack" evilcp hardlink work:e out1
@@ -3402,7 +3414,7 @@ check "cp --as: a name with an ñ arrives in LC_ALL=C" 0 "copied" accentcp
 check "cp --as: ...under that name" 0 "" test -f "$AC/host/informe-ñ.txt"
 check "cp --as: a read-only directory arrives" 0 "copied" evilcp closed work:e closed
 check "cp --as: ...whole, and still read-only" 0 "[500]" stat -c '[%a]' "$AC/host/closed" "$AC/host/closed/f"
-check "cp --as: a refused read-only tree is cleaned up too"     1 "points outside" evilcp readonly work:e out1
+check "cp --as: a refused read-only tree is cleaned up too"     1 "is absolute or has" evilcp readonly work:e out1
 check "cp --as: ...nothing of all these landed" 1 "" \
   bash -c "ls -A '$AC/host' | grep -E '^(out1|landed|\.bashrc|\.box-cp)'"
 check "cp --as: a setuid file arrives" 0 "" evilcp setuid work:e out2
@@ -3825,8 +3837,13 @@ case "$*" in
   "config get --expanded "*" user.box")
     [ "$(grep -c 'user.box$' "$PXDIR/log")" -gt "${FAKE_TAG_BLINKS:-0}" ] || exit 1
     echo 1 ;;
-  "network get boxnet ipv4.address") [ -z "${FAKE_NET_FAILS:-}" ] || exit 1; echo 10.1.2.1/24 ;;
-  "config device get work"*" expose-3000 listen") [ -n "${FAKE_DOOR:-}" ] ;;
+  "network get boxnet ipv4.address"|"network get lab:boxnet ipv4.address") [ -z "${FAKE_NET_FAILS:-}" ] || exit 1; echo 10.1.2.1/24 ;;
+  "config device list "*) [ -z "${FAKE_DEVS_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }; printf '%b' "${FAKE_DEVS-}" ;;
+  "config device get "*" eth0 ipv4.address") [ -z "${FAKE_PIN_DEAD:-}" ] || { echo "Error: no address today" >&2; exit 1; }; echo "${FAKE_PIN-10.1.2.9}" ;;
+  "config device get work"*" expose-"*) [[ "${FAKE_DEVS-}" == *"$5"* ]] && echo tcp:x ;;
+  "config device unset "*) [ -z "${FAKE_PIN_STAYS:-}" ] || { echo "Error: not now" >&2; exit 1; } ;;
+  "config device add "*) [ -z "${FAKE_ADD:-}" ] || { echo "Error: $FAKE_ADD" >&2; exit 1; } ;;
+  "network acl rule add "*) [ -z "${FAKE_RULE_ADD:-}" ] || { echo "Error: $FAKE_RULE_ADD" >&2; exit 1; } ;;
   "config device remove "*) [ -z "${FAKE_STAYS:-}" ] || { echo "Error: device is busy" >&2; exit 1; } ;;
   "network acl rule remove "*) [ -z "${FAKE_RULE:-}" ] || { echo "Error: $FAKE_RULE" >&2; exit 1; } ;;
   "config device get "*) exit 1 ;;
@@ -3852,17 +3869,62 @@ px_mute() { FAKE_LIST_FAILS=1 px expose work 3000; }
 check "expose: a list that fails is Incus not answering, not a stopped box (#309)" 1 "the incus daemon is not answering" px_mute
 px_blink() { FAKE_TAG_BLINKS=1 px info work; }
 check "a box whose tag could not be read once is asked for again (#307)" 0 "STATE      STOPPED" px_blink
-px_close() { FAKE_DOOR=1 px expose work --remove 3000; }
-check "expose --remove: the door is closed (#309)" 0 "closed the door on port 3000" px_close
-check "expose --remove: ...and the other box's rule stays (#309)" 1 "" grep -q "acl rule remove" "$PXDIR/log"
-px_rule() { FAKE_DOOR=1 FAKE_RULE="$1" px expose work2 --remove 3000; }
-px_unpinned() { grep -qxF "config device unset work2 eth0 ipv4.address" "$PXDIR/log"; }
+# The pin, 10.1.2.9 here, is the address of a door's rule. work is stopped, and
+# work2 has the lease 10.1.2.4 by now.
+DOOR='eth0\nexpose-3000\n'
+PXRULE="box-isolate ingress action=allow destination=10.1.2.9/32 destination_port=3000 protocol=tcp"
+px_has() { grep -qxF -e "$1" "$PXDIR/log"; }
+px_changed() { grep -E '^(network acl rule|config device (add|remove|set|unset|override)) ' "$PXDIR/log"; }
+px_close() { FAKE_DEVS="${PX_DEVS-$DOOR}" px expose "${1:-work}" --remove 3000; }
+check "expose --remove: the door of a stopped box is closed (#309)" 0 "closed the door on port 3000" px_close
+check "expose --remove: ...with its rule, by the pinned address (#309)" 0 "" px_has "network acl rule remove $PXRULE"
+px_steps() { px_changed | cut -d' ' -f1-4 | tr '\n' ';'; }
+check "expose --remove: ...rule, door, address: what fails can be asked for again (#309)" 0 \
+  "network acl rule remove;config device remove work;config device unset work;" px_steps
+px_rule() { FAKE_RULE="$1" px_close work2; }
 check "expose --remove: a rule that is gone already is no error (#309)" 0 "closed the door on port 3000" px_rule "No matching rule(s) found"
-check "expose --remove: ...and the address is unpinned (#309)" 0 "" px_unpinned
+check "expose --remove: ...and the address is unpinned (#309)" 0 "" px_has "config device unset work2 eth0 ipv4.address"
 check "expose --remove: a rule that could not be removed is said (#309)" 1 "is still in the ACL box-isolate: Error: no daemon" px_rule "no daemon"
-check "expose --remove: ...and the address is unpinned too (#309)" 0 "" px_unpinned
-px_stays() { FAKE_DOOR=1 FAKE_STAYS=1 px expose work2 --remove 3000; }
+check "expose --remove: ...and the door and the address stay with it (#309)" 1 "" grep -E '^config device (remove|unset)' "$PXDIR/log"
+px_stays() { FAKE_STAYS=1 px_close; }
 check "expose --remove: a door that could not be closed is an error (#309)" 1 "device is busy" px_stays
+check "expose --remove: ...and the address stays (#309)" 1 "" grep '^config device unset' "$PXDIR/log"
+px_other() { PX_DEVS="${DOOR}expose-80\n" px_close; }
+check "expose --remove: with another door left (#309)" 0 "closed the door on port 3000" px_other
+check "expose --remove: ...the address stays (#309)" 1 "" grep '^config device unset' "$PXDIR/log"
+px_pinstays() { FAKE_PIN_STAYS=1 px_close; }
+check "expose --remove: an address that stays fixed is said (#309)" 1 "the address stays fixed; to free it: box incus work" px_pinstays
+for c in FAKE_DEVS_DEAD FAKE_PIN_DEAD; do
+  px_dead() { export "$c=1"; px_close; local rc=$?; unset "$c"; return "$rc"; }
+  check "expose --remove: $c: what cannot be read is an error (#309)" 1 "incus said why above" px_dead
+  check "expose --remove: $c: ...and nothing is changed (#309)" 1 "" px_changed
+done
+px_nopin() { FAKE_PIN="" px_close; }
+check "expose --remove: a door without an address on record is left alone (#309)" 1 "nothing was changed" px_nopin
+check "expose --remove: ...and nothing is changed (#309)" 1 "" px_changed
+px_listdead() { FAKE_DEVS_DEAD=1 px expose work --list; }
+check "expose --list: devices that cannot be read are not 'no ports' (#309)" 1 "incus said why above" px_listdead
+px_open() { px expose work2 3000 "$@"; }
+check "expose: a first door (#309)" 0 "127.0.0.1:3000 → work2:3000" px_open
+check "expose: ...pins the address before the rule, so that it is on record (#309)" 0 \
+  "config device override work2;network acl rule add;config device add work2;" px_steps
+px_second() { FAKE_DEVS='eth0\nexpose-80\n' px_open; }
+check "expose: a second door (#309)" 0 "127.0.0.1:3000 → work2:3000" px_second
+check "expose: ...its rule has the pinned address, not the lease (#309)" 0 "" px_has "network acl rule add $PXRULE"
+px_twice() { FAKE_RULE_ADD="Duplicate of ingress rule 3" px_open; }
+check "expose: a rule that is there already is no error (#309)" 0 "127.0.0.1:3000 → work2:3000" px_twice
+px_norule() { FAKE_RULE_ADD="no daemon" px_open; }
+check "expose: a rule that Incus refuses is an error (#309)" 1 "Error: no daemon" px_norule
+check "expose: ...with no door, and the address is freed (#309)" 0 \
+  "config device override work2;network acl rule add;config device unset work2;" px_steps
+px_noadd() { FAKE_ADD="port in use" px_open; }
+check "expose: a door that Incus refuses is an error (#309)" 1 "port in use" px_noadd
+check "expose: ...rule and address go again (#309)" 0 \
+  "config device override work2;network acl rule add;config device add work2;network acl rule remove;config device unset work2;" px_steps
+px_far() { px_open --remote lab; }
+check "expose --remote: a door on another host (#309)" 0 "127.0.0.1:3000" px_far
+check "expose --remote: ...the rule is written on that host (#309)" 0 "" \
+  grep -q '^network acl rule add lab:box-isolate ' "$PXDIR/log"
 px_nonet() { FAKE_NET_FAILS=1 px expose work2 3000; }
 check "expose: a network that cannot be read is Incus not answering (#309)" 1 "the incus daemon is not answering" px_nonet
 check "checkup --remote: the type is read on that remote (#309)" 0 "" px checkup work --remote lab
@@ -6119,6 +6181,8 @@ import_devices() {
   FAKE_VOLATILE=1 FAKE_DEVICES=$'expose-3000\neth0\nroot\nx:root\nx:\n-hostdisk' importbox "$IWORK/devices.log" "$MINTED_ART"
 }
 check "import: takes only the root disk along, and names the rest (#311)" 0 "box: not taken along: expose-3000 eth0 x:root x: -hostdisk" import_devices
+import_odd_name() { FAKE_VOLATILE=1 FAKE_DEVICES=$'a\033[31mb' importbox "$IWORK/odd.log" "$MINTED_ART"; }
+check "import: ...without a name's control characters (#311)" 0 "not taken along: a[31mb" import_odd_name
 import_devices_order() {   # Incus refuses the change while the source's MAC is there
   awk '/config unset work volatile.eth0.hwaddr/ { m = NR } /config device remove work -- expose-3000 eth0 x:root x: -hostdisk/ { d = NR }
        /^incus start / { s = NR } END { exit !(m && d && s && m < d && d < s) }' "$IWORK/devices.log"
