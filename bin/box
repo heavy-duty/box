@@ -4659,7 +4659,7 @@ cmd_expose() {
     # door that silently does not answer.
     if [ "$(cat /proc/sys/net/ipv4/conf/boxnet/route_localnet 2>/dev/null)" != 1 ]; then
       echo "box: WARNING — route_localnet is off on boxnet, so this door will NOT answer." >&2
-      echo "box: the host firewall predates expose — apply it: sudo /usr/local/sbin/box-firewall" >&2
+      echo "box: the host firewall predates expose — apply it: sudo systemctl restart box-firewall" >&2
     fi
   else
     # NEVER swallow incus's reason — the first cut of this verb died with a bare
