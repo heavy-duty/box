@@ -109,6 +109,15 @@ ADMINBOX=drill-admin
 # wedge the run forever — the drill's oldest trap, honored here.
 as_u() { local u="$1"; shift; runuser -u "$u" -- "$@" </dev/null; }
 
+# No instance of a foreign project in the list, and one that is there refused by
+# name. Incus 7 answers the list with an empty one and exit status 0 (#317), so
+# what it says is read.
+blind_to() {   # blind_to <user> <project> <an instance in it>
+  incus info "$3" --project "$2" >/dev/null 2>&1 </dev/null || return 1
+  ! as_u "$1" incus list --project "$2" --format csv --columns n 2>/dev/null | grep -q . \
+    && ! as_u "$1" incus info "$3" --project "$2" >/dev/null 2>&1
+}
+
 # Feed one command to an interactive box entry path without granting it a
 # terminal. Both `sudo -i` (box shell) and `bash -l` (box root) read the pipe;
 # pinning `exit` keeps a changed shell startup from waiting on runner stdin.
@@ -268,9 +277,6 @@ if [ "$(printf '%s\n' "$projects" | grep -c .)" = 1 ] && printf '%s' "$projects"
 else
   no "(a) $U1 sees: $(printf '%s' "$projects" | tr '\n' ' ') — confinement LEAKED, which vetoes the tier"
 fi
-as_u "$U1" incus list --project default >/dev/null 2>&1 \
-  && no "(a) $U1 can list the DEFAULT project — admin boxes are visible" \
-  || ok "(a) the default project refuses $U1"
 aud "a. incus-user confines: project list as $U1 = '$(printf '%s' "$projects" | tr '\n' ' ')'"
 
 phase "b. the lifecycle, as a restricted user — new/list/exec/snapshot/restore/clone/rm"
@@ -382,9 +388,9 @@ n2="$(as_u "$U2" box list 2>/dev/null | grep -c '^mine ')"
 [ "$n1" = 1 ] && [ "$n2" = 1 ] \
   && ok "(c) both users see exactly one 'mine' — their own" \
   || no "(c) visibility leaked: $U1 sees $n1, $U2 sees $n2 — vetoes the tier"
-as_u "$U1" incus list --project "$p2" >/dev/null 2>&1 \
-  && no "(c) $U1 can list $U2's project" \
-  || ok "(c) $U2's project refuses $U1"
+blind_to "$U1" "$p2" mine \
+  && ok "(c) $U1 sees nothing of $U2's project" \
+  || no "(c) $U1 can see into $U2's project"
 out="$(printf 'id -u\nexit\n' | runuser -u "$U2" -- box root c1 2>&1)"; rc=$?
 if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "no such box"; then
   ok "(c) $U2 cannot box root $U1's distinctly named box"
@@ -441,6 +447,9 @@ if box new --name "$ADMINBOX" --cpu 2 --memory 1GiB "${MODE[@]}" >/dev/null 2>&1
 else
   no "(p) the admin's own box could not be minted — the admin direction would measure nothing"
 fi
+blind_to "$U1" default "$ADMINBOX" \
+  && ok "(a) $U1 sees nothing of the default project, where the admin's box is" \
+  || no "(a) $U1 can see into the DEFAULT project — admin boxes are visible"
 admin_down="$(bounded_admin_down "$ADMINBOX" 2>&1)"; admin_down_rc=$?
 if [ "$admin_down_rc" -eq 124 ] || [ "$admin_down_rc" -eq 137 ]; then
   no "(p) the admin's 'box down all' wedged"

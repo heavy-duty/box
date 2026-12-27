@@ -2472,9 +2472,14 @@ case "$*" in
   "network show boxnet") exit 0 ;;
   "project show user-1500"|"project list") exit 0 ;;
   "profile device get default eth0 type") exit 1 ;;
+  "profile device get default root pool") cat "$st/root" 2>/dev/null || echo default ;;
+  "profile device set default root pool="*) log "--project $p $*"; echo "${6#pool=}" >"$st/root" ;;
   "profile show box-profile") exit 0 ;;
   "profile edit box-profile")
     log "--project $p $*"; cat >"$GS/profile"; echo "fed $(cksum <"$GS/profile")" >>"$GS/log"
+    # Incus 7 looks at every profile of the project, not only at this one (#317).
+    r="$(cat "$st/root" 2>/dev/null || echo default)"
+    [ "$(cat "$st/proj.limits.disk.pool.$r" 2>/dev/null)" != 0 ] || { echo "Error: Storage pool \"$r\" is not accessible from this project" >&2; exit 1; }
     # GS_TIMES: how often it is refused, with GS_REASON.
     [ "$(grep -c " profile edit " "$GS/log")" -le "${GS_TIMES:-0}" ] || exit 0
     printf "Error: The following instances failed to update (profile change still saved):\n%b\n" "$GS_REASON" >&2; exit 1 ;;
@@ -2523,10 +2528,11 @@ check "grant --pool: creates the btrfs pool, marks it, confines and roots the pr
 check "grant --pool: the pool is created at the asked size" 0 "storage create gig btrfs size=200GiB" gs_log
 check "grant --pool: the pool is marked as this user's" 0 "storage create gig btrfs size=200GiB user.box.grant=svc" gs_log
 check "grant --pool: every other pool is limited to 0" 0 "project set user-1500 limits.disk.pool.default=0" gs_log
+check "grant --pool: the project's default profile moves to the pool too (#317)" 0 "profile device set default root pool=gig" gs_log
 check "grant --pool: its own pool is never limited" 1 "" grep -q "limits.disk.pool.gig=0" "$GS/log"
 check "grant --pool: limits.disk is the pool size — Incus enforces per-pool limits only under it" 0 "project set user-1500 limits.disk=200GiB" gs_log
 check "grant --pool: the project carries the pool marker" 0 "project set user-1500 user.box.pool=gig" gs_log
-gs_pool() { grep -E '^ +pool:' "$GS/profile"; [ "$(grep -c ' profile ' "$GS/log")" = 1 ]; }   # what the ONE edit was fed
+gs_pool() { grep -E '^ +pool:' "$GS/profile"; [ "$(grep -c ' profile edit ' "$GS/log")" = 1 ]; }   # what the ONE edit was fed
 check "grant --pool: box-profile roots on the grant pool, in one edit (#318)" 0 "    pool: gig" gs_pool
 : >"$GS/log"
 check "grant: a re-run without --pool keeps the profile's root on the grant pool" 0 "rooted on gig" gs_grant --service svc
