@@ -6476,12 +6476,12 @@ same_fn() { [ -s "$1" ] && cmp -s "$1" "$2"; }
 NSDIR="$(mktemp -d)"
 awk '/^network_set\(\) \{/,/^\}/' "$ROOT/host/setup-host.sh" > "$NSDIR/fn"
 awk '/^network_set\(\) \{/,/^\}/' "$ROOT/drill/doctor.sh" > "$NSDIR/fn2"
-check "network_set: extracted from setup-host.sh (guards the awk)" 0 "already in use" cat "$NSDIR/fn"
+check "network_set: extracted from setup-host.sh (guards the awk)" 0 "exited prematurely" cat "$NSDIR/fn"
 check "network_set: setup-host's and doctor's copies are byte-identical, and there (#314)" 0 "" same_fn "$NSDIR/fn" "$NSDIR/fn2"
 cat > "$NSDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 echo "$*" >> "$NSLOG"
-[ "$(wc -l < "$NSLOG")" -gt "${FAKE_REFUSE:-0}" ] || { echo "Error: ${FAKE_REASON:-dnsmasq: failed to create listening socket for 10.88.0.1: Address already in use}" >&2; exit 1; }
+[ "$(wc -l < "$NSLOG")" -gt "${FAKE_REFUSE:-0}" ] || { echo "Error: ${FAKE_REASON:-The DNS and DHCP service exited prematurely: exit status 2 (\"dnsmasq: fallo al crear socket de escucha para 10.88.0.1: La dirección ya se está usando\")}" >&2; exit 1; }
 SHIM
 printf '#!/bin/sh\nexit 0\n' > "$NSDIR/sleep"; chmod +x "$NSDIR/incus" "$NSDIR/sleep"
 nset() {   # nset [VAR=val ...]
@@ -6491,13 +6491,16 @@ nset() {   # nset [VAR=val ...]
     bash -c 'set -euo pipefail; . "$1"; network_set boxnet dns.mode=none a="b c"; echo SET' _ "$NSDIR/fn" 2>&1
 }
 nset_calls() { wc -l < "$NSDIR/log" | tr -d ' '; }
-check "network_set: an address still held is tried again (#314)" 0 "SET" nset FAKE_REFUSE=2
+check "network_set: a DNS service that did not start is tried again, in any language (#314)" 0 "SET" nset FAKE_REFUSE=2
 check "network_set: ...until it goes through (#314)" 0 "3" nset_calls
 check "network_set: ...with the same arguments (#314)" 0 "3" grep -cxF 'network set boxnet dns.mode=none a=b c' "$NSDIR/log"
-check "network_set: it gives up, with Incus's reason (#314)" 1 "failed to create listening socket" nset FAKE_REFUSE=99
+check "network_set: it gives up, with Incus's reason (#314)" 1 "fallo al crear socket" nset FAKE_REFUSE=99
 check "network_set: ...after five tries (#314)" 0 "5" nset_calls
+check "network_set: ...and says what is missing until it succeeds (#314)" 1 "NAT and ACL rules may be missing" nset FAKE_REFUSE=99
 check "network_set: any other error fails at once (#314)" 1 "Unsupported" nset FAKE_REFUSE=99 FAKE_REASON=Unsupported
 check "network_set: ...after one try (#314)" 0 "1" nset_calls
+nset_other() { nset FAKE_REFUSE=99 FAKE_REASON=Unsupported | grep -q "may be missing"; }
+check "network_set: ...and says nothing of the rules, which it did not touch (#314)" 1 "" nset_other
 rm -rf "$NSDIR"
 # EVERY such call: a line that runs 'incus network set' itself, and is neither
 # the helper nor a hint printed for a reader, is one that can still fail so.
