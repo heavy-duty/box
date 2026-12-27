@@ -4179,6 +4179,9 @@ case "$*" in
     [ -z "${FAKE_ID_HANGS:-}" ] || /bin/sleep 6
     [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] ;
     exit ;;
+  "config device list "*)
+    [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
+    printf '%s\n' "${FAKE_DEVICES-}" ;;
   "config device get "*) printf '%s\n' "${FAKE_ROOT_SIZE-}" ;;
   "config show "*)       printf '%s\n' "${FAKE_SHOW-}"; exit "${FAKE_SHOW_RC:-0}" ;;
   *"--columns nstS") printf '%s\n' "${FAKE_ROW-}" ;;
@@ -4678,6 +4681,27 @@ unlimited_count() { unlimited | wc -l; }
 limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |if \[ -n .*incus import |if ! incus exec .*cloud-init status --wait)'; }
 check "new, import: every other call on the way to the handover has a limit (#307)" 1 "" limits_missing
 check "new, import: ...and those four are the ones the source has (#307)" 0 "4" unlimited_count
+# The doors of 'box expose' stay with the source (#311).
+DOORLOG="$MWORK/doors.log"
+doors() { FAKE_DEVICES="$1" mintbox "$DOORLOG" new --name w2 --from work/authed "${@:2}"; }
+before_start() {   # before_start <log> <the call, whole>
+  awk -v c="incus $2 " '$0 == c { c_at = NR } /^incus start / && !s { s = NR } END { exit !(c_at && s && c_at < s) }' "$1"
+}
+check "clone: its source's doors are not taken along, and named (#311)" 0 "box: not taken along: expose-3000 expose-80" \
+  doors $'expose-3000\neth0\ndata\nroot\nexpose-80'
+check "clone: ...they go before the first start, other devices stay (#311)" 0 "" \
+  before_start "$DOORLOG" "config device remove w2 -- expose-3000 expose-80"
+check "clone: ...and the fixed address with them (#311)" 0 "" \
+  before_start "$DOORLOG" "config device unset w2 eth0 ipv4.address"
+check "clone: the address of a door closed since goes too (#311)" 0 "cloned" doors $'eth0\nroot'
+check "clone: ...before the start (#311)" 0 "" before_start "$DOORLOG" "config device unset w2 eth0 ipv4.address"
+check "clone: without doors nothing is changed (#311)" 0 "cloned" doors ""
+check "clone: ...no device is touched (#311)" 1 "" grep -E 'config device (remove|unset)' "$DOORLOG"
+check "clone --remote: the doors go on that remote (#311)" 0 "not taken along: expose-3000" doors expose-3000 --remote lab
+check "clone: ...that one (#311)" 0 "" before_start "$DOORLOG" "config device remove lab:w2 -- expose-3000"
+doors_dead() { FAKE_DEVICES_DEAD=1 doors ""; }
+check "clone: devices that cannot be read end it (#311)" 1 "Error: no devices today" doors_dead
+check "clone: ...before the start (#311)" 1 "" grep '^incus start' "$DOORLOG"
 check "clone: says how to wait for cloud-init, which runs again (#311)" 0 "box wait-ready w2 --booted" idclone
 # A box that needed the extra start, driven to the end (#307). Incus reads
 # STOPPED until that start; then box's own look into the guest runs for real,
@@ -5905,6 +5929,9 @@ case "$*" in
            exit 1 ;;
       esac
     done ;;
+  "config device list "*)
+    [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
+    printf '%s\n' "${FAKE_DEVICES-}" ;;
   # Nothing exists under that name: the collision guard passes. The same call
   # enumerates volatile hwaddrs later, where an empty answer is also correct.
   "config show "*)
@@ -6069,6 +6096,17 @@ check "import: ...for the VM generation too, and not the box id (#311)" 0 "" imp
 FAKE_VOLATILE=1 importbox "$IWORK/volatile.log" "$MINTED_ART" >/dev/null 2>&1
 check "import: the source's vsock CID goes (#309)" 0 "" grep -q '^incus config unset work volatile.vsock_id' "$IWORK/volatile.log"
 check "import: ...and its MAC (#309)" 0 "" grep -q '^incus config unset work volatile.eth0.hwaddr' "$IWORK/volatile.log"
+# Of a file's devices only the root disk comes along (#311): a file may be a
+# stranger's, whose names may look like what box skips.
+import_devices() {
+  FAKE_VOLATILE=1 FAKE_DEVICES=$'expose-3000\neth0\nroot\nx:root\nx:\n-hostdisk' importbox "$IWORK/devices.log" "$MINTED_ART"
+}
+check "import: takes only the root disk along, and names the rest (#311)" 0 "box: not taken along: expose-3000 eth0 x:root x: -hostdisk" import_devices
+import_devices_order() {   # Incus refuses the change while the source's MAC is there
+  awk '/config unset work volatile.eth0.hwaddr/ { m = NR } /config device remove work -- expose-3000 eth0 x:root x: -hostdisk/ { d = NR }
+       /^incus start / { s = NR } END { exit !(m && d && s && m < d && d < s) }' "$IWORK/devices.log"
+}
+check "import: ...after the source's MAC and before the start (#311)" 0 "" import_devices_order
 # A config that cannot be read is no config without them.
 mkdir "$IWORK/mute"; cat > "$IWORK/mute/incus" <<SHIM
 #!/bin/sh

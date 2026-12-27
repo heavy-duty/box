@@ -429,7 +429,8 @@ creates no users since 0.11.0), a thin seed, and nobody home. Box provisions and
 VM; it does not converge it, so what the box becomes is installed inside it, by
 you, after it is up. With --from, clones an existing box or
 one of its snapshots — login state, git creds and clones carry over,
-isolation is preserved, and so are whatever users the source had.
+isolation is preserved, and so are whatever users the source had. The doors of
+'box expose' stay with the source.
 
 Every mint is the same shape (#214). There is no role axis and no convergence
 hook: box mints, hands you a box, and stops. To make one into a tenant, open a
@@ -858,6 +859,8 @@ snapshots). What box then re-stamps is THIS host's truth:
   · the user.box=1 boundary tag (a legacy user.claudebox=1 stays honored)
   · the box-profile placement — re-assigned if the artifact's profile list
     differs — the placement contract is this host's, not the artifact's
+  · the devices — only the root disk is taken along. The network card is this
+    host's, and doors, extra disks and the like are left behind and named
   · a fresh machine identity (reset_identity, exactly like a clone), so its
     DHCP lease can never collide with the box it was exported from
   · a fresh box id (user.box.id, #181) — importing is minting, and the box
@@ -948,6 +951,8 @@ door (with its warning).
 The in-box server must listen on 0.0.0.0:<port>, not only its own loopback —
 a VM's forwarder connects to the box over the network. Inside an isolated box
 that is safe: nothing but this proxy can reach the port.
+
+A door belongs to its box: clones and imports of it start without.
 
   box new --name web --size medium
   box shell web        # inside: run a dev server on 0.0.0.0:3000
@@ -2121,6 +2126,26 @@ wait_agent() {
   die "agent unreachable (inspect live: incus console $n)"
 }
 
+# The doors of 'box expose' stay with the box they were opened for (#311): their
+# host port and the fixed address they need are that box's, and Incus does not
+# start a second box with either. A file's other devices stay behind too: the
+# placement is this host's, and a disk or proxy from a stranger's file would
+# reach into the host. Needs the source's MAC gone, or Incus refuses the change.
+leave_devices() {   # leave_devices <instance> <clone|import>
+  local i="$1" devices d drop=()
+  devices="$(bounded 60 incus config device list "$i" </dev/null)" || exit 1
+  while IFS= read -r d; do
+    case "$d" in ""|root) continue ;; esac
+    case "$2:$d" in
+      clone:expose-*|import:*) drop+=("$d") ;;
+      clone:eth0) bounded 60 incus config device unset "$i" eth0 ipv4.address </dev/null || exit 1 ;;
+    esac
+  done <<<"$devices"
+  [ "${#drop[@]}" -gt 0 ] || return 0
+  bounded 60 incus config device remove "$i" -- "${drop[@]}" </dev/null >/dev/null || exit 1
+  echo "box: not taken along: ${drop[*]}"
+}
+
 # A clone must not BE its source. Incus regenerates the MAC, but /etc/machine-id
 # rides along inside the disk — and systemd derives its DHCP client identifier
 # (DUID) from it. Same client-id, same dnsmasq lease: two boxes, one IP address,
@@ -2801,6 +2826,7 @@ cmd_new() {
       bounded 60 incus config unset "$instance" user.box.id >/dev/null 2>&1 || true
       echo "box: note — no host UUID source, so this clone gets no stable id (#181)" >&2
     fi
+    leave_devices "$instance" clone
     template_identity "$instance" || true
     bounded 600 incus start "$instance" </dev/null || exit 1
     wait_agent "$instance"
@@ -4237,6 +4263,7 @@ cmd_import() {
   while IFS= read -r k; do
     bounded 60 incus config unset "$target" "$k" </dev/null || exit 1
   done < <(awk -F: '/^ *volatile\.(.*\.hwaddr|vsock_id):/ { gsub(/ /, "", $1); print $1 }' <<<"$config")
+  leave_devices "$target" import
   bounded 600 incus start "$target" </dev/null || exit 1
   wait_agent "$target"
   # The same trust boundary as a clone: the artifact's machine-id rides in
