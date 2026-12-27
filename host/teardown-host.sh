@@ -24,6 +24,19 @@ for arg in "$@"; do
 done
 [ -n "${BOX_YES:-}" ] && yes=1
 
+# The same choice as setup-host's: root needs no sudo, and a host whose root has
+# a password may have none. Made before anything is deleted (#312).
+if [ "$(id -u)" -eq 0 ]; then
+  SUDO=""
+elif command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo"
+else
+  echo "teardown-host: needs root, and 'sudo' was not found. Nothing was removed." >&2
+  echo "       re-run this as root: $0" >&2
+  exit 1
+fi
+PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su'
+
 echo "This removes ALL boxes (uncommitted work in them is lost), the"
 echo "boxnet/claudenet networks, ACLs, profiles, and the box firewall rules"
 echo "(both current and pre-0.4.0 names)."
@@ -91,37 +104,37 @@ if incus network show boxnet >/dev/null 2>&1 </dev/null || ip link show boxnet >
 fi
 
 # Boot-persistence units — both generations
-sudo systemctl disable --now box-firewall-early.service 2>/dev/null || true
-sudo systemctl disable --now box-firewall.service 2>/dev/null || true
-sudo systemctl disable --now claudebox-firewall.service 2>/dev/null || true
-sudo rm -f /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
+$SUDO systemctl disable --now box-firewall-early.service 2>/dev/null || true
+$SUDO systemctl disable --now box-firewall.service 2>/dev/null || true
+$SUDO systemctl disable --now claudebox-firewall.service 2>/dev/null || true
+$SUDO rm -f /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
            /etc/systemd/system/box-firewall-early.service /run/box-firewall.lock \
            /etc/systemd/system/nftables.service.d/box.conf \
            /etc/systemd/system/claudebox-firewall.service /usr/local/sbin/claudebox-firewall
-sudo rmdir /etc/systemd/system/nftables.service.d 2>/dev/null || true   # not when it holds others' files
-sudo systemctl daemon-reload
+$SUDO rmdir /etc/systemd/system/nftables.service.d 2>/dev/null || true   # not when it holds others' files
+$SUDO systemctl daemon-reload
 
 # UFW's rules on either bridge, as 'ufw show added' has them: it lists the rules
 # of a UFW that is off too, and those come back when it is turned on. Each is
 # deleted by its own text, which UFW takes on or off. Captured, not piped (#102).
 ufw_rules() {
   local added
-  added="$(sudo ufw show added 2>/dev/null)" || return 0
+  added="$($SUDO ufw show added 2>/dev/null)" || return 0
   sed -nE "/^ufw [^']* on (boxnet|claudenet)( |\$)/{s/^ufw /delete /;s/^delete route /route delete /;p}" <<<"$added"
 }
 while IFS= read -r rule; do
   [ -n "$rule" ] || continue
   # xargs, for the quotes UFW prints around a comment.
-  xargs sudo ufw <<<"$rule" || echo "NOTE: a UFW rule is still there. Remove it: sudo ufw $rule" >&2
+  xargs $SUDO ufw <<<"$rule" || echo "NOTE: a UFW rule is still there. Remove it: sudo ufw $rule" >&2
 done <<<"$(ufw_rules)"
-sudo nft delete table inet box 2>/dev/null || true
-sudo nft delete table bridge box 2>/dev/null || true
-sudo nft delete table inet claudebox 2>/dev/null || true      # legacy
-sudo nft delete table bridge claudebox 2>/dev/null || true    # legacy
+$SUDO nft delete table inet box 2>/dev/null || true
+$SUDO nft delete table bridge box 2>/dev/null || true
+$SUDO nft delete table inet claudebox 2>/dev/null || true      # legacy
+$SUDO nft delete table bridge claudebox 2>/dev/null || true    # legacy
 if command -v docker >/dev/null; then
   for net in boxnet claudenet; do
-    sudo iptables -D DOCKER-USER -i "$net" -j ACCEPT 2>/dev/null || true
-    sudo iptables -D DOCKER-USER -o "$net" -j ACCEPT 2>/dev/null || true
+    $SUDO iptables -D DOCKER-USER -i "$net" -j ACCEPT 2>/dev/null || true
+    $SUDO iptables -D DOCKER-USER -o "$net" -j ACCEPT 2>/dev/null || true
   done
 fi
 
@@ -130,8 +143,8 @@ if $purge; then
   if [ "$remaining" -gt 0 ]; then
     echo "NOTE: $remaining non-box instance(s) remain on this host — leaving Incus installed."
   else
-    sudo apt-get purge -y incus
-    sudo apt-get autoremove -y
+    $SUDO apt-get purge -y incus
+    $SUDO apt-get autoremove -y
   fi
 fi
 

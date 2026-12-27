@@ -298,6 +298,10 @@ timeout 10 incus list >/dev/null 2>&1 || {
 # the checks that are theirs: is the tier granted, is the contract in their
 # project, do their boxes actually resolve and route.
 TIER="${BOX_TIER:-admin}"
+# Root needs no sudo, and may have none (#312). Another user without it is told
+# below that the rules could not be read.
+SUDO="sudo"; [ "$(id -u)" -ne 0 ] || SUDO=""
+PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su'
 if [ "$TIER" = restricted ]; then
   head_ "Access tier — restricted (the incus group: your own boxes, nothing else)"
   inf "the host stack (network, ACL, firewall, kernel state) is admin-owned;"
@@ -473,7 +477,7 @@ if incus network show boxnet >/dev/null 2>&1; then
     inf "      (if it does not come back: teardown-host.sh, then re-run the drill)"
     [ "$FIX" = 1 ] && {
       inf "restarting incus to respawn it…"
-      sudo systemctl restart incus && sleep 5
+      $SUDO systemctl restart incus && sleep 5
       pgrep -af 'dnsmasq.*--interface=boxnet' >/dev/null 2>&1 \
         && inf "reverted: dnsmasq is serving boxnet again" \
         || inf "STILL missing — run teardown-host.sh and let the drill rebuild the network"
@@ -502,8 +506,8 @@ head_ "Firewall — the box-to-box drop"
 host_rules=""
 if [ "$FRESH" = 1 ]; then
   inf "not installed yet (a fresh host — setup-host.sh installs it)"
-elif ! rules="$(sudo nft list ruleset 2>/dev/null)"; then
-  no "cannot read the nft rules, so the firewall was NOT checked (sudo nft list ruleset has to work here)"
+elif ! rules="$($SUDO nft list ruleset 2>/dev/null)"; then
+  no "cannot read the nft rules, so the firewall was NOT checked (run this as root, or where sudo works)"
 else
   # The rule itself, not only the table it belongs in.
   if grep -qF 'meta ibrname "boxnet" meta obrname "boxnet" drop' <<<"$rules"; then
@@ -570,7 +574,7 @@ fi
 # from `ufw status`, wherever UFW is the active firewall and a bridge exists
 # to compare against (a fresh host has neither).
 if command -v ufw >/dev/null 2>&1; then
-  ufw_out="$(sudo ufw status verbose 2>/dev/null)"
+  ufw_out="$($SUDO ufw status verbose 2>/dev/null)"
   ufw_gw="$(incus network get boxnet ipv4.address 2>/dev/null | cut -d/ -f1)"
   if printf '%s\n' "$ufw_out" | grep -q "Status: active" && [ -n "$ufw_gw" ]; then
     findings="$(ufw_dns_findings "$ufw_out" boxnet "$ufw_gw")"
@@ -816,10 +820,10 @@ fi
 head_ "Bridge ports — the KERNEL's view (config is a claim; this is the fact)"
 BRIDGE=""
 for c in bridge /usr/sbin/bridge /sbin/bridge; do
-  sudo "$c" -V >/dev/null 2>&1 && { BRIDGE="$c"; break; }
+  $SUDO "$c" -V >/dev/null 2>&1 && { BRIDGE="$c"; break; }
 done
 if [ -n "$BRIDGE" ]; then
-  ports="$(sudo "$BRIDGE" -d link show 2>/dev/null | grep -A1 'master boxnet')"
+  ports="$($SUDO "$BRIDGE" -d link show 2>/dev/null | grep -A1 'master boxnet')"
   if [ -z "$ports" ]; then
     inf "no instance is attached to boxnet right now (mint a box to check the taps)"
   else
