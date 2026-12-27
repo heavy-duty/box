@@ -421,10 +421,13 @@ cat > "$SHIMDIR/id" <<'SHIM'
 case "${1:-}" in
   -u)  printf '%s\n' "${FAKE_UID:-1000}" ;;
   -nG) printf '%s\n' "${FAKE_GROUPS:-}" ;;
+  -nu) exec /usr/bin/id "$@" ;;
   *)   exit 0 ;;
 esac
 SHIM
 chmod +x "$SHIMDIR/id"
+# A PATH for a host without sudo (#312): everything in /usr/bin but that.
+NOSUDO="$(mktemp -d)"; ln -s /usr/bin/* "$NOSUDO"; rm -f "$NOSUDO/sudo"
 
 # ---------------------------------------------------------------------------
 # install.sh — #71 global/root install. bash -n first, then drive the actual
@@ -6647,7 +6650,7 @@ cat > "$SETUPSHIM/sudo" <<'SHIM'
 [ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
 case "$*" in
   *"nft list chain inet incus acl.boxnet") [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || exit 1 ;;
-  "systemctl restart incus") rm -f "${FAKE_FLUSHED:-/nonexistent}" ;;
+  "systemctl restart incus") [ -n "${FAKE_RACE_LOST:-}" ] || rm -f "${FAKE_FLUSHED:-/nonexistent}" ;;
 esac
 # A host with legacy xtables rules (#313): Incus takes nftables at a restart only
 # if nft rules are loaded by then, and here box-firewall alone loads some.
@@ -6962,6 +6965,10 @@ check "setup-host: the ACL drops every private range that box-firewall has (#312
 check "setup-host: Incus's nft rules gone from under boxnet are repaired (#312)" 0 "a door of 'box expose' needs: box restart <box>" \
   runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/flush"
 check "setup-host: ...by one restart of Incus (#312)" 0 "1" grep -cxF 'sudo systemctl restart incus' "$W313/flush"
+acl_race() { : > "$W313/flushed"; runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_RACE_LOST=1 FAKE_INCUS_LOG="$W313/race"; }
+check "setup-host: ...and a boxnet that does not come up with it ends the run, with what to do (#314)" 1 "Wait for that, then run: box setup-host" acl_race
+check "setup-host: ...before the ACL is touched (#314)" 1 "" grep -q 'acl edit' "$W313/race"
+rm -f "$W313/flushed"
 check "setup-host: ...and none where they are there (#312)" 0 "Host ready" \
   runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_SUDO_LOG="$W313/noflush"
 check "setup-host: ...really (#312)" 1 "" grep -q 'restart incus' "$W313/noflush"
@@ -8325,7 +8332,7 @@ rundoctor() { # rundoctor <state-dir> [--fix] — the real doctor, under shims
   env FAKE_NET_STATE="$state" FAKE_BOXNET_SHOW="${DOC_SHOW:-}" \
       FAKE_IP4_ROUTES="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" \
       FAKE_IP4_BOXNET="${DOC_LIVE-5: boxnet    inet 10.88.0.1/24 scope global boxnet}" \
-      NO_COLOR=1 PATH="$DOCSHIM:$SHIMDIR:$PATH" \
+      NO_COLOR=1 FAKE_UID=1000 PATH="$DOCSHIM:$SHIMDIR:$PATH" \
       bash "$ROOT/drill/doctor.sh" "$@"
 }
 drifted() { # drifted <dir> — the host measured on 2026-08-27, restored
@@ -8401,6 +8408,15 @@ check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart incu
 check "doctor: ...with what it does not put back (#312)" 1 "box restart <box> puts back a door" docfw FAKE_DOC_CHAINS=none
 check "doctor: nft rules that cannot be read are said to be so (#312)" 1 "DIRTY cannot read the nft rules" docfw FAKE_DOC_CHAINS=unreadable
 check "doctor: ...once, as one problem (#312)" 1 "1 problem(s)" docfw FAKE_DOC_CHAINS=unreadable
+# root on a host without sudo (#312): nft and ufw answer it as they do sudo.
+docroot() { ( D="$DFW/nosudo"; mkdir -p "$D"; cp "$DOCSHIM"/* "$D"; mv "$D/sudo" "$D/answer"
+  # shellcheck disable=SC2016  # expands in the stub
+  for c in nft ufw bridge; do printf '#!/bin/sh\nexec "${0%%/*}/answer" %s "$@"\n' "$c" > "$D/$c"; chmod +x "$D/$c"; done
+  export FAKE_NET_STATE="$DFW" FAKE_BOXNET_SHOW="$UB_PROFILES" FAKE_IP4_ROUTES="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="$DOC_LIVE88"
+  env NO_COLOR=1 FAKE_UID=0 PATH="$D:$SHIMDIR:$NOSUDO" "$@" bash "$ROOT/drill/doctor.sh" ); }
+DOC_LIVE88="5: boxnet    inet 10.88.0.1/24 scope global boxnet"
+check "doctor: root without sudo reads a healthy host as one (#312)" 0 "boxes cannot reach each other" docroot
+check "doctor: ...and checks its UFW (#312)" 1 "NO DNS allow for boxnet" docroot FAKE_DOC_UFW=$'Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)\n'
 docfw_unread() { docfw FAKE_DOC_CHAINS=unreadable | grep -F MISSING; }
 check "doctor: ...and nothing is called missing (#312)" 1 "" docfw_unread
 D_UFW=$'Status: active\nLogging: on (low)\nDefault: deny (incoming), allow (outgoing), deny (routed)\n'
@@ -8894,12 +8910,10 @@ fw_locked() {   # a second run while the first holds the lock: it waits, then ru
   wait; return "$rc"
 }
 check "box-firewall: two runs at once take turns (#312)" 0 "" fw_locked
-# Incus's own rules, which a flush of the ruleset takes and only Incus reloads.
-fw_says() { runfw noufw "$@" 2>&1 | grep -qF "are missing. Put them back: sudo systemctl restart incus"; }
-check "box-firewall: says when Incus's rules for boxnet are gone (#312)" 0 "" fw_says FAKE_IP4_BOXNET="$BX89" FAKE_NO_ACL=1
-check "box-firewall: ...without failing, as its own are in place (#312)" 0 "" runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NO_ACL=1
-check "box-firewall: ...not when they are there (#312)" 1 "" fw_says FAKE_IP4_BOXNET="$BX89"
-check "box-firewall: ...nor before boxnet is up, as at boot (#312)" 1 "" fw_says FAKE_IP4_BOXNET= FAKE_NO_ACL=1
+# Incus's own rules are setup-host's to repair and box doctor's to report: a
+# warning here came while setup-host was at it.
+fw_quiet() { local o; o="$(runfw noufw FAKE_IP4_BOXNET="$BX89" FAKE_NO_ACL=1 2>&1)" && ! grep -qF "restart incus" <<<"$o"; }
+check "box-firewall: leaves Incus's own missing rules to others (#312)" 0 "" fw_quiet
 unit_has() {   # unit_has <file in host/> <section> <line>: systemd ignores a line in another section
   awk -v s="[$2]" -v l="$3" '/^\[/ { in_s = ($0 == s) } in_s && $0 == l { f = 1 } END { exit !f }' "$ROOT/host/$1"
 }
@@ -11333,6 +11347,10 @@ check "install: ...and the next run sets the host up (#313)" 0 "SETUP-HOST-RAN" 
   inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF"
 check "install: ...once: a finished host is left alone again (#313)" 0 "already had a box install" \
   inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF"
+inst_nosudo() { env HOME="$FAKEHOME" PATH="$ISHIM:$SHIMDIR:$NOSUDO" FAKE_UID=1000 FAKE_BOXES= BOX_HOME="$WORK/hf3" BOX_BIN="$WORK/bf3" \
+  BOX_YES=1 BOX_INSTALL_SOURCE="$SRCF" "$@" bash "$ROOT/install.sh"; }
+check "install: a user without sudo, whose host setup refuses, gets exit 3 too (#313)" 3 "did not complete" inst_nosudo FAKE_SETUP_FAIL=1
+check "install: ...and is offered it again (#313)" 0 "SETUP-HOST-RAN" inst_nosudo
 check "install: declining host setup stays exit 0 (#313)" 0 "skipping host setup" \
   inst "$WORK/hf2" "$WORK/bf2" BOX_INSTALL_SOURCE="$SRCF" FAKE_SETUP_FAIL=1
 # 'current' does not always flip: the #66 guard holds the default under existing
@@ -11568,7 +11586,7 @@ for f in host/teardown-host.sh drill/wipe.sh; do
       'ufw deny in on boxnet' 'ufw route allow in on boxnet' 'ufw deny in on claudenet'; } > "$UFWDEL/rules"
   sed -n '/^ufw_rules() {/,/^done/p' "$ROOT/$f" > "$UFWDEL/part"
   # shellcheck disable=SC2016,SC2120  # expands in the child shell; one caller passes a variable
-  ufwdel() { env PATH="$UFWDEL:$PATH" UFW_RULES="$UFWDEL/rules" "$@" bash -c 'set -euo pipefail; say() { echo "$*"; }; . "$1"' _ "$UFWDEL/part" 2>&1; }
+  ufwdel() { env PATH="$UFWDEL:$PATH" UFW_RULES="$UFWDEL/rules" "$@" bash -c 'set -euo pipefail; SUDO=sudo; say() { echo "$*"; }; . "$1"' _ "$UFWDEL/part" 2>&1; }
   [ "$f" != host/teardown-host.sh ] || check "$f: a rule that UFW keeps is reported (#312)" 0 "sudo ufw route delete allow in on boxnet" ufwdel UFW_REFUSES=1
   # shellcheck disable=SC2119
   ufwdel >/dev/null
@@ -11596,7 +11614,7 @@ printf '#!/bin/sh\necho "sudo $*" >> "$TD_LOG"\n' > "$TDW/sudo"
 # shellcheck disable=SC2016  # expands in the child shell
 printf '#!/bin/sh\n[ -n "${TD_LINK:-}" ]\n' > "$TDW/ip"
 chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip"
-teardown() { : > "$TDW/log"; env TD_LOG="$TDW/log" PATH="$TDW:$PATH" "$@" bash "$ROOT/host/teardown-host.sh" --yes 2>&1; }
+teardown() { : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID=1000 PATH="$TDW:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/teardown-host.sh" --yes 2>&1; }
 check "teardown-host: a granted user's box refuses it, with the command (#312)" 1 "user-0   (box revoke root --purge)" teardown TD_GRANT=1
 check "teardown-host: ...or, for an account that is gone, the two that work (#312)" 1 \
   "sudo useradd -M -u 4000000001 gig; box revoke gig --purge)" teardown TD_GONE=4000000001
@@ -11610,6 +11628,44 @@ done
 check "teardown-host: goes through where the admin's boxes are all there is (#312)" 0 "Teardown complete" teardown TD_NONE=1
 check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'sudo nft delete table inet box' "$TDW/log"
 check "teardown-host: ...and its lock (#312)" 0 "" grep -q '^sudo rm .* /run/box-firewall.lock' "$TDW/log"
+# On a host without sudo (#312). root there runs everything itself, so what
+# changes the host is a stub that logs, the same for both scripts.
+TDR="$TDW/nosudo"; mkdir "$TDR"; cp "$TDW/incus" "$TDW/ip" "$TDR"
+cat > "$TDR/nft" <<'SHIM'
+#!/bin/sh
+echo "${0##*/} $*" >> "$TD_LOG"
+case "${0##*/} $*" in
+  "ufw show added") [ -n "${TD_NOUFW:-}" ] || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
+  "nft list table inet box") [ -n "${TD_NFT:-}" ] ;;
+  "nft list table "*) exit 1 ;;
+esac
+SHIM
+chmod +x "$TDR/nft"
+for k in systemctl rm rmdir ufw iptables docker apt-get; do ln -s nft "$TDR/$k"; done
+nosudo() { local u="$1" f="$2"; shift 2; : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID="$u" PATH="$TDR:$SHIMDIR:$NOSUDO" "$@" bash "$ROOT/$f" --yes 2>&1; }
+check "teardown-host: root without sudo gets to the end (#312)" 0 "Teardown complete" nosudo 0 host/teardown-host.sh
+for k in 'systemctl disable --now box-firewall-early.service' 'nft delete table inet box' 'ufw delete allow in on boxnet to any port 9 comment a b' \
+         'iptables -D DOCKER-USER -i boxnet -j ACCEPT' 'systemctl daemon-reload'; do
+  check "teardown-host: ...with: $k (#312)" 0 "" grep -qxF "$k" "$TDW/log"
+done
+for f in host/teardown-host.sh drill/wipe.sh; do
+  check "$f: a user without sudo is told so (#312)" 1 "re-run this as root" nosudo 1000 "$f"
+  check "$f: ...before anything is touched (#312)" 0 "" test ! -s "$TDW/log"
+done
+# wipe's incus: a daemon with one project and nothing in it.
+printf '#!/bin/sh\n[ "$*" = "project list --format csv --columns n" ] && echo default\n' > "$TDR/incus"
+check "wipe: root without sudo finds a clean host clean (#312)" 0 "clean — no trace" nosudo 0 drill/wipe.sh TD_NOUFW=1
+check "wipe: ...and one with box's rules left not (#312)" 1 "still present: nft:inet-box ufw-rules" nosudo 0 drill/wipe.sh TD_NFT=1
+check "wipe: ...having tried to remove them (#312)" 0 "" grep -qxF 'nft delete table inet box' "$TDW/log"
+wipe_names() {   # every name the loop deletes is in the text that asks
+  local n t; t="$(FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$ROOT/drill/wipe.sh" </dev/null 2>&1)"
+  # shellcheck disable=SC2013  # words are what is wanted
+  for n in $(sed -n 's/^ *for n in \(drill .*\); do$/\1/p' "$ROOT/drill/wipe.sh"); do
+    grep -qE "[( ]${n}[,)]" <<<"$t" || { echo "not named: $n"; return 1; }
+  done
+  [ -n "$n" ]
+}
+check "wipe: asks with every drill name it deletes (#312)" 0 "" wipe_names
 rm -rf "$TDW"
 
 # wipe's shared network can be held by a profile in ANY project. The 0.10.0
@@ -11642,9 +11698,10 @@ cat > "$WIPEWORK/sudo" <<'SHIM'
 # Never execute a privileged command from this host-independent fixture.
 exit 1
 SHIM
-chmod +x "$WIPEWORK/incus" "$WIPEWORK/sudo"
+printf '#!/bin/sh\nexit 1\n' > "$WIPEWORK/ip"   # no boxnet link
+chmod +x "$WIPEWORK/incus" "$WIPEWORK/sudo" "$WIPEWORK/ip"
 WIPELOG="$WIPEWORK/incus.log"
-WIPE_LOG="$WIPELOG" PATH="$WIPEWORK:/usr/bin:/bin" \
+WIPE_LOG="$WIPELOG" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" \
   bash "$ROOT/drill/wipe.sh" --yes >"$WIPEWORK/out" 2>&1
 check "wipe: a three-project daemon finishes clean" 0 "clean — no trace" cat "$WIPEWORK/out"
 for project in default user-1000 user-1001; do
@@ -11659,13 +11716,13 @@ check "wipe: deletes profiles before the shared network" 0 "" \
     n="$(grep -n -- "--project default network delete boxnet" "$1" | cut -d: -f1)"
     [ -n "$p" ] && [ -n "$n" ] && [ "$p" -lt "$n" ]' _ "$WIPELOG"
 check "wipe: never deletes an unrelated profile" 1 "" grep -q 'profile delete default' "$WIPELOG"
-wipe_held() { WIPE_BOXNET=1 WIPE_LOG="$WIPEWORK/held.log" PATH="$WIPEWORK:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
+wipe_held() { WIPE_BOXNET=1 WIPE_LOG="$WIPEWORK/held.log" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
 check "wipe: a boxnet that stays keeps its firewall (#312)" 1 "its firewall was left in place" wipe_held
-wipe_ufw() { WIPE_UFW='ufw deny in on boxnet' WIPE_LOG="$WIPEWORK/ufw.log" PATH="$WIPEWORK:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
+wipe_ufw() { WIPE_UFW='ufw deny in on boxnet' WIPE_LOG="$WIPEWORK/ufw.log" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
 check "wipe: a UFW rule that stays is not clean (#312)" 1 "still present: ufw-rules" wipe_ufw
 
 WIPE_PROJECT_LIST_PARTIAL_AT=1 WIPE_LOG="$WIPEWORK/partial-removal.log" \
-  PATH="$WIPEWORK:/usr/bin:/bin" \
+  FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" \
   bash "$ROOT/drill/wipe.sh" --yes >"$WIPEWORK/partial.out" 2>&1 || partial_status=$?
 check "wipe: a partial removal inventory makes the run fail closed" 1 "" \
   test "${partial_status:-0}" -eq 0
@@ -11675,7 +11732,7 @@ check "wipe: a failed inventory cannot produce the clean verdict" 1 "" \
   grep -q "clean — no trace" "$WIPEWORK/partial.out"
 
 WIPE_PROJECT_LIST_PARTIAL_AT=2 WIPE_LOG="$WIPEWORK/partial-verdict.log" \
-  PATH="$WIPEWORK:/usr/bin:/bin" \
+  FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" \
   bash "$ROOT/drill/wipe.sh" --yes >"$WIPEWORK/verdict.out" 2>&1 || verdict_status=$?
 check "wipe: a partial verification inventory makes the run fail closed" 1 "" \
   test "${verdict_status:-0}" -eq 0
@@ -13112,5 +13169,5 @@ rm -rf "$PINWORK"
 
 echo "---"
 echo "$PASS passed, $FAIL failed"
-rm -rf "$SHIMDIR" "$WORK"
+rm -rf "$SHIMDIR" "$NOSUDO" "$WORK"
 [ "$FAIL" -eq 0 ]

@@ -834,10 +834,17 @@ incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create b
 # chain, and that fails where something removed every rule on the host, as a
 # restart of nftables does (#312). Only a start of Incus builds them again: it
 # skips a 'network set' that changes nothing. A first run has no ACL on boxnet.
-if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] \
-   && ! $SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list chain inet incus acl.boxnet >/dev/null 2>&1; then
+acl_loaded() { $SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list chain inet incus acl.boxnet >/dev/null 2>&1; }
+if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] && ! acl_loaded; then
   echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; a door of 'box expose' needs: box restart <box>)"
   restart_incus
+  # boxnet can lose a race for its address at that start (#314).
+  if ! acl_loaded; then
+    echo "ERROR: Incus did not bring boxnet up at this restart. It tries again by itself" >&2
+    echo "       within about a minute. Wait for that, then run: box setup-host" >&2
+    echo "       When it stays so, this says why: sudo journalctl -u incus -n 50" >&2
+    exit 1
+  fi
 fi
 private="$(bash "$here/host/box-firewall.sh" --list-private)"
 {

@@ -287,12 +287,5 @@ if command -v docker >/dev/null && iptables -L DOCKER-USER -n >/dev/null 2>&1; t
   iptables -C DOCKER-USER -o "$NET" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -o "$NET" -j ACCEPT
 fi
 
-# Incus's rules are its own to load, and it does so only when it starts: what
-# removed every rule on the host (a restart of nftables does) took NAT too
-# (#312). Said here, and by 'box doctor'.
-if [ -n "$GW" ] && ! nft list chain inet incus "acl.$NET" >/dev/null 2>&1; then
-  echo "box-firewall: WARNING: Incus's own rules for $NET (NAT, so boxes have no internet) are missing. Put them back: sudo systemctl restart incus" >&2
-fi
-
 [ "$failed" -eq 0 ] || echo "box-firewall: a part of the rules could not be applied (see above); the other parts were" >&2
 exit "$failed"

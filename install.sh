@@ -460,10 +460,6 @@ if [ "$had_install" -eq 1 ]; then
 elif [ -n "${BOX_SKIP_SETUP_HOST:-}" ]; then
   log "skipping host setup (BOX_SKIP_SETUP_HOST is set)."
   setup_declined=1
-elif [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
-  warn "cannot set up the host: it needs root and sudo was not found."
-  warn "  run this as root to finish: $VDIR/host/setup-host.sh"
-  setup_declined=1
 elif confirm "Set up this machine as a box host now? (installs Incus + the isolation stack; needs sudo)"; then
   # </dev/null because under 'curl … | bash' this script IS stdin: a child that
   # reads stdin eats the installer's own remaining lines. sudo is unaffected —

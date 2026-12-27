@@ -38,6 +38,19 @@ done
 
 say()  { printf 'wipe: %s\n' "$*"; }
 
+# The same choice as setup-host's: root needs no sudo, and a host whose root has
+# a password may have none. Made before anything is deleted (#312).
+if [ "$(id -u)" -eq 0 ]; then
+  SUDO=""
+elif command -v sudo >/dev/null 2>&1; then
+  SUDO="sudo"
+else
+  echo "wipe: needs root, and 'sudo' was not found. Nothing was removed." >&2
+  echo "       re-run this as root: $0" >&2
+  exit 1
+fi
+PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su'
+
 read_projects() {
   local inventory
   if ! inventory="$(incus project list --format csv --columns n 2>/dev/null)" \
@@ -53,7 +66,7 @@ if [ "$YES" -ne 1 ]; then
 This wipes EVERY trace of box/claudebox from this host ($(hostname)):
   · every instance tagged user.box=1 or user.claudebox=1
   · every instance the drill has ever named (drill, clone, archive, peer,
-    payroll, cbprobe, cbcopy, cbnotours, tpl)
+    twin, payroll, cbprobe, cbcopy, cbnotours, tpl)
   · networks boxnet + claudenet, ACLs box-isolate + claude-isolate
   · profiles box-profile + box-net + claude-dev
   · firewall units, scripts and nft tables of BOTH name generations
@@ -134,33 +147,33 @@ fi
 
 # --- firewall: units, scripts, nft tables, UFW and Docker crumbs -------------
 for unit in box-firewall-early box-firewall claudebox-firewall; do
-  sudo systemctl disable --now "$unit.service" >/dev/null 2>&1 && say "disabled $unit.service"
-  sudo rm -f "/etc/systemd/system/$unit.service" "/usr/local/sbin/$unit"
+  $SUDO systemctl disable --now "$unit.service" >/dev/null 2>&1 && say "disabled $unit.service"
+  $SUDO rm -f "/etc/systemd/system/$unit.service" "/usr/local/sbin/$unit"
 done
-sudo rm -f /etc/systemd/system/nftables.service.d/box.conf /run/box-firewall.lock
-sudo rmdir /etc/systemd/system/nftables.service.d 2>/dev/null   # not when it holds others' files
-sudo systemctl daemon-reload
+$SUDO rm -f /etc/systemd/system/nftables.service.d/box.conf /run/box-firewall.lock
+$SUDO rmdir /etc/systemd/system/nftables.service.d 2>/dev/null   # not when it holds others' files
+$SUDO systemctl daemon-reload
 for t in "inet box" "bridge box" "inet claudebox" "bridge claudebox"; do
   # shellcheck disable=SC2086 # the table spec is two words by design
-  sudo nft delete table $t >/dev/null 2>&1 && say "deleted nft table $t"
+  $SUDO nft delete table $t >/dev/null 2>&1 && say "deleted nft table $t"
 done
 # UFW's rules on either bridge, as 'ufw show added' has them: it lists the rules
 # of a UFW that is off too, and those come back when it is turned on. Each is
 # deleted by its own text, which UFW takes on or off. Captured, not piped (#102).
 ufw_rules() {
   local added
-  added="$(sudo ufw show added 2>/dev/null)" || return 0
+  added="$($SUDO ufw show added 2>/dev/null)" || return 0
   sed -nE "/^ufw [^']* on (boxnet|claudenet)( |\$)/{s/^ufw /delete /;s/^delete route /route delete /;p}" <<<"$added"
 }
 while IFS= read -r rule; do
   [ -n "$rule" ] || continue
   # xargs, for the quotes UFW prints around a comment.
-  xargs sudo ufw <<<"$rule" >/dev/null && say "UFW: $rule"
+  xargs $SUDO ufw <<<"$rule" >/dev/null && say "UFW: $rule"
 done <<<"$(ufw_rules)"
 if command -v docker >/dev/null; then
   for net in boxnet claudenet; do
-    sudo iptables -D DOCKER-USER -i "$net" -j ACCEPT 2>/dev/null && say "removed DOCKER-USER -i $net"
-    sudo iptables -D DOCKER-USER -o "$net" -j ACCEPT 2>/dev/null && say "removed DOCKER-USER -o $net"
+    $SUDO iptables -D DOCKER-USER -i "$net" -j ACCEPT 2>/dev/null && say "removed DOCKER-USER -i $net"
+    $SUDO iptables -D DOCKER-USER -o "$net" -j ACCEPT 2>/dev/null && say "removed DOCKER-USER -o $net"
   done
 fi
 
@@ -180,7 +193,7 @@ if command -v incus >/dev/null; then
 fi
 for t in "inet box" "bridge box" "inet claudebox" "bridge claudebox"; do
   # shellcheck disable=SC2086
-  sudo nft list table $t >/dev/null 2>&1 && left="$left nft:${t// /-}"
+  $SUDO nft list table $t >/dev/null 2>&1 && left="$left nft:${t// /-}"
 done
 [ -z "$(ufw_rules)" ] || left="$left ufw-rules"
 if [ -n "$left" ]; then
