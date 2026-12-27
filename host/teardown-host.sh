@@ -75,25 +75,37 @@ if [ -n "$has_incus" ]; then
   projects="$(incus project list -f csv -c n 2>/dev/null)" || projects=""
   grep -qE '^default( |$)' <<<"$projects" || fail "$no_answer. Nothing was removed."
 
-  # A granted user's boxes and profile are on boxnet too, and are not this
-  # script's to delete: refused here, before anything is gone (#312).
+  # Both tag generations, by the same filter as 'box list': a tag from a profile
+  # makes a box too (#284).
+  boxes="$(incus list user.box=1 -f csv -c n && incus list user.claudebox=1 -f csv -c n)" \
+    || fail "$no_answer. Nothing was removed."
+  boxes="$(sort -u <<<"$boxes")"
+
+  # What else is on boxnet is not this script's to delete: a granted user's boxes
+  # and profile, or an instance, profile or network of the admin's own. Refused
+  # here, before anything is gone (#312).
   nets="$(incus network list -f csv)" || fail "$no_answer. Nothing was removed."
   used=""
   if grep -q '^boxnet,' <<<"$nets"; then
     used="$(incus network show boxnet)" || fail "$no_answer. Nothing was removed."
   fi
+  used+=$'\n'"$(incus network acl show box-isolate 2>/dev/null || true)"   # another network can use it
+  # Incus writes "?project=" behind everything that is not in the default project.
+  others="$(sed -n 's|^- /1\.0/||p' <<<"$used" | grep -v '?' | sort -u | grep -vxF \
+    -e networks/boxnet -e profiles/box-profile -e profiles/box-net -e profiles/claude-dev -e "instances/${boxes//$'\n'/$'\n'instances/}")" || true
   granted="$(sed -n 's|^- /1\.0/.*[?&]project=||p' <<<"$used" | sort -u)"
-  if [ -n "$granted" ]; then
-    echo "teardown-host: these projects still use boxnet, so nothing was removed:" >&2
+  if [ -n "$granted$others" ]; then
+    echo "teardown-host: these still use boxnet or its ACL box-isolate, so nothing was removed:" >&2
+    awk 'NF { print "  " $0 "   (not of box: take boxnet or the ACL off it, or delete it)" }' <<<"$others" >&2
     for p in $granted; do
       if ! [[ "$p" =~ ^user-[0-9]+$ ]]; then
-        echo "  $p" >&2   # not one that box grant made
+        echo "  project $p" >&2   # not one that box grant made
       elif name="$(id -nu "${p#user-}" 2>/dev/null)"; then
-        echo "  $p   (box revoke $name --purge)" >&2
+        echo "  project $p   (box revoke $name --purge)" >&2
       else
         # incus-user keeps the account's name in the project's description.
         name="$(incus project show "$p" 2>/dev/null | sed -n 's/^description: .* for "\(.*\)" (.*/\1/p' || true)"; name="${name:-<its old name>}"
-        echo "  $p   (its account is gone, and revoke needs it: sudo useradd -M -u ${p#user-} $name; box revoke $name --purge)" >&2
+        echo "  project $p   (its account is gone, and revoke needs it: sudo useradd -M -u ${p#user-} $name; box revoke $name --purge)" >&2
       fi
     done
     exit 1
@@ -104,14 +116,11 @@ fi
 $SUDO true || fail "root is needed, and sudo refused. Nothing was removed."
 
 if [ -n "$has_incus" ]; then
-  # Instances — both tag generations, one delete at a time (a multi-name
-  # 'incus delete' aborts at the first missing name).
-  for tag in "user.box=1" "user.claudebox=1"; do
-    boxes="$(incus list "$tag" -f csv -c n)" || fail "$no_answer. box's firewall was left in place."
-    for i in $boxes; do
-      echo "deleting instance $i"
-      incus delete -f "$i" || fail "instance $i was not deleted, so box's firewall was left in place."
-    done
+  # One delete at a time: a multi-name 'incus delete' aborts at the first missing
+  # name.
+  for i in $boxes; do
+    echo "deleting instance $i"
+    incus delete -f "$i" || fail "instance $i was not deleted, so box's firewall was left in place."
   done
 
   incus profile delete box-profile 2>/dev/null || true
