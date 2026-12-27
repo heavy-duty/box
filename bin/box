@@ -1301,16 +1301,26 @@ as_cp() {
     parent="$(dirname -- "$dest")"; [ -d "$parent" ] || { echo "box: no such host directory: $parent" >&2; return 1; }
     final="$dest"
   fi
-  local tmp; tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")" || return 1
-  # shellcheck disable=SC2064  # expand $tmp now: it is the path to remove
-  trap "rm -rf -- '$tmp'" RETURN
+  # In a directory it lands under the name asked for, never one the box picks:
+  # that could be the member's .bashrc.
+  local want=""
+  if [ -z "$final" ]; then
+    want="$(basename -- "${bside#*:}")"
+    # A bare 'work:' or 'work:~' is the box user's home.
+    case "$want" in ""|"~") want="${opts[1]:-root}" ;; esac
+    final="${parent%/}/$want"
+  fi
+  # tmp is global: the trap runs after this function, also on ^C. The chmod is
+  # for directories the box sent read-only.
+  tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")" || return 1
+  trap 'chmod -R u+rwx -- "$tmp" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
   "${svc[@]}" --tar-out "$bside" > "$tmp/stream.tar" || return $?
   # The stream comes from a box, and a box is untrusted: one top entry, no
   # absolute path, no '..', nothing outside that entry — checked by NAME before
   # anything is written, and by link target after it lands in the private dir.
   local names top n
   names="$(tar -tf "$tmp/stream.tar")" || { echo "box: the box sent an unreadable archive" >&2; return 1; }
-  top="$(printf '%s\n' "$names" | head -n1)"; top="${top%%/*}"
+  top="${names%%$'\n'*}"; top="${top%%/*}"
   case "$top" in ""|.|..) echo "box: refusing the archive: no single top entry" >&2; return 1 ;; esac
   while IFS= read -r n; do
     case "$n" in
@@ -1319,16 +1329,29 @@ as_cp() {
       *) echo "box: refusing the archive: '$n' is outside '$top'" >&2; return 1 ;;
     esac
   done <<<"$names"
+  if [ -n "$want" ] && [ "$top" != "$want" ]; then
+    echo "box: refusing the archive: it holds '$top', not '$want' — to take it anyway, name a destination that does not exist yet" >&2; return 1
+  fi
   mkdir -- "$tmp/x"
-  tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner || { echo "box: could not unpack what the box sent" >&2; return 1; }
-  if find "$tmp/x" -type l -printf '%l\n' | grep -qE '^/|(^|/)\.\.(/|$)'; then
+  # --no-same-permissions: no setuid or setgid bits, also when root copies.
+  tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner --no-same-permissions || { echo "box: could not unpack what the box sent" >&2; return 1; }
+  # Read whole, then judged: piped into grep -q, find dies of the first match
+  # and the bad link passes. A directory that cannot be read is refused too.
+  local links special
+  if ! links="$(find "$tmp/x" -type l -printf '%l\n')" \
+     || ! special="$(find "$tmp/x" ! -type f ! -type d ! -type l)"; then
+    echo "box: refusing the archive: could not read all of it" >&2; return 1
+  fi
+  if [ -n "$special" ]; then
+    echo "box: refusing the archive: it holds a device, a fifo or a socket" >&2; return 1
+  fi
+  if LC_ALL=C grep -qE '^/|(^|/)\.\.(/|$)' <<<"$links"; then
     echo "box: refusing the archive: a symlink in it points outside the copied tree" >&2; return 1
   fi
-  [ -n "$final" ] || final="${parent%/}/$top"
   if [ -d "$final" ] && [ ! -L "$final" ]; then
     echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
   fi
-  mv -f -- "$tmp/x/$top" "$final" || return 1
+  mv -fT -- "$tmp/x/$top" "$final" || return 1
   echo "box: copied $bside → $final"
 }
 
