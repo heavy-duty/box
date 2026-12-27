@@ -140,6 +140,12 @@ GW="$(ip -4 -o addr show dev "$NET" 2>/dev/null | awk '{ split($4, a, "/"); prin
 # only, by their direction: a connection that a box opened while these rules
 # were gone is established too, and must not outlive their return (#312).
 #
+# Then, only what is sent to an address of the bridge itself, or broadcast, as
+# DHCP is. route_localnet (below) lets a box reach 127.0.0.0/8, and a resolver
+# that listens there, or on another address of the host, is not for boxes (#312).
+# After the replies: a door's carry 127.0.0.1. The kernel looks the address up
+# for each packet, so the rule holds before the bridge has one.
+#
 # ONE TRANSACTION (#312): 'nft -f' applies all of it or none, so a reload
 # goes from the old rules to the new ones, and a load that fails leaves the
 # rules that were there.
@@ -147,6 +153,7 @@ rules="add table inet box
 add chain inet box input { type filter hook input priority -5 ; }
 flush chain inet box input
 add rule inet box input iifname $NET ct state established,related ct direction reply accept
+add rule inet box input iifname $NET fib daddr . iif type != { local, broadcast } drop
 add rule inet box input iifname $NET udp dport { 53, 67 } accept
 add rule inet box input iifname $NET tcp dport 53 accept"
 # Drop-in ports (#279): to the gateway address only, so the host's other
@@ -266,9 +273,8 @@ fi
 #
 # route_localnet's known risk — it makes 127/8 a routable DESTINATION on the
 # interface, so a box could aim frames at the host's loopback services — is
-# covered by the ingress stance above: everything arriving on boxnet at the
-# host is dropped except DNS/DHCP (the inet-box input chain),
-# and that drop fires regardless of the destination address.
+# covered by the inet-box input chain above: it drops what boxnet sends to an
+# address that is not the bridge's own, DNS too.
 if [ -e "/proc/sys/net/ipv4/conf/$NET/route_localnet" ]; then
   sysctl -qw "net.ipv4.conf.$NET.route_localnet=1"
 else

@@ -963,7 +963,7 @@ about.
 
 ### Opening a port to the gateway: `/etc/box/firewall.d` (#279)
 
-Boxes reach nothing on the host but DNS and DHCP. A tool that runs a service
+Boxes reach nothing on the host but DNS and DHCP at the gateway. A tool that runs a service
 boxes must call at bootstrap (a CI manager's callback, a pull-through mirror)
 opens it with a drop-in, one file per tool:
 
