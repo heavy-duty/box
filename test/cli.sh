@@ -2059,24 +2059,6 @@ check "new: the wedge failure is loud — retry hint, the doctor, and #93" 0 "" 
   printf "%s\n" "$fn" | grep -A6 "WEDGED" | grep -q "observed to succeed" &&
   printf "%s\n" "$fn" | grep -q "box doctor" &&
   printf "%s\n" "$fn" | grep "did not finish inside" | grep -q "#93"'
-# timeout proves only that the CLIENT overran the budget: launch is
-# create-then-start, so a slow launch may have REGISTERED the instance and a
-# blind "never created, retry" would send the operator into 'Instance already
-# exists' (#94 round-1, all three reviewers). The timeout path must probe the
-# instance, tell the two stories apart, and best-effort delete either way so
-# the retry advice is safe in both worlds.
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "new: the timeout path probes before claiming never-created (#94 r1)" 0 "" bash -c '
-  awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
-    | grep "incus info" | grep -q "\$instance"'
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "new: the timeout path best-effort deletes, so retry is always clean" 0 "" bash -c '
-  awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
-    | grep "incus delete --force" | grep -q "|| true"'
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "new: the overran-but-registered branch says so (not the wedge story)" 0 "" bash -c '
-  awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
-    | grep "OVERRAN" | grep -q "budget"'
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "new: BOX_LAUNCH_TIMEOUT is documented in box help new" 0 "" bash -c '
   "'"$ROOT"'/bin/box" help new | grep "BOX_LAUNCH_TIMEOUT" | grep -q 600'
@@ -4161,6 +4143,43 @@ launchline() { grep -m1 '^incus launch ' "$1"; }
 # than a nest of quoting.
 launch_has()  { launchline "$1" | grep -qE "$2"; }
 restamp_has() { grep -F 'config set' "$1" | grep -qE "$2"; }
+
+# --- a launch that overruns its budget: whose instance is that? (#93, #307) --
+# The launch hangs. FAKE_THERE says what Incus has under the name by then: ours
+# (the id off the launch line), other (somebody else's), noid, none, or dead.
+LATE="$(mktemp -d)"
+cat > "$LATE/incus" <<'SHIM'
+#!/usr/bin/env bash
+case "$1 $2 $FAKE_THERE" in
+  "launch "*) grep -o 'user\.box\.id=[0-9a-f-]*' <<<"$*" | cut -d= -f2 > "$LATE/id"; exec /bin/sleep 20 ;;
+  "config get dead"|"list "*" dead"|"info "*" dead"|"config get none"|"info "*" none") exit 1 ;;
+  "config get ours") [ "$4" != user.box.id ] || cat "$LATE/id"; exit ;;
+  "config get other") [ "$4" != user.box.id ] || echo 11111111-2222-4333-8444-555555555555; exit ;;
+  "list "*" none") exit ;;
+  "list "*) echo late; exit ;;
+  "delete "*) [ -z "${FAKE_STUCK:-}" ] || { echo "$*" >> "$FAKE_INCUS_LOG"; exit 1; } ;;
+esac
+exec "$MSHIM/incus" "$@"
+SHIM
+chmod +x "$LATE/incus"
+late() { LATE="$LATE" MSHIM="$MSHIM" FAKE_THERE="$1" BOX_LAUNCH_TIMEOUT=1 SHIM_PREFIX="$LATE${2:+:$2}" mintbox "$MWORK/late.log" new --name late --container; }
+late_deleted() { late "$@" >/dev/null; grep -c '^incus delete' "$MWORK/late.log"; }
+check "launch overrun: what this run made is removed, and a retry is right (#93)" 1 "retry the same command" late ours
+check "launch overrun: ...removed once (#93)" 0 "1" late_deleted ours
+late_stuck() { FAKE_STUCK=1 late ours; }
+check "launch overrun: ...and if it cannot be, box says so (#307)" 1 "Remove it, then retry: box rm late" late_stuck
+check "launch overrun: somebody else's box of that name is left alone (#307)" 1 "that this run did not make, and it was left alone" late other
+check "launch overrun: ...nothing was deleted (#307)" 1 "0" late_deleted other
+check "launch overrun: one without an id is left alone too (#307)" 1 "cannot tell whether this run made it" late noid
+check "launch overrun: ...nothing was deleted (#307)" 1 "0" late_deleted noid
+check "launch overrun: with no id of its own, box cannot tell either (#307)" 1 "cannot tell whether this run made it" late other "$NOUUID"
+check "launch overrun: ...nothing was deleted (#307)" 1 "0" late_deleted other "$NOUUID"
+check "launch overrun: an Incus that does not answer is said to be that (#307)" 1 "does not say whether there is an instance 'late'" late dead
+check "launch overrun: ...nothing was deleted (#307)" 1 "0" late_deleted dead
+check "launch overrun: no instance is the wedge, and a retry is right (#93)" 1 "retry the same command" late none
+check "launch overrun: ...told as such (#93)" 0 "there is no instance 'late'" cat "$MWORK/late.log.out"
+check "launch overrun: ...nothing was deleted (#307)" 1 "0" late_deleted none
+rm -rf "$LATE"
 
 # --- the write half: a fresh mint ------------------------------------------
 MLOG="$MWORK/mint.log"

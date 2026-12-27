@@ -2945,31 +2945,34 @@ cmd_new() {
     # or, on 137, something external (an OOM kill) beat the budget to it.
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
       echo >&2
-      # timeout only proves the CLIENT overran the budget. 'incus launch' is
-      # create-then-start, so a slow-but-progressing launch (first mint
-      # pulling an uncached image, say) may already have REGISTERED the
-      # instance — in which case "never created, retry" would be exactly
-      # wrong: the retry collides with 'Instance already exists'. Probe, say
-      # which case this is, and best-effort delete either way (a no-op on
-      # the true #93 wedge, the cleanup on an overrun; also covers a create
-      # that lands in the race between the probe and the delete) so the
-      # retry advice below is safe in BOTH worlds. Review consensus on the
-      # first round of #94: all three reviewers converged on this hole.
-      if timeout -k 5 15 incus info "$instance" </dev/null >/dev/null 2>&1; then
-        echo "box: 'incus launch' OVERRAN its ${budget}s budget (killed) — but the instance WAS" >&2
-        echo "box: registered: this looks like a slow launch, not the #93 client wedge. Removing" >&2
-        echo "box: the partial instance so a retry starts clean..." >&2
+      # timeout only proves the CLIENT overran the budget: Incus may have made
+      # the instance by then. And one of that name may be somebody else's, made
+      # before or meanwhile: Incus looks at the name only once it has the image.
+      # So delete the instance that carries the id drawn above, and no other
+      # (#307), and say in each case what a retry will find.
+      local got there late="incus launch did not finish inside ${budget}s"
+      got="$(timeout -k 5 15 incus config get "$instance" user.box.id </dev/null 2>/dev/null)" || got=""
+      if [ -n "$bid" ] && [ "$got" = "$bid" ]; then
+        echo "box: 'incus launch' OVERRAN its ${budget}s budget (killed), and Incus had made the" >&2
+        echo "box: instance: a slow launch, not the #93 client wedge. Removing what it made..." >&2
+        timeout -k 5 30 incus delete --force "$instance" </dev/null >/dev/null 2>&1 \
+          || die "$late, and what it made could not be removed. Remove it, then retry: box rm $name${remote:+ --remote ${remote%:}}"
+      elif ! there="$(exact_list "$instance" n 2>/dev/null)"; then
+        die "$late, and Incus does not say whether there is an instance '$name' now. Nothing was removed. Look before you retry: box list${remote:+ --remote ${remote%:}}"
+      elif [ -n "$there" ]; then
+        if [ -z "$bid" ] || [ -z "$got" ]; then die "$late. There is an instance '$name', and box cannot tell whether this run made it, so it was left alone. Look at it, then remove it or take another name: incus info $instance"; fi
+        die "$late. There is an instance '$name' that this run did not make, and it was left alone. Take another name"
       else
         echo "box: 'incus launch' WEDGED — killed after ${budget}s (or killed from outside), and" >&2
-        echo "box: the instance was never created. This is the #93 failure: the incus client" >&2
+        echo "box: there is no instance '$name'. This is the #93 failure: the incus client" >&2
         echo "box: hangs with NO server-side operation ('incus operation list' is empty, the" >&2
         echo "box: daemon journal is quiet). An immediate retry of the exact same 'box new' has" >&2
-        echo "box: been observed to succeed, both times it was measured." >&2
+        echo "box: been observed to succeed, both times it was measured. If Incus is still at it" >&2
+        echo "box: instead, the retry says that the name is taken: see 'box list' then." >&2
       fi
-      timeout -k 5 30 incus delete --force "$instance" </dev/null >/dev/null 2>&1 || true
       echo "box: if it persists, diagnose the host:  box doctor" >&2
       echo "box: (a genuinely slower mint can raise the budget: BOX_LAUNCH_TIMEOUT=<seconds>)" >&2
-      die "incus launch did not finish inside ${budget}s — retry the same command (#93)"
+      die "$late — retry the same command (#93)"
     elif [ "$rc" -ne 0 ]; then
       # Not a wedge: incus refused and said why on stderr, right above.
       die "incus launch failed (exit $rc)"
