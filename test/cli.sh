@@ -4073,6 +4073,7 @@ rm -rf "$EXDIR"
 
 # --- drill/parallel-new.sh: several at once, and all of them (#317) ---------
 PNDIR="$(mktemp -d)"
+# shellcheck disable=SC2016  # expands in the child shell
 printf '#!/bin/sh\necho "${FAKE_LEFT:-other}"\n' > "$PNDIR/incus"
 cat > "$PNDIR/box" <<'SHIM'
 #!/usr/bin/env bash
@@ -7607,6 +7608,7 @@ fresh317() { rm -f "$W317/fresh/incus"; : > "$W317/sudo"
 # such host to play.
 if ! command -v incus >/dev/null; then
   check "setup-host: installs Incus on a host without it (#317)" 0 "Host ready" fresh317
+  # shellcheck disable=SC2016  # expands in the child shell
   check "setup-host: ...source, update, pin, install, in that order (#317)" 0 "source update pin install" bash -c '
     grep -oE "box-backports.sources|apt-get .* update|box-incus.pref|install -y incus=7.0.\*" "$1" | uniq \
       | sed "s/box-back.*/source/;s/.* update/update/;s/box-incus.*/pin/;s/install -y.*/install/" | tail -n 4 | paste -sd" "' _ "$W317/sudo"
@@ -7627,6 +7629,7 @@ done
 check "incus-startup: ...and it replaces Debian's own command (#317)" 0 "" grep -qxF 'ExecStop=' "$ROOT/host/incus-startup-box.conf"
 check "update: touches Incus only, and removes nothing (#317)" 0 "" \
   grep -qE '^ExecStart=/usr/bin/apt-get .*install -y --no-remove --only-upgrade incus$' "$ROOT/host/box-incus-update.service"
+# shellcheck disable=SC2016  # expands in the child shell
 check "pin: the five Incus packages, 7.0 only (#317)" 0 "" bash -c '
   grep -qxF "Package: incus incus-agent incus-base incus-client incus-extra" "$1" && grep -qxF "Pin: version 7.0.*" "$1" && grep -qxF "Pin-Priority: 990" "$1"' _ "$ROOT/host/box-incus.pref"
 for f in /etc/apt/sources.list.d/box-backports.sources /etc/apt/preferences.d/box-incus.pref \
