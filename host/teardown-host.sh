@@ -144,6 +144,12 @@ $SUDO rm -f /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewal
 $SUDO rmdir /etc/systemd/system/nftables.service.d 2>/dev/null || true   # not when it holds others' files
 $SUDO systemctl daemon-reload
 
+# What 'box grant --share' wrote: with boxnet gone no tenant has a box left to
+# share. The rule before the record, as in box revoke (#318).
+sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/box/shares}"
+[ ! -d "$sudoers_d" ] || $SUDO find "$sudoers_d" -maxdepth 1 -name 'box-share-*' -delete
+[ ! -d "$share_dir" ] || $SUDO rm -rf -- "$share_dir"
+
 # UFW's rules on either bridge, as 'ufw show added' has them: it lists the rules
 # of a UFW that is off too, and those come back when it is turned on. Each is
 # deleted by its own text, which UFW takes on or off. Captured, not piped (#102).
@@ -164,8 +170,8 @@ $SUDO nft delete table inet claudebox 2>/dev/null || true      # legacy
 $SUDO nft delete table bridge claudebox 2>/dev/null || true    # legacy
 if command -v docker >/dev/null; then
   for net in boxnet claudenet; do
-    $SUDO iptables -D DOCKER-USER -i "$net" -j ACCEPT 2>/dev/null || true
-    $SUDO iptables -D DOCKER-USER -o "$net" -j ACCEPT 2>/dev/null || true
+    $SUDO iptables -w -D DOCKER-USER -i "$net" -j ACCEPT 2>/dev/null || true
+    $SUDO iptables -w -D DOCKER-USER -o "$net" -j ACCEPT 2>/dev/null || true
   done
 fi
 

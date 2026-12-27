@@ -8440,7 +8440,7 @@ if [ "$*" = "nft list ruleset" ]; then
   if [ "${FAKE_DOC_HOST_DROP:-}" != none ]; then
     printf 'table inet box {\n\tchain input {\n\t\tiifname "boxnet" tcp dport 53 accept\n'
     [ -n "${FAKE_DOC_HOST_DROP:-}" ] || printf '\t\tiifname "boxnet" drop\n'
-    [ -z "${FAKE_DOC_PORT:-}" ] || printf '\t\tiifname "boxnet" ip daddr 10.88.0.1 tcp dport %s accept\n' "$FAKE_DOC_PORT"
+    [ -z "${FAKE_DOC_PORT:-}" ] || printf '\t\tiifname "boxnet" ip daddr %s tcp dport %s accept\n' "${FAKE_DOC_PORT_GW:-10.88.0.1}" "$FAKE_DOC_PORT"
     printf '\t}\n\tchain forward {\n'
     [ -n "${FAKE_DOC_NO_PRIVATE:-}" ] || printf '\t\tiifname "boxnet" ip daddr { 10.0.0.0/8, 100.64.0.0/10 } drop\n'
     printf '\t}\n}\n'
@@ -8529,6 +8529,9 @@ check "doctor: ...one problem too (#312)" 1 "1 problem(s)" docfw FAKE_DOC_NO_PRI
 mkdir "$DFW/d"; echo 'tcp 9997' > "$DFW/d/a.conf"
 check "doctor: a drop-in port that is open is accepted (#312)" 0 "accepted from boxnet to the gateway only: tcp 9997" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=9997
 check "doctor: ...and one that is only in its file is a problem (#312)" 1 "not open in the live rules: tcp/9997" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=99970
+check "doctor: ...and one that is open to an old gateway (#312)" 1 "not open in the live rules: tcp/9997" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=9997 FAKE_DOC_PORT_GW=10.89.0.1
+docfw_nolive() { ( export BOX_FIREWALL_D="$DFW/d"; DOC_LIVE=""; rundoctor "$DFW" ); }
+check "doctor: ...and without a gateway they are listed, and not checked (#312)" 0 "" grep -q "listed, and not checked in the live rules: tcp 9997" <(docfw_nolive)
 check "doctor: ...or listed, where the rules cannot be read (#312)" 1 "listed, and not checked" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_CHAINS=unreadable
 docpin() { ( export FAKE_DOC_SET_FAIL='Error: Failed starting: The DNS and DHCP service exited prematurely\nsecond line'; DOC_SHOW="$UB_PROFILES"; rundoctor "$DFW" --pin-dns ); }
 check "doctor: --pin-dns gives Incus's own reason when it fails (#314)" 1 "Error: Failed starting" docpin
@@ -11774,6 +11777,8 @@ printf '#!/bin/sh\nshift 3; exec /usr/bin/timeout 1 "$@"\n' > "$TDW/timeout"   #
 # shellcheck disable=SC2016  # expands in the child shell
 printf '#!/bin/sh\n[ -n "${TD_LINK:-}" ]\n' > "$TDW/ip"
 chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip" "$TDW/timeout"
+# Never the real ones: a run of this suite as root would delete them.
+mkdir "$TDW/sudoers.d" "$TDW/shares"; export BOX_SUDOERS_D="$TDW/sudoers.d" BOX_SHARE_DIR="$TDW/shares"
 teardown() { : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID=1000 PATH="$TDW:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/teardown-host.sh" --yes 2>&1; }
 check "teardown-host: a granted user's box refuses it, with the command (#312)" 1 "user-0   (box revoke root --purge)" teardown TD_GRANT=1
 check "teardown-host: ...or, for an account that is gone, the two that work (#312)" 1 \
@@ -11801,6 +11806,11 @@ done
 check "teardown-host: a profile that stays is named (#312)" 1 "Incus still has: box-profile" teardown TD_PROFILE=1
 check "teardown-host: goes through where the admin's boxes are all there is (#312)" 0 "Teardown complete" teardown TD_NONE=1
 check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'sudo nft delete table inet box' "$TDW/log"
+share_order() { sed -n "s|^sudo find $TDW/sudoers.d -maxdepth 1 -name box-share-\* -delete$|rule|p; s|^sudo rm -rf -- $TDW/shares$|record|p" "$TDW/log" | paste -sd' '; }
+# Docker changes the same tables; without -w a call that meets it just fails.
+check "teardown-host, box-firewall: iptables waits for its lock (#312)" 1 "" \
+  grep -nE '^[^#]*iptables -[^w]' "$ROOT/host/teardown-host.sh" "$ROOT/host/box-firewall.sh"
+check "teardown-host: ...the shares of box grant, the rule first (#318)" 0 "rule record" share_order
 check "teardown-host: ...and its lock (#312)" 0 "" grep -q '^sudo rm .* /run/box-firewall.lock' "$TDW/log"
 # On a host without sudo (#312). root there runs everything itself, so what
 # changes the host is a stub that logs, the same for both scripts.
@@ -11816,11 +11826,11 @@ case "${0##*/} $*" in
 esac
 SHIM
 chmod +x "$TDR/nft"
-for k in systemctl rm rmdir ufw iptables docker apt-get; do ln -s nft "$TDR/$k"; done
+for k in systemctl rm rmdir find ufw iptables docker apt-get; do ln -s nft "$TDR/$k"; done
 nosudo() { local u="$1" f="$2"; shift 2; : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID="$u" PATH="$TDR:$SHIMDIR:$NOSUDO" "$@" bash "$ROOT/$f" --yes ${TDARG:+"$TDARG"} 2>&1; }
 check "teardown-host: root without sudo gets to the end (#312)" 0 "Teardown complete" nosudo 0 host/teardown-host.sh
 for k in 'systemctl disable --now box-firewall-early.service' 'nft delete table inet box' 'ufw delete allow in on boxnet to any port 9 comment a b' \
-         'iptables -D DOCKER-USER -i boxnet -j ACCEPT' 'systemctl daemon-reload'; do
+         'iptables -w -D DOCKER-USER -i boxnet -j ACCEPT' 'systemctl daemon-reload'; do
   check "teardown-host: ...with: $k (#312)" 0 "" grep -qxF "$k" "$TDW/log"
 done
 check "teardown-host: is not complete with a table of box's left (#312)" 1 "still there: table inet box" nosudo 0 host/teardown-host.sh TD_NFT=1
@@ -11881,6 +11891,7 @@ wipe_names() {   # every name the loop deletes is in the text that asks
   [ -n "$n" ]
 }
 check "wipe: asks with every drill name it deletes (#312)" 0 "" wipe_names
+unset BOX_SUDOERS_D BOX_SHARE_DIR
 rm -rf "$TDW"
 
 # wipe's shared network can be held by a profile in ANY project. The 0.10.0

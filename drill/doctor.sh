@@ -615,12 +615,13 @@ if [ -d "${BOX_FIREWALL_D:-/etc/box/firewall.d}" ]; then
   else
     dropin_err="$(mktemp)"
     dropin_list="$(bash "$FW_BIN" --list-dropins 2>"$dropin_err" || true)"
-    # The files say what should be open, the live rules what is.
+    # The files say what should be open, the live rules what is: to the gateway of
+    # now, not to one that the bridge had before (#80).
     not_live=""
     while read -r proto port; do
-      grep -qF " $proto dport $port accept" <<<"$host_rules" || not_live="$not_live $proto/$port"
+      grep -qF " ip daddr ${live%/*} $proto dport $port accept" <<<"$host_rules" || not_live="$not_live $proto/$port"
     done <<<"$dropin_list"
-    if [ -n "$dropin_list" ] && [ -z "$host_rules" ]; then
+    if [ -n "$dropin_list" ] && { [ -z "$host_rules" ] || [ -z "$live" ]; }; then
       inf "listed, and not checked in the live rules: $(tr '\n' ',' <<<"$dropin_list" | sed 's/,$//; s/,/, /g')"
     elif [ -n "$dropin_list" ] && [ -n "$not_live" ]; then
       no "listed, but not open in the live rules:$not_live"

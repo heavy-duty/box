@@ -288,9 +288,9 @@ add rule inet box expose-snat oifname $NET ip saddr 127.0.0.0/8 masquerade
 NFT
 
 # Docker rewrites FORWARD policy to DROP; DOCKER-USER is its escape hatch.
-if command -v docker >/dev/null && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
-  iptables -C DOCKER-USER -i "$NET" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i "$NET" -j ACCEPT
-  iptables -C DOCKER-USER -o "$NET" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -o "$NET" -j ACCEPT
+if command -v docker >/dev/null && iptables -w -L DOCKER-USER -n >/dev/null 2>&1; then
+  iptables -w -C DOCKER-USER -i "$NET" -j ACCEPT 2>/dev/null || iptables -w -I DOCKER-USER -i "$NET" -j ACCEPT
+  iptables -w -C DOCKER-USER -o "$NET" -j ACCEPT 2>/dev/null || iptables -w -I DOCKER-USER -o "$NET" -j ACCEPT
 fi
 
 [ "$failed" -eq 0 ] || echo "box-firewall: a part of the rules could not be applied (see above); the other parts were" >&2
