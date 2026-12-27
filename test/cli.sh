@@ -3501,7 +3501,7 @@ check "rm: ...and the first refusal is said, once (#307)" 0 "1" rm_notes
 rm_short() { echo 0 > "$RDIR/tries"; rm -f "$RDIR/gone"
   timeout 2 env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 "$BOX" rm work --force </dev/null 2>&1; }
 check "rm: ...at once, so a caller with a shorter limit has the reason (#307)" 124 "busy running" rm_short
-check "rm: a failed try after which the box is gone is a success (#307)" 0 "removed work" \
+check "rm: a failed try after which the box is gone is a success, and says what was seen (#307)" 0 "there is no work any more: it was removed or renamed" \
   rms FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
 check "rm: ...after that one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance is protected" \
@@ -3523,7 +3523,7 @@ check "rm: ...no try (#307)" 0 "" grep -qx 0 "$RDIR/tries"
 check "rm: a new box that took the name after the delete is left alone (#307)" 0 "removed work" \
   rms FAKE_REMADE_AFTER=1 -- work --force
 check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
-check "rm: ...also when the delete was refused first (#307)" 0 "removed work" \
+check "rm: ...also when the delete was refused first (#307)" 0 "the name work belongs to another box now" \
   rms FAKE_REFUSE=99 FAKE_REMADE_AFTER=1 -- work --force
 check "rm: ...one try there too (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm --remote: the list is read on that remote, not here (#307)" 1 "is protected" \
@@ -5081,6 +5081,11 @@ check "forensics: ...and named in the report (#307)" 0 "/qemu.log   qemu's own" 
 check "forensics: ...while a log Incus does not have is not claimed (#307)" 1 "" \
   forensics_says "$F1" "qemu.early.log"
 unset FAKE_QEMULOG FAKE_PROJECT
+in_project() { INCUS_PROJECT=lab-2 FAKE_PROJECT=lab-2 forensics f307p; }
+sed -i 's/"project get-current") echo .*/"project get-current") echo default ;;/' "$FSHIM/incus"
+FAKE_QEMULOG='signal 15' in_project >"$FTMP/p.out"
+check "forensics: qemu's logs are asked for in INCUS_PROJECT, which get-current ignores (#307)" 0 "signal 15" \
+  cat "$(sed -n 's/^box: forensics kept in \([^ ]*\) .*/\1/p' "$FTMP/p.out" | tail -1)/qemu.log"
 unset FAKE_CONSOLE FAKE_CONSOLE_RC FAKE_CONSOLE_ERR FAKE_INSTLOG FAKE_CONFIG
 rm -rf "$FTMP" "$FSHIM"
 # Both exits from the wait produce a bundle, and the early one exists at all.

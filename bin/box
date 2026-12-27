@@ -1810,7 +1810,9 @@ forensic_line() {   # $1 = path, $2 = what it is, $3 = its stderr file or ''
 keep_qemu_logs() {   # $1 = instance, $2 = the bundle
   local n="$1" dir="$2" q proj run
   case "$n" in *:*) return 0 ;; esac
-  proj="$(timeout -k 5 15 incus project get-current </dev/null 2>/dev/null)" || proj=""
+  # INCUS_PROJECT overrides the client's project, and 'get-current' does not say so.
+  proj="${INCUS_PROJECT:-}"
+  [ -n "$proj" ] || proj="$(timeout -k 5 15 incus project get-current </dev/null 2>/dev/null)" || proj=""
   proj="${proj:-default}"
   for q in qemu.log qemu.early.log qemu.qmp.log; do
     timeout -k 5 15 incus query "/1.0/instances/$n/logs/$q?project=$proj" \
@@ -3745,8 +3747,14 @@ cmd_rm() {
     esac
     # An unreadable list is not an absence, and no reason to delete unseen.
     now="$(name_and_uuid)" || { now="$first"; end=0; }
-    [ -n "$now" ] || break
-    [ "$now" = "$first" ] || break
+    # 0 in both cases: the name no longer stands for the box that was asked for,
+    # so there is nothing left here for the caller to try again. But only what
+    # was seen is said: the box may have been renamed.
+    if [ -z "$now" ]; then
+      echo "box: there is no ${args[0]} any more: it was removed or renamed"; return 0
+    elif [ "$now" != "$first" ]; then
+      echo "box: the name ${args[0]} belongs to another box now, which was left alone"; return 0
+    fi
     if [ "$SECONDS" -ge "$end" ]; then
       printf '%s\n' "$err" >&2
       die "could not remove ${args[0]}, incus said why above"
