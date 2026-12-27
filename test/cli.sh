@@ -6918,6 +6918,16 @@ case "$*" in
   "network acl edit box-isolate")
     [ -z "${FAKE_BOXNET_ACLS:-}" ] || [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || { echo "Error: No such file or directory" >&2; exit 1; } ;;
   "network acl show box-isolate") [ -n "${FAKE_HAVE_ACL:-}" ]     || exit 1 ;;
+  # FAKE_DOORS is a host with doors of 'box expose' (#312): web and api hold one
+  # address, old has one of another subnet, and tenant is in a granted project.
+  "list user.box=1 -f csv -c n")
+    [ "${FAKE_DOORS:-}" != FAIL ] || exit 1
+    [ -z "${FAKE_DOORS:-}" ] || { [ "$proj" = default ] && printf 'api\nold\nweb\n' || echo tenant; } ;;
+  "config device list "*)
+    [ "${FAKE_DOORS:-}" != HALF ] || exit 1
+    case "$4" in web) printf 'eth0\nexpose-8000\nexpose-3000\nexpose-lan\nroot\n' ;; *) printf 'eth0\nexpose-8000\n' ;; esac ;;
+  "config device get old eth0 ipv4.address") echo 10.99.0.7 ;;
+  "config device get "*" eth0 ipv4.address") echo 10.88.0.5 ;;
   "profile show box-profile")         [ -n "${FAKE_HAVE_PROFILE:-}" ] || exit 1 ;;
 esac
 exit 0
@@ -7208,7 +7218,7 @@ check "setup-host: ...before Incus is installed (#313)" 0 "" bash -c '
 mkdir -p "$W313/i/versions/1"; cp -r "$ROOT/host" "$ROOT/VERSION" "$ROOT/profiles" "$W313/i/versions/1/"
 installed() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
   "${READY[@]}" "$@" bash "$W313/i/versions/1/host/setup-host.sh"; }
-check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_SUDO_LOG="$W313/done"
+check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_SUDO_LOG="$W313/done" FAKE_INCUS_LOG="$W313/done.incus"
 check "setup-host: ...and takes the installer's note away (#313)" 0 "" \
   grep -qxF "sudo rm -f $W313/i/host-setup-incomplete" "$W313/done"
 check "setup-host: a run that does not complete leaves the note (#313)" 1 "" installed FAKE_SUDO_FAIL="restart box-firewall" FAKE_SUDO_LOG="$W313/undone"
@@ -7218,6 +7228,31 @@ for u in box-firewall box-firewall-early; do
   check "setup-host: ...and starts it now (#312)" 0 "" grep -qE "systemctl restart( .*)? $u.service( |\$)" "$W313/done"
 done
 check "setup-host: ...and hooks both to nftables (#312)" 0 "" grep -qE 'sudo install .*/nftables-box.conf /etc/systemd/system/nftables.service.d/box.conf$' "$W313/done"
+# The ACL is written as a whole, and the doors of 'box expose' have rules in it (#312).
+check "setup-host: warns of a door outside boxnet's subnet (#312)" 0 "the door of old on its port 8000 does not answer" \
+  runsetup "${READY[@]}" FAKE_DOORS=1 FAKE_INCUS_LOG="$W313/doors"
+acl_ingress() { sed -n '/acl edit box-isolate$/,/^[^ ]*incus network set/{/ingress:/,$s/^  | //p}' "$1"; }
+cat > "$W313/want" <<'YAML'
+ingress:
+- action: allow
+  destination: 10.88.0.5/32
+  destination_port: "8000"
+  protocol: tcp
+  state: enabled
+- action: allow
+  destination: 10.88.0.5/32
+  destination_port: "3000"
+  protocol: tcp
+  state: enabled
+YAML
+check "setup-host: ...and keeps each other one's rule, once, and no more than that (#312)" 0 "" diff "$W313/want" <(acl_ingress "$W313/doors")
+check "setup-host: ...reading the default project alone (#312)" 1 "" grep -q 'incus list user.box' "$W313/doors"
+check "setup-host: without a door nothing may come in (#312)" 0 "ingress: []" acl_ingress "$W313/done.incus"
+for k in FAIL HALF; do
+  check "setup-host: doors that cannot be read end the run (#312): $k" 1 "without them would shut them" \
+    runsetup "${READY[@]}" FAKE_DOORS=$k FAKE_INCUS_LOG="$W313/doors-$k"
+  check "setup-host: ...with the ACL as it was (#312): $k" 1 "" grep -q 'acl edit' "$W313/doors-$k"
+done
 check "setup-host: an Incus on xtables is restarted when nothing runs (#313)" 0 "no instance is running" \
   runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_DRIVER_STATE="$W313/drv" FAKE_INSTANCES='old,STOPPED' FAKE_SUDO_LOG="$W313/idle"
 check "setup-host: ...really (#313)" 0 "" grep -qxF 'sudo systemctl restart incus' "$W313/idle"
@@ -8561,6 +8596,10 @@ case "$*" in
     exit 1 ;;
   "storage show default") printf 'config: {}\ndriver: dir\nname: default\n' ;;
   "config show "*)        exit 1 ;;   # no leftover drill boxes
+  # One box with a door on 8000 (#312).
+  "--project default list user.box=1 -f csv -c n") [ "${FAKE_DOC_DOOR:-}" != FAIL ] || exit 1; [ -z "${FAKE_DOC_DOOR:-}" ] || echo web ;;
+  "--project default config device list web")       printf 'eth0\nexpose-8000\n' ;;
+  "--project default config device get web eth0 ipv4.address") echo 10.88.0.5 ;;
   "list"|"list "*)        ;;          # daemon answers; no instances to probe
 esac
 exit 0
@@ -8592,7 +8631,7 @@ if [ "$*" = "nft list ruleset" ]; then
     printf '\t}\n}\n'
   fi
   # A drop of Incus's own in the same words is not the host's.
-  [ "${FAKE_DOC_CHAINS:-}" = none ] || printf 'table inet incus {\n\tchain acl.boxnet {\n\t\tiifname "boxnet" drop\n\t}\n}\n'
+  [ "${FAKE_DOC_CHAINS:-}" = none ] || printf 'table inet incus {\n\tchain acl.boxnet {\n%b\t\tiifname "boxnet" drop\n\t}\n}\n' "${FAKE_DOC_RULE:-}"
 fi
 exit 0
 SHIM
@@ -8688,6 +8727,12 @@ for u in box-firewall-early box-firewall; do
   check "doctor: ...and one that is not enabled (#312)" 1 "DIRTY $u.service is disabled" docfw "FAKE_DOC_UNIT=is-enabled $u.service disabled"
 done
 check "doctor: ...one problem each, with the fix (#312)" 1 "1 problem(s)" docfw "FAKE_DOC_UNIT=is-active box-firewall.service failed"
+check "doctor: a door that the ACL has no rule for is a problem (#312)" 1 "DIRTY the door of web on its port 8000" docfw FAKE_DOC_DOOR=1
+check "doctor: ...also with a rule for another port (#312)" 1 "1 problem(s)" \
+  docfw FAKE_DOC_DOOR=1 FAKE_DOC_RULE='\t\toifname "boxnet" ip daddr 10.88.0.5 tcp dport 80 accept\n'
+check "doctor: ...and not with its rule (#312)" 0 "clean" \
+  docfw FAKE_DOC_DOOR=1 FAKE_DOC_RULE='\t\toifname "boxnet" ip daddr 10.88.0.5 tcp dport 8000 accept\n'
+check "doctor: ...and doors that cannot be read are said to be so (#312)" 1 "doors of box expose, so they were NOT checked" docfw FAKE_DOC_DOOR=FAIL
 check "doctor: Incus's rules gone from under boxnet are a problem (#312)" 1 "DIRTY Incus's rules for boxnet are MISSING" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart incus" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...with what it does not put back (#312)" 1 "box restart <box> puts back a door" docfw FAKE_DOC_CHAINS=none

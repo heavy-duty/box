@@ -7,6 +7,8 @@ self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 here="$(dirname "$(dirname "$self")")"
 # shellcheck source=SCRIPTDIR/network-set.sh
 . "$here/host/network-set.sh"
+# shellcheck source=SCRIPTDIR/doors.sh
+. "$here/host/doors.sh"
 
 # Byte-identical copy of bin/box's box_tier() — this script must know the
 # tier before any install tree exists, and test/cli.sh diffs the two copies
@@ -822,12 +824,28 @@ if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] && ! acl_l
   fi
 fi
 private="$(bash "$here/host/box-firewall.sh" --list-private)"
+# The edit replaces the ingress rules too, so the one that 'box expose' adds for
+# each door is written again; without it the door times out (#312). Two boxes can
+# hold one address, and Incus refuses a rule that is there twice.
+if ! doors="$(doors)"; then
+  echo "ERROR: could not read which doors of 'box expose' are open, and writing the ACL" >&2
+  echo "       without them would shut them. Run this again: box setup-host" >&2
+  exit 1
+fi
+ingress="$(awk -v net="${BOX_GW%.*}." 'index($1, net) == 1 && !seen[$1, $2]++ {
+  printf "- action: allow\n  destination: %s/32\n  destination_port: \"%s\"\n  protocol: tcp\n  state: enabled\n", $1, $2 }' <<<"$doors")"
+while read -r ip port name; do
+  case "$ip" in ""|"${BOX_GW%.*}".*) continue ;; esac
+  echo "WARNING: the door of $name on its port $port does not answer: $name has no fixed address" >&2
+  echo "         in boxnet's subnet ($BOX_GW/24). Give it a free one, run this again, then restart it:" >&2
+  echo "           incus config device set $name eth0 ipv4.address=${BOX_GW%.*}.<n>; box setup-host; box restart $name" >&2
+done <<<"$doors"
 {
   printf 'description: ""\negress:\n- action: allow\n  destination: %s/32\n  state: enabled\n' "$BOX_GW"
   for blk in $private; do
     printf -- '- action: drop\n  destination: %s\n  state: enabled\n' "$(acl_drop_dest "$blk" "$BOX_GW")"
   done
-  printf 'ingress: []\n'
+  if [ -n "$ingress" ]; then printf 'ingress:\n%s\n' "$ingress"; else printf 'ingress: []\n'; fi
 } | incus network acl edit box-isolate
 network_set boxnet security.acls=box-isolate \
   security.acls.default.egress.action=allow \
