@@ -385,32 +385,8 @@ fi
 # a bare host went 84/84 green minutes after this doctor called it unfit.
 FRESH=0
 
-# 'incus network set', tried again while the old DNS service still holds the
-# address (#314). Each set makes Incus stop the bridge's dnsmasq and start a new
-# one at once; now and then the old socket is not free yet, the new one exits,
-# and Incus puts the old settings back. A second later it works. dnsmasq says why
-# in the daemon's language, so this goes by Incus's own words, which are never
-# translated. Four more tries at most; any other error fails here at once.
-# Incus clears the network's firewall rules before it starts dnsmasq and loads
-# them after, so a set that ends this way can leave the bridge without them.
-# host/setup-host.sh and drill/doctor.sh carry the same copy, and test/cli.sh
-# diffs the two.
-network_set() {   # network_set <network> <key=value...>
-  local try err
-  for try in 1 2 3 4 5; do
-    if err="$(incus network set "$@" 2>&1)"; then return 0; fi
-    case "$err" in
-      *"The DNS and DHCP service exited prematurely"*) ;;
-      *) printf '%s\n' "$err" >&2; return 1 ;;
-    esac
-    [ "$try" -lt 5 ] || break
-    echo "$1: its DNS service did not start, trying again ($try of 4)" >&2
-    sleep 1
-  done
-  printf '%s\n' "$err" >&2
-  echo "$1: its NAT and ACL rules may be missing until this succeeds: run it again" >&2
-  return 1
-}
+# shellcheck source=SCRIPTDIR/../host/network-set.sh
+. "$(dirname "$0")/../host/network-set.sh"
 
 head_ "Network — boxnet"
 if incus network show boxnet >/dev/null 2>&1; then
@@ -522,8 +498,7 @@ else
     no "the box-to-box drop is MISSING — boxes can reach each other"
     inf "an L3 ACL never sees frames switched between two ports of one bridge;"
     inf "the drop is an nft BRIDGE-family rule, and without it siblings are wide open."
-    inf "fix:  sudo /usr/local/sbin/box-firewall"
-    inf "      (or: sudo systemctl restart box-firewall.service)"
+    inf "fix:  sudo systemctl restart box-firewall"
   fi
 
   # What a box may reach on the host itself ends in a drop, with UFW or
@@ -615,12 +590,13 @@ if [ -d "${BOX_FIREWALL_D:-/etc/box/firewall.d}" ]; then
   else
     dropin_err="$(mktemp)"
     dropin_list="$(bash "$FW_BIN" --list-dropins 2>"$dropin_err" || true)"
-    # The files say what should be open, the live rules what is.
+    # The files say what should be open, the live rules what is: to the gateway of
+    # now, not to one that the bridge had before (#80).
     not_live=""
     while read -r proto port; do
-      grep -qF " $proto dport $port accept" <<<"$host_rules" || not_live="$not_live $proto/$port"
+      grep -qF " ip daddr ${live%/*} $proto dport $port accept" <<<"$host_rules" || not_live="$not_live $proto/$port"
     done <<<"$dropin_list"
-    if [ -n "$dropin_list" ] && [ -z "$host_rules" ]; then
+    if [ -n "$dropin_list" ] && { [ -z "$host_rules" ] || [ -z "$live" ]; }; then
       inf "listed, and not checked in the live rules: $(tr '\n' ',' <<<"$dropin_list" | sed 's/,$//; s/,/, /g')"
     elif [ -n "$dropin_list" ] && [ -n "$not_live" ]; then
       no "listed, but not open in the live rules:$not_live"

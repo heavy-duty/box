@@ -2144,8 +2144,9 @@ printf '\n  cloning a peer for the sibling probes…\n'
 # afterwards nothing on the host says how often a guest has been started.
 incus monitor --type=lifecycle --format=json >/tmp/peer-events.log 2>/dev/null </dev/null &
 MONITOR=$!
+t0=$SECONDS
 if mint_box /tmp/mint-peer.log --name peer --from archive/authed && wait_box peer; then
-  ok "peer minted from archive/authed and answering"
+  ok "peer minted from archive/authed and answering  ($((SECONDS - t0))s)"
 else
   no "peer clone failed or never answered — tail: $(mint_evidence /tmp/mint-peer.log)"
 fi
@@ -2417,7 +2418,7 @@ else
   # Assert OUR boxes are gone — not that the host is empty. The rm loop above
   # already embodies the discipline (only names the drill minted); demanding
   # 'no boxes yet' here would flag any pre-existing operator box as a failure.
-  leftover="$(box list 2>/dev/null | grep -E '^(drill|clone|archive|peer|tpl|codex|grok)([[:space:]]|$)' || true)"
+  leftover="$(box list 2>/dev/null | grep -E '^(drill|clone|archive|peer|twin|tpl|codex|grok)([[:space:]]|$)' || true)"
   [ -z "$leftover" ] && ok "teardown: every box the drill minted is gone" \
                      || no "a drill box survived teardown: $(printf '%s' "$leftover" | awk '{print $1}' | tr '\n' ' ')"
 fi

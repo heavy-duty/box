@@ -228,33 +228,32 @@ Idempotent. Installs Incus and creates the isolation stack: the `boxnet` NAT
 bridge (sibling-name resolution off, resolver pinned to public upstreams —
 `BOX_DNS` overrides), the `box-isolate` ACL (drops all RFC1918/CGNAT/
 link-local egress), the `box-profile` profile (port-isolated NICs — boxes can't
-reach each other), and firewall rules blocking instance → host. All rules
-re-apply at boot — no post-reboot ritual: `box-firewall-early.service` before
-Incus starts any box, and `box-firewall.service` after it, for what needs the
-bridge's address (the `firewall.d` ports and the doors of `box expose`). The
-second one starts the Incus daemon at every boot. If the first one fails, Incus
-still starts its boxes; the second one tries again, and `box doctor` says so.
-If boxnet itself comes up late at a boot (Incus tries a failed network again
-once a minute), those ports and doors stay shut until `sudo systemctl restart
-box-firewall`.
-After you turn UFW on, or reset it, and after a restart of Docker, run `sudo
-systemctl restart box-firewall`: box's holes in those two are gone until then.
+reach each other), and firewall rules blocking instance → host.
 
-Starting, restarting or reloading `nftables.service` loads
-`/etc/nftables.conf`, which on Debian first removes every rule on the host;
-stopping it removes them too. box's own rules are applied again right after
-each: `setup-host` puts a drop-in beside that service
-(`nftables.service.d/box.conf`) that restarts box's two units. So starting
-nftables starts those units, and with them Incus, in a rescue boot too. It does
-not put back Incus's rules: `sudo systemctl restart incus` (or `box
-setup-host`) does that for its network rules, which `box doctor` reports as
-missing until then, and `box restart <box>` for the doors of a box that had
-some. Until then boxes have no NAT, so no internet; box's own rules still keep
-them off private networks. A connection that a box opened to the host while
-box's rules were gone is cut when they are back. One can survive: where nothing
-on the host tracked connections until then, and the host's side of it keeps
-sending first. `box restart <box>` ends that one. So keep rules of your own in
-a file you load by itself.
+Two units apply those rules at every boot, with nothing for you to do:
+`box-firewall-early.service` before Incus starts any box, and
+`box-firewall.service` after it, for what needs the bridge's address (the
+`firewall.d` ports and the doors of `box expose`). The second one starts the
+Incus daemon at every boot; should the first one fail, Incus still starts its
+boxes, the second one tries again, and `box doctor` says so. A drop-in for
+`nftables.service` restarts both, and with them Incus if it is not running,
+whenever that service starts, stops, restarts or reloads, as each of those
+removes every rule on the host (Debian's `/etc/nftables.conf` begins with that).
+
+| After | Run |
+|---|---|
+| UFW turned on or reset, Docker installed, or boxnet up late at a boot (`box doctor` says so) | `sudo systemctl restart box-firewall` |
+| nftables started, stopped, restarted or reloaded | `sudo systemctl restart incus` (or `box setup-host`), then `box restart <box>` for each box with a door |
+
+Until Incus has its own rules back after such a change of nftables:
+
+- Boxes have no internet, as NAT is Incus's.
+- Private networks and the host stay closed to them, by box's own rules.
+- A connection that a box opened to the host while the rules were gone is cut,
+  except where nothing on the host tracked connections until then and the host's
+  side of it keeps sending first. `box restart <box>` ends that one.
+
+So keep nftables rules of your own in a file you load by itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 
@@ -1041,8 +1040,9 @@ git log --oneline -1                                    #   checkout — this co
                                                         #   the drill that will judge
 bash drill/doctor.sh    # read-only: is this host healthy and the stack live?
 bash drill/drill.sh     # FULL end-to-end — mutates the host; use a machine you own
-bash drill/wipe.sh      # scorched earth: strip BOTH name generations, images and
-                        #   (--purge-storage) the pool, so a run starts from bare
+bash drill/wipe.sh      # scorched earth: strip BOTH name generations and
+                        #   (--purge-storage) the pool and its images, so a run
+                        #   starts from bare
 ```
 
 To drill something other than latest `main` — a release ref, or a PR branch

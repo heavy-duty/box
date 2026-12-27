@@ -124,21 +124,14 @@ GW="$(ip -4 -o addr show dev "$NET" 2>/dev/null | awk '{ split($4, a, "/"); prin
 
 # --- What a box may reach on the host itself ---------------------------------
 #
-# DNS, DHCP and the drop-in ports, on every host, with or without UFW (#312).
-# With UFW active a packet has to pass both this chain and UFW's rules. Built
-# only without UFW, as it was, it was missing when UFW was turned off or could
-# not take a rule, and the host was open to every box.
+# DNS, DHCP and the drop-in ports, with or without UFW: UFW can be turned off, or
+# not take a rule (#312). With UFW active a packet has to pass both.
 #
-# Replaced on every run, not skipped when it is there, so that a rule changed by
-# a release lands.
-#
-# The accept of replies is load-bearing for 'box expose' (#55): the
-# door's traffic reaches the box masqueraded as the gateway, so the box's
-# REPLY arrives here as input on boxnet — a stateless drop eats it and the
-# door times out (drill-found). Boxes still cannot INITIATE toward the host:
-# a box-originated SYN is a NEW flow, and NEW is what the drop is for. Replies
-# only, by their direction: a connection that a box opened while these rules
-# were gone is established too, and must not outlive their return (#312).
+# Replies are accepted for 'box expose' (#55): a door's traffic reaches the box
+# masqueraded as the gateway, so the box's answer is input here, and without this
+# the door times out. By 'ct direction reply', because a connection that a box
+# opened while these rules were gone is established too, and must not outlive
+# their return (#312).
 #
 # Then, only what is sent to an address of the bridge itself, or broadcast, as
 # DHCP is. route_localnet (below) lets a box reach 127.0.0.0/8, and a resolver
@@ -146,9 +139,8 @@ GW="$(ip -4 -o addr show dev "$NET" 2>/dev/null | awk '{ split($4, a, "/"); prin
 # After the replies: a door's carry 127.0.0.1. The kernel looks the address up
 # for each packet, so the rule holds before the bridge has one.
 #
-# ONE TRANSACTION (#312): 'nft -f' applies all of it or none, so a reload
-# goes from the old rules to the new ones, and a load that fails leaves the
-# rules that were there.
+# One transaction, on every run: 'nft -f' applies all of it or none, so a rule
+# changed by a release lands, and a load that fails leaves the old ones (#312).
 rules="add table inet box
 add chain inet box input { type filter hook input priority -5 ; }
 flush chain inet box input
@@ -212,15 +204,9 @@ if [[ "$UFW_STATUS" == *"Status: active"* ]]; then
     # Allows only. What is not allowed is dropped by the chain above, and by
     # UFW's own default behind it. A deny here as well needs the allows above
     # it, and one failed 'ufw' call put it on top of them for good (#312).
-    # Converge, don't create-once (the ACL's own #86 lesson, applied to UFW): a
-    # bridge remapped off a colliding subnet (#80's escape hatch) must not keep
-    # its stale 'allow … to <old-gw> port 53' and never gain the live
-    # gateway's (box→gateway DNS dies). Drop the DNS allows aimed
-    # anywhere else, then ensure the live set: ufw skips a rule that already
-    # exists, so the re-run is a no-op and a fresh host gets exactly the
-    # rules it always did.
-    # Scanned off the same $UFW_STATUS snapshot the branch was decided from —
-    # see the capture above for why this is not a second `ufw status` call.
+    #
+    # A bridge moved off a colliding subnet (#80) must not keep its DNS allows for
+    # the old gateway: those go first. ufw skips a rule that already exists.
     for stale in $(printf '%s\n' "$UFW_STATUS" | awk -v net="$NET" -v gw="$GW" '
         $2 ~ /^53\// && $3 == "on" && $4 == net && $1 != gw { print $1 }' | sort -u); do
       ufw delete allow in on "$NET" to "$stale" port 53 proto tcp || true
@@ -288,9 +274,9 @@ add rule inet box expose-snat oifname $NET ip saddr 127.0.0.0/8 masquerade
 NFT
 
 # Docker rewrites FORWARD policy to DROP; DOCKER-USER is its escape hatch.
-if command -v docker >/dev/null && iptables -L DOCKER-USER -n >/dev/null 2>&1; then
-  iptables -C DOCKER-USER -i "$NET" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i "$NET" -j ACCEPT
-  iptables -C DOCKER-USER -o "$NET" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -o "$NET" -j ACCEPT
+if command -v docker >/dev/null && iptables -w -L DOCKER-USER -n >/dev/null 2>&1; then
+  iptables -w -C DOCKER-USER -i "$NET" -j ACCEPT 2>/dev/null || iptables -w -I DOCKER-USER -i "$NET" -j ACCEPT
+  iptables -w -C DOCKER-USER -o "$NET" -j ACCEPT 2>/dev/null || iptables -w -I DOCKER-USER -o "$NET" -j ACCEPT
 fi
 
 [ "$failed" -eq 0 ] || echo "box-firewall: a part of the rules could not be applied (see above); the other parts were" >&2

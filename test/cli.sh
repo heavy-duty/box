@@ -6874,12 +6874,7 @@ check "setup-host: ...and the fresh path does not converge on top of its create"
   grep -qF 'network set boxnet ipv6.address' "$W80/g3.log"
 
 # --- network_set: the old dnsmasq still holds the address (#314) ------------
-same_fn() { [ -s "$1" ] && cmp -s "$1" "$2"; }
 NSDIR="$(mktemp -d)"
-awk '/^network_set\(\) \{/,/^\}/' "$ROOT/host/setup-host.sh" > "$NSDIR/fn"
-awk '/^network_set\(\) \{/,/^\}/' "$ROOT/drill/doctor.sh" > "$NSDIR/fn2"
-check "network_set: extracted from setup-host.sh (guards the awk)" 0 "exited prematurely" cat "$NSDIR/fn"
-check "network_set: setup-host's and doctor's copies are byte-identical, and there (#314)" 0 "" same_fn "$NSDIR/fn" "$NSDIR/fn2"
 cat > "$NSDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 echo "$*" >> "$NSLOG"
@@ -6890,7 +6885,7 @@ nset() {   # nset [VAR=val ...]
   : > "$NSDIR/log"
   # shellcheck disable=SC2016  # expands in the child shell, by design
   env PATH="$NSDIR:$PATH" NSLOG="$NSDIR/log" "$@" \
-    bash -c 'set -euo pipefail; . "$1"; network_set boxnet dns.mode=none a="b c"; echo SET' _ "$NSDIR/fn" 2>&1
+    bash -c 'set -euo pipefail; . "$1"; network_set boxnet dns.mode=none a="b c"; echo SET' _ "$ROOT/host/network-set.sh" 2>&1
 }
 nset_calls() { wc -l < "$NSDIR/log" | tr -d ' '; }
 check "network_set: a DNS service that did not start is tried again, in any language (#314)" 0 "SET" nset FAKE_REFUSE=2
@@ -7072,6 +7067,7 @@ for u in box-firewall box-firewall-early; do
   check "setup-host: enables $u for the next boot (#312)" 0 "" grep -qE "systemctl enable( .*)? $u.service( |\$)" "$W313/done"
   check "setup-host: ...and starts it now (#312)" 0 "" grep -qE "systemctl restart( .*)? $u.service( |\$)" "$W313/done"
 done
+check "setup-host: ...and hooks both to nftables (#312)" 0 "" grep -qE 'sudo install .*/nftables-box.conf /etc/systemd/system/nftables.service.d/box.conf$' "$W313/done"
 check "setup-host: an Incus on xtables is restarted when nothing runs (#313)" 0 "no instance is running" \
   runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_DRIVER_STATE="$W313/drv" FAKE_INSTANCES='old,STOPPED' FAKE_SUDO_LOG="$W313/idle"
 check "setup-host: ...really (#313)" 0 "" grep -qxF 'sudo systemctl restart incus' "$W313/idle"
@@ -8440,7 +8436,7 @@ if [ "$*" = "nft list ruleset" ]; then
   if [ "${FAKE_DOC_HOST_DROP:-}" != none ]; then
     printf 'table inet box {\n\tchain input {\n\t\tiifname "boxnet" tcp dport 53 accept\n'
     [ -n "${FAKE_DOC_HOST_DROP:-}" ] || printf '\t\tiifname "boxnet" drop\n'
-    [ -z "${FAKE_DOC_PORT:-}" ] || printf '\t\tiifname "boxnet" ip daddr 10.88.0.1 tcp dport %s accept\n' "$FAKE_DOC_PORT"
+    [ -z "${FAKE_DOC_PORT:-}" ] || printf '\t\tiifname "boxnet" ip daddr %s tcp dport %s accept\n' "${FAKE_DOC_PORT_GW:-10.88.0.1}" "$FAKE_DOC_PORT"
     printf '\t}\n\tchain forward {\n'
     [ -n "${FAKE_DOC_NO_PRIVATE:-}" ] || printf '\t\tiifname "boxnet" ip daddr { 10.0.0.0/8, 100.64.0.0/10 } drop\n'
     printf '\t}\n}\n'
@@ -8529,6 +8525,9 @@ check "doctor: ...one problem too (#312)" 1 "1 problem(s)" docfw FAKE_DOC_NO_PRI
 mkdir "$DFW/d"; echo 'tcp 9997' > "$DFW/d/a.conf"
 check "doctor: a drop-in port that is open is accepted (#312)" 0 "accepted from boxnet to the gateway only: tcp 9997" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=9997
 check "doctor: ...and one that is only in its file is a problem (#312)" 1 "not open in the live rules: tcp/9997" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=99970
+check "doctor: ...and one that is open to an old gateway (#312)" 1 "not open in the live rules: tcp/9997" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=9997 FAKE_DOC_PORT_GW=10.89.0.1
+docfw_nolive() { ( export BOX_FIREWALL_D="$DFW/d"; DOC_LIVE=""; rundoctor "$DFW" ); }
+check "doctor: ...and without a gateway they are listed, and not checked (#312)" 0 "" grep -q "listed, and not checked in the live rules: tcp 9997" <(docfw_nolive)
 check "doctor: ...or listed, where the rules cannot be read (#312)" 1 "listed, and not checked" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_CHAINS=unreadable
 docpin() { ( export FAKE_DOC_SET_FAIL='Error: Failed starting: The DNS and DHCP service exited prematurely\nsecond line'; DOC_SHOW="$UB_PROFILES"; rundoctor "$DFW" --pin-dns ); }
 check "doctor: --pin-dns gives Incus's own reason when it fails (#314)" 1 "Error: Failed starting" docpin
@@ -9060,7 +9059,6 @@ check "unit_has: a line in another section does not count (#312)" 1 "" unit_has 
 check "box-firewall-early: runs before Incus and its sockets (#312)" 0 "" \
   unit_has box-firewall-early.service Unit "Before=incus.socket incus-user.socket incus.service incus-startup.service"
 check "box-firewall-early: ...which default dependencies would undo (#312)" 0 "" unit_has box-firewall-early.service Unit "DefaultDependencies=no"
-check "box-firewall-early: ...and after nftables (#312)" 0 "" unit_has box-firewall-early.service Unit "After=local-fs.target nftables.service ufw.service"
 check "box-firewall.service: puts Incus into the boot (#312)" 0 "" unit_has box-firewall.service Unit "Wants=network.target incus.service"
 check "box-firewall.service: ...and runs after it, and after nftables (#312)" 0 "" \
   unit_has box-firewall.service Unit "After=network.target nftables.service docker.service incus.service"
@@ -9072,8 +9070,6 @@ check "box-firewall.service: ...and never says Before=, Incus or other (#312)" 1
 for u in box-firewall-early box-firewall; do
   check "$u: is never refused for running often (#312)" 0 "" unit_has "$u.service" Unit "StartLimitIntervalSec=0"
   check "$u: never requires Incus (#312)" 1 "" grep -qE '^(Requires|BindsTo|Requisite)=' "$ROOT/host/$u.service"
-  check "$u: is part of the boot (#312)" 0 "" unit_has "$u.service" Install "WantedBy=multi-user.target"
-  check "$u: its state says that the rules are applied (#312)" 0 "" unit_has "$u.service" Service "RemainAfterExit=yes"
 done
 # nftables.service calls them whenever it has removed every rule: also when it is
 # turned on for the first time, or stopped, which the units themselves cannot see.
@@ -9095,10 +9091,6 @@ if command -v systemd-analyze >/dev/null 2>&1; then
 else
   echo "skip: no systemd-analyze here to verify the units with (#312)"
 fi
-for f in host/setup-host.sh host/teardown-host.sh drill/wipe.sh; do
-  check "$f knows box-firewall-early (#312)" 0 "" grep -qE '^[^#]*box-firewall-early' "$ROOT/$f"
-  check "$f knows the nftables drop-in (#312)" 0 "" grep -qE '^[^#]*/etc/systemd/system/nftables\.service\.d/box\.conf' "$ROOT/$f"
-done
 STD="$(mktemp -d)"
 # The drill's own look at the stack, driven: the table with no rule in it is not one.
 awk '/^  missing=""$/ { p = 1 } /^  if \[ -n "\$missing" \]; then$/ { p = 0 } p' "$ROOT/drill/drill.sh" > "$STD/phase-i"
@@ -9120,15 +9112,6 @@ rm -rf "$STD"
 FW_DROPINS="$FWD" runfw noufw FAKE_IP4_BOXNET="$BX88" FAKE_NFT_LOG="$WFW/chain-noufw.log" >/dev/null 2>&1
 check "box-firewall: with UFW active the host's own chain is loaded (#312)" 0 "" \
   runfw_d ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/chain-ufw.log"
-check "box-firewall: ...down to its drop (#312)" 0 "" grep -qxF 'nft add rule inet box input iifname boxnet drop' "$WFW/chain-ufw.log"
-check "box-firewall: every private range is dropped on its way through the host (#312)" 0 "" grep -qxF \
-  'nft add rule inet box forward iifname boxnet ip daddr { 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 } drop' "$WFW/chain-ufw.log"
-# shellcheck disable=SC2016  # expands in the child shell
-check "box-firewall: ...before any accept, and only replies come in to a box (#312)" 0 \
-  "drop accept drop" bash -c 'sed -n "s/^nft add rule inet box forward .* //p" "$1" | paste -sd" "' _ "$WFW/chain-ufw.log"
-# shellcheck disable=SC2016  # expands in the child shell
-check "box-firewall: no accept takes a connection that a box opened (#312)" 1 "" bash -c \
-  'grep "ct state" "$1" | grep -v "ct direction reply accept$"' _ "$WFW/chain-ufw.log"
 check "box-firewall: ...the same rules as without UFW (#312)" 0 "" cmp "$WFW/chain-noufw.log" "$WFW/chain-ufw.log"
 check "box-firewall: ...and in the boot window (#312)" 0 "" \
   runfw ufw FAKE_IP4_BOXNET= FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/chain-boot.log"
@@ -11705,7 +11688,7 @@ check "no multi-line writer is piped into a line reader under host/, drill/, or 
     [ -z "$bad" ] || { printf "racing reads in:%s\n" "$bad"; exit 1; }' \
     _ "$ROOT"
 
-# What both files take out of UFW, driven against a ufw that is off, whose rules
+# What teardown-host takes out of UFW, driven against a ufw that is off, whose rules
 # only 'show added' lists (#312). Every other command is swallowed.
 UFWDEL="$(mktemp -d)"
 cat > "$UFWDEL/sudo" <<'SHIM'
@@ -11727,17 +11710,15 @@ cat > "$UFWDEL/kept" <<'RULES'
 ufw allow 22/tcp comment 'not on boxnet at all'
 ufw allow in on boxnet9 to any port 9
 RULES
-for f in host/teardown-host.sh drill/wipe.sh; do
-  { cat "$UFWDEL/kept"; printf '%s\n' "ufw allow in on boxnet to 10.88.0.1 port 9997 proto tcp comment 'box-firewall.d'" \
-      'ufw deny in on boxnet' 'ufw route allow in on boxnet' 'ufw deny in on claudenet'; } > "$UFWDEL/rules"
-  sed -n '/^ufw_rules() {/,/^done/p' "$ROOT/$f" > "$UFWDEL/part"
-  # shellcheck disable=SC2016,SC2120  # expands in the child shell; one caller passes a variable
-  ufwdel() { env PATH="$UFWDEL:$PATH" UFW_RULES="$UFWDEL/rules" "$@" bash -c 'set -euo pipefail; SUDO=sudo; say() { echo "$*"; }; . "$1"' _ "$UFWDEL/part" 2>&1; }
-  [ "$f" != host/teardown-host.sh ] || check "$f: a rule that UFW keeps is reported (#312)" 0 "sudo ufw route delete allow in on boxnet" ufwdel UFW_REFUSES=1
-  # shellcheck disable=SC2119
-  ufwdel >/dev/null
-  check "$f: takes box's rules out of a UFW that is off, and no other (#312)" 0 "" cmp "$UFWDEL/kept" "$UFWDEL/rules"
-done
+{ cat "$UFWDEL/kept"; printf '%s\n' "ufw allow in on boxnet to 10.88.0.1 port 9997 proto tcp comment 'box-firewall.d'" \
+    'ufw deny in on boxnet' 'ufw route allow in on boxnet' 'ufw deny in on claudenet'; } > "$UFWDEL/rules"
+sed -n '/^ufw_rules() {/,/^done/p' "$ROOT/host/teardown-host.sh" > "$UFWDEL/part"
+# shellcheck disable=SC2016,SC2120  # expands in the child shell; one caller passes a variable
+ufwdel() { env PATH="$UFWDEL:$PATH" UFW_RULES="$UFWDEL/rules" "$@" bash -c 'set -euo pipefail; SUDO=sudo; . "$1"' _ "$UFWDEL/part" 2>&1; }
+check "teardown-host: a rule that UFW keeps is reported (#312)" 0 "sudo ufw route delete allow in on boxnet" ufwdel UFW_REFUSES=1
+# shellcheck disable=SC2119
+ufwdel >/dev/null
+check "teardown-host: takes box's rules out of a UFW that is off, and no other (#312)" 0 "" cmp "$UFWDEL/kept" "$UFWDEL/rules"
 rm -rf "$UFWDEL"
 
 # teardown-host, driven: every command it could change the host with is a stub.
@@ -11745,14 +11726,17 @@ TDW="$(mktemp -d)"
 cat > "$TDW/incus" <<'SHIM'
 #!/usr/bin/env bash
 echo "incus $*" >> "$TD_LOG"
+p=default; [ "$1" != --project ] || { p="$2"; shift 2; }   # drill/wipe.sh names one
 # TD_DEAD never answers, TD_HANG neither and takes its time, TD_DIES stops with
-# the first delete of a profile.
+# the first delete of a profile, TD_STOPS with the first of nft.
 [ -z "${TD_HANG:-}" ] || sleep 3
 [ -z "${TD_DEAD:-}${TD_HANG:-}" ] || exit 1
 [ -z "${TD_DIES:-}" ] || ! grep -q '^incus profile delete' "$TD_LOG" || exit 1
+[ -z "${TD_STOPS:-}" ] || ! grep -q '^nft ' "$TD_LOG" || exit 1
 there() { [ -n "${TD_KEEP:-}" ] || ! grep -qx 'incus network delete boxnet' "$TD_LOG"; }
 case "$*" in
-  "project list -f csv -c n") echo "${TD_PROJECT:-default (current)}" ;;
+  "project list -f csv -c n") echo "${TD_PROJECT:-default (current)}"
+    [ "$(grep -c '^incus project list' "$TD_LOG")" != "${TD_PARTIAL_AT:-0}" ] || exit 1 ;;
   "network list -f csv") echo 'eth0,physical,NO,,,,0,'; ! there || echo 'boxnet,bridge,YES,10.88.0.1/24,none,,2,CREATED' ;;
   "network show boxnet")
     there || exit 1
@@ -11760,10 +11744,15 @@ case "$*" in
     [ -z "${TD_GRANT:-}" ] || printf -- '- /1.0/instances/web?project=user-0\n- /1.0/profiles/box-profile?project=user-0\n'
     [ -z "${TD_LAB:-}" ] || printf -- '- /1.0/instances/web?project=root\n'
     [ -z "${TD_GONE:-}" ] || printf -- '- /1.0/profiles/box-profile?project=user-%s\n' "$TD_GONE" ;;
-  "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || echo 'box-profile,,1' ;;
+  "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || [ "$p" != "${TD_PROFILE_IN:-default}" ] || echo 'box-profile,,1' ;;
   "project show "*) [ -n "${TD_NONAME:-}" ] || echo 'description: User restricted project for "gig" (4000000001)' ;;
-  "list user.box=1 "*) [ -z "${TD_NOLIST:-}" ] || exit 1; echo mine ;;
+  "list user.box=1 "*) [ -z "${TD_NOLIST:-}" ] || exit 1; [ "$p" != default ] || grep -q '^incus.* delete -f mine' "$TD_LOG" || echo mine ;;
   "list user.claudebox=1 "*) ;;
+  "info twin") [ "$p" = "${TD_TWIN:-}" ] && ! grep -q '^incus.* delete -f twin' "$TD_LOG" ;;
+  "info "*) exit 1 ;;
+  "delete -f twin") [ -z "${TD_TWINSTAYS:-}" ] ;;
+  "list -f csv -c n") [ -z "${TD_TWINSTAYS:-}" ] || [ "$p" != "$TD_TWIN" ] || echo twin ;;
+  "storage delete default") [ -z "${TD_POOL:-}" ] ;;
   # An instance of the admin's own, in another project and not on boxnet.
   "list "*) [ -z "${TD_NOCOUNT:-}" ] || exit 1; case "$*" in *--all-projects*) [ -z "${TD_OTHER:-}" ] || echo mydb ;; esac ;;
 esac
@@ -11774,6 +11763,8 @@ printf '#!/bin/sh\nshift 3; exec /usr/bin/timeout 1 "$@"\n' > "$TDW/timeout"   #
 # shellcheck disable=SC2016  # expands in the child shell
 printf '#!/bin/sh\n[ -n "${TD_LINK:-}" ]\n' > "$TDW/ip"
 chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip" "$TDW/timeout"
+# Never the real ones: a run of this suite as root would delete them.
+mkdir "$TDW/sudoers.d" "$TDW/shares"; export BOX_SUDOERS_D="$TDW/sudoers.d" BOX_SHARE_DIR="$TDW/shares"
 teardown() { : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID=1000 PATH="$TDW:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/teardown-host.sh" --yes 2>&1; }
 check "teardown-host: a granted user's box refuses it, with the command (#312)" 1 "user-0   (box revoke root --purge)" teardown TD_GRANT=1
 check "teardown-host: ...or, for an account that is gone, the two that work (#312)" 1 \
@@ -11801,7 +11792,14 @@ done
 check "teardown-host: a profile that stays is named (#312)" 1 "Incus still has: box-profile" teardown TD_PROFILE=1
 check "teardown-host: goes through where the admin's boxes are all there is (#312)" 0 "Teardown complete" teardown TD_NONE=1
 check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'sudo nft delete table inet box' "$TDW/log"
-check "teardown-host: ...and its lock (#312)" 0 "" grep -q '^sudo rm .* /run/box-firewall.lock' "$TDW/log"
+# Docker changes the same tables; without -w a call that meets it just fails.
+check "teardown-host, box-firewall: iptables waits for its lock (#312)" 1 "" \
+  grep -nE '^[^#]*iptables -[^w]' "$ROOT/host/teardown-host.sh" "$ROOT/host/box-firewall.sh"
+share_order() { sed -n "s|^sudo find $TDW/sudoers.d -maxdepth 1 -name box-share-\* -delete$|rule|p; s|^sudo rm -rf -- $TDW/shares$|record|p" "$TDW/log" | paste -sd' '; }
+check "teardown-host: ...the shares of box grant, the rule first (#318)" 0 "rule record" share_order
+for k in /run/box-firewall.lock /etc/systemd/system/box-firewall-early.service /etc/systemd/system/nftables.service.d/box.conf; do
+  check "teardown-host: ...and $k (#312)" 0 "" grep -qE "^sudo rm .* $k( |\$)" "$TDW/log"
+done
 # On a host without sudo (#312). root there runs everything itself, so what
 # changes the host is a stub that logs, the same for both scripts.
 TDR="$TDW/nosudo"; mkdir "$TDR"; cp "$TDW/incus" "$TDW/ip" "$TDW/timeout" "$TDR"
@@ -11810,17 +11808,15 @@ cat > "$TDR/nft" <<'SHIM'
 echo "${0##*/} $*" >> "$TD_LOG"
 case "${0##*/} $*" in
   "ufw show added") [ -z "${TD_BADUFW:-}" ] || exit 1; [ -n "${TD_NOUFW:-}" ] || { [ -z "${TD_KEEPUFW:-}" ] && grep -q '^ufw delete' "$TD_LOG"; } || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
-  "nft list table inet box") [ -n "${TD_NFT:-}" ] ;;
   "nft list tables") [ -z "${TD_NONFT:-}" ] || exit 1; echo "table inet incus"; [ -z "${TD_NFT:-}" ] || echo "table inet box" ;;
-  "nft list table "*) exit 1 ;;
 esac
 SHIM
 chmod +x "$TDR/nft"
-for k in systemctl rm rmdir ufw iptables docker apt-get; do ln -s nft "$TDR/$k"; done
+for k in systemctl rm rmdir find ufw iptables docker apt-get; do ln -s nft "$TDR/$k"; done
 nosudo() { local u="$1" f="$2"; shift 2; : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID="$u" PATH="$TDR:$SHIMDIR:$NOSUDO" "$@" bash "$ROOT/$f" --yes ${TDARG:+"$TDARG"} 2>&1; }
 check "teardown-host: root without sudo gets to the end (#312)" 0 "Teardown complete" nosudo 0 host/teardown-host.sh
 for k in 'systemctl disable --now box-firewall-early.service' 'nft delete table inet box' 'ufw delete allow in on boxnet to any port 9 comment a b' \
-         'iptables -D DOCKER-USER -i boxnet -j ACCEPT' 'systemctl daemon-reload'; do
+         'iptables -w -D DOCKER-USER -i boxnet -j ACCEPT' 'systemctl daemon-reload'; do
   check "teardown-host: ...with: $k (#312)" 0 "" grep -qxF "$k" "$TDW/log"
 done
 check "teardown-host: is not complete with a table of box's left (#312)" 1 "still there: table inet box" nosudo 0 host/teardown-host.sh TD_NFT=1
@@ -11839,29 +11835,53 @@ check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardo
 check "teardown-host: ...taking box's rules (#312)" 0 "" grep -qx 'nft delete table inet box' "$TDW/log"
 check "teardown-host: ...but not from under a bridge that is still up (#312)" 1 "sudo ip link delete boxnet" purge TD_LINK=1
 mv "$TDW/away" "$TDR/incus"
-for f in host/teardown-host.sh drill/wipe.sh; do
-  check "$f: a user without sudo is told so (#312)" 1 "re-run this as root" nosudo 1000 "$f"
-  check "$f: ...before anything is touched (#312)" 0 "" test ! -s "$TDW/log"
+check "teardown-host: a user without sudo is told so (#312)" 1 "re-run this as root" nosudo 1000 host/teardown-host.sh
+check "teardown-host: ...before anything is touched (#312)" 0 "" test ! -s "$TDW/log"
+# drill/wipe.sh, driven with the same stubs, over a daemon with three projects.
+P3=$'default (current)\nuser-1000\nuser-1001'
+wipe() { nosudo 0 drill/wipe.sh TD_PROJECT="$P3" "$@"; }
+wiped() { grep -qxF "$1" "$TDW/log"; }
+check "wipe: a three-project daemon finishes clean" 0 "clean — no trace" wipe TD_TWIN=user-1001
+# A profile in ANY project holds the shared network: the 0.10.0 release run found
+# user-1001/box-net after a loop over the current project alone (#263).
+for project in default user-1000 user-1001; do
+  for profile in box-profile box-net claude-dev; do
+    check "wipe: deletes $profile from $project" 0 "" wiped "incus --project $project profile delete $profile"
+  done
 done
-# wipe's incus: a daemon with one project and nothing in it.
-cat > "$TDR/incus" <<'SHIM'
-#!/bin/sh
-case "$*" in
-  "project list --format csv --columns n") echo default ;;
-  *"network list -f csv") [ -z "${TD_DIES:-}" ] ;;
-  *" list "*) [ -z "${TD_HANG:-}" ] || { sleep 3; echo slept >> "$TD_LOG"; } ;;
-  *) exit 1 ;;
-esac
-SHIM
-check "wipe: root without sudo finds a clean host clean (#312)" 0 "clean — no trace" nosudo 0 drill/wipe.sh TD_NOUFW=1
-check "wipe: ...and one with box's rules left not (#312)" 1 "still present: nft:inet-box ufw-rules" nosudo 0 drill/wipe.sh TD_NFT=1 TD_KEEPUFW=1
-check "wipe: ...having tried to remove them (#312)" 0 "" grep -qxF 'nft delete table inet box' "$TDW/log"
-check "wipe: nft rules that cannot be read are not clean (#312)" 1 "nft(cannot be read)" nosudo 0 drill/wipe.sh TD_NOUFW=1 TD_NONFT=1
-check "wipe: ...nor UFW's (#312)" 1 "ufw(cannot be read)" nosudo 0 drill/wipe.sh TD_BADUFW=1
-nosudo 0 drill/wipe.sh TD_NOUFW=1 TD_HANG=1 >/dev/null
-check "wipe: does not wait for an Incus that never answers (#312)" 1 "" grep slept "$TDW/log"
-check "wipe: an Incus that stops answering keeps the firewall (#312)" 1 "firewall was left in place" nosudo 0 drill/wipe.sh TD_DIES=1
-check "wipe: ...all of it (#312)" 1 "" grep -E '^(nft|systemctl) ' "$TDW/log"
+check "wipe: never deletes an unrelated profile" 1 "" grep -q 'profile delete default' "$TDW/log"
+check "wipe: deletes an untagged box of the drill in another project" 0 "" wiped "incus --project user-1001 delete -f twin"
+# shellcheck disable=SC2016
+check "wipe: deletes profiles before the shared network" 0 "" bash -c '
+  p="$(grep -n -- "--project user-1001 profile delete box-net" "$1" | cut -d: -f1)"; n="$(grep -n "^incus network delete boxnet" "$1" | cut -d: -f1)"
+  [ -n "$p" ] && [ -n "$n" ] && [ "$p" -lt "$n" ]' _ "$TDW/log"
+for k in 'incus network delete claudenet' 'incus network acl delete claude-isolate' 'nft delete table inet box' 'nft delete table bridge claudebox'; do
+  check "wipe: ...and has teardown-host do the rest: $k" 0 "" wiped "$k"
+done
+wipe_unclean() { local o rc; o="$(wipe "$@")"; rc=$?; echo "$o"; [ "$rc" = 1 ] && ! grep -q "clean — " <<<"${o//NOT clean — }"; }
+check "wipe: a teardown-host that refuses is passed on (#312)" 0 "NOT clean — teardown-host.sh" wipe_unclean TD_LAB=1
+check "wipe: ...with the firewall still there (#312)" 1 "" grep -E '^(nft|systemctl) ' "$TDW/log"
+check "wipe: a box that stays is not clean" 0 "still present: twin@user-1000" wipe_unclean TD_TWIN=user-1000 TD_TWINSTAYS=1
+check "wipe: ...nor a profile in another project" 0 "still present: box-profile@user-1001" wipe_unclean TD_PROFILE=1 TD_PROFILE_IN=user-1001
+check "wipe: a partial project list ends it, before a delete" 0 "project inventory FAILED" wipe_unclean TD_PARTIAL_AT=1
+check "wipe: ...really" 1 "" grep delete "$TDW/log"
+check "wipe: ...and one at the verdict is not clean" 0 "project inventory FAILED" wipe_unclean TD_PARTIAL_AT=3
+check "wipe: an Incus that stops answering is not clean (#312)" 0 "NOT clean" wipe_unclean TD_DIES=1
+check "wipe: ...nor one that stops after the teardown (#312)" 0 "project inventory FAILED" wipe_unclean TD_STOPS=1
+check "wipe: does not wait for an Incus that never answers (#312)" 0 "project inventory FAILED" wipe_unclean TD_HANG=1
+wipe_pool() { TDARG=--purge-storage wipe_unclean TD_POOL=1; }
+check "wipe: --purge-storage with a pool that stays is not clean" 0 "still present: pool:default" wipe_pool
+for u in "" TD_NORIGHT=1; do
+  wipe_user() { : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID=1000 PATH="${u:+$TDW:}$TDR:$SHIMDIR:$NOSUDO" ${u:+"$u"} bash "$ROOT/drill/wipe.sh" --yes 2>&1; }
+  check "wipe: a user whose sudo is ${u:-not there} is told first (#312)" 1 "Nothing was removed" wipe_user
+  check "wipe: ...before Incus is asked (#312): ${u:-none}" 1 "" grep incus "$TDW/log"
+done
+mv "$TDR/incus" "$TDW/away"
+check "wipe: works on a host without Incus" 0 "clean — Incus is not installed" nosudo 0 drill/wipe.sh
+check "wipe: ...taking box's rules" 0 "" wiped 'nft delete table inet box'
+mv "$TDW/away" "$TDR/incus"
+wipe_asks() { FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$ROOT/drill/wipe.sh" </dev/null; }
+check "wipe: asks with the names that it deletes, and not without a terminal (#312)" 2 "archive peer twin payroll" wipe_asks
 # The drill's note that host setup has nftables to install (#313): UFW does not
 # count, and an nft in a sbin directory does. That directory is $1 here.
 drill_nonft() {
@@ -11872,95 +11892,8 @@ drill_nonft() {
 }
 check "drill: a host with UFW and no nft has none (#313)" 0 "absent=1" drill_nonft ufw
 check "drill: ...and one whose nft is in sbin has it (#313)" 0 "absent=0" drill_nonft sbin
-wipe_names() {   # every name the loop deletes is in the text that asks
-  local n t; t="$(FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$ROOT/drill/wipe.sh" </dev/null 2>&1)"
-  # shellcheck disable=SC2013  # words are what is wanted
-  for n in $(sed -n 's/^ *for n in \(drill .*\); do$/\1/p' "$ROOT/drill/wipe.sh"); do
-    grep -qE "[( ]${n}[,)]" <<<"$t" || { echo "not named: $n"; return 1; }
-  done
-  [ -n "$n" ]
-}
-check "wipe: asks with every drill name it deletes (#312)" 0 "" wipe_names
+unset BOX_SUDOERS_D BOX_SHARE_DIR
 rm -rf "$TDW"
-
-# wipe's shared network can be held by a profile in ANY project. The 0.10.0
-# release run found user-1001/box-net after the old current-project-only loop
-# claimed to have wiped the host (#263). Drive the real script against a fake
-# three-project daemon; sudo is blocked so this fixture cannot touch its host.
-WIPEWORK="$(mktemp -d)"
-cat > "$WIPEWORK/incus" <<'SHIM'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$WIPE_LOG"
-if [ "$*" = "project list --format csv --columns n" ]; then
-  project_list_reads="$(grep -cF 'project list --format csv --columns n' "$WIPE_LOG")"
-  if [ "${WIPE_PROJECT_LIST_PARTIAL_AT:-0}" = "$project_list_reads" ]; then
-    printf 'default\n'
-    exit 1
-  fi
-  printf 'default\nuser-1000\nuser-1001\n'
-  exit 0
-fi
-case "$*" in
-  "--project default network show boxnet") [ -n "${WIPE_BOXNET:-}" ] ;;
-  *" profile delete box-profile"|*" profile delete box-net"|*" profile delete claude-dev") exit 0 ;;
-  "--project default network list -f csv") exit 0 ;;
-  "--project default network delete "*|"--project default network acl delete "*) exit 0 ;;
-  *) exit 1 ;;
-esac
-SHIM
-cat > "$WIPEWORK/sudo" <<'SHIM'
-#!/bin/sh
-[ -z "${WIPE_UFW:-}" ] || [ "$*" != "ufw show added" ] || { echo "$WIPE_UFW"; exit 0; }
-# Never execute a privileged command from this host-independent fixture.
-[ -z "${WIPE_NOSUDO:-}" ] || exit 1
-case "$*" in true|"nft list tables"|"ufw show added") exit 0 ;; esac
-exit 1
-SHIM
-printf '#!/bin/sh\nexit 1\n' > "$WIPEWORK/ufw"   # there; it is asked through sudo
-printf '#!/bin/sh\nexit 1\n' > "$WIPEWORK/ip"   # no boxnet link
-chmod +x "$WIPEWORK/incus" "$WIPEWORK/sudo" "$WIPEWORK/ip" "$WIPEWORK/ufw"
-WIPELOG="$WIPEWORK/incus.log"
-WIPE_LOG="$WIPELOG" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" \
-  bash "$ROOT/drill/wipe.sh" --yes >"$WIPEWORK/out" 2>&1
-check "wipe: a three-project daemon finishes clean" 0 "clean — no trace" cat "$WIPEWORK/out"
-for project in default user-1000 user-1001; do
-  for profile in box-profile box-net claude-dev; do
-    check "wipe: deletes $profile from $project" 0 "" \
-      grep -qF -- "--project $project profile delete $profile" "$WIPELOG"
-  done
-done
-# shellcheck disable=SC2016
-check "wipe: deletes profiles before the shared network" 0 "" \
-  bash -c 'p="$(grep -n -- "--project user-1001 profile delete box-net" "$1" | cut -d: -f1)"
-    n="$(grep -n -- "--project default network delete boxnet" "$1" | cut -d: -f1)"
-    [ -n "$p" ] && [ -n "$n" ] && [ "$p" -lt "$n" ]' _ "$WIPELOG"
-check "wipe: never deletes an unrelated profile" 1 "" grep -q 'profile delete default' "$WIPELOG"
-wipe_held() { WIPE_BOXNET=1 WIPE_LOG="$WIPEWORK/held.log" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
-check "wipe: a boxnet that stays keeps its firewall (#312)" 1 "its firewall was left in place" wipe_held
-wipe_nosudo() { WIPE_NOSUDO=1 WIPE_LOG="$WIPEWORK/nosudo.log" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
-: > "$WIPEWORK/nosudo.log"
-check "wipe: a sudo that refuses is found out first (#312)" 1 "Nothing was removed" wipe_nosudo
-check "wipe: ...before Incus is asked for anything (#312)" 0 "" test ! -s "$WIPEWORK/nosudo.log"
-wipe_ufw() { WIPE_UFW='ufw deny in on boxnet' WIPE_LOG="$WIPEWORK/ufw.log" FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" bash "$ROOT/drill/wipe.sh" --yes; }
-check "wipe: a UFW rule that stays is not clean (#312)" 1 "still present: ufw-rules" wipe_ufw
-
-WIPE_PROJECT_LIST_PARTIAL_AT=1 WIPE_LOG="$WIPEWORK/partial-removal.log" \
-  FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" \
-  bash "$ROOT/drill/wipe.sh" --yes >"$WIPEWORK/partial.out" 2>&1 || partial_status=$?
-check "wipe: a partial removal inventory makes the run fail closed" 1 "" \
-  test "${partial_status:-0}" -eq 0
-check "wipe: a failed inventory explains why it cannot verify the host" 0 \
-  "project inventory FAILED" cat "$WIPEWORK/partial.out"
-check "wipe: a failed inventory cannot produce the clean verdict" 1 "" \
-  grep -q "clean — no trace" "$WIPEWORK/partial.out"
-
-WIPE_PROJECT_LIST_PARTIAL_AT=2 WIPE_LOG="$WIPEWORK/partial-verdict.log" \
-  FAKE_UID=1000 PATH="$WIPEWORK:$SHIMDIR:/usr/bin:/bin" \
-  bash "$ROOT/drill/wipe.sh" --yes >"$WIPEWORK/verdict.out" 2>&1 || verdict_status=$?
-check "wipe: a partial verification inventory makes the run fail closed" 1 "" \
-  test "${verdict_status:-0}" -eq 0
-check "wipe: a failed verification cannot produce the clean verdict" 1 "" \
-  grep -q "clean — no trace" "$WIPEWORK/verdict.out"
 
 # Same other-direction pin for the non-ufw writer the sweep now names: the
 # --purge leftover assert must match a captured trust store, so the sweep

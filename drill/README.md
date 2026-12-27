@@ -36,7 +36,7 @@ never executed used to report a clean sweep, and does not any more (#153).
 Roughly 20–40 minutes, most of it cold boxes.
 
 Boxes it creates and deletes by name: `drill`, `clone`, `archive`, `peer`,
-`tpl`, plus the throwaway `cbprobe`, `cbcopy`,
+`twin`, `tpl`, plus the throwaway `cbprobe`, `cbcopy`,
 `cbnotours` and `payroll` probes. The per-role `codex` and `grok` mints went
 with #214: they proved a payload box no longer installs. It refuses to touch any other instance,
 including an operator's own boxes on a shared host.
@@ -247,6 +247,23 @@ If the host has no `/dev/kvm`, box falls back to container mode. The drill
 still runs, but it declares the VM probe it did not run and says loudly that
 **the VM trust boundary was not validated** rather than passing quietly on a
 weaker one.
+
+**A reboot of the host.** The drill runs on the host that would go down, so
+this is a manual step (#312). On a host where the drill has passed, open a door
+and a drop-in port, reboot, and look whether both are there without help:
+
+```sh
+box new --name boot --autostart && box expose boot 8000
+echo 'tcp 9997' | sudo tee /etc/box/firewall.d/boot.conf
+sudo reboot
+# after it, before anything else:
+systemctl status box-firewall-early box-firewall   # both active (exited)
+box doctor                                         # fit, 9997 among the open ports
+box exec boot -- sh -c 'setsid python3 -m http.server 8000 >/dev/null 2>&1 </dev/null &'
+curl -sS -m 5 -o /dev/null http://127.0.0.1:8000 && echo "the door answers"
+box rm boot --force; sudo rm /etc/box/firewall.d/boot.conf
+sudo systemctl restart box-firewall
+```
 
 ## Why it exists
 
