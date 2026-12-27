@@ -3667,7 +3667,8 @@ case "$*" in
   list*) n="$(cat "$RSTATE/tries")"
          if [ "$n" -gt 0 ] && [ "${FAKE_LIST_BLINKS:-0}" -ge "$(grep -c '^list' "$RSTATE/log")" ]; then exit 1; fi
          [ "${FAKE_LIST_DEAD:-999}" -gt "$n" ] || { echo "Error: no daemon here" >&2; exit 1; }
-         [ "$2" = "${FAKE_REMOTE:-}^work\$" ] || exit 0
+         if [ -n "${FAKE_REMOTE:-}" ]; then [ "$2" = "$FAKE_REMOTE" ] || exit 0; shift; fi
+         [ "$2" = "^work\$" ] || exit 0
          if [ "$n" -ge "${FAKE_REMADE_AFTER:-999}" ]; then echo work,uuid-2
          elif [ ! -e "$RSTATE/gone" ]; then echo work,uuid-1; fi ;;
 esac
@@ -3696,14 +3697,14 @@ check "rm: ...at once, so a caller with a shorter limit has the reason (#307)" 1
 check "rm: a failed try after which the box is gone is a success, and says what was seen (#307)" 0 "there is no work any more: it was removed or renamed" \
   rms FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
 check "rm: ...after that one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
-check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance is protected" \
-  rms FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force
+check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance has delete protection enabled" \
+  rms FAKE_REFUSE=99 FAKE_REASON="Instance has delete protection enabled" -- work --force
 check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: a box that is never removed fails within the bound, naming the last error (#307)" 1 \
   "busy running" timeout 20 env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 "$RDIR/box" rm work --force
 check "rm: ...a bound of 30 seconds, which the copy above really shortened (#307)" 1 "" cmp -s "$BOX" "$RDIR/box"
-check "rm: an unreadable list is no proof that a refused delete worked (#307)" 1 "is protected" \
-  rms FAKE_REFUSE=99 FAKE_LIST_DEAD=1 FAKE_REASON="Instance is protected" -- work --force
+check "rm: an unreadable list is no proof that a refused delete worked (#307)" 1 "has delete protection" \
+  rms FAKE_REFUSE=99 FAKE_LIST_DEAD=1 FAKE_REASON="Instance has delete protection enabled" -- work --force
 echo 0 > "$RDIR/tries"; rm -f "$RDIR/gone"
 check "rm: ...nor a reason to delete again without knowing what (#307)" 1 "busy running" \
   env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 FAKE_LIST_DEAD=1 "$RDIR/box" rm work --force
@@ -3723,8 +3724,8 @@ check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: ...also when the delete was refused first (#307)" 0 "the name work belongs to another box now" \
   rms FAKE_REFUSE=99 FAKE_REMADE_AFTER=1 -- work --force
 check "rm: ...one try there too (#307)" 0 "" grep -qx 1 "$RDIR/tries"
-check "rm --remote: the list is read on that remote, not here (#307)" 1 "is protected" \
-  rms FAKE_REMOTE=lab: FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force --remote lab
+check "rm --remote: the list is read on that remote, not here (#307)" 1 "has delete protection" \
+  rms FAKE_REMOTE=lab: FAKE_REFUSE=99 FAKE_REASON="Instance has delete protection enabled" -- work --force --remote lab
 check "rm: a box that the list never had is no absence but an error (#307)" 1 "no such box: work" \
   rms FAKE_REMOTE=elsewhere: -- work --force
 check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
@@ -3813,8 +3814,8 @@ check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310
 mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
 #!/bin/sh
 case "$*" in
-  'list lab:^work$ '*user.box) echo work,1 ;;
-  'list lab:^work$ '*) echo STOPPED ;;
+  'list lab: ^work$ '*user.box) echo work,1 ;;
+  'list lab: ^work$ '*) echo STOPPED ;;
   "exec "*) exit 1 ;;
 esac
 SHIM
@@ -3940,7 +3941,7 @@ case "$*" in
   "config device get "*) exit 1 ;;
   "list user."*) [[ "$*" != *user.box=1* ]] || printf 'work,STOPPED,CONTAINER,0\nwork2,RUNNING,CONTAINER,0\n' ;;
   "list "*)
-    f="$2"; case "$f" in lab:*) f="${f#lab:}" ;; *:*) echo "Error: no such remote" >&2; exit 1 ;; esac
+    f="$2"; case "$f" in lab:) f="$3" ;; *:*) echo "Error: no such remote" >&2; exit 1 ;; esac
     [ -z "${FAKE_LIST_HANGS:-}" ] || /bin/sleep 6
     [ -z "${FAKE_LIST_FAILS:-}" ] || exit 1
     for b in work:STOPPED: "work2:RUNNING:10.1.2.4 (eth0)"; do
@@ -4043,6 +4044,37 @@ check "info --json: carries the VM's vsock CID beside the box id (#309)" 0 '"use
 info_others() { env PATH="$VSDIR:$PATH" "$BOX" info work --json | grep -c work2; }
 check "info --json: ...and no other box whose name begins the same (#309)" 1 "0" info_others
 rm -rf "$VSDIR"
+
+# --- Incus 7: the remote is an argument of its own (#317) -------------------
+# 'incus list lab:work' answers with nothing and exit 0 there. One helper knows.
+# shellcheck disable=SC2016  # literals of the shipped scripts
+check "incus list: no shipped script puts a name or a remote in one argument (#317)" 1 "" \
+  bash -c 'cd "$1" && grep -nE "incus list \"?(\\\$[a-z0-9]|\^)" bin/box host/*.sh drill/*.sh | grep -vE "\\\$tag|\\{target}"' _ "$ROOT"
+LODIR="$(mktemp -d)"; awk '/^exact_list\(\) \{/,/^\}/' "$BOX" > "$LODIR/fn"
+lone() { bash -c 'bounded() { shift 2; printf "[%s]" "$@"; }; . "$1"; shift; exact_list "$@"' _ "$LODIR/fn" "$@"; }
+# shellcheck disable=SC2016  # the $ is the filter's
+check "exact_list: a name alone (#317)" 0 '[list][^work$][--format][csv][--columns][s]' lone work s
+# shellcheck disable=SC2016
+check "exact_list: a name on a remote (#317)" 0 '[list][lab:][^work$][--format][csv][--columns][s]' lone lab:work s
+rm -rf "$LODIR"
+
+# --- Incus 7: an export onto a file that is there needs Incus's --force (#317)
+EXDIR="$(mktemp -d)"
+cat > "$EXDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+case "$*" in
+  "config get --expanded work user.box") echo 1 ;;
+  "list "*) echo STOPPED ;;
+  "export "*) if [ -e "$3" ] && [[ " $* " != *" --force "* ]]; then echo "Error: Target path \"$3\" already exists" >&2; exit 1; fi
+              echo new > "$3" ;;
+esac
+SHIM
+chmod +x "$EXDIR/incus"; echo old > "$EXDIR/a.tar.gz"
+exwork() { env PATH="$EXDIR:$PATH" "$BOX" export work "$@"; }
+check "export: a file that is there is refused (#317)" 1 "already exists" exwork "$EXDIR/a.tar.gz"
+check "export --force: replaces it (#317)" 0 "exported work" exwork "$EXDIR/a.tar.gz" --force
+check "export --force: ...really (#317)" 0 "new" cat "$EXDIR/a.tar.gz"
+rm -rf "$EXDIR"
 
 # --- snapshot rm (#308) -----------------------------------------------------
 SDIR="$(mktemp -d)"
@@ -4881,7 +4913,8 @@ printf '#!/bin/sh\nexit 0\n' > "$LOST/sleep"
 cat > "$LOST/incus" <<'SHIM'
 #!/usr/bin/env bash
 up() { [ "$(grep -cE '^incus start (lab:)?w5' "$FAKE_INCUS_LOG")" -ge "$FAKE_UP_AT" ]; }
-case "${*/lab:/}" in
+a="$*"; a="${a/lab: /}"
+case "${a/lab:/}" in
   "list ^w5$ "*"--columns s") if up; then echo RUNNING; else echo STOPPED; fi; exit ;;
   "exec w5 -- true") up; exit ;;
   "exec w5 -- sh -c "*nocloud-net*)
@@ -5761,7 +5794,7 @@ cat > "$WDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$WSTATE/log"
 case "$1" in
-  list) [ "$2" = "${FAKE_FILTER:-^work\$}" ] || exit 0   # another name, or a remote nobody has
+  list) [[ "$*" == "list ${FAKE_FILTER:-^work\$} --"* ]] || exit 0   # another name, or a remote nobody has
         if [ -n "${FAKE_LIST_HANGS:-}" ]; then /bin/sleep 6; echo "sat out" >> "$WSTATE/log"; exit 1; fi
         read -r now rest < "$WSTATE/states" || now=""
         [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
@@ -5809,7 +5842,7 @@ check "wait_agent: calls that all hang end with the five minutes, here 3 seconds
   waits "RUNNING" FAKE_HANGS=6 FAKE_MINUTES=3
 check "wait_agent: ...not after 150 of them (#307)" 0 "" awk '/^exec / { n++ } END { exit !(n >= 2 && n <= 5) }' "$WDIR/s/log"
 check "wait_agent: a box on a remote is looked up on that remote (#307)" 0 "ANSWERED" \
-  waits "STOPPED" FAKE_ANSWERS=1 NAME=lab:work FAKE_FILTER='lab:^work$'
+  waits "STOPPED" FAKE_ANSWERS=1 NAME=lab:work FAKE_FILTER='lab: ^work$'
 check "wait_agent: a box that stays STOPPED is started once more, and answers (#307)" 0 "ANSWERED" \
   waits "STOPPED" FAKE_ANSWERS=1
 check "wait_agent: ...once (#307)" 0 "1" starts_made
