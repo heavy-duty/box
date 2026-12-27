@@ -55,7 +55,13 @@ granted="$(incus network show boxnet 2>/dev/null </dev/null | sed -n 's|^- /1\.0
 if [ -n "$granted" ]; then
   echo "teardown-host: these projects still use boxnet, so nothing was removed:" >&2
   for p in $granted; do
-    echo "  $p   (box revoke $(id -nu "${p#user-}" 2>/dev/null || echo '<user>') --purge)" >&2
+    if name="$(id -nu "${p#user-}" 2>/dev/null)"; then
+      echo "  $p   (box revoke $name --purge)" >&2
+    else
+      # incus-user keeps the account's name in the project's description.
+      name="$(incus project show "$p" 2>/dev/null </dev/null | sed -n 's/^description: .* for "\(.*\)" (.*/\1/p' || true)"; name="${name:-<its old name>}"
+      echo "  $p   (its account is gone, and revoke needs it: sudo useradd -M -u ${p#user-} $name; box revoke $name --purge)" >&2
+    fi
   done
   exit 1
 fi

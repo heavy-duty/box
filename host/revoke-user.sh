@@ -196,7 +196,9 @@ sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/b
 # Keyed on the world-readable record the grant writes beside the rule, so a
 # revoke with nothing to remove makes no privileged call to find that out.
 if [ -e "$share_dir/$user" ]; then
-  $SUDO rm -f -- "$sudoers_d/box-share-$user" "$share_dir/$user"
+  # The rule first: if that fails, the record stays, and a second run tries again.
+  $SUDO rm -f -- "$sudoers_d/box-share-$user"
+  $SUDO rm -f -- "$share_dir/$user"
   echo "share: removed — 'box --as $user' refuses everyone now"
 fi
 

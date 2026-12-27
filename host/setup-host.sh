@@ -836,7 +836,7 @@ incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create b
 # skips a 'network set' that changes nothing. A first run has no ACL on boxnet.
 if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] \
    && ! $SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list chain inet incus acl.boxnet >/dev/null 2>&1; then
-  echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running)"
+  echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; a door of 'box expose' needs: box restart <box>)"
   restart_incus
 fi
 private="$(bash "$here/host/box-firewall.sh" --list-private)"

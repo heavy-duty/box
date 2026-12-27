@@ -309,6 +309,7 @@ jobs:
           gone nft list table inet box
           gone nft list table bridge box
           sudo test ! -e /etc/systemd/system/box-firewall.service
+          sudo test ! -e /etc/systemd/system/box-firewall-early.service
           sudo test ! -e /etc/systemd/system/nftables.service.d/box.conf
           sudo test ! -e /usr/local/sbin/box-firewall
           # ...and the install itself: files AND symlinks, both name generations
