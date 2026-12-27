@@ -40,24 +40,6 @@ PROFILES="box-profile box-net claude-dev"
 
 say()  { printf 'wipe: %s\n' "$*"; }
 
-if [ "$YES" -ne 1 ]; then
-  cat <<EOF
-This wipes EVERY trace of box/claudebox from this host ($(hostname)), in every project:
-  · every instance tagged user.box=1 or user.claudebox=1
-  · every instance the drill has ever named ($NAMES)
-  · networks boxnet + claudenet, ACLs box-isolate + claude-isolate
-  · profiles $PROFILES
-  · firewall units, scripts and nft tables of BOTH name generations
-$( [ "$PURGE_STORAGE" = 1 ] && echo "  · the 'default' storage pool AND its cached images (--purge-storage)" \
-                            || echo "  · (cached images are KEPT — the next mint stays fast; --purge-storage removes them with the pool)" )
-Uncommitted work inside any box is LOST. Only do this on a drill host.
-EOF
-  [ -t 0 ] || { echo "wipe: no TTY to confirm on — pass --yes if you mean it." >&2; exit 2; }
-  printf 'Continue? [y/N] '
-  read -r reply
-  case "$reply" in y|Y|yes) ;; *) echo "stopped."; exit 1 ;; esac
-fi
-
 # teardown-host.sh needs root. Found out here, before the boxes are gone (#312).
 [ "$(id -u)" -eq 0 ] || sudo true || { say "root is needed, and sudo refused or is not there. Nothing was removed."; exit 1; }
 
@@ -71,22 +53,52 @@ read_projects() {   # without the " (current)" that Incus puts behind one
   return 1
 }
 
+# What goes is named before the question, and nothing else goes (#312): an instance
+# with a name of the drill's may be somebody's own.
+found=""   # "<project> <instance> <why>" a line
 if [ -n "$has_incus" ]; then
   read_projects || exit 1
+  for project in $projects; do
+    tagged="$(incus --project "$project" list user.box=1 -f csv -c n && incus --project "$project" list user.claudebox=1 -f csv -c n)" \
+      && all="$(incus --project "$project" list -f csv -c n)" \
+      || { say "cannot list the instances of project $project. Nothing was removed."; exit 1; }
+    tagged="$(sort -u <<<"$tagged")"
+    for i in $tagged; do found+="$project $i (a box)"$'\n'; done
+    for n in $NAMES; do
+      if grep -qxF "$n" <<<"$all" && ! grep -qxF "$n" <<<"$tagged"; then
+        found+="$project $n (NOT a box: it only has a name of the drill's)"$'\n'
+      fi
+    done
+  done
+fi
+
+cat <<EOF
+This wipes EVERY trace of box/claudebox from this host ($(hostname)), in every project:
+  · these instances, by project and name:
+$(sed '/./!d; s/^/      /' <<<"${found:-none}")
+  · networks boxnet + claudenet, ACLs box-isolate + claude-isolate
+  · profiles $PROFILES
+  · firewall units, scripts and nft tables of BOTH name generations
+$( [ "$PURGE_STORAGE" = 1 ] && echo "  · the 'default' storage pool AND every image of the default project, your own ones too (--purge-storage)" \
+                            || echo "  · (cached images are KEPT — the next mint stays fast; --purge-storage removes them with the pool)" )
+Uncommitted work inside any of them is LOST. Only do this on a drill host.
+EOF
+if [ "$YES" -ne 1 ]; then
+  [ -t 0 ] || { echo "wipe: no TTY to confirm on — pass --yes if you mean it." >&2; exit 2; }
+  printf 'Continue? [y/N] '
+  read -r reply
+  case "$reply" in y|Y|yes) ;; *) echo "stopped."; exit 1 ;; esac
+fi
+
+if [ -n "$has_incus" ]; then
   # One delete at a time — a multi-name 'incus delete' aborts at the first
   # missing name (drill trap 5).
+  while read -r project i _; do
+    [ -n "$i" ] || continue
+    incus --project "$project" delete -f "$i" >/dev/null 2>&1 \
+      && say "deleted instance $i (project $project)" || say "instance $i in $project: delete FAILED — look at it by hand"
+  done <<<"$found"
   for project in $projects; do
-    for tag in "user.box=1" "user.claudebox=1"; do
-      for i in $(incus --project "$project" list "$tag" -f csv -c n 2>/dev/null); do
-        incus --project "$project" delete -f "$i" >/dev/null 2>&1 \
-          && say "deleted instance $i ($tag, project $project)" || say "instance $i in $project: delete FAILED — look at it by hand"
-      done
-    done
-    for n in $NAMES; do
-      incus --project "$project" info "$n" >/dev/null 2>&1 || continue
-      incus --project "$project" delete -f "$n" >/dev/null 2>&1 \
-        && say "deleted untagged drill instance $n (project $project)" || say "instance $n in $project: delete FAILED — look at it by hand"
-    done
     # Profiles are project-local, and one in any project keeps the shared boxnet
     # in use (#263).
     for p in $PROFILES; do

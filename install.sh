@@ -125,6 +125,12 @@ if [ -z "${BOX_INSTALL_SOURCE:-}" ]; then
 fi
 command -v tar  >/dev/null 2>&1 || die "tar is required but was not found. Please install tar and re-run."
 
+# A 'box' that is a file and no link is not from here, and the link below would
+# replace it: another program has that name too (#312).
+if [ -e "$BINDIR/box" ] && [ ! -L "$BINDIR/box" ]; then
+  die "$BINDIR/box is there and is no link of box's, so it may be another program. Move it away, or set BOX_BIN to another directory. Nothing was changed."
+fi
+
 # $VDIR/INSTALLED_FROM is a ONE-LINE file: it is written with printf '%s\n' and
 # read back with a bare `cat` (below, and by the drill), so a value carrying a
 # newline would make that contract false and every reader would silently see
@@ -371,20 +377,6 @@ fi
 mkdir -p "$BINDIR"
 ln -sfn "$DEST/current/bin/box" "$BINDIR/box"
 log "linked $BINDIR/box -> $DEST/current/bin/box"
-# 0.4.0 renamed the binary (clean cut): clear a stale claudebox symlink so it
-# cannot dangle at the old bin path forever. Old BOXES keep working — the CLI
-# honors their legacy tag — it is only the old command name that retires.
-if [ -L "$BINDIR/claudebox" ]; then
-  rm -f "$BINDIR/claudebox"
-  log "removed the old claudebox symlink — the command is 'box' now (your existing boxes keep working)"
-fi
-# 0.5.0 moved the install tree from ~/.local/share/claudebox to ~/.local/share/box.
-# Sweep the old tree so an upgrade does not leave a stale copy behind.
-OLD_DEST="$HOME/.local/share/claudebox"
-if [ -d "$OLD_DEST" ] && [ "$OLD_DEST" != "$DEST" ]; then
-  rm -rf "$OLD_DEST"
-  log "removed the old install tree at $OLD_DEST (it now lives at $DEST)"
-fi
 
 # A global (root) install is run by OTHER users, but mv preserves the tarball's
 # root:root ownership and GitHub's archives carry no world bits on some paths — so

@@ -29,7 +29,10 @@ The run **refuses a dirty worktree**, naming the paths, because the record it
 emits names a commit and an uncommitted edit makes that a lie; `--allow-dirty`
 drills it anyway and stamps the record's ref field `-dirty`. It also **refuses
 to run as root**: box installs by uid, and every phase here assumes the
-ordinary operator account you would use box from. It calls `sudo` itself.
+ordinary operator account you would use box from. It calls `sudo` itself. And
+it **refuses while an instance has one of its names** (`drill`, `clone`,
+`archive`, …), as it deletes those at the end: remove what an earlier run left,
+rename what is yours (#312).
 
 Exit 0 means every check passed **and** the run was not short — a phase that
 never executed used to report a clean sweep, and does not any more (#153).
@@ -260,7 +263,7 @@ sudo reboot
 systemctl status box-firewall-early box-firewall   # both active (exited)
 box doctor                                         # fit, 9997 among the open ports
 box exec boot -- sh -c 'setsid python3 -m http.server 8000 >/dev/null 2>&1 </dev/null &'
-curl -sS -m 5 -o /dev/null http://127.0.0.1:8000 && echo "the door answers"
+curl -sS -m 5 --retry 5 --retry-connrefused -o /dev/null http://127.0.0.1:8000 && echo "the door answers"
 box rm boot --force; sudo rm /etc/box/firewall.d/boot.conf
 sudo systemctl restart box-firewall
 ```
@@ -285,8 +288,8 @@ NIC keys, the ACL, the firewall drop, the storage pool, the bridge ports as the
 still resolve DNS). `--fix` converges what an aborted run left behind:
 restoring `dns.mode=none` and `ipv6.address=none`, converging a drifted
 `ipv4.address` back to the address the bridge actually holds, unsetting the
-vetoed NIC filtering keys, removing the `@internal` ACL rule, deleting leftover
-drill boxes. Users reach the same script as `box doctor`.
+vetoed NIC filtering keys, removing the `@internal` ACL rule. It deletes no
+instance: one with a name of the drill's is named, with the command to remove it. Users reach the same script as `box doctor`.
 
 One key is conditional, and the verdict says so rather than passing silently:
 writing `ipv4.address` **renumbers** the bridge, so `--fix` refuses while any
