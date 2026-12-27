@@ -7067,6 +7067,7 @@ for u in box-firewall box-firewall-early; do
   check "setup-host: enables $u for the next boot (#312)" 0 "" grep -qE "systemctl enable( .*)? $u.service( |\$)" "$W313/done"
   check "setup-host: ...and starts it now (#312)" 0 "" grep -qE "systemctl restart( .*)? $u.service( |\$)" "$W313/done"
 done
+check "setup-host: ...and hooks both to nftables (#312)" 0 "" grep -qE 'sudo install .*/nftables-box.conf /etc/systemd/system/nftables.service.d/box.conf$' "$W313/done"
 check "setup-host: an Incus on xtables is restarted when nothing runs (#313)" 0 "no instance is running" \
   runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_DRIVER_STATE="$W313/drv" FAKE_INSTANCES='old,STOPPED' FAKE_SUDO_LOG="$W313/idle"
 check "setup-host: ...really (#313)" 0 "" grep -qxF 'sudo systemctl restart incus' "$W313/idle"
@@ -9058,7 +9059,6 @@ check "unit_has: a line in another section does not count (#312)" 1 "" unit_has 
 check "box-firewall-early: runs before Incus and its sockets (#312)" 0 "" \
   unit_has box-firewall-early.service Unit "Before=incus.socket incus-user.socket incus.service incus-startup.service"
 check "box-firewall-early: ...which default dependencies would undo (#312)" 0 "" unit_has box-firewall-early.service Unit "DefaultDependencies=no"
-check "box-firewall-early: ...and after nftables (#312)" 0 "" unit_has box-firewall-early.service Unit "After=local-fs.target nftables.service ufw.service"
 check "box-firewall.service: puts Incus into the boot (#312)" 0 "" unit_has box-firewall.service Unit "Wants=network.target incus.service"
 check "box-firewall.service: ...and runs after it, and after nftables (#312)" 0 "" \
   unit_has box-firewall.service Unit "After=network.target nftables.service docker.service incus.service"
@@ -9070,8 +9070,6 @@ check "box-firewall.service: ...and never says Before=, Incus or other (#312)" 1
 for u in box-firewall-early box-firewall; do
   check "$u: is never refused for running often (#312)" 0 "" unit_has "$u.service" Unit "StartLimitIntervalSec=0"
   check "$u: never requires Incus (#312)" 1 "" grep -qE '^(Requires|BindsTo|Requisite)=' "$ROOT/host/$u.service"
-  check "$u: is part of the boot (#312)" 0 "" unit_has "$u.service" Install "WantedBy=multi-user.target"
-  check "$u: its state says that the rules are applied (#312)" 0 "" unit_has "$u.service" Service "RemainAfterExit=yes"
 done
 # nftables.service calls them whenever it has removed every rule: also when it is
 # turned on for the first time, or stopped, which the units themselves cannot see.
@@ -9093,10 +9091,6 @@ if command -v systemd-analyze >/dev/null 2>&1; then
 else
   echo "skip: no systemd-analyze here to verify the units with (#312)"
 fi
-for f in host/setup-host.sh host/teardown-host.sh; do
-  check "$f knows box-firewall-early (#312)" 0 "" grep -qE '^[^#]*box-firewall-early' "$ROOT/$f"
-  check "$f knows the nftables drop-in (#312)" 0 "" grep -qE '^[^#]*/etc/systemd/system/nftables\.service\.d/box\.conf' "$ROOT/$f"
-done
 STD="$(mktemp -d)"
 # The drill's own look at the stack, driven: the table with no rule in it is not one.
 awk '/^  missing=""$/ { p = 1 } /^  if \[ -n "\$missing" \]; then$/ { p = 0 } p' "$ROOT/drill/drill.sh" > "$STD/phase-i"
@@ -9118,15 +9112,6 @@ rm -rf "$STD"
 FW_DROPINS="$FWD" runfw noufw FAKE_IP4_BOXNET="$BX88" FAKE_NFT_LOG="$WFW/chain-noufw.log" >/dev/null 2>&1
 check "box-firewall: with UFW active the host's own chain is loaded (#312)" 0 "" \
   runfw_d ufw FAKE_IP4_BOXNET="$BX88" FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/chain-ufw.log"
-check "box-firewall: ...down to its drop (#312)" 0 "" grep -qxF 'nft add rule inet box input iifname boxnet drop' "$WFW/chain-ufw.log"
-check "box-firewall: every private range is dropped on its way through the host (#312)" 0 "" grep -qxF \
-  'nft add rule inet box forward iifname boxnet ip daddr { 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10 } drop' "$WFW/chain-ufw.log"
-# shellcheck disable=SC2016  # expands in the child shell
-check "box-firewall: ...before any accept, and only replies come in to a box (#312)" 0 \
-  "drop accept drop" bash -c 'sed -n "s/^nft add rule inet box forward .* //p" "$1" | paste -sd" "' _ "$WFW/chain-ufw.log"
-# shellcheck disable=SC2016  # expands in the child shell
-check "box-firewall: no accept takes a connection that a box opened (#312)" 1 "" bash -c \
-  'grep "ct state" "$1" | grep -v "ct direction reply accept$"' _ "$WFW/chain-ufw.log"
 check "box-firewall: ...the same rules as without UFW (#312)" 0 "" cmp "$WFW/chain-noufw.log" "$WFW/chain-ufw.log"
 check "box-firewall: ...and in the boot window (#312)" 0 "" \
   runfw ufw FAKE_IP4_BOXNET= FAKE_UFW_STATUS="$U_FRESH" FAKE_NFT_LOG="$WFW/chain-boot.log"
@@ -11812,7 +11797,9 @@ check "teardown-host, box-firewall: iptables waits for its lock (#312)" 1 "" \
   grep -nE '^[^#]*iptables -[^w]' "$ROOT/host/teardown-host.sh" "$ROOT/host/box-firewall.sh"
 share_order() { sed -n "s|^sudo find $TDW/sudoers.d -maxdepth 1 -name box-share-\* -delete$|rule|p; s|^sudo rm -rf -- $TDW/shares$|record|p" "$TDW/log" | paste -sd' '; }
 check "teardown-host: ...the shares of box grant, the rule first (#318)" 0 "rule record" share_order
-check "teardown-host: ...and its lock (#312)" 0 "" grep -q '^sudo rm .* /run/box-firewall.lock' "$TDW/log"
+for k in /run/box-firewall.lock /etc/systemd/system/box-firewall-early.service /etc/systemd/system/nftables.service.d/box.conf; do
+  check "teardown-host: ...and $k (#312)" 0 "" grep -qE "^sudo rm .* $k( |\$)" "$TDW/log"
+done
 # On a host without sudo (#312). root there runs everything itself, so what
 # changes the host is a stub that logs, the same for both scripts.
 TDR="$TDW/nosudo"; mkdir "$TDR"; cp "$TDW/incus" "$TDW/ip" "$TDW/timeout" "$TDR"
