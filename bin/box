@@ -651,7 +651,8 @@ Exit status: 0 ready, 3 not ready in time, 4 the box is stopped or failed. The
 4 is given once the box has been down for 30 seconds: a box that restarts
 itself reads as stopped meanwhile. So 4 needs a --timeout above 30; with less, a
 stopped box gives 3 and the message says that it is stopped or failed. 1 and 2
-are the usual error and usage error. It starts nothing: a box that is stopped
+are the usual error and usage error; 1 is also a box that is not there, or that
+is deleted or renamed during the wait. It starts nothing: a box that is stopped
 stays stopped.
 EOF
       ;;
@@ -1295,9 +1296,10 @@ as_cp() {
     [ -e "$h" ] || [ -L "$h" ] || { echo "box: no such file on the host: $h" >&2; return 1; }
     local hd hb; hd="$(cd -- "$(dirname -- "$h")" && pwd)" || return 1; hb="$(basename -- "$h")"
     case "$hb" in /|.|..) echo "box: name a file or directory to copy, not '$h'" >&2; return 2 ;; esac
-    tar -C "$hd" -cf - -- "$hb" | "${svc[@]}" --tar-in "$bside"
-    local rcs=("${PIPESTATUS[@]}")
-    [ "${rcs[0]}" -eq 0 ] || { echo "box: could not read $h" >&2; return 1; }
+    local rcs=(0 0)
+    tar -C "$hd" -cf - -- "$hb" | "${svc[@]}" --tar-in "$bside" || rcs=("${PIPESTATUS[@]}")
+    # 141: tar was cut off, because the other half refused and said why.
+    case "${rcs[0]}" in 0|141) ;; *) echo "box: could not read $h" >&2; return 1 ;; esac
     return "${rcs[1]}"
   fi
   # pull: box → host
@@ -3173,7 +3175,7 @@ box_ipv4() {   # first address only; strips Incus's " (iface)" suffix. "-" if no
 box_net_ip() {   # 2 when Incus does not answer, 1 when the box has no such address
   local pfx addresses
   addresses="$(exact_list "$1" 4 2>/dev/null)" || return 2
-  pfx="$(bounded 15 incus network get boxnet ipv4.address 2>/dev/null | cut -d/ -f1 | cut -d. -f1-3)"
+  pfx="$(bounded 15 incus network get boxnet ipv4.address 2>/dev/null | cut -d/ -f1 | cut -d. -f1-3)" || return 2
   [ -n "$pfx" ] || return 1
   printf '%s\n' "$addresses" \
     | tr -d '"' | tr ' ,' '\n' | grep -E "^${pfx//./\\.}\.[0-9]+$" | head -n1 | grep .
@@ -3405,7 +3407,7 @@ cmd_wait_ready() {
             echo "box: $box is not running, so it will not become ready. Start it: box start $box" >&2
             return 4
           fi ;;
-        "") down="" why="there is no box of that name any more" ;;
+        "") die "there is no box called $box any more (see 'box list')" ;;
         *)  down="" why="" ;;
       esac
     fi
@@ -3786,9 +3788,9 @@ snapshot_rm() {
   case "$label" in ''|*/*) usage_error "not a snapshot label: '$label'" ;; esac
   snaps="$(incus snapshot list "$inst" --format csv --columns n </dev/null)" \
     || die "could not read $box's snapshots, incus said why above"
-  # CSV puts a label with a comma or a quote in it in quotes, and doubles its own.
-  cell="$label"; case "$label" in *[,\"]*) cell="\"${label//\"/\"\"}\"" ;; esac
-  if ! grep -qxF -e "$cell" <<<"$snaps"; then
+  # CSV puts some labels in quotes (a comma, a space in front), and doubles their own.
+  cell="\"${label//\"/\"\"}\""
+  if ! grep -qxF -e "$label" -e "$cell" <<<"$snaps"; then
     [ "$force" -eq 1 ] || die "$box has no snapshot '$label' (see 'box info $box')"
     echo "box: $box has no snapshot '$label', nothing to delete"
     return 0
@@ -4645,13 +4647,17 @@ cmd_expose() {
     local dev; dev="$(exposure_dev "$port")"
     incus config device get "$inst" "$dev" listen >/dev/null 2>&1 \
       || die "$box has no exposure on port $port (see 'box expose $box --list')"
-    incus config device remove "$inst" "$dev" >/dev/null \
-      && echo "box: closed the door on port $port"
-    # Remove the scoped ACL allow, if one was added. Best-effort: its absence
-    # is not an error (the drill may show the allow was never needed).
-    local ip; ip="$(box_net_ip "$inst" || true)"
-    [ -n "$ip" ] && incus network acl rule remove box-isolate ingress \
-      action=allow "destination=$ip/32" "destination_port=$port" protocol=tcp >/dev/null 2>&1
+    incus config device remove "$inst" "$dev" >/dev/null || exit 1
+    echo "box: closed the door on port $port"
+    # Remove the scoped ACL allow. A rule that is gone already is no error; one
+    # that could not be removed is said, and is the exit status.
+    local ip said rc=0; ip="$(box_net_ip "$inst" || true)"
+    if [ -n "$ip" ] && ! said="$(incus network acl rule remove box-isolate ingress \
+         action=allow "destination=$ip/32" "destination_port=$port" protocol=tcp 2>&1)" \
+       && [[ "$said" != *"No matching rule"* ]]; then
+      echo "box: the rule that lets the host reach $ip:$port is still in the ACL box-isolate: $said" >&2
+      rc=1
+    fi
     # If that was the last door, unpin the static address it required. Only
     # then — other exposures still lean on the pin. Best-effort, like the ACL.
     # Capture first, then decide. `incus config device list` can write more
@@ -4661,9 +4667,9 @@ cmd_expose() {
     # (#134).
     local devices; devices="$(incus config device list "$inst" 2>/dev/null || true)"
     if ! grep -q '^expose-' <<<"$devices"; then
-      incus config device unset "$inst" eth0 ipv4.address >/dev/null 2>&1
+      incus config device unset "$inst" eth0 ipv4.address >/dev/null 2>&1 || true
     fi
-    return 0
+    return "$rc"
   fi
 
   # expose <port> [<host-port>]

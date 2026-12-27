@@ -3341,6 +3341,10 @@ for i in {1..60}; do ln -s "/etc/$(printf '%04000d' "$i" | sed 's/.\{100\}/&\//g
 check "cp --as: many symlinks pointing outside are refused like one" 1 "points outside the copied tree" \
   acp work:links linksout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/linksout"
+check "cp --as: a big folder that the service refuses is its refusal, not tar's (#318)" 2 "'~name' paths are not expanded" \
+  acp "$AC/root/root/files" "work:~x/y"
+echo s > "$AC/host/secret"; chmod 000 "$AC/host/secret"
+check "cp --as: a host file that cannot be read is exit 1, and named (#318)" 1 "box: could not read secret" acp secret work:
 check "cp --as: a folder with 5000 files arrives" 0 "copied work:files" acp work:files filesout
 check "cp --as: ...whole" 0 "5000" bash -c "ls '$AC/host/filesout' | wc -l"
 
@@ -3775,7 +3779,7 @@ check "wait-ready: ...so is one that hangs on the state (#310)" 3 "within 2 seco
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG
 check "wait-ready: an Incus that fails is named at the end, with its last line (#310)" 3 "(Incus did not answer: Error: no [1mdaemon)" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=DEAD
-check "wait-ready: ...and a box that is gone (#310)" 3 "(there is no box of that name any more)" \
+check "wait-ready: a box that is deleted meanwhile is exit 1, as at the start (#310)" 1 "there is no box called work any more" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=GONE
 check "wait-ready: TERM ends the call for the state too (#310)" 0 "asked 1, exit 143, left 0" \
   wr_stopped TERM FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG --
@@ -3821,8 +3825,10 @@ case "$*" in
   "config get --expanded "*" user.box")
     [ "$(grep -c 'user.box$' "$PXDIR/log")" -gt "${FAKE_TAG_BLINKS:-0}" ] || exit 1
     echo 1 ;;
-  "network get boxnet ipv4.address") echo 10.1.2.1/24 ;;
-  "config device get work expose-3000 listen") [ -n "${FAKE_DOOR:-}" ] ;;
+  "network get boxnet ipv4.address") [ -z "${FAKE_NET_FAILS:-}" ] || exit 1; echo 10.1.2.1/24 ;;
+  "config device get work"*" expose-3000 listen") [ -n "${FAKE_DOOR:-}" ] ;;
+  "config device remove "*) [ -z "${FAKE_STAYS:-}" ] || { echo "Error: device is busy" >&2; exit 1; } ;;
+  "network acl rule remove "*) [ -z "${FAKE_RULE:-}" ] || { echo "Error: $FAKE_RULE" >&2; exit 1; } ;;
   "config device get "*) exit 1 ;;
   "list user."*) [[ "$*" != *user.box=1* ]] || printf 'work,STOPPED,CONTAINER,0\nwork2,RUNNING,CONTAINER,0\n' ;;
   "list "*)
@@ -3849,6 +3855,16 @@ check "a box whose tag could not be read once is asked for again (#307)" 0 "STAT
 px_close() { FAKE_DOOR=1 px expose work --remove 3000; }
 check "expose --remove: the door is closed (#309)" 0 "closed the door on port 3000" px_close
 check "expose --remove: ...and the other box's rule stays (#309)" 1 "" grep -q "acl rule remove" "$PXDIR/log"
+px_rule() { FAKE_DOOR=1 FAKE_RULE="$1" px expose work2 --remove 3000; }
+px_unpinned() { grep -qxF "config device unset work2 eth0 ipv4.address" "$PXDIR/log"; }
+check "expose --remove: a rule that is gone already is no error (#309)" 0 "closed the door on port 3000" px_rule "No matching rule(s) found"
+check "expose --remove: ...and the address is unpinned (#309)" 0 "" px_unpinned
+check "expose --remove: a rule that could not be removed is said (#309)" 1 "is still in the ACL box-isolate: Error: no daemon" px_rule "no daemon"
+check "expose --remove: ...and the address is unpinned too (#309)" 0 "" px_unpinned
+px_stays() { FAKE_DOOR=1 FAKE_STAYS=1 px expose work2 --remove 3000; }
+check "expose --remove: a door that could not be closed is an error (#309)" 1 "device is busy" px_stays
+px_nonet() { FAKE_NET_FAILS=1 px expose work2 3000; }
+check "expose: a network that cannot be read is Incus not answering (#309)" 1 "the incus daemon is not answering" px_nonet
 check "checkup --remote: the type is read on that remote (#309)" 0 "" px checkup work --remote lab
 px_hung() { PATH="$PXDIR/quick:$PATH" FAKE_LIST_HANGS=1 px rm work --force; }
 check "rm: a list that hangs is ended, and nothing is removed (#307)" 1 "could not read work from Incus" px_hung
@@ -3884,7 +3900,7 @@ case "$*" in
   "config get --expanded work user.box"|"config get --expanded rm user.box") echo 1 ;;
   "snapshot list work --format csv --columns n")
     [ -z "${FAKE_LIST_DEAD:-}" ] || { echo "Error: no daemon" >&2; exit 1; }
-    printf 'pristine\nauthed\nauthed-2\n"a,b"\n"say""hi"""\n' ;;
+    printf 'pristine\nauthed\nauthed-2\n"a,b"\n"say""hi"""\n" x"\n' ;;
 esac
 SHIM
 chmod +x "$SDIR/incus"
@@ -3898,6 +3914,7 @@ check "snapshot rm --force: ...and a success with --force (#308)" 0 "nothing to 
 check "snapshot rm --force: ...with no call to delete (#308)" 1 "" snap_deleted
 check "snapshot rm: a label that the list puts in quotes is found (#308)" 0 "deleted snapshot a,b of work" snap rm work a,b
 check "snapshot rm: ...and one with quotes of its own (#308)" 0 'deleted snapshot say"hi" of work' snap rm work 'say"hi"'
+check "snapshot rm --force: ...and one that begins with a space (#308)" 0 'deleted snapshot  x of work' snap rm work " x" --force
 check "snapshot rm: 'pristine' needs --force (#308)" 2 "without --force" snap rm work pristine
 check "snapshot rm: ...and stayed (#308)" 1 "" snap_deleted
 check "snapshot rm --force: 'pristine' goes (#308)" 0 "deleted snapshot pristine" snap rm work pristine --force
