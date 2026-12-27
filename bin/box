@@ -162,11 +162,12 @@ check_grant_caps() {
 
 box_tier() {
   [ "$(id -u)" -eq 0 ] && { printf 'admin\n'; return; }
-  local groups; groups="$(id -nG 2>/dev/null | tr ' ' '\n')"
-  if   printf '%s\n' "$groups" | grep -qx incus-admin; then printf 'admin\n'
-  elif printf '%s\n' "$groups" | grep -qx incus;       then printf 'restricted\n'
-  else printf 'none\n'
-  fi
+  local groups; groups="$(id -nG 2>/dev/null)"
+  case " $groups " in
+    *" incus-admin "*) printf 'admin\n' ;;
+    *" incus "*)       printf 'restricted\n' ;;
+    *)                 printf 'none\n' ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -1301,16 +1302,26 @@ as_cp() {
     parent="$(dirname -- "$dest")"; [ -d "$parent" ] || { echo "box: no such host directory: $parent" >&2; return 1; }
     final="$dest"
   fi
-  local tmp; tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")" || return 1
-  # shellcheck disable=SC2064  # expand $tmp now: it is the path to remove
-  trap "rm -rf -- '$tmp'" RETURN
+  # In a directory it lands under the name asked for, never one the box picks:
+  # that could be the member's .bashrc.
+  local want=""
+  if [ -z "$final" ]; then
+    want="$(basename -- "${bside#*:}")"
+    # A bare 'work:' or 'work:~' is the box user's home.
+    case "$want" in ""|"~") want="${opts[1]:-root}" ;; esac
+    final="${parent%/}/$want"
+  fi
+  # tmp is global: the trap runs after this function, also on ^C. The chmod is
+  # for directories the box sent read-only.
+  tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")" || return 1
+  trap 'chmod -R u+rwx -- "$tmp" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
   "${svc[@]}" --tar-out "$bside" > "$tmp/stream.tar" || return $?
   # The stream comes from a box, and a box is untrusted: one top entry, no
   # absolute path, no '..', nothing outside that entry — checked by NAME before
   # anything is written, and by link target after it lands in the private dir.
   local names top n
   names="$(tar -tf "$tmp/stream.tar")" || { echo "box: the box sent an unreadable archive" >&2; return 1; }
-  top="$(printf '%s\n' "$names" | head -n1)"; top="${top%%/*}"
+  top="${names%%$'\n'*}"; top="${top%%/*}"
   case "$top" in ""|.|..) echo "box: refusing the archive: no single top entry" >&2; return 1 ;; esac
   while IFS= read -r n; do
     case "$n" in
@@ -1319,16 +1330,29 @@ as_cp() {
       *) echo "box: refusing the archive: '$n' is outside '$top'" >&2; return 1 ;;
     esac
   done <<<"$names"
+  if [ -n "$want" ] && [ "$top" != "$want" ]; then
+    echo "box: refusing the archive: it holds '$top', not '$want' — to take it anyway, name a destination that does not exist yet" >&2; return 1
+  fi
   mkdir -- "$tmp/x"
-  tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner || { echo "box: could not unpack what the box sent" >&2; return 1; }
-  if find "$tmp/x" -type l -printf '%l\n' | grep -qE '^/|(^|/)\.\.(/|$)'; then
+  # --no-same-permissions: no setuid or setgid bits, also when root copies.
+  tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner --no-same-permissions || { echo "box: could not unpack what the box sent" >&2; return 1; }
+  # Read whole, then judged: piped into grep -q, find dies of the first match
+  # and the bad link passes. A directory that cannot be read is refused too.
+  local links special
+  if ! links="$(find "$tmp/x" -type l -printf '%l\n')" \
+     || ! special="$(find "$tmp/x" ! -type f ! -type d ! -type l)"; then
+    echo "box: refusing the archive: could not read all of it" >&2; return 1
+  fi
+  if [ -n "$special" ]; then
+    echo "box: refusing the archive: it holds a device, a fifo or a socket" >&2; return 1
+  fi
+  if LC_ALL=C grep -qE '^/|(^|/)\.\.(/|$)' <<<"$links"; then
     echo "box: refusing the archive: a symlink in it points outside the copied tree" >&2; return 1
   fi
-  [ -n "$final" ] || final="${parent%/}/$top"
   if [ -d "$final" ] && [ ! -L "$final" ]; then
     echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
   fi
-  mv -f -- "$tmp/x/$top" "$final" || return 1
+  mv -fT -- "$tmp/x/$top" "$final" || return 1
   echo "box: copied $bside → $final"
 }
 
@@ -2443,7 +2467,7 @@ inst_type_of() {   # inst_type_of <instance>
   # into an early-exit reader can hand pipefail a 141, which here would read as
   # "not a container" and take the wrong branch of the decision above.
   rows="$(exact_list "$1" t 2>/dev/null || true)"
-  printf '%s\n' "$rows" | head -n1 | tr -d '"' | tr '[:upper:]' '[:lower:]'
+  printf '%s\n' "${rows%%$'\n'*}" | tr -d '"' | tr '[:upper:]' '[:lower:]'
 }
 
 # THREE answers, not two, and the third is the one this helper exists for:
@@ -2803,7 +2827,7 @@ cmd_new() {
     # clone that actually has one. Un-racy today at this writer's size, but
     # the assignment costs nothing and does not depend on that staying true.
     local snaps; snaps="$(bounded 60 incus snapshot list "$instance" --format csv 2>/dev/null || true)"
-    if printf '%s\n' "$snaps" | grep -q '^pristine,'; then
+    if grep -q '^pristine,' <<<"$snaps"; then
       echo "box: it inherited the source's snapshots, 'pristine' among them. Clone one rather than"
       echo "box: restoring it here, where it would bring the source's network identity along:"
       echo "box:   box new --name <new> --from $name/pristine${remote:+ --remote ${remote%:}}"
@@ -3401,10 +3425,11 @@ require_guest_user() {
   # nologin/false shell would poison anything that spawns $SHELL, so those
   # (and an empty field) become /bin/sh. Stdout only, first line only.
   if [ "$rc" -eq 0 ]; then
-    guest_shell="$(printf '%s\n' "$pwline" | head -n1 | cut -d: -f7)"
+    pwline="${pwline%%$'\n'*}"
+    guest_shell="$(cut -d: -f7 <<<"$pwline")"
     # uid, primary gid and home for 'box cp --user' (#278): read from the
     # guest's own passwd line, never assumed to be /home/<user>.
-    IFS=: read -r _ _ guest_uid guest_gid _ guest_home _ <<<"$(printf '%s\n' "$pwline" | head -n1)"
+    IFS=: read -r _ _ guest_uid guest_gid _ guest_home _ <<<"$pwline"
     case "$guest_shell" in ""|*/nologin|*/false) guest_shell=/bin/sh ;; esac
     return 0
   fi

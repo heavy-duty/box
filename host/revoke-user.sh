@@ -133,13 +133,14 @@ fi
 # daemon and is not this script's to remove, so "revoked" would still be the
 # script claiming something it did not perform. Recorded here, spoken below.
 admin_member=0
-if id -nG "$user" | tr ' ' '\n' | grep -qx incus-admin; then
+groups="$(id -nG "$user")"
+if [[ " $groups " == *" incus-admin "* ]]; then
   admin_member=1
 fi
 
 # The group, first — access ends even if a purge step below trips.
 dropped_group=0
-if id -nG "$user" | tr ' ' '\n' | grep -qx incus; then
+if [[ " $groups " == *" incus "* ]]; then
   $SUDO gpasswd -d "$user" incus >/dev/null
   dropped_group=1
   if [ "$admin_member" -eq 1 ]; then

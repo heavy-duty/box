@@ -193,7 +193,8 @@ fi
 #     it without first being taken out of incus-admin.
 # So provision, and say plainly at the end what the provisioning does not do.
 admin_member=0
-if id -nG "$user" | tr ' ' '\n' | grep -qx incus-admin; then
+groups="$(id -nG "$user")"
+if [[ " $groups " == *" incus-admin "* ]]; then
   admin_member=1
 fi
 # A service in incus-admin is not fenced by anything this grant converges: the
@@ -242,7 +243,7 @@ backout() {
     $SUDO gpasswd -d "$user" incus >/dev/null 2>&1 || true
     # VERIFY the removal — an unverified rollback printing a security
     # guarantee is a lie waiting for its day. Exact-token match, live DB.
-    if id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx incus; then
+    if [[ " $(id -nG "$user" 2>/dev/null) " == *" incus "* ]]; then
       echo "box grant: ROLLBACK INCOMPLETE — the grant failed AND $user is still in the 'incus' group." >&2
       echo "           remove it by hand NOW:  gpasswd -d $user incus   (then fix the cause and re-run)" >&2
       exit 1
@@ -300,7 +301,7 @@ if [ "$service" -eq 1 ]; then
   $SUDO chown "$user" "$svc_home"
 fi
 
-if id -nG "$user" | tr ' ' '\n' | grep -qx incus; then
+if [[ " $groups " == *" incus "* ]]; then
   was_member=1
   echo "group: $user already in 'incus'"
 else

@@ -2331,7 +2331,7 @@ check "box_tier: the extracted function is valid bash"    0 "" bash -n "$TIERFN"
 tier() { # tier <uid> <groups...>
   local uid="$1"; shift
   FAKE_UID="$uid" FAKE_GROUPS="$*" PATH="$SHIMDIR:$PATH" \
-    bash -c ". '$TIERFN'; box_tier"
+    bash -c "set -euo pipefail; . '$TIERFN'; box_tier"   # as bin/box runs
 }
 check "box_tier: uid 0 → admin"                    0 "admin"      tier 0
 check "box_tier: incus-admin → admin"              0 "admin"      tier 1000 "users incus-admin"
@@ -2339,6 +2339,8 @@ check "box_tier: incus only → restricted"          0 "restricted" tier 1000 "u
 check "box_tier: both groups → admin (membership wins at the socket)" \
                                                     0 "admin"      tier 1000 "users incus incus-admin"
 check "box_tier: neither → none"                   0 "none"       tier 1000 "users dialout"
+# More than a pipe holds: the reader stopped at the match and the answer was lost.
+check "box_tier: incus-admin among thousands of groups → admin" 0 "admin" tier 1000 "incus-admin $(seq -s ' ' 20000)"
 rm -f "$TIERFN"
 
 # setup-host.sh must decide the tier BEFORE any install tree exists, so it
@@ -3331,6 +3333,69 @@ mkdir -p "$AC/root/root/evil"; ln -s /etc "$AC/root/root/evil/escape"
 check "cp --as: an archive with a symlink pointing outside the tree is refused" 1 "points outside the copied tree" \
   acp work:evil evilout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/evilout"
+# Lists longer than a pipe holds, so that a reader that stops early ends the
+# writer every time: the bad links were accepted, the 5000 files ended in 141.
+mkdir -p "$AC/root/root/links" "$AC/root/root/files"
+for i in {1..60}; do ln -s "/etc/$(printf '%04000d' "$i" | sed 's/.\{100\}/&\//g')x" "$AC/root/root/links/$i"; done
+(cd "$AC/root/root/files" && printf '%040d\0' {1..5000} | xargs -0 touch)
+check "cp --as: many symlinks pointing outside are refused like one" 1 "points outside the copied tree" \
+  acp work:links linksout
+check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/linksout"
+check "cp --as: a folder with 5000 files arrives" 0 "copied work:files" acp work:files filesout
+check "cp --as: ...whole" 0 "5000" bash -c "ls '$AC/host/filesout' | wc -l"
+
+# What a box can put in a stream of its own making.
+cat > "$AC/mktar.py" <<'PY'
+import io, sys, tarfile
+out, kind = sys.argv[1:]
+D, F, L = tarfile.DIRTYPE, tarfile.REGTYPE, tarfile.SYMTYPE
+top = [("e", D, "", 0o755)]
+sent = {
+    "hidden": top + [("e/d", D, "", 0), ("e/d/l", L, "/etc", 0o777)],
+    "newline": top + [("e/l", L, "ok\n../x", 0o777)],
+    "bytes": top + [("e/l", L, "\udcff/../../x", 0o777)],
+    "fifo": top + [("e/f", tarfile.FIFOTYPE, "", 0o644)],
+    "setuid": top + [("e/s", F, "", 0o6755)],
+    "through": top + [("e/l", L, "../../..", 0o777), ("e/l/landed", F, "", 0o644)],
+    "hardlink": top + [("e/h", tarfile.LNKTYPE, "../../notes.md", 0o644)],
+    "renamed": [(".bashrc", F, "", 0o644)],
+    "readonly": [("e", D, "", 0o755), ("e/d", D, "", 0o500), ("e/d/f", F, "", 0o400), ("e/l", L, "/etc", 0o777)],
+}
+with tarfile.open(out, "w") as t:
+    for name, kind_, link, mode in sent[kind]:
+        i = tarfile.TarInfo(name)
+        i.type, i.linkname, i.mode = kind_, link, mode
+        t.addfile(i, io.BytesIO())
+PY
+cat > "$AC/bin/evilsudo" <<SHIM
+#!/usr/bin/env bash
+for a; do [ "\$a" = -l ] && exit 0; done
+if [ -n "\${HANG:-}" ]; then ls -A "$AC/host" > "$AC/during"; exec sleep 60; fi
+exec cat "$AC/evil.tar"
+SHIM
+mkdir "$AC/evilbin"; mv "$AC/bin/evilsudo" "$AC/evilbin/sudo"; chmod +x "$AC/evilbin/sudo"
+evilcp() { # evilcp <kind> <box side> <host side>
+  python3 -I "$AC/mktar.py" "$AC/evil.tar" "$1" && (cd "$AC/host" && umask 022 && env PATH="$AC/evilbin:$PATH" \
+    BOX_SHARE_BIN="$BOX" BOX_SHARE_DIR="$AC/shares" "$BOX" --as svc cp "$2" "$3")
+}
+check "cp --as: a link hidden in a directory that cannot be read is refused" 1 "could not read all of it" evilcp hidden work:e out1
+check "cp --as: a link target with a newline before the .. is refused" 1 "points outside" evilcp newline work:e out1
+check "cp --as: a link target that is not text is refused"      1 "points outside" evilcp bytes work:e out1
+check "cp --as: a fifo is refused"                              1 "a device, a fifo or a socket" evilcp fifo work:e out1
+check "cp --as: a file sent through an earlier link is refused" 1 "could not unpack" evilcp through work:e out1
+check "cp --as: a hard link to a file outside is refused"       1 "could not unpack" evilcp hardlink work:e out1
+check "cp --as: a name nobody asked for does not land in a directory" 1 "it holds '.bashrc', not 'notes.md'" \
+  evilcp renamed work:notes.md .
+check "cp --as: a refused read-only tree is cleaned up too"     1 "points outside" evilcp readonly work:e out1
+check "cp --as: ...nothing of all these landed" 1 "" \
+  bash -c "ls -A '$AC/host' | grep -E '^(out1|landed|\.bashrc|\.box-cp)'"
+check "cp --as: a setuid file arrives" 0 "" evilcp setuid work:e out2
+check "cp --as: ...without the bit" 0 "[755]" stat -c '[%a]' "$AC/host/out2/s"
+(cd "$AC/host" && HANG=1 PATH="$AC/evilbin:$PATH" BOX_SHARE_BIN="$BOX" BOX_SHARE_DIR="$AC/shares" \
+  timeout -s INT 3 "$BOX" --as svc cp work:e out3 >/dev/null 2>&1)
+check "cp --as: ^C comes while the private temp dir is there" 0 ".box-cp." cat "$AC/during"
+check "cp --as: ...and takes it away" 1 "" bash -c "ls -A '$AC/host' | grep '^\.box-cp'"
+chmod -R u+rwx "$AC"
 rm -rf "$AC"
 check "cp: a relative remote path resolves against /root" 0 "work:/root/a/b.md" cpbox "$CPL" cp notes.md work:a/b.md
 check "cp: a ~/ remote path resolves against /root, never the host's \$HOME" 0 "work:/root/x.md" cpbox "$CPL" cp notes.md 'work:~/x.md'
@@ -11743,6 +11808,15 @@ check "no multi-line writer is piped into a line reader under host/, drill/, or 
     done
     [ -z "$bad" ] || { printf "racing reads in:%s\n" "$bad"; exit 1; }' \
     _ "$ROOT"
+
+# The same race with bash's printf, which writes line by line, and with 'id',
+# whose groups can outgrow one write: a user in many groups read as not in
+# 'incus'. For these two only the readers that stop early are banned (#315).
+# shellcheck disable=SC2016  # expands in the child
+check "no printf or id is piped into a reader that stops early, in bin/box, install.sh and host/" 0 "" \
+  bash -c 'bad="$(grep -hE "(printf|id -nG)[^|]*\| *(tr [^|]*\| *)?(head|grep +-[a-zA-Z]*[qm])" \
+      "$1/bin/box" "$1/install.sh" "$1"/host/*.sh | grep -v "^ *#" || true)"
+    [ -z "$bad" ] || { printf "%s\n" "$bad"; exit 1; }' _ "$ROOT"
 
 # What teardown-host takes out of UFW, driven against a ufw that is off, whose rules
 # only 'show added' lists (#312). Every other command is swallowed.
