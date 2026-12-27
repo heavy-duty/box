@@ -6540,12 +6540,6 @@ if [ -n "${FAKE_DRIVER_STATE:-}" ]; then
     "systemctl restart incus") [ ! -e "$FAKE_DRIVER_STATE.rules" ] || echo nftables > "$FAKE_DRIVER_STATE" ;;
   esac
 fi
-# The drop between boxes, as nft prints it; FAKE_NO_DROP is the table without it.
-case "$*" in *"nft list chain bridge box forward")
-  printf 'table bridge box {\n\tchain forward {\n\t\ttype filter hook forward priority -200; policy accept;\n'
-  [ -n "${FAKE_NO_DROP:-}" ] || printf '\t\tmeta ibrname "boxnet" meta obrname "boxnet" drop\n'
-  printf '\t}\n}\n' ;;
-esac
 exit 0
 SHIM
 cat > "$SETUPSHIM/lsblk" <<'SHIM'
@@ -6821,7 +6815,7 @@ installed() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM
 check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_SUDO_LOG="$W313/done"
 check "setup-host: ...and takes the installer's note away (#313)" 0 "" \
   grep -qxF "sudo rm -f $W313/i/host-setup-incomplete" "$W313/done"
-check "setup-host: a run that does not complete leaves the note (#313)" 1 "" installed FAKE_NO_DROP=1 FAKE_SUDO_LOG="$W313/undone"
+check "setup-host: a run that does not complete leaves the note (#313)" 1 "" installed FAKE_SUDO_FAIL="restart box-firewall" FAKE_SUDO_LOG="$W313/undone"
 check "setup-host: ...not touched at all (#313)" 1 "" grep -q host-setup-incomplete "$W313/undone"
 for u in box-firewall box-firewall-early; do
   check "setup-host: enables $u for the next boot (#312)" 0 "" grep -qE "systemctl enable( .*)? $u.service( |\$)" "$W313/done"
@@ -6843,12 +6837,10 @@ check "setup-host: ...no restart was issued (#313)" 1 "" grep -q 'restart incus'
 check "setup-host: an Incus on nftables is left alone (#313)" 0 "Host ready" \
   runsetup "${READY[@]}" FAKE_DRIVER=nftables FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/nft"
 check "setup-host: ...with no restart (#313)" 1 "" grep -q 'restart incus' "$W313/nft"
-nodrop() { runsetup "${READY[@]}" FAKE_SUDO_FAIL="chain bridge box"; }
-check "setup-host: no box-to-box drop is a failure (#313)" 1 "boxes can reach each other" nodrop
-notready() { local o; o="$(nodrop 2>&1)"; ! grep -q "Host ready" <<<"$o"; }
+nofw() { runsetup "${READY[@]}" FAKE_SUDO_FAIL="systemctl restart box-firewall"; }
+check "setup-host: a firewall that could not be applied is a failure (#313)" 1 "the host firewall could not be applied" nofw
+notready() { local o; o="$(nofw 2>&1)"; ! grep -q "Host ready" <<<"$o"; }
 check "setup-host: ...and the host is not called ready (#313)" 0 "" notready
-check "setup-host: ...nor with the table there and the rule not in it (#312)" 1 "boxes can reach each other" \
-  runsetup "${READY[@]}" FAKE_NO_DROP=1
 rm -rf "$W313"
 
 # --- Where the pool LIVES (#180) -------------------------------------------

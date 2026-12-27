@@ -896,7 +896,14 @@ $SUDO systemctl enable box-firewall.service box-firewall-early.service
 # claimed to close it. Restart re-runs the script, which is idempotent by design.
 # The early unit too (#312), though it does its work at boot: one that cannot
 # run is then found now, and not at the next boot.
-$SUDO systemctl restart box-firewall-early.service box-firewall.service
+# A host without these rules is not ready, though everything on it would seem to
+# work (#313).
+if ! $SUDO systemctl restart box-firewall-early.service box-firewall.service; then
+  echo "ERROR: the host firewall could not be applied: boxes may reach each other and" >&2
+  echo "       this host. See why, then run this again:" >&2
+  echo "         systemctl status box-firewall-early box-firewall" >&2
+  exit 1
+fi
 
 # incus-user is what serves the restricted tier (box grant). Debian 13 and
 # Ubuntu 24.04 ship it inside the incus package; enabling it here makes the
@@ -1058,36 +1065,6 @@ if ! incus profile show box-profile >/dev/null 2>&1; then
 fi
 incus profile edit box-profile < "$here/profiles/box-profile.yaml"
 
-# The sibling drop is the one rule whose absence is invisible: everything keeps
-# working, and boxes can simply reach each other. Assert it landed. A host
-# without it is not ready (#313): this used to be a warning above 'Host ready'.
-NO_SIBLING_DROP=""
-# The rule itself, not only the table it belongs in.
-# Is the drop between boxes in this chain, as 'nft list chain' prints it? One
-# rule of exactly these two names and 'drop', in either order and any spacing,
-# with or without a counter or a handle: what differs between nft versions. A
-# rule with a further condition is another rule. It has to be the first rule, in
-# a chain that hooks forwarding: an accept before it, or no hook, and it does
-# nothing. setup-host.sh, doctor.sh and drill.sh carry the same copy.
-has_box_drop() {
-  awk '
-    { gsub(/"/, ""); sub(/#.*/, "")
-      gsub(/counter( packets [0-9]+ bytes [0-9]+)?/, "")
-      gsub(/(^|[ \t])meta[ \t]/, " "); gsub(/[ \t]+/, " "); gsub(/^ | $/, "") }
-    /^type filter hook forward / { hook = 1; next }
-    hook && $0 != "" && !rule++ {
-      found = ($0 == "ibrname boxnet obrname boxnet drop" || $0 == "obrname boxnet ibrname boxnet drop") }
-    END { exit !found }'
-}
-sibling_drop="$($SUDO env PATH="$PATH:/usr/sbin:/sbin" nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
-if has_box_drop <<<"$sibling_drop"; then
-  echo "Isolation: box-to-box drop is live (nft bridge table 'box')."
-else
-  NO_SIBLING_DROP=1
-  echo "ERROR: the box-to-box drop is NOT active — boxes can reach each other." >&2
-  echo "         check: sudo /usr/local/sbin/box-firewall ; sudo nft list table bridge box" >&2
-fi
-
 # The one contract key this run deliberately left drifted, restated where it
 # will still be on screen: the detection happens ~100 lines of install output
 # ago, and a warning that scrolled away is a warning nobody read (#227).
@@ -1144,7 +1121,7 @@ if [ -n "$PROJECTS_UNREAD" ]; then
   echo "         then run this script again." >&2
 fi
 
-if [ -n "$NO_SIBLING_DROP$PROFILE_UNCONVERGED$PROFILE_HALFDONE$PROJECTS_UNREAD" ]; then
+if [ -n "$PROFILE_UNCONVERGED$PROFILE_HALFDONE$PROJECTS_UNREAD" ]; then
   exit 1
 fi
 

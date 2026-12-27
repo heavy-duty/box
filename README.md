@@ -248,6 +248,11 @@ in a file you load by itself.
 Debian cloud images skip as a Recommends (#280).
 
 The stack's subnet is `10.88.0.0/24` when free. setup-host **never builds on
+Exit status: `0` the host is ready, `3` Incus has to get off the xtables
+firewall first and the message says how. Any other status is a fault, `1` for
+most. (`install.sh` exits `3` whenever the host setup it was asked for did not
+finish, whatever the reason.)
+
 a subnet something else already claims** — most tellingly when this machine's
 own default gateway sits inside it, which means it is being run *inside a
 box*: a nested `boxnet` on the guest's own uplink subnet captures its gateway
