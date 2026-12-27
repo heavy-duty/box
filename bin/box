@@ -3226,7 +3226,7 @@ box_provenance() {
 
 cmd_info() {
   local box="${args[0]}" row rows
-  if [ "$json" -eq 1 ]; then incus list "$inst" --format json; return; fi
+  if [ "$json" -eq 1 ]; then incus list "$remote^$box\$" --format json; return; fi
 
   rows="$(boxes_csv)"
   row="$(awk -F, -v b="$box" '$1 == b { print; exit }' <<<"$rows")"
@@ -4726,10 +4726,10 @@ if [ "$cmd" = snapshot ] && [ "${args[0]:-}" = rm ]; then
   fi
 fi
 
-# rm and wait-ready look the name up in Incus's list, where a snapshot's name or
+# rm, wait-ready and info look the name up in Incus's list, where a snapshot's name or
 # a 'remote:' matches nothing, while 'incus config get' takes both (#307).
 # 'snapshot rm' takes the same names as they do.
-if [ "$cmd" = rm ] || [ "$cmd" = wait-ready ] || [ "$snap_rm" -eq 1 ]; then
+if [ "$cmd" = rm ] || [ "$cmd" = wait-ready ] || [ "$cmd" = info ] || [ "$snap_rm" -eq 1 ]; then
   case "${args[0]:-}" in
     */*) usage_error "'${args[0]}' is a snapshot, not a box — to delete one: box snapshot rm <box> <label>" ;;
     *:*) usage_error "'${args[0]}' has a remote in it — name the box alone and add: --remote ${args[0]%%:*}" ;;

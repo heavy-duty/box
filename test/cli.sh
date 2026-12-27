@@ -3540,11 +3540,11 @@ check "rm --remote: the list is read on that remote, not here (#307)" 1 "is prot
 check "rm: a box that the list never had is no absence but an error (#307)" 1 "no such box: work" \
   rms FAKE_REMOTE=elsewhere: -- work --force
 check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
-for c in "rm work/authed --force" "snapshot rm work/authed x" "wait-ready work/authed"; do
+for c in "rm work/authed --force" "snapshot rm work/authed x" "wait-ready work/authed" "info work/authed --json"; do
   # shellcheck disable=SC2086  # words of a command line
   check "a snapshot's name is refused, pointing to snapshot rm: box $c (#307)" 2 "box snapshot rm <box> <label>" "$BOX" $c
 done
-for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work"; do
+for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work" "info lab:work --json"; do
   # shellcheck disable=SC2086  # words of a command line
   check "a remote in the name is refused, pointing to --remote: box $c (#307)" 2 "add: --remote lab" "$BOX" $c
 done
@@ -3704,12 +3704,16 @@ cat > "$VSDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 case "$*" in
   "config get --expanded work user.box") echo 1 ;;
-  "list work --format json") echo '[{"name":"work","config":{"user.box.id":"b-1","volatile.vsock_id":"3735928559"}}]' ;;
+  # Incus takes a bare word as the beginning of a name.
+  "list work --format json") echo '[{"name":"work","config":{"user.box.id":"b-1","volatile.vsock_id":"3735928559"}},{"name":"work2"}]' ;;
+  "list ^work$ --format json") echo '[{"name":"work","config":{"user.box.id":"b-1","volatile.vsock_id":"3735928559"}}]' ;;
 esac
 SHIM
 chmod +x "$VSDIR/incus"
 check "info --json: carries the VM's vsock CID beside the box id (#309)" 0 '"user.box.id":"b-1","volatile.vsock_id":"3735928559"' \
   env PATH="$VSDIR:$PATH" "$BOX" info work --json
+info_others() { env PATH="$VSDIR:$PATH" "$BOX" info work --json | grep -c work2; }
+check "info --json: ...and no other box whose name begins the same (#309)" 1 "0" info_others
 # shellcheck disable=SC2016  # expands in the child shell
 check "README: names the field, and says the network rules do not cover vsock (#309)" 0 "" bash -c '
   tr "\n" " " < "$1/README.md" | tr -s " " | grep -qF "network rules do not apply to it" && grep -qF "volatile.vsock_id" "$1/README.md"' _ "$ROOT"
