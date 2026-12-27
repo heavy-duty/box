@@ -244,7 +244,7 @@ removes every rule on the host (Debian's `/etc/nftables.conf` begins with that).
 |---|---|
 | UFW turned on or reset, or boxnet up late at a boot (`box doctor` reports these) | `sudo systemctl restart box-firewall` |
 | Docker installed, or restarted because a change of nftables took its rules (`box doctor` does not look at Docker) | `sudo systemctl restart box-firewall` |
-| nftables started, stopped, restarted or reloaded | `sudo systemctl restart incus` (or `box setup-host`), then `box restart <box>` for each box with a door |
+| nftables started, stopped, restarted or reloaded | `sudo systemctl restart incus` (or `box setup-host`), then `box restart <box>` for each box with a door. Open sessions of granted users end with the restart of Incus |
 | Every rule removed by hand (`nft flush ruleset`, `nft -f /etc/nftables.conf`) | `box setup-host`, then `box restart <box>` for each box with a door |
 
 The last one runs no unit, so box's own rules are gone too, and boxes can reach
@@ -261,7 +261,8 @@ So keep nftables rules of your own in a file you load by itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 
-Exit status: `0` the host is ready, `3` Incus has to get off the xtables
+Exit status: `0` the host is ready (or you are in the restricted tier, for whom
+it checks nothing and says so), `3` Incus has to get off the xtables
 firewall first and the message says how. Any other status is a fault, `1` for
 most. (`install.sh` exits `3` whenever the host setup it was asked for did not
 finish, whatever the reason.)

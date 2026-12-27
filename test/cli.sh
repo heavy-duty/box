@@ -2478,12 +2478,13 @@ case "$*" in
     # GS_TIMES: how often it is refused, with GS_REASON.
     [ "$(grep -c " profile edit " "$GS/log")" -le "${GS_TIMES:-0}" ] || exit 0
     printf "Error: The following instances failed to update (profile change still saved):\n%b\n" "$GS_REASON" >&2; exit 1 ;;
-  "storage list --format csv -c n") echo default; for f in "$st"/pool-*; do [ -e "$f" ] && basename "$f" | sed s/^pool-//; done ;;
+  "storage list --format csv -c n") [ "$*" != "$GS_NOREAD" ] || exit 1; echo default; for f in "$st"/pool-*; do [ -e "$f" ] && basename "$f" | sed s/^pool-//; done ;;
   "storage show "*) [ -e "$st/pool-$3" ] || exit 1; echo "driver: $(cat "$st/pool-$3")" ;;
   "storage get "*) cat "$st/pool-$3.$4" 2>/dev/null; exit 0 ;;
   "storage create "*) [ -z "${GS_CREATE_FAIL:-}" ] || { echo "Error: no space"; exit 1; }
     echo btrfs >"$st/pool-$3"; echo "${5#size=}" >"$st/pool-$3.size"; log "$*" ;;
   "storage set "*) echo "$5" >"$st/pool-$3.$4"; log "$*" ;;
+  "$GS_NOREAD") echo "Error: connection refused" >&2; exit 1 ;;
   "project get user-1500 "*) cat "$st/proj.$4" 2>/dev/null; exit 0 ;;
   "project set user-1500 limits.memory 1GiB") echo "Error: uses more than that" >&2; exit 1 ;;
   "project set "*) echo "$5" >"$st/proj.$4"; log "$*" ;;
@@ -2630,6 +2631,10 @@ check "grant: ...after one try (#318)" 0 "1" gs_count "profile edit box-profile"
 gs_share --service --pool gig --pool-size 1GiB svc >/dev/null 2>&1
 check "grant --pool: a failed profile update (#318)" 1 "Cannot update key" gs_refuse 99 "$gs_other" --service svc
 check "grant --pool: ...has not fed the shared pool to the profile (#318)" 0 "    pool: gig" gs_pool
+for k in "project get user-1500 user.box.pool" "storage list --format csv -c n"; do
+  check "grant: a pool that cannot be read is not 'no pool': '$k' (#312)" 1 "FAILED" env GS_NOREAD="$k" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service svc
+  check "grant: ...the tenant stays on its own: '$k' (#312)" 0 "    pool: gig" gs_pool
+done
 gs_share --service --share staging svc >/dev/null 2>&1
 check "grant --unshare: a grant that fails at a cap (#318)" 1 "could not set limits.memory" gs_share --service --unshare --memory 1GiB svc
 check "grant --unshare: ...has still taken the share away (#318)" 0 "" gs_same ""
@@ -2744,30 +2749,35 @@ rs_stub pgrep 'exit 1'
 rs_stub ps 'cat "$RS/state/units" 2>/dev/null; exit 0'
 rs_stub incus 'st="$RS/state"; log() { echo "incus $*" >>"$RS/log"; }
 p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
+# state/hang never answers; state/dies holds a call, and from it on none is answered.
+[ ! -e "$st/hang" ] || exec /usr/bin/sleep 5
+[ ! -e "$st/dies" ] || [ "$*" != "$(cat "$st/dies")" ] || : >"$st/down"
+[ ! -e "$st/down" ] || { echo "Error: connection refused" >&2; exit 1; }
 case "$*" in
-  "project show user-1500") [ ! -e "$st/project-gone" ] ;;
+  "project list -f csv -c n") echo "default (current)"; [ -e "$st/project-gone" ] || echo user-1500 ;;
+  "network list -f csv") echo "eth0,physical,NO,,,,0,"; [ ! -e "$st/bridge" ] || echo "incusbr-1500,bridge,YES,,,,0,CREATED" ;;
   "project get user-1500 user.box.service") cat "$st/service" 2>/dev/null; exit 0 ;;
   "project get user-1500 user.box.pool") cat "$st/pool" 2>/dev/null; exit 0 ;;
   "storage get gig user.box.grant") cat "$st/pool-owner" 2>/dev/null; exit 0 ;;
   "storage get default user.box.grant") exit 0 ;;
-  "storage list --format csv -c n") printf "default\ngig\n" ;;
+  "storage list --format csv -c n") echo default; [ -e "$st/pool-gone" ] || echo gig ;;
   "storage show gig") printf "name: gig\nused_by:\n- /1.0/instances/r1?project=user-1500\n%s\nstatus: Created\n" "$(cat "$st/foreign" 2>/dev/null)" ;;
-  "storage delete gig") log "$*" ;;
+  "storage delete gig") log "$*"; : >"$st/pool-gone" ;;
   "list --format csv --columns n") echo r1 ;;
   "delete -f r1") log "--project $p $*" ;;
   "image list --format csv --columns f") : ;;
   "profile list --format csv --columns n") printf "default\nbox-profile\ngig-untrusted\n" ;;
   "profile delete "*) log "--project $p $*" ;;
-  "storage list --format csv --columns n") printf "default\ngig\n" ;;
   "storage volume list gig --format csv --columns tn") printf "custom,cache\ncontainer,r1\n" ;;
   "storage volume list default --format csv --columns tn") : ;;
   "storage volume delete "*) log "--project $p $*" ;;
   "project delete user-1500") log "$*"; : >"$st/project-gone" ;;
-  "network delete "*|"network show "*) exit 1 ;;
+  "network delete "*) exit 1 ;;
   "config trust list --format csv --columns nf") : ;;
   *) echo "STUB: unexpected incus ${p:+--project $p }$*" >&2; exit 3 ;;
 esac'
 }
+rs_stub timeout 'shift 3; exec /usr/bin/timeout 1 "$@"'   # a hang ends soon here
 rs_reset() { rm -rf "$RS/state" "$RS/log"; mkdir -p "$RS/state"; : >"$RS/log"; echo true >"$RS/state/service"; echo gig >"$RS/state/pool"; echo svc >"$RS/state/pool-owner"; }
 rs_revoke() { env PATH="$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" "$@"; }
 rs_log() { cat "$RS/log"; }
@@ -2804,6 +2814,30 @@ check "revoke --purge-pool works for a person's pooled grant too" 0 "purge: gran
 # then failed on the pool can be finished by a re-run.
 rs_reset; : >"$RS/state/project-gone"; : >"$RS/state/pool"
 check "revoke: a re-run after the project is gone still finds and removes the grant pool" 0 "purge: grant pool gig removed" rs_revoke svc --purge --purge-pool
+# What Incus does not say is not a "no" (#312): a purge said that all was gone,
+# with an Incus that was down and all of it still there.
+for k in down hang; do
+  rs_reset; : >"$RS/state/$k"; printf 'garm.service\n' >"$RS/state/units"
+  check "revoke --purge: an Incus that does not answer ends it: $k (#312)" 1 "Nothing was purged" rs_revoke svc --purge
+  check "revoke --purge: ...before anything is changed: $k (#312)" 1 "" grep . "$RS/log"
+  check "revoke: ...without --purge the access still ends: $k (#312)" 0 "revoked: svc no longer has" rs_revoke svc
+  check "revoke: ...really: $k (#312)" 0 "gpasswd -d svc incus" rs_log
+  check "revoke: ...and what was not looked at is said: $k (#312)" 0 "did not look whether svc is a service" rs_revoke svc
+done
+rs_dies() { rs_reset; echo "$1" >"$RS/state/dies"; rs_revoke svc --purge --purge-pool; }
+for k in "project get user-1500 user.box.service" "project get user-1500 user.box.pool" "storage get gig user.box.grant" "storage show gig"; do
+  check "revoke --purge: an Incus that stops at '$k' (#312)" 1 "Nothing was purged" rs_dies "$k"
+  check "revoke --purge: ...with nothing changed: '$k' (#312)" 1 "" grep . "$RS/log"
+done
+for k in "list --format csv --columns n" "delete -f r1" "image list --format csv --columns f" "profile list --format csv --columns n" "storage volume list gig --format csv --columns tn" \
+         "project delete user-1500" "storage delete gig" "config trust list --format csv --columns nf" "network list -f csv"; do
+  check "revoke --purge: an Incus that stops at '$k' is not a purge (#312)" 1 "NOT complete: run the same command again" rs_dies "$k"
+  rm "$RS/state/down" "$RS/state/dies"
+  check "revoke --purge: ...and the second run gets to the end: '$k' (#312)" 0 "everything the tier created is gone" rs_revoke svc --purge --purge-pool
+done
+rs_reset; : >"$RS/state/bridge"
+check "revoke --purge: a bridge that stays is named (#312)" 1 "still present: incusbr-1500" rs_revoke svc --purge
+check "revoke --purge: ...and --force is no error in a second run (#312)" 1 "still present: incusbr-1500" rs_revoke svc --purge --force
 check "revoke: --purge-pool without --purge is a usage error" 2 "--purge-pool goes with --purge" rs_revoke svc --purge-pool
 rs_reset; mkdir -p "$RS/sudoers.d" "$RS/shares"; echo rule >"$RS/sudoers.d/box-share-svc"; echo staging >"$RS/shares/svc"
 check "revoke: a shared tenant's sudoers rule and record go with the revoke (#287)" 0 "share: removed" \
@@ -2900,6 +2934,8 @@ cat > "$GSHIM/incus" <<'SHIM'
 case "$*" in *"profile edit"*) cat >/dev/null ;; esac
 case "$*" in
   "network show boxnet")  [ -n "${FAKE_HAVE_BOXNET:-}" ] || exit 1 ;;
+  "project list -f csv -c n")
+    echo "default (current)"; [ -e "$FAKE_STATE/deleted" ] || [ -z "${FAKE_HAVE_PROJECT:-}" ] || echo user-1000 ;;
   "project show "*)
     [ -e "$FAKE_STATE/deleted" ] && exit 1
     if [ -n "${FAKE_PROJECT_LAZY:-}" ]; then
@@ -6972,6 +7008,10 @@ case "$*" in
   "network get boxnet security.acls") printf '%s\n' "${FAKE_BOXNET_ACLS:-}" ;;
   "network acl edit box-isolate")
     [ -z "${FAKE_BOXNET_ACLS:-}" ] || [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || { echo "Error: No such file or directory" >&2; exit 1; } ;;
+  "profile edit box-profile")
+    if [ -n "${FAKE_BUSY:-}" ] && [ ! -e "$FAKE_BUSY" ]; then
+      : > "$FAKE_BUSY"; echo 'Error: Instance is busy running a "stop" operation' >&2; exit 1
+    fi ;;
   "network acl show box-isolate") [ -n "${FAKE_HAVE_ACL:-}" ]     || exit 1 ;;
   # FAKE_DOORS is a host with doors of 'box expose' (#312): web and api hold one
   # address, old has one of another subnet, and tenant is in a granted project.
@@ -7276,6 +7316,11 @@ installed() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM
 check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_SUDO_LOG="$W313/done" FAKE_INCUS_LOG="$W313/done.incus"
 check "setup-host: ...and takes the installer's note away (#313)" 0 "" \
   grep -qxF "sudo rm -f $W313/i/host-setup-incomplete" "$W313/done"
+ln -s versions/1 "$W313/i/current"
+env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" "${READY[@]}" FAKE_SUDO_LOG="$W313/linked" \
+  bash "$W313/i/current/host/setup-host.sh" >/dev/null 2>&1
+check "setup-host: ...also when run through the 'current' symlink (#313)" 0 "" \
+  grep -qxF "sudo rm -f $(cd "$W313" && pwd -P)/i/host-setup-incomplete" "$W313/linked"
 check "setup-host: a run that does not complete leaves the note (#313)" 1 "" installed FAKE_SUDO_FAIL="restart box-firewall" FAKE_SUDO_LOG="$W313/undone"
 check "setup-host: ...not touched at all (#313)" 1 "" grep -q host-setup-incomplete "$W313/undone"
 for u in box-firewall box-firewall-early; do
@@ -7283,6 +7328,9 @@ for u in box-firewall box-firewall-early; do
   check "setup-host: ...and starts it now (#312)" 0 "" grep -qE "systemctl restart( .*)? $u.service( |\$)" "$W313/done"
 done
 check "setup-host: ...and hooks both to nftables (#312)" 0 "" grep -qE 'sudo install .*/nftables-box.conf /etc/systemd/system/nftables.service.d/box.conf$' "$W313/done"
+check "setup-host: waits for a box that is busy when it updates box-profile (#318)" 0 "Host ready" \
+  runsetup "${READY[@]}" FAKE_BUSY="$W313/busy" FAKE_INCUS_LOG="$W313/busylog"
+check "setup-host: ...with a second try (#318)" 0 "2" grep -c 'profile edit box-profile' "$W313/busylog"
 # The ACL is written as a whole, and the doors of 'box expose' have rules in it (#312).
 check "setup-host: warns of a door outside boxnet's subnet (#312)" 0 "the door of old on its port 8000 does not answer" \
   runsetup "${READY[@]}" FAKE_DOORS=1 FAKE_INCUS_LOG="$W313/doors"
@@ -8653,6 +8701,7 @@ case "$*" in
   "config show "*)        exit 1 ;;   # no leftover drill boxes
   # One box with a door on 8000 (#312).
   "--project default list user.box=1 -f csv -c n") [ "${FAKE_DOC_DOOR:-}" != FAIL ] || exit 1; [ -z "${FAKE_DOC_DOOR:-}" ] || echo web ;;
+  "--project default list -f csv -c ns")            printf 'web,%s\nweb2,RUNNING\n' "${FAKE_DOC_STATE:-STOPPED}" ;;
   "--project default config device list web")       printf 'eth0\nexpose-8000\n' ;;
   "--project default config device get web eth0 ipv4.address") echo 10.88.0.5 ;;
   "list"|"list "*)        ;;          # daemon answers; no instances to probe
@@ -8787,6 +8836,11 @@ check "doctor: ...also with a rule for another port (#312)" 1 "1 problem(s)" \
   docfw FAKE_DOC_DOOR=1 FAKE_DOC_RULE='\t\toifname "boxnet" ip daddr 10.88.0.5 tcp dport 80 accept\n'
 check "doctor: ...and not with its rule (#312)" 0 "clean" \
   docfw FAKE_DOC_DOOR=1 FAKE_DOC_RULE='\t\toifname "boxnet" ip daddr 10.88.0.5 tcp dport 8000 accept\n'
+D_DOOR='\t\toifname "boxnet" ip daddr 10.88.0.5 tcp dport 8000 accept\n'
+check "doctor: a running box's door without Incus's forward is a problem (#312)" 1 "fix:  box restart web" \
+  docfw FAKE_DOC_DOOR=1 FAKE_DOC_STATE=RUNNING FAKE_DOC_RULE="$D_DOOR"'\t\tip daddr 127.0.0.1 tcp dport 80 dnat ip to 10.88.0.5:80001\n'
+check "doctor: ...and not with it, on whatever port of the host (#312)" 0 "clean" \
+  docfw FAKE_DOC_DOOR=1 FAKE_DOC_STATE=RUNNING FAKE_DOC_RULE="$D_DOOR"'\t\tip daddr 127.0.0.1 tcp dport 80 dnat ip to 10.88.0.5:8000\n'
 check "doctor: ...and doors that cannot be read are said to be so (#312)" 1 "doors of box expose, so they were NOT checked" docfw FAKE_DOC_DOOR=FAIL
 check "doctor: Incus's rules gone from under boxnet are a problem (#312)" 1 "DIRTY Incus's rules for boxnet are MISSING" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart incus" docfw FAKE_DOC_CHAINS=none
@@ -8810,6 +8864,14 @@ check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart box-
 check "doctor: ...and one that allows incoming, which still keeps boxes off the internet (#312)" 1 "NO route allow for boxnet" docfw FAKE_DOC_UFW="${D_UFW/deny (incoming)/allow (incoming)}"
 check "doctor: ...but not with box's route rule (#312)" 0 "survives UFW" docfw FAKE_DOC_UFW="${D_UFW/deny (incoming)/allow (incoming)}Anywhere                   ALLOW FWD   Anywhere on boxnet"
 check "doctor: a boxnet that came up after box-firewall has dead doors (#312)" 1 "DIRTY route_localnet is off on boxnet" docfw FAKE_DOC_LOCALNET=0
+# On, with box's DNS and route rules; the port was listed while it was off.
+D_UFW_ON="${D_UFW}10.88.0.1 53/tcp on boxnet   ALLOW IN    Anywhere"$'\n'"10.88.0.1 53/udp on boxnet   ALLOW IN    Anywhere"$'\n'"Anywhere                   ALLOW FWD   Anywhere on boxnet"$'\n'
+check "doctor: a listed port that UFW has no rule for is not open (#312)" 1 "not open in the live rules: tcp/9997(UFW)" \
+  docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=9997 FAKE_DOC_UFW="$D_UFW_ON"
+check "doctor: ...and is with its rule (#312)" 0 "accepted from boxnet to the gateway only: tcp 9997" \
+  docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=9997 FAKE_DOC_UFW="${D_UFW_ON}10.88.0.1 9997/tcp on boxnet ALLOW IN    Anywhere                   # box-firewall.d"
+check "doctor: ...or in a UFW that lets all in (#312)" 0 "accepted from boxnet to the gateway only: tcp 9997" \
+  docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_PORT=9997 FAKE_DOC_UFW="${D_UFW_ON/deny (incoming)/allow (incoming)}"
 docfw_down() { ( export FAKE_DOC_CHAINS=none; DOC_LIVE=""; rundoctor "$DFW" ) | grep -qF "MISSING"; }
 check "doctor: ...nor while boxnet is not up (#312)" 1 "" docfw_down
 check "doctor: ...ipv4.address is JUDGED now, not just printed" 1 "DIRTY ipv4.address = <unset>" \
@@ -11974,6 +12036,7 @@ RULES
 sed -n '/^ufw_rules() {/,/^done/p' "$ROOT/host/teardown-host.sh" > "$UFWDEL/part"
 # shellcheck disable=SC2016,SC2120  # expands in the child shell; one caller passes a variable
 ufwdel() { env PATH="$UFWDEL:$PATH" UFW_RULES="$UFWDEL/rules" "$@" bash -c 'set -euo pipefail; SUDO=sudo; . "$1"' _ "$UFWDEL/part" 2>&1; }
+check "teardown-host: names each UFW rule that it deletes (#312)" 0 "UFW: ufw delete deny in on claudenet" ufwdel UFW_REFUSES=1
 check "teardown-host: a rule that UFW keeps is reported (#312)" 0 "sudo ufw route delete allow in on boxnet" ufwdel UFW_REFUSES=1
 # shellcheck disable=SC2119
 ufwdel >/dev/null
@@ -12007,6 +12070,10 @@ case "$*" in
     [ -z "${TD_GONE:-}" ] || printf -- '- /1.0/profiles/box-profile?project=user-%s\n' "$TD_GONE" ;;
   "network acl show box-isolate")
     printf 'ingress:\n- action: drop\nused_by:\n- /1.0/networks/boxnet\n'; [ -z "${TD_ACL:-}" ] || printf -- '- /1.0/networks/labbr\n' ;;
+  "profile show box-profile")
+    printf 'devices:\n  eth0:\n    network: boxnet\nused_by:\n'
+    grep -q '^incus.* delete -f mine' "$TD_LOG" || printf -- '- /1.0/instances/mine\n'
+    [ -z "${TD_ON_PROFILE:-}" ] || printf -- '- /1.0/%s\n' "$TD_ON_PROFILE" ;;
   "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || [ "$p" != "${TD_PROFILE_IN:-default}" ] || echo 'box-profile,,1' ;;
   "project show "*) [ -n "${TD_NONAME:-}" ] || echo 'description: User restricted project for "gig" (4000000001)' ;;
   "list user.box=1 "*) [ -z "${TD_NOLIST:-}" ] || exit 1; [ "$p" != default ] || grep -q '^incus.* delete -f mine' "$TD_LOG" || echo mine ;;
@@ -12036,8 +12103,8 @@ check "teardown-host: ...also where Incus has no name for it (#312)" 1 \
   "sudo useradd -M -u 4000000001 <its old name>; box revoke" teardown TD_GONE=4000000001 TD_NONAME=1
 check "teardown-host: ...before anything is removed (#312)" 1 "" grep -E 'delete|sudo' "$TDW/log"
 # Nor is the admin's own to lose: named, with box's boxes still there (#312).
-for k in TD_USES=instances/web TD_USES=instances/mine2 TD_USES=profiles/lab TD_USES=profiles/box-profile2 TD_USES=networks/vlan5 TD_ACL=networks/labbr; do
-  check "teardown-host: what is not box's refuses it, by name (#312): $k" 1 "  ${k#*=}   (not of box: take boxnet" teardown "$k"
+for k in TD_USES=instances/web TD_USES=instances/mine2 TD_USES=profiles/lab TD_USES=profiles/box-profile2 TD_USES=networks/vlan5 TD_ACL=networks/labbr TD_ON_PROFILE=instances/web; do
+  check "teardown-host: what is not box's refuses it, by name (#312): $k" 1 "  ${k#*=}   (not of box: take those off" teardown "$k"
   check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -E 'delete|sudo' "$TDW/log"
 done
 refused() { grep -c "^  " "$TDW/refused"; }

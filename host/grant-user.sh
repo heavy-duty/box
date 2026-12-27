@@ -32,6 +32,8 @@ set -euo pipefail
 
 self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 here="$(dirname "$(dirname "$self")")"
+# shellcheck source=SCRIPTDIR/profile-update.sh
+. "$here/host/profile-update.sh"
 
 usage() {
   echo "usage: box grant [--service [--share GROUP | --unshare]] [--pool NAME --pool-size SIZE] [--memory SIZE|none] [--cpu N|none] [--instances N|none] <user>" >&2
@@ -483,8 +485,11 @@ fi
 # The confinement itself runs on EVERY grant of a pooled project — given
 # --pool or read back from the marker — so a pool added to the host since is
 # zeroed by a plain re-run, exactly as the help promises.
-confine_pool="${pool:-$(incus project get "$project" user.box.pool </dev/null 2>/dev/null || true)}"
+# A read that fails ends the grant: taken for "no pool", it would put the tenant
+# on the shared one (#312).
+confine_pool="${pool:-$(incus project get "$project" user.box.pool </dev/null)}"
 if [ -n "$confine_pool" ]; then
+  pools="$(incus storage list --format csv -c n </dev/null)"
   incus project unset "$project" "limits.disk.pool.$confine_pool" </dev/null 2>/dev/null || true
   while read -r other; do
     if [ -z "$other" ] || [ "$other" = "$confine_pool" ]; then continue; fi
@@ -493,7 +498,7 @@ if [ -n "$confine_pool" ]; then
       echo "  (something of $project's already lives on '$other' — move or delete it, then re-run)" >&2
       exit 1
     fi
-  done < <(incus storage list --format csv -c n </dev/null)
+  done <<<"$pools"
   echo "pool: $project confined to $confine_pool (every other pool's limit is 0)"
 fi
 
@@ -537,32 +542,13 @@ fi
 # 7. The placement contract itself, installed into their project. Created if
 # missing, refreshed unconditionally — same convergence discipline as
 # setup-host's own profile handling, so a box upgrade propagates by re-run.
-#
-# Incus updates every instance that uses the profile, and refuses one that is
-# busy, say still stopping (#318). Only that is waited out: ten tries, two
-# seconds apart. The profile itself is saved even then, so a second try finds
-# nothing to change and succeeds: it would hide an instance that failed for
-# another reason, and so one such line ends it (doProfileUpdate, Incus 6.0.4).
-profile_update() {   # profile_update <the profile's YAML>
-  local busy='Instance is busy running a "' try err
-  for try in 1 2 3 4 5 6 7 8 9 10; do
-    if err="$(incus --project "$project" profile edit box-profile 2>&1 <<<"$1")"; then return 0; fi
-    if [ "$try" -eq 10 ] || ! grep -qF "$busy" <<<"$err"; then break; fi
-    if grep -F ' - Project: ' <<<"$err" | grep -vF "$busy" >/dev/null; then break; fi
-    echo "profile: an instance in $project is busy, trying again ($try of 9)" >&2
-    sleep 2
-  done
-  echo "box grant: could not update box-profile in $project:" >&2
-  printf '%s\n' "$err" >&2
-  return 1
-}
 incus --project "$project" profile show box-profile >/dev/null 2>&1 </dev/null \
   || incus --project "$project" profile create box-profile >/dev/null </dev/null
 # The shipped profile roots on 'default'. A grant pool (#282) takes its place in
 # the one edit, so that no failure leaves the tenant on the shared pool (#318).
 # Read back from the project's marker, so a re-run WITHOUT --pool keeps it.
-grant_pool="$(incus project get "$project" user.box.pool </dev/null 2>/dev/null || true)"
-profile_update "$(sed "s/^    pool: default\$/    pool: ${grant_pool:-default}/" "$here/profiles/box-profile.yaml")"
+grant_pool="$(incus project get "$project" user.box.pool </dev/null)"
+profile_update "$project" "$(sed "s/^    pool: default\$/    pool: ${grant_pool:-default}/" "$here/profiles/box-profile.yaml")"
 if [ -n "$grant_pool" ]; then
   echo "profile: box-profile installed in $project, rooted on $grant_pool"
 else

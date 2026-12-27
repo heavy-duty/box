@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl"   # every one the drill has ever used
+NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl codex grok"   # every one the drill has ever used
 PROFILES="box-profile box-net claude-dev"
 
 say()  { printf 'wipe: %s\n' "$*"; }
@@ -62,8 +62,8 @@ fi
 [ "$(id -u)" -eq 0 ] || sudo true || { say "root is needed, and sudo refused or is not there. Nothing was removed."; exit 1; }
 
 has_incus=""; ! command -v incus >/dev/null || has_incus=1
-incus() { timeout -k 5 120 incus "$@" </dev/null; }   # never for ever, as in teardown-host.sh
-export INCUS_PROJECT=default
+# shellcheck source=SCRIPTDIR/../host/incus.sh
+. "$(dirname "$0")/../host/incus.sh"
 
 read_projects() {   # without the " (current)" that Incus puts behind one
   projects="$(incus project list -f csv -c n 2>/dev/null | sed 's/ .*//')" && [ -n "$projects" ] && return 0

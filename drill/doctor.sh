@@ -528,12 +528,18 @@ else
     :
   elif grep -qF 'chain acl.boxnet {' <<<"$rules"; then
     ok "Incus's rules for boxnet are loaded, the box-isolate ACL among them"
-    doors="$(doors)" || no "cannot read the doors of box expose, so they were NOT checked"
+    doors="$(doors)" && states="$(incus --project default list -f csv -c ns)" \
+      || no "cannot read the doors of box expose, so they were NOT checked"
     while read -r ip port name; do
       [ -n "$ip" ] || continue
-      grep -qF "oifname \"boxnet\" ip daddr $ip tcp dport $port accept" <<<"$rules" && continue
-      no "the door of $name on its port $port does not answer — the box-isolate ACL has no rule for it"
-      inf "fix:  box setup-host"
+      if ! grep -qF "oifname \"boxnet\" ip daddr $ip tcp dport $port accept" <<<"$rules"; then
+        no "the door of $name on its port $port does not answer — the box-isolate ACL has no rule for it"
+        inf "fix:  box setup-host"
+      # Incus forwards to a running box only, and makes that rule when it starts.
+      elif grep -qxF "$name,RUNNING" <<<"$states" && ! grep -qE "tcp dport .* dnat (ip )?to $ip:$port\$" <<<"$rules"; then
+        no "the door of $name on its port $port does not answer — Incus's forward to it is gone"
+        inf "fix:  box restart $name"
+      fi
     done <<<"$doors"
   else
     no "Incus's rules for boxnet are MISSING — no NAT, so boxes have no internet"
@@ -568,6 +574,7 @@ fi
 # live in UFW's own table — and did, invisibly (#86 review). Judge it here,
 # from `ufw status`, wherever UFW is the active firewall and a bridge exists
 # to compare against (a fresh host has neither).
+ufw_out=""
 if command -v ufw >/dev/null 2>&1; then
   ufw_out="$($SUDO ufw status verbose 2>/dev/null)"
   ufw_gw="$(incus network get boxnet ipv4.address 2>/dev/null | cut -d/ -f1)"
@@ -600,10 +607,17 @@ if [ -d "${BOX_FIREWALL_D:-/etc/box/firewall.d}" ]; then
     dropin_err="$(mktemp)"
     dropin_list="$(bash "$FW_BIN" --list-dropins 2>"$dropin_err" || true)"
     # The files say what should be open, the live rules what is: to the gateway of
-    # now, not to one that the bridge had before (#80).
+    # now, not to one that the bridge had before (#80). A UFW that drops what it has
+    # no rule for needs its own: a port listed while UFW was off has none (#312).
+    ufw_drops=""
+    if grep -q '^Status: active' <<<"$ufw_out" && ! grep -q '^Default: allow (incoming)' <<<"$ufw_out"; then ufw_drops=1; fi
     not_live=""
     while read -r proto port; do
-      grep -qF " ip daddr ${live%/*} $proto dport $port accept" <<<"$host_rules" || not_live="$not_live $proto/$port"
+      if ! grep -qF " ip daddr ${live%/*} $proto dport $port accept" <<<"$host_rules"; then
+        not_live="$not_live $proto/$port"
+      elif [ -n "$ufw_drops" ] && ! grep -qE "^${live%/*} $port/$proto on boxnet +ALLOW IN" <<<"$ufw_out"; then
+        not_live="$not_live $proto/$port(UFW)"
+      fi
     done <<<"$dropin_list"
     if [ -n "$dropin_list" ] && { [ -z "$host_rules" ] || [ -z "$live" ]; }; then
       inf "listed, and not checked in the live rules: $(tr '\n' ',' <<<"$dropin_list" | sed 's/,$//; s/,/, /g')"
