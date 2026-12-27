@@ -6874,12 +6874,7 @@ check "setup-host: ...and the fresh path does not converge on top of its create"
   grep -qF 'network set boxnet ipv6.address' "$W80/g3.log"
 
 # --- network_set: the old dnsmasq still holds the address (#314) ------------
-same_fn() { [ -s "$1" ] && cmp -s "$1" "$2"; }
 NSDIR="$(mktemp -d)"
-awk '/^network_set\(\) \{/,/^\}/' "$ROOT/host/setup-host.sh" > "$NSDIR/fn"
-awk '/^network_set\(\) \{/,/^\}/' "$ROOT/drill/doctor.sh" > "$NSDIR/fn2"
-check "network_set: extracted from setup-host.sh (guards the awk)" 0 "exited prematurely" cat "$NSDIR/fn"
-check "network_set: setup-host's and doctor's copies are byte-identical, and there (#314)" 0 "" same_fn "$NSDIR/fn" "$NSDIR/fn2"
 cat > "$NSDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 echo "$*" >> "$NSLOG"
@@ -6890,7 +6885,7 @@ nset() {   # nset [VAR=val ...]
   : > "$NSDIR/log"
   # shellcheck disable=SC2016  # expands in the child shell, by design
   env PATH="$NSDIR:$PATH" NSLOG="$NSDIR/log" "$@" \
-    bash -c 'set -euo pipefail; . "$1"; network_set boxnet dns.mode=none a="b c"; echo SET' _ "$NSDIR/fn" 2>&1
+    bash -c 'set -euo pipefail; . "$1"; network_set boxnet dns.mode=none a="b c"; echo SET' _ "$ROOT/host/network-set.sh" 2>&1
 }
 nset_calls() { wc -l < "$NSDIR/log" | tr -d ' '; }
 check "network_set: a DNS service that did not start is tried again, in any language (#314)" 0 "SET" nset FAKE_REFUSE=2
