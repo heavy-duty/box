@@ -1007,9 +1007,9 @@ if [ "$FIX" = 1 ]; then
   fi
 else
   if [ -n "$HELD" ]; then
-    printf '  run:  bash drill/doctor.sh --fix   (it clears the rest)\n\n'
+    printf '  the rest: most lines above name their fix. Some of them this does:  bash drill/doctor.sh --fix\n\n'
   else
-    printf '  run:  bash drill/doctor.sh --fix\n\n'
+    printf '  most lines above name their fix. Some of them this does:  bash drill/doctor.sh --fix\n\n'
   fi
 fi
 exit 1

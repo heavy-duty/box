@@ -126,6 +126,7 @@ fi
 # project that cannot be read is not clean.
 read_projects || exit 1
 for project in $projects; do
+  [[ "$project" != user-* ]] || say "granted project $project stays: box revoke <user with uid ${project#user-}> --purge"
   tagged="$(incus --project "$project" list user.box=1 -f csv -c n && incus --project "$project" list user.claudebox=1 -f csv -c n)" \
     && names="$(incus --project "$project" list -f csv -c n && incus --project "$project" profile list -f csv | cut -d, -f1)" \
     || { left="$left $project(cannot be read)"; continue; }
@@ -138,4 +139,4 @@ if [ -n "$left" ]; then
   say "NOT clean — still present:$left"
   exit 1
 fi
-say "clean — no trace of box or claudebox remains. The drill will rebuild everything."
+say "clean — no instance, profile, network, ACL, nftables table or UFW rule of box or claudebox is left. The drill will rebuild them."
