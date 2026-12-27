@@ -64,11 +64,10 @@ fi
 
 fail() { echo "teardown-host: $1" >&2; exit 1; }
 has_incus=""; ! command -v incus >/dev/null || has_incus=1
-# Incus is asked in its default project, whatever the client has saved, and never
-# for ever. What it does not say is not a "no": boxes that a broken Incus still
-# has come back with it, so box's firewall stays until Incus says they are gone.
-export INCUS_PROJECT=default
-incus() { timeout -k 5 120 incus "$@" </dev/null; }
+# What Incus does not say is not a "no": boxes that a broken Incus still has come
+# back with it, so box's firewall stays until Incus says they are gone.
+# shellcheck source=SCRIPTDIR/incus.sh
+. "$(dirname "$0")/incus.sh"
 no_answer="Incus does not answer, or not to you (see: incus project list)"
 
 if [ -n "$has_incus" ]; then
@@ -82,21 +81,23 @@ if [ -n "$has_incus" ]; then
   boxes="$(sort -u <<<"$boxes")"
 
   # What else is on boxnet is not this script's to delete: a granted user's boxes
-  # and profile, or an instance, profile or network of the admin's own. Refused
-  # here, before anything is gone (#312).
+  # and profile, or an instance, profile or network of the admin's own. Nor is an
+  # instance that uses box-profile with a NIC of its own. Refused here, before
+  # anything is gone (#312).
   nets="$(incus network list -f csv)" || fail "$no_answer. Nothing was removed."
   used=""
   if grep -q '^boxnet,' <<<"$nets"; then
     used="$(incus network show boxnet)" || fail "$no_answer. Nothing was removed."
   fi
   used+=$'\n'"$(incus network acl show box-isolate 2>/dev/null || true)"   # another network can use it
+  used+=$'\n'"$(incus profile show box-profile 2>/dev/null || true)"
   # Incus writes "?project=" behind everything that is not in the default project.
   others="$(sed -n 's|^- /1\.0/||p' <<<"$used" | grep -v '?' | sort -u | grep -vxF \
     -e networks/boxnet -e profiles/box-profile -e profiles/box-net -e profiles/claude-dev -e "instances/${boxes//$'\n'/$'\n'instances/}")" || true
   granted="$(sed -n 's|^- /1\.0/.*[?&]project=||p' <<<"$used" | sort -u)"
   if [ -n "$granted$others" ]; then
-    echo "teardown-host: these still use boxnet or its ACL box-isolate, so nothing was removed:" >&2
-    awk 'NF { print "  " $0 "   (not of box: take boxnet or the ACL off it, or delete it)" }' <<<"$others" >&2
+    echo "teardown-host: these still use boxnet, its ACL box-isolate or box-profile, so nothing was removed:" >&2
+    awk 'NF { print "  " $0 "   (not of box: take those off it, or delete it)" }' <<<"$others" >&2
     for p in $granted; do
       if ! [[ "$p" =~ ^user-[0-9]+$ ]]; then
         echo "  project $p" >&2   # not one that box grant made
@@ -171,6 +172,7 @@ ufw_rules() {
 }
 while IFS= read -r rule; do
   [ -n "$rule" ] || continue
+  echo "UFW: ufw $rule"
   # xargs, for the quotes UFW prints around a comment.
   xargs $SUDO ufw <<<"$rule" || echo "NOTE: a UFW rule is still there. Remove it: sudo ufw $rule" >&2
 done <<<"$(ufw_rules)"

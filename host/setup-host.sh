@@ -3,12 +3,15 @@
 # the box-profile profile. Idempotent. Ubuntu 24.04 / Debian 13.
 set -euo pipefail
 
-self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+# -P: run through the 'current' symlink, this still is the tree in versions/ (#313).
+self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
 here="$(dirname "$(dirname "$self")")"
 # shellcheck source=SCRIPTDIR/network-set.sh
 . "$here/host/network-set.sh"
 # shellcheck source=SCRIPTDIR/doors.sh
 . "$here/host/doors.sh"
+# shellcheck source=SCRIPTDIR/profile-update.sh
+. "$here/host/profile-update.sh"
 
 # Byte-identical copy of bin/box's box_tier() — this script must know the
 # tier before any install tree exists, and test/cli.sh diffs the two copies
@@ -813,7 +816,7 @@ incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create b
 # skips a 'network set' that changes nothing. A first run has no ACL on boxnet.
 acl_loaded() { $SUDO nft list chain inet incus acl.boxnet >/dev/null 2>&1; }
 if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] && ! acl_loaded; then
-  echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; a door of 'box expose' needs: box restart <box>)"
+  echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; open sessions of granted users end; a door of 'box expose' needs: box restart <box>)"
   restart_incus
   # boxnet can lose a race for its address at that start (#314).
   if ! acl_loaded; then
@@ -1070,10 +1073,10 @@ else
   PROJECTS_UNREAD=1
 fi
 
-if ! incus profile show box-profile >/dev/null 2>&1; then
-  incus profile create box-profile
+if ! incus --project default profile show box-profile >/dev/null 2>&1; then
+  incus --project default profile create box-profile
 fi
-incus profile edit box-profile < "$here/profiles/box-profile.yaml"
+profile_update default "$(cat "$here/profiles/box-profile.yaml")"
 
 # The one contract key this run deliberately left drifted, restated where it
 # will still be on screen: the detection happens ~100 lines of install output

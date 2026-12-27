@@ -7,8 +7,7 @@
 # instance in their own project a device of that name and any address (#312).
 doors() {   # fails when Incus does not answer; the ip is "-" where a door has none
   local names name devices d ip
-  names="$(incus --project default list user.box=1 -f csv -c n && incus --project default list user.claudebox=1 -f csv -c n)" || return 1
-  names="$(sort -u <<<"$names")"
+  names="$(incus --project default list user.box=1 -f csv -c n)" || return 1
   for name in $names; do
     devices="$(incus --project default config device list "$name")" || return 1
     for d in $devices; do
