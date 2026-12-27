@@ -323,21 +323,30 @@ fi
 # restart makes it choose again (#313). Never under a running instance, box's or
 # anybody's: that is the operator's moment to pick. An unreadable list, and any
 # state but STOPPED, counts as running. Exit 3: nothing is broken, the host is
-# not ready.
+# not ready. box's rules go in before the restart, because Incus takes nftables
+# only where nft rules are in use already, or no xtables rules are: on a host
+# with legacy iptables rules it would choose xtables every time.
 incus_driver() { incus info </dev/null 2>/dev/null | awk '$1 == "firewall:" && !d { d = $2 } END { print d }'; }
 if [ "$(incus_driver)" = xtables ]; then
   if ! running="$(incus list --all-projects --format csv --columns ns </dev/null 2>/dev/null)" \
      || grep -qvE '^$|,STOPPED$' <<<"$running"; then
     echo "ERROR: Incus runs with the xtables firewall driver, and box needs nftables." >&2
-    echo "       Restarting Incus makes it choose again, but instances are running (or" >&2
-    echo "       could not be listed), so this run will not do it. Stop them, then:" >&2
-    echo "         sudo systemctl restart incus && box setup-host" >&2
+    echo "       This run would restart Incus to change that, but instances are running" >&2
+    echo "       (or could not be listed: incus list --all-projects). Stop them, then:" >&2
+    echo "         box setup-host" >&2
     exit 3
   fi
   echo "incus: restarting it, so that it uses nftables (no instance is running)"
+  # '|| true': the driver, read below, is what says whether it was enough.
+  $SUDO bash "$here/host/box-firewall.sh" || true
   $SUDO systemctl restart incus
-  [ "$(incus_driver)" != xtables ] \
-    || echo "WARNING: Incus still uses xtables after the restart — 'incus info' shows it as firewall:" >&2
+  if [ "$(incus_driver)" = xtables ]; then
+    echo "ERROR: Incus still runs with the xtables firewall driver after the restart, and" >&2
+    echo "       box needs nftables. box's own nft rules have to load for Incus to choose" >&2
+    echo "       it. See what stops them, then run this again:" >&2
+    echo "         sudo nft list table bridge box ; sudo journalctl -u incus -n 50" >&2
+    exit 3
+  fi
 fi
 
 # Storage pool + base config (safe to re-run: skipped once the pool exists).
@@ -702,24 +711,28 @@ fi
 
 # 'incus network set', tried again while the old DNS service still holds the
 # address (#314). Each set makes Incus stop the bridge's dnsmasq and start a new
-# one at once; now and then the old socket is not free yet, and Incus answers
-# "Address already in use" and puts the old settings back. A second later it
-# works. Only that error is waited out, four times at most; any other fails here
-# as it always did. host/setup-host.sh and drill/doctor.sh carry the same copy,
-# and test/cli.sh diffs the two.
+# one at once; now and then the old socket is not free yet, the new one exits,
+# and Incus puts the old settings back. A second later it works. dnsmasq says why
+# in the daemon's language, so this goes by Incus's own words, which are never
+# translated. Four more tries at most; any other error fails here at once.
+# Incus clears the network's firewall rules before it starts dnsmasq and loads
+# them after, so a set that ends this way can leave the bridge without them.
+# host/setup-host.sh and drill/doctor.sh carry the same copy, and test/cli.sh
+# diffs the two.
 network_set() {   # network_set <network> <key=value...>
   local try err
   for try in 1 2 3 4 5; do
     if err="$(incus network set "$@" 2>&1)"; then return 0; fi
-    case "$try:$err" in
-      5:*) break ;;
-      *"Address already in use"*) ;;
-      *) break ;;
+    case "$err" in
+      *"The DNS and DHCP service exited prematurely"*) ;;
+      *) printf '%s\n' "$err" >&2; return 1 ;;
     esac
-    echo "$1: the old DNS service still holds the address, trying again ($try of 4)" >&2
+    [ "$try" -lt 5 ] || break
+    echo "$1: its DNS service did not start, trying again ($try of 4)" >&2
     sleep 1
   done
   printf '%s\n' "$err" >&2
+  echo "$1: its NAT and ACL rules may be missing until this succeeds: run it again" >&2
   return 1
 }
 
@@ -871,6 +884,8 @@ $SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
 $SUDO install -d -m 0755 /etc/box/firewall.d
 $SUDO install -m 644 "$here/host/box-firewall.service" \
   "$here/host/box-firewall-early.service" /etc/systemd/system/
+# nftables is on every host by now, on or off; this makes it call the two (#312).
+$SUDO install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable box-firewall.service box-firewall-early.service
 # RESTART, not 'enable --now'. The unit is RemainAfterExit, so once it has run
@@ -879,8 +894,8 @@ $SUDO systemctl enable box-firewall.service box-firewall-early.service
 # rules to /usr/local/sbin and never applied them: the host kept the old
 # firewall, silently, and the box→box hole stayed open through a release that
 # claimed to close it. Restart re-runs the script, which is idempotent by design.
-# The early unit too (#312), though it does its work at boot: systemd passes a
-# reload of nftables on to active units only, so both have to be.
+# The early unit too (#312), though it does its work at boot: one that cannot
+# run is then found now, and not at the next boot.
 $SUDO systemctl restart box-firewall-early.service box-firewall.service
 
 # incus-user is what serves the restricted tier (box grant). Debian 13 and
@@ -1053,7 +1068,7 @@ NO_SIBLING_DROP=""
 # with or without a counter or a handle: what differs between nft versions. A
 # rule with a further condition is another rule. It has to be the first rule, in
 # a chain that hooks forwarding: an accept before it, or no hook, and it does
-# nothing. setup-host.sh and doctor.sh carry the same copy.
+# nothing. setup-host.sh, doctor.sh and drill.sh carry the same copy.
 has_box_drop() {
   awk '
     { gsub(/"/, ""); sub(/#.*/, "")
