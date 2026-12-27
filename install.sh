@@ -445,26 +445,12 @@ esac
 # whose host contract we are being asked to satisfy.
 #
 # "Has made this decision" is not "has a ready host" (#313): a first install
-# whose host setup FAILED was never offered it again. Two signs say so. The note
-# this script leaves before it starts host setup, removed when that finishes;
-# and, for a host that failed before there was a note, a half-built stack: the
-# bridge is there and no box profile under either name, which is where a setup
-# that died on the way stops. A host that said no has neither. The second sign
-# is read only by someone who administers Incus: to a user of a shared host with
-# no grant yet, a finished stack looks the same.
+# whose host setup FAILED was never offered it again. The note this script leaves
+# before it starts host setup, removed when that finishes, says so.
 SETUP_NOTE="$DEST/host-setup-incomplete"
-setup_unfinished() {
-  [ ! -e "$SETUP_NOTE" ] || return 0
-  [ "$(id -u)" -eq 0 ] || id -nG | grep -qw incus-admin || return 1
-  command -v incus >/dev/null 2>&1 || return 1
-  timeout 10 incus profile list >/dev/null 2>&1 </dev/null || return 1
-  timeout 10 incus network show boxnet >/dev/null 2>&1 </dev/null || return 1
-  ! timeout 10 incus profile show box-profile >/dev/null 2>&1 </dev/null \
-    && ! timeout 10 incus profile show box-net >/dev/null 2>&1 </dev/null
-}
 setup_ok=""
 setup_declined=""
-if [ "$had_install" -eq 1 ] && setup_unfinished; then
+if [ "$had_install" -eq 1 ] && [ -e "$SETUP_NOTE" ]; then
   log "host setup was started on this host and never finished — offering it again."
   had_install=0
 fi

@@ -1427,8 +1427,12 @@ EOF
   # (round 3, #225). The first one ran above the rm -rf, where the host is still
   # untouched, so a tree that moved during the operator's think-time is never
   # installed at all.
-  BOX_INSTALL_SOURCE="$CHECKOUT" bash "$CHECKOUT/install.sh" \
-    || { echo "install failed"; exit 1; }
+  BOX_INSTALL_SOURCE="$CHECKOUT" bash "$CHECKOUT/install.sh" || {
+    rc=$?
+    if [ "$rc" -eq 3 ]; then echo "drill: box is installed, but host setup did not finish (its error is above)"
+    else echo "install failed"; fi
+    exit 1
+  }
   # ...and the second is the copy itself, the only half of the window no earlier
   # check can reach: install.sh reads the tree while this line's subject is free
   # to be edited, and the bytes that landed are then neither answer. There is a

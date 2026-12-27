@@ -323,21 +323,30 @@ fi
 # restart makes it choose again (#313). Never under a running instance, box's or
 # anybody's: that is the operator's moment to pick. An unreadable list, and any
 # state but STOPPED, counts as running. Exit 3: nothing is broken, the host is
-# not ready.
+# not ready. box's rules go in before the restart, because Incus takes nftables
+# only where nft rules are in use already, or no xtables rules are: on a host
+# with legacy iptables rules it would choose xtables every time.
 incus_driver() { incus info </dev/null 2>/dev/null | awk '$1 == "firewall:" && !d { d = $2 } END { print d }'; }
 if [ "$(incus_driver)" = xtables ]; then
   if ! running="$(incus list --all-projects --format csv --columns ns </dev/null 2>/dev/null)" \
      || grep -qvE '^$|,STOPPED$' <<<"$running"; then
     echo "ERROR: Incus runs with the xtables firewall driver, and box needs nftables." >&2
-    echo "       Restarting Incus makes it choose again, but instances are running (or" >&2
-    echo "       could not be listed), so this run will not do it. Stop them, then:" >&2
-    echo "         sudo systemctl restart incus && box setup-host" >&2
+    echo "       This run would restart Incus to change that, but instances are running" >&2
+    echo "       (or could not be listed: incus list --all-projects). Stop them, then:" >&2
+    echo "         box setup-host" >&2
     exit 3
   fi
   echo "incus: restarting it, so that it uses nftables (no instance is running)"
+  # '|| true': the driver, read below, is what says whether it was enough.
+  $SUDO bash "$here/host/box-firewall.sh" || true
   $SUDO systemctl restart incus
-  [ "$(incus_driver)" != xtables ] \
-    || echo "WARNING: Incus still uses xtables after the restart — 'incus info' shows it as firewall:" >&2
+  if [ "$(incus_driver)" = xtables ]; then
+    echo "ERROR: Incus still runs with the xtables firewall driver after the restart, and" >&2
+    echo "       box needs nftables. box's own nft rules have to load for Incus to choose" >&2
+    echo "       it. See what stops them, then run this again:" >&2
+    echo "         sudo nft list table bridge box ; sudo journalctl -u incus -n 50" >&2
+    exit 3
+  fi
 fi
 
 # Storage pool + base config (safe to re-run: skipped once the pool exists).

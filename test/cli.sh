@@ -6352,7 +6352,9 @@ if [ -n "${FAKE_PROFILE_STATE:-}" ]; then
   esac
 fi
 case "$*" in
-  "info")                         [ -z "${FAKE_DRIVER:-}" ] || printf '  firewall: %s\n' "$FAKE_DRIVER" ;;
+  # FAKE_DRIVER_STATE (a file, written by the sudo shim) is what a restart chose.
+  "info")                         d="$(cat "${FAKE_DRIVER_STATE:-/dev/null}" 2>/dev/null)"; d="${d:-${FAKE_DRIVER:-}}"
+                                  [ -z "$d" ] || printf '  firewall: %s\n' "$d" ;;
   "list --all-projects --format csv --columns ns")
                                   [ "${FAKE_INSTANCES:-}" != FAIL ] || exit 1
                                   printf '%s\n' "${FAKE_INSTANCES:-}" ;;
@@ -6383,6 +6385,14 @@ cat > "$SETUPSHIM/sudo" <<'SHIM'
 # setup-host must never mutate the machine running this suite.
 [ -n "${FAKE_SUDO_LOG:-}" ] && printf 'sudo %s\n' "$*" >> "$FAKE_SUDO_LOG"
 [ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
+# A host with legacy xtables rules (#313): Incus takes nftables at a restart only
+# if nft rules are loaded by then, and here box-firewall alone loads some.
+if [ -n "${FAKE_DRIVER_STATE:-}" ]; then
+  case "$*" in
+    *"/box-firewall.sh")       : > "$FAKE_DRIVER_STATE.rules" ;;
+    "systemctl restart incus") [ ! -e "$FAKE_DRIVER_STATE.rules" ] || echo nftables > "$FAKE_DRIVER_STATE" ;;
+  esac
+fi
 # The drop between boxes, as nft prints it; FAKE_NO_DROP is the table without it.
 case "$*" in *"nft list chain bridge box forward")
   printf 'table bridge box {\n\tchain forward {\n\t\ttype filter hook forward priority -200; policy accept;\n'
@@ -6671,10 +6681,13 @@ for u in box-firewall box-firewall-early; do
   check "setup-host: ...and starts it now (#312)" 0 "" grep -qE "systemctl restart( .*)? $u.service( |\$)" "$W313/done"
 done
 check "setup-host: an Incus on xtables is restarted when nothing runs (#313)" 0 "no instance is running" \
-  runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES='old,STOPPED' FAKE_SUDO_LOG="$W313/idle"
+  runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_DRIVER_STATE="$W313/drv" FAKE_INSTANCES='old,STOPPED' FAKE_SUDO_LOG="$W313/idle"
 check "setup-host: ...really (#313)" 0 "" grep -qxF 'sudo systemctl restart incus' "$W313/idle"
+check "setup-host: ...with box's nft rules loaded first, so that legacy xtables rules do not win (#313)" 0 "nftables" cat "$W313/drv"
+check "setup-host: ...and an Incus still on xtables after it is exit 3, not a warning (#313)" 3 "still runs with the xtables" \
+  runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES='old,STOPPED'
 for state in RUNNING FROZEN ERROR; do
-  check "setup-host: ...and never under a $state instance: exit 3 and the command (#313)" 3 "systemctl restart incus && box setup-host" \
+  check "setup-host: ...and never under a $state instance: exit 3 and what to do (#313)" 3 "incus list --all-projects). Stop them, then:" \
     runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES=$'old,STOPPED\nwork,'"$state" FAKE_SUDO_LOG="$W313/busy"
 done
 check "setup-host: ...nor when the list cannot be read (#313)" 3 "could not be listed" \
@@ -7240,7 +7253,7 @@ rm -rf "$W180"
 # name what was renamed announces nothing. drills/ is exempt for the reason
 # drill/RUNS.md is: a release record says what that release actually carried,
 # and rewriting one would have 0.9.1 shipping a profile it never had.
-OLDNAME_KEEP='^(CHANGELOG\.md|changelog\.d/.*\.md|drill/RUNS\.md|drills/.*\.md|host/setup-host\.sh|host/teardown-host\.sh|host/revoke-user\.sh|drill/doctor\.sh|drill/wipe\.sh|install\.sh|test/cli\.sh)$'
+OLDNAME_KEEP='^(CHANGELOG\.md|changelog\.d/.*\.md|drill/RUNS\.md|drills/.*\.md|host/setup-host\.sh|host/teardown-host\.sh|host/revoke-user\.sh|drill/doctor\.sh|drill/wipe\.sh|test/cli\.sh)$'
 OLDSWEEP="$(mktemp)"
 git -C "$ROOT" ls-files | grep -vE "$OLDNAME_KEEP" > "$OLDSWEEP"
 oldname_survivors() { # oldname_survivors [root] — prints offenders; 0 if any
@@ -7285,7 +7298,7 @@ printf 'incus network create boxnet ipv4.address=10.88.0.1/24\n' > "$OLDFIX/bin/
 check "rename: ...while 'boxnet' itself is untouched by it (the boundary)" 1 "" \
   oldname_survivors "$OLDFIX"
 rm -rf "$OLDFIX"
-for f in host/setup-host.sh host/teardown-host.sh host/revoke-user.sh drill/doctor.sh drill/wipe.sh install.sh; do
+for f in host/setup-host.sh host/teardown-host.sh host/revoke-user.sh drill/doctor.sh drill/wipe.sh; do
   check "rename: $f handles the old name on purpose, and still does" 0 "" \
     grep -qw -- 'box-net' "$ROOT/$f"
 done
@@ -10745,7 +10758,6 @@ cat > "$ISHIM/incus" <<'SHIM'
 # line); everything else succeeds silently. Just enough for the existing-boxes
 # gate that guards version flips.
 case " $* " in
-  *" profile show "*) [ -z "${FAKE_NO_PROFILE:-}" ] || exit 1 ;;
   *" list "*) for b in ${FAKE_BOXES:-}; do printf '%s\n' "$b"; done ;;
 esac
 exit 0
@@ -10971,14 +10983,6 @@ check "install: ...once: a finished host is left alone again (#313)" 0 "already 
   inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF"
 check "install: declining host setup stays exit 0 (#313)" 0 "skipping host setup" \
   inst "$WORK/hf2" "$WORK/bf2" BOX_INSTALL_SOURCE="$SRCF" FAKE_SETUP_FAIL=1
-# A host that failed before the note existed: the bridge, and no box profile.
-check "install: a half-built stack is recognised without the note (#313)" 0 "SETUP-HOST-RAN" \
-  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF" FAKE_NO_PROFILE=1 \
-    PATH="$SHIMDIR:$ISHIM:$PATH" FAKE_UID=1000 FAKE_GROUPS="users incus-admin"
-check "install: ...but not by a user who does not administer Incus (#313)" 0 "already had a box install" \
-  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF" FAKE_NO_PROFILE=1 \
-    PATH="$SHIMDIR:$ISHIM:$PATH" FAKE_UID=1001 FAKE_GROUPS="users incus"
-
 # 'current' does not always flip: the #66 guard holds the default under existing
 # boxes. Host setup must still come from the version just installed, or the
 # upgrade converges the host with the OLD release's host scripts — reinstating
