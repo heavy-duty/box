@@ -371,6 +371,10 @@ fi
 # drive every driver/source combination against it — and so the unset case is
 # provably the same bytes it has always been.
 #
+# The source stands under 'config:', with the pool's other options. Incus reads a
+# preseed strictly: beside the driver it is an unknown field, and the whole
+# document is refused (#316).
+#
 # The source is a SINGLE-QUOTED YAML scalar, never a plain one. A plain scalar
 # ends at ' #', YAML's comment marker, so '/data/bulk/a #archive' — a legal
 # directory name and a legal Incus source — would reach the daemon as
@@ -388,7 +392,7 @@ fi
 pool_block() {
   local src="$2"
   printf 'storage_pools:\n- name: default\n  driver: %s\n' "$1"
-  [ -z "$src" ] || printf "  source: '%s'\n" "${src//\'/\'\'}"
+  [ -z "$src" ] || printf "  config:\n    source: '%s'\n" "${src//\'/\'\'}"
 }
 
 # One YAML scalar, off a 'key: value' line, with none of it lost. Reading such

@@ -6704,14 +6704,14 @@ printf 'storage_pools:\n- name: default\n  driver: btrfs\n' > "$W180/pre180.yaml
 pblock btrfs "" > "$W180/unset.yaml"
 check "pool_block: with no source, byte-for-byte the pre-#180 block" 0 "" \
   cmp -s "$W180/pre180.yaml" "$W180/unset.yaml"
-check "pool_block: a source is emitted verbatim" 0 "  source: '/dev/sdb'" pblock btrfs /dev/sdb
+check "pool_block: a source is emitted verbatim" 0 "    source: '/dev/sdb'" pblock btrfs /dev/sdb
 check "pool_block: ...and the driver line is untouched beside it" 0 "  driver: btrfs" pblock btrfs /dev/sdb
 # shellcheck disable=SC2016  # the $() runs in the inner bash, not this one
-check "pool_block: ...as a key OF the pool, i.e. under the driver" 0 "" bash -c '
-  . "'"$POOLFN"'"; [ "$(pool_block btrfs /dev/sdb | tail -1)" = "  source: '"'"'/dev/sdb'"'"'" ]'
+check "pool_block: ...in the config of the pool, where Incus takes it (#316)" 0 "" bash -c '
+  . "'"$POOLFN"'"; [ "$(pool_block btrfs /dev/sdb | tail -2)" = "  config:"$'"'"'\n'"'"'"    source: '"'"'/dev/sdb'"'"'" ]'
 # AC6: the dir fallback is a DRIVER decision and placement is not — a host that
 # cannot do btrfs still places its pool where it was told to.
-check "pool_block: the dir fallback carries the source too" 0 "  source: '/data/bulk/incus'" \
+check "pool_block: the dir fallback carries the source too" 0 "    source: '/data/bulk/incus'" \
   pblock dir /data/bulk/incus
 check "pool_block: ...and is still the dir driver" 0 "  driver: dir" pblock dir /data/bulk/incus
 
@@ -6728,13 +6728,56 @@ check "pool_block: ...and is still the dir driver" 0 "  driver: dir" pblock dir 
 # shellcheck disable=SC2016  # the $() runs in the inner bash, not this one
 check "pool_block: the source is emitted as a QUOTED yaml scalar" 0 "" bash -c '
   . "'"$POOLFN"'"; [ "$(pool_block btrfs "/data/bulk/a #archive" | tail -1)" \
-     = "  source: '"'"'/data/bulk/a #archive'"'"'" ]'
+     = "    source: '"'"'/data/bulk/a #archive'"'"'" ]'
 check "pool_block: ...so the comment marker is inside the quotes, not opening one" 0 "" bash -c '
-  . "'"$POOLFN"'"; pool_block btrfs "/data/bulk/a #archive" | tail -1 | grep -qE "^  source: .*archive.$"'
+  . "'"$POOLFN"'"; pool_block btrfs "/data/bulk/a #archive" | tail -1 | grep -qE "^    source: .*archive.$"'
 # shellcheck disable=SC2016  # the $() runs in the inner bash, not this one
 check "pool_block: a quote in the source is doubled, as yaml escapes it" 0 "" bash -c '
   . "'"$POOLFN"'"; [ "$(pool_block btrfs "/data/o'"'"'brien" | tail -1)" \
-     = "  source: '"'"'/data/o'"'"''"'"'brien'"'"'" ]'
+     = "    source: '"'"'/data/o'"'"''"'"'brien'"'"'" ]'
+# What Incus takes, not what box meant to write (#316): it reads the preseed with
+# UnmarshalStrict, so one field its structs do not have refuses the document.
+# These are the structs' fields in Incus 6.0.4 (shared/api: InitPreseed,
+# StoragePoolsPost, NetworksPost and ProfilesPost, each with its Put half).
+PRESEED_OK="$W180/preseed-ok.py"
+cat > "$PRESEED_OK" <<'PY'
+import sys, yaml
+FIELDS = {
+    "storage_pools": {"name", "driver", "description", "config"},
+    "networks": {"name", "type", "description", "config", "project"},
+    "profiles": {"name", "description", "config", "devices", "project"},
+}
+TOP = set(FIELDS) | {"config", "storage_volumes", "projects", "cluster"}
+doc = yaml.safe_load(sys.stdin)
+bad = ["field %s not found in the preseed" % k for k in sorted(set(doc) - TOP)]
+def strings(where, m):   # a Go map[string]string: scalars only
+    for k, v in (m or {}).items():
+        if isinstance(v, (dict, list)):
+            bad.append("%s.%s is not a plain value" % (where, k))
+for kind, fields in FIELDS.items():
+    for item in doc.get(kind, []):
+        bad += ["field %s not found in %s" % (k, kind) for k in sorted(set(item) - fields)]
+        strings(kind + ".config", item.get("config"))
+        for name, dev in (item.get("devices") or {}).items():
+            strings("device " + name, dev)
+if "storage_pools" not in doc:
+    bad.append("no storage pool")
+print("\n".join(bad) or "Incus takes it")
+sys.exit(bool(bad))
+PY
+handed() {   # handed <incus-log> — the preseed as setup-host sent it, whole
+  awk '/^incus admin init --preseed/ { f = 1; next } f && /^  \| / { sub(/^  \| /, ""); print; next } f { exit }' "$1"
+}
+incus_takes() { "$@" | python3 "$PRESEED_OK"; }
+if [ "$HAVE_YAML" = 1 ]; then
+  check "preseed: the judge refuses a source beside the driver, as Incus does (#316)" 1 "field source not found in storage_pools" \
+    incus_takes printf 'storage_pools:\n- name: default\n  driver: btrfs\n  source: /dev/sdb\n'
+  check "pool_block: Incus takes a pool with a source (#316)" 0 "Incus takes it" incus_takes pblock btrfs /dev/sdb
+  check "pool_block: ...one on the dir driver (#316)" 0 "Incus takes it" incus_takes pblock dir /data/bulk/incus
+  check "pool_block: ...and one without (#316)" 0 "Incus takes it" incus_takes pblock btrfs
+else
+  echo "skip: what Incus takes of the preseed (no python3+pyyaml here; CI has both)"
+fi
 # ...then WITH one, which is the assertion that actually means it: parse the
 # block Incus is handed and compare the source it would read against the value
 # the operator set. Every shape a plain scalar mangles, round-tripped.
@@ -6744,7 +6787,7 @@ if [ "$HAVE_YAML" = 1 ]; then
       && python3 -c '
 import sys, yaml
 want = sys.argv[1]
-got = yaml.safe_load(open(sys.argv[2]))["storage_pools"][0]["source"]
+got = yaml.safe_load(open(sys.argv[2]))["storage_pools"][0]["config"]["source"]
 if got != want:
     print("parsed %r, wanted %r" % (got, want)); sys.exit(1)
 ' "$1" "$W180/rt.yaml"
@@ -6927,14 +6970,14 @@ check "setup-host: a fresh host with no BOX_STORAGE_SOURCE completes" 0 "Host re
   runsetup BOX_SUBNET=10.89.0.0/24 FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" \
            FAKE_INCUS_LOG="$W180/p1.log"
 check "setup-host: ...and its preseed carries NO source: key" 1 "" \
-  grep -qE '^  \|   source:' "$W180/p1.log"
+  grep -qE '^  \| +source:' "$W180/p1.log"
 check "setup-host: ...while the storage block is the one that always shipped" 0 "" \
   grep -qF '  | - name: default' "$W180/p1.log"
 check "setup-host: a fresh host places the pool where BOX_STORAGE_SOURCE says" 0 "Host ready" \
   runsetup BOX_STORAGE_SOURCE=/dev/sdb BOX_SUBNET=10.89.0.0/24 \
            FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" FAKE_INCUS_LOG="$W180/p2.log"
 check "setup-host: ...the preseed carrying it verbatim" 0 "" \
-  grep -qF "  |   source: '/dev/sdb'" "$W180/p2.log"
+  grep -qF "  |     source: '/dev/sdb'" "$W180/p2.log"
 # ...and the shape a plain scalar silently truncated, driven all the way to the
 # preseed's stdin: the pool must be asked for at the path the operator typed,
 # not at the prefix before its comment marker.
@@ -6942,8 +6985,10 @@ check "setup-host: a source containing ' #' reaches the preseed whole" 0 "Host r
   runsetup "BOX_STORAGE_SOURCE=/data/bulk/a #archive" BOX_SUBNET=10.89.0.0/24 \
            FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" FAKE_INCUS_LOG="$W180/p10.log"
 check "setup-host: ...quoted, so yaml does not read the rest as a comment" 0 "" \
-  grep -qF "  |   source: '/data/bulk/a #archive'" "$W180/p10.log"
+  grep -qF "  |     source: '/data/bulk/a #archive'" "$W180/p10.log"
 if [ "$HAVE_YAML" = 1 ]; then
+  check "setup-host: Incus takes the whole preseed, with a source (#316)" 0 "Incus takes it" incus_takes handed "$W180/p2.log"
+  check "setup-host: ...and without (#316)" 0 "Incus takes it" incus_takes handed "$W180/p1.log"
   # The preseed as the daemon receives it: the shim logs every stdin verb's
   # input under its own call line with a '  | ' prefix, so take the block that
   # follows the preseed call, strip the prefix, and parse what Incus was handed.
@@ -6955,7 +7000,7 @@ if [ "$HAVE_YAML" = 1 ]; then
     [ -s "$2" ] || { echo "no preseed block found in $1"; exit 1; }
     python3 -c "
 import sys, yaml
-got = yaml.safe_load(open(sys.argv[1]))[\"storage_pools\"][0][\"source\"]
+got = yaml.safe_load(open(sys.argv[1]))[\"storage_pools\"][0][\"config\"][\"source\"]
 want = \"/data/bulk/a #archive\"
 if got != want:
     print(\"preseed carried %r, wanted %r\" % (got, want)); sys.exit(1)
