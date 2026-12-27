@@ -3408,7 +3408,8 @@ check "rm --force: ...via 'incus delete -f'" 0 "" \
 
 # --- rm while Incus is still starting the box (#307) ------------------------
 # The stub refuses the first FAKE_REFUSE deletes the way Incus does, and lists
-# the box until a delete went through (or until FAKE_GONE_AFTER tries).
+# the box until a delete went through (or until FAKE_GONE_AFTER tries). From the
+# FAKE_REMADE_AFTER'th try on, another program's new box has the name.
 RDIR="$(mktemp -d)"
 cat > "$RDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
@@ -3421,9 +3422,12 @@ case "$*" in
     if [ "$n" -le "${FAKE_REFUSE:-0}" ]; then
       echo "Error: ${FAKE_REASON:-Instance is busy running a \"start\" operation}" >&2; exit 1
     fi
-    [ -n "${FAKE_LIES:-}" ] || : > "$RSTATE/gone" ;;
-  list*) [ -z "${FAKE_LIST_DEAD:-}" ] || exit 1
-         case "$2" in "${FAKE_REMOTE:-}^work\$") [ -e "$RSTATE/gone" ] || echo work ;; esac ;;
+    : > "$RSTATE/gone" ;;
+  list*) n="$(cat "$RSTATE/tries")"
+         [ "${FAKE_LIST_DEAD:-999}" -gt "$n" ] || exit 1
+         [ "$2" = "${FAKE_REMOTE:-}^work\$" ] || exit 0
+         if [ "$n" -ge "${FAKE_REMADE_AFTER:-999}" ]; then echo work,uuid-2
+         elif [ ! -e "$RSTATE/gone" ]; then echo work,uuid-1; fi ;;
 esac
 exit 0
 SHIM
@@ -3441,7 +3445,7 @@ rms() {   # rms [VAR=val ...] -- <args...>
 }
 check "rm: a delete refused while the box starts is tried again (#307)" 0 "removed work" \
   rms FAKE_REFUSE=2 -- work --force
-check "rm: ...three tries, the third went through (#307)" 0 "3" cat "$RDIR/tries"
+check "rm: ...three tries, the third went through (#307)" 0 "" grep -qx 3 "$RDIR/tries"
 rm_notes() { rms FAKE_REFUSE=3 -- work --force | grep -c 'incus said .*busy running.*trying again'; }
 check "rm: ...and the first refusal is said, once (#307)" 0 "1" rm_notes
 rm_short() { echo 0 > "$RDIR/tries"; rm -f "$RDIR/gone"
@@ -3449,21 +3453,33 @@ rm_short() { echo 0 > "$RDIR/tries"; rm -f "$RDIR/gone"
 check "rm: ...at once, so a caller with a shorter limit has the reason (#307)" 124 "busy running" rm_short
 check "rm: a failed try after which the box is gone is a success (#307)" 0 "removed work" \
   rms FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
-check "rm: ...after that one try (#307)" 0 "1" cat "$RDIR/tries"
+check "rm: ...after that one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance is protected" \
   rms FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force
-check "rm: ...one try (#307)" 0 "1" cat "$RDIR/tries"
+check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: a box that is never removed fails within the bound, naming the last error (#307)" 1 \
   "busy running" timeout 20 env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 "$RDIR/box" rm work --force
 check "rm: ...a bound of 30 seconds, which the copy above really shortened (#307)" 1 "" cmp -s "$BOX" "$RDIR/box"
 check "rm: an unreadable list is no proof that a refused delete worked (#307)" 1 "is protected" \
   rms FAKE_REFUSE=99 FAKE_LIST_DEAD=1 FAKE_REASON="Instance is protected" -- work --force
+check "rm: ...nor a reason to delete again without knowing what (#307)" 1 "busy running" \
+  rms FAKE_REFUSE=99 FAKE_LIST_DEAD=1 -- work --force
+check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: ...and does not fail a delete Incus reported done (#307)" 0 "removed work" \
   rms FAKE_LIST_DEAD=1 -- work --force
+check "rm: a list that cannot be read at all removes nothing (#307)" 1 "nothing was removed" \
+  rms FAKE_LIST_DEAD=0 -- work --force
+check "rm: ...no try (#307)" 0 "" grep -qx 0 "$RDIR/tries"
+check "rm: a new box that took the name after the delete is left alone (#307)" 0 "removed work" \
+  rms FAKE_REMADE_AFTER=1 -- work --force
+check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
+check "rm: ...also when the delete was refused first (#307)" 0 "removed work" \
+  rms FAKE_REFUSE=99 FAKE_REMADE_AFTER=1 -- work --force
+check "rm: ...one try there too (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm --remote: the list is read on that remote, not here (#307)" 1 "is protected" \
   rms FAKE_REMOTE=lab: FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force --remote lab
 check "rm: a second name is refused, never deleted unchecked (#307)" 2 "takes one box" rms -- work other --force
-check "rm: ...and nothing was deleted (#307)" 0 "0" cat "$RDIR/tries"
+check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
 rm -rf "$RDIR"
 
 # --- wait-ready (#310) ------------------------------------------------------
@@ -5073,7 +5089,7 @@ waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
     set -euo pipefail
     die() { echo "box: $*" >&2; exit 1; }
     agent_forensics() { echo "FORENSICS: $2 NEXT: ${3:-}" >&2; echo FORENSICS >> "$WSTATE/log"; }
-    started_again=0
+    started_again=0 only_stopped=0
     for f in box_state exact_state instance_is_running stays_down start_again wait_agent; do
       eval "$(awk "/^$f\(\) \{/,/^\}/" "$1")"
     done
@@ -5106,6 +5122,9 @@ check "wait_agent: ...the last line too (#307)" 1 "box: instance not running" \
 check "wait_agent: ...after ONE extra start, never a second (#307)" 0 "1" starts_made
 check "wait_agent: an extra start that Incus refuses fails the same way (#307)" 1 \
   "stopped while box waited for its agent" waits "STOPPED" FAKE_START_FAILS=1
+check "wait_agent: one that read ERROR during those 30 seconds is not started (#307)" 1 "box: instance not running" \
+  waits "$(printf 'ERROR %.0s' {1..17})STOPPED"
+check "wait_agent: ...not once (#307)" 1 "0" starts_made
 check "wait_agent: a box in ERROR is not started again (#307)" 1 "box: instance not running" waits "ERROR"
 check "wait_agent: ...not once (#307)" 1 "0" starts_made
 rm -rf "$WDIR"

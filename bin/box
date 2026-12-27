@@ -1959,13 +1959,21 @@ instance_is_running() {   # $1 = instance. False only on a state that says so.
 # the guest began has no entry in 'incus operation list', and the instance's own
 # record says STOPPED in it as after a real stop. And not a short one: a second
 # start inside that restart is not refused, it runs beside the first.
-stays_down() {   # $1 = instance
-  local _
-  for _ in {1..15}; do
-    if instance_is_running "$1"; then return 1; fi
-    sleep 2
+#
+# ERROR on the way is down too, but not the stop that start_again is for.
+only_stopped=0
+stays_down() {   # $1 = instance. only_stopped: every look said STOPPED.
+  local look st
+  only_stopped=1
+  for look in {0..15}; do
+    [ "$look" -eq 0 ] || sleep 2
+    st="$(exact_state "$1")" || st=""
+    case "$st" in
+      STOPPED) ;;
+      ERROR)   only_stopped=0 ;;
+      *)       return 1 ;;
+    esac
   done
-  ! instance_is_running "$1"
 }
 
 # The one extra start (#307). On a new VM's first reboot Incus 6.0 sometimes
@@ -1975,10 +1983,8 @@ stays_down() {   # $1 = instance
 # Never for a box that was there before.
 started_again=0
 start_again() {   # $1 = instance. True when there is something to wait for.
-  local st
   [ "$started_again" -eq 0 ] || return 1
-  st="$(exact_state "$1")" || st=""
-  [ "$st" = STOPPED ] || return 1
+  [ "$only_stopped" -eq 1 ] || return 1
   started_again=1
   # Evidence first: the start below moves this boot's qemu.log aside.
   agent_forensics "$1" "$1 stopped during its first boot and stayed stopped. Starting it once more (#307)." "the second start"
@@ -3660,30 +3666,36 @@ cmd_snapshot() {
 # Incus refuses a delete while the instance is starting: it reads as STOPPED,
 # so the client skips the stop, and by the time of the delete it is busy or
 # running (#307). So a refused delete is tried again for as long as a start may
-# need, and what decides is whether the box is gone, not which try said so. No
-# new try after 30 seconds; one under way is left to finish, because a large
-# box on a pool without copy-on-write takes its time.
-still_listed() {   # yes | no | unknown — an unreadable list is not an absence
-  local left
-  left="$(incus list "$remote^${args[0]}\$" --format csv --columns n 2>/dev/null </dev/null)" \
-    || { echo unknown; return; }
-  if [ -n "$left" ]; then echo yes; else echo no; fi
+# need. No new try after 30 seconds; one under way is left to finish, because a
+# large box on a pool without copy-on-write takes its time.
+#
+# Before a new try the name is looked up again. Another program may have deleted
+# the box meanwhile and made a new one of that name, and that one is not ours to
+# force-delete. volatile.uuid tells them apart: every instance has one, also
+# those that box did not mint, and it stays the same for the instance's life.
+name_and_uuid() {   # empty when no instance has the name
+  incus list "$remote^${args[0]}\$" --format csv --columns n,volatile.uuid 2>/dev/null </dev/null
 }
 cmd_rm() {
-  local err rc said="" end=$((SECONDS + 30))
+  local err first now said="" end=$((SECONDS + 30))
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
-  while :; do
-    rc=0; err="$(incus delete -f "$inst" </dev/null 2>&1)" || rc=$?
-    case "$rc:$(still_listed)" in *:no|0:unknown) break ;; esac
-    case "$err" in *"Instance is protected"*) end=0 ;; esac
+  first="$(name_and_uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
+  while ! err="$(incus delete -f "$inst" </dev/null 2>&1)"; do
+    case "$err" in
+      *"Instance is protected"*) end=0 ;;
+      *) # At once, not after the 30 seconds: the caller may have less patience.
+         [ -n "$said" ] || echo "box: incus said \"${err%%$'\n'*}\"; trying again for up to 30 seconds" >&2
+         said=1
+         sleep 2 ;;
+    esac
+    # An unreadable list is not an absence, and no reason to delete unseen.
+    now="$(name_and_uuid)" || { now="$first"; end=0; }
+    [ -n "$now" ] || break
+    [ "$now" = "$first" ] || break
     if [ "$SECONDS" -ge "$end" ]; then
-      printf '%s\n' "${err:-Incus reported no error, but the box is still listed.}" >&2
+      printf '%s\n' "$err" >&2
       die "could not remove ${args[0]}, incus said why above"
     fi
-    # At once, not after the 30 seconds: the caller may have less patience.
-    [ -n "$said" ] || echo "box: incus said \"${err%%$'\n'*}\"; trying again for up to 30 seconds" >&2
-    said=1
-    sleep 2
   done
   echo "box: removed ${args[0]}"
 }
