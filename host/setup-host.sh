@@ -661,7 +661,10 @@ if incus storage show default >/dev/null 2>&1; then
   fi
 else
   driver=btrfs
-  command -v mkfs.btrfs >/dev/null 2>&1 || apt_get install -y btrfs-progs || driver=dir
+  if ! command -v mkfs.btrfs >/dev/null 2>&1 && ! apt_get install -y btrfs-progs; then
+    echo "storage: btrfs-progs was not installed — falling back to dir, for good (every clone is a full disk copy)" >&2
+    driver=dir
+  fi
   if ! incus admin init --preseed <<PRESEED
 $(pool_block "$driver" "$BOX_STORAGE_SOURCE")
 networks:

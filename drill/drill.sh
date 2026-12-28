@@ -1810,6 +1810,7 @@ seedenv="$BOX_SHARE/current/seed/box.env"
 # What the drill plants on the host comes back out on ANY exit — an aborted
 # run must not leave a seed that kills every 'box new', or an open gateway port.
 drill_restore() {
+  no_interrupt
   [ ! -f /tmp/cbdrill-seed.env ] || { cp /tmp/cbdrill-seed.env "$seedenv" && rm -f /tmp/cbdrill-seed.env; }
   if [ -e /etc/box/firewall.d/cbdrill.conf ]; then
     sudo rm -f /etc/box/firewall.d/cbdrill.conf

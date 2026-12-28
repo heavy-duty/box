@@ -224,7 +224,7 @@ fi
 
 # --- temp workspace --------------------------------------------------------
 TMPDIR="$(mktemp -d)"
-cleanup() { rm -rf "$TMPDIR"; }
+cleanup() { trap '' INT; rm -rf "$TMPDIR"; }
 trap cleanup EXIT
 trap 'exit 130' INT   # also where the command that ^C hits only fails
 

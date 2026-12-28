@@ -11,3 +11,6 @@ sudo() {
   [ "$rc" -ne 130 ] || kill -INT 0
   return "$rc"
 }
+# First in a cleanup or rollback, which a second ^C must not end halfway. sudo is
+# the plain one from there on: with INT ignored, a 130 is not from a ^C.
+no_interrupt() { trap '' INT; unset -f sudo; }

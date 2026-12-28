@@ -70,6 +70,7 @@ has_incus=""; ! command -v incus >/dev/null || has_incus=1
 # back with it, so box's firewall stays until Incus says they are gone.
 # shellcheck source=SCRIPTDIR/incus.sh
 . "$(dirname "$0")/incus.sh"
+apt_get() { $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"; }
 no_answer="Incus does not answer, or not to you (see: incus project list)"
 
 if [ -n "$has_incus" ]; then
@@ -176,7 +177,8 @@ while IFS= read -r rule; do
   [ -n "$rule" ] || continue
   echo "UFW: ufw $rule"
   # xargs, for the quotes UFW prints around a comment.
-  xargs $SUDO ufw <<<"$rule" || echo "NOTE: a UFW rule is still there. Remove it: sudo ufw $rule" >&2
+  readarray -t words <<<"$(xargs printf '%s\n' <<<"$rule")"
+  $SUDO ufw "${words[@]}" </dev/null || echo "NOTE: a UFW rule is still there. Remove it: sudo ufw $rule" >&2
 done <<<"$(ufw_rules)"
 $SUDO nft delete table inet box 2>/dev/null || true
 $SUDO nft delete table bridge box 2>/dev/null || true
@@ -219,10 +221,15 @@ if $purge && [ -n "$has_incus" ]; then
     # Debian's 'incus' is a metapackage: the data goes with incus-base, whose removal
     # leaves the daemon running and skips what is mounted. So stop it first: that
     # unmounts the pools (#312).
+    # Whatever ends this halfway, the next run needs an Incus that answers.
+    trap 'no_interrupt; $SUDO systemctl start incus.socket incus-user.socket 2>/dev/null || true' EXIT
     $SUDO systemctl stop incus-startup.service incus-user.service incus-user.socket incus.service incus.socket ||
       fail "box is gone from this host, but Incus did not stop, so it stays installed. Run this again."
-    $SUDO apt-get purge -y incus incus-base
-    $SUDO apt-get autoremove -y
+    # The client too: a run after this one would take it for an Incus that is broken.
+    apt_get purge -y incus incus-base incus-client ||
+      fail "box is gone from this host, but Incus was not uninstalled: apt says why above. Run this again. Where Incus no longer answers: sudo apt-get purge incus incus-base incus-client"
+    trap - EXIT
+    apt_get autoremove -y || echo "NOTE: Incus is uninstalled, but not all that came with it. Remove that: sudo apt-get autoremove"
   fi
 fi
 

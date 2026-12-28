@@ -304,7 +304,7 @@ cleanup_svc_home() { [ -z "$svc_home" ] || $SUDO rm -rf -- "$svc_home" || true; 
 # (step 8). sudo skips a name with a dot, so the rule is not live before that.
 tmp_record="$share_dir/.$user.tmp"; tmp_rule="$sudoers_d/.box-share-$user.tmp"
 cleanup_share_tmp() { [ -z "$share_group" ] || $SUDO rm -f -- "$tmp_record" "$tmp_rule" || true; }
-trap 'cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT
+trap 'no_interrupt; cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT
 if [ "$service" -eq 1 ]; then
   svc_home="$($SUDO mktemp -d /tmp/box-grant.XXXXXX)"
   $SUDO chown "$user" "$svc_home"
@@ -314,8 +314,8 @@ if [[ " $groups " == *" incus "* ]]; then
   was_member=1
   echo "group: $user already in 'incus'"
 else
+  added_group=1   # before the call, which can end in between: the rollback looks for itself
   $SUDO usermod -aG incus "$user"
-  added_group=1
   if [ "$admin_member" -eq 1 ]; then
     # Say why, because the group list alone would imply a restriction that is
     # not in force — the concern the old no-op was built around. It was a
