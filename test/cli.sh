@@ -2470,7 +2470,9 @@ st="$GS/state"; log() { echo "incus $*" >>"$GS/log"; }
 p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 case "$*" in
   "network show boxnet") exit 0 ;;
-  "project show user-1500"|"project list") exit 0 ;;
+  "project list") exit 0 ;;
+  "project show user-1500") echo "config:"; for f in "$st"/proj.*; do [ ! -e "$f" ] || echo "  ${f##*/proj.}: \"$(cat "$f")\""; done; echo "name: user-1500" ;;
+  "project edit user-1500") rm -f "$st"/proj.*; sed -n "s/^  \([^:]*\): \"\(.*\)\"$/\1 \2/p" | while read -r k v; do echo "$v" >"$st/proj.$k"; done; log "$*" ;;
   "profile device get default eth0 type") exit 1 ;;
   "profile device get default root pool") cat "$st/root" 2>/dev/null || echo default ;;
   "profile device set default root pool="*) log "--project $p $*"; echo "${6#pool=}" >"$st/root" ;;
@@ -2494,6 +2496,11 @@ case "$*" in
   "storage set "*) echo "$5" >"$st/pool-$3.$4"; log "$*" ;;
   "$GS_NOREAD") echo "Error: connection refused" >&2; exit 1 ;;
   "project get user-1500 "*) cat "$st/proj.$4" 2>/dev/null; exit 0 ;;
+  "project set user-1500 "*|"project unset user-1500 "*)
+    # Incus takes no change while a limit names a pool that is not there (#335).
+    for f in "$st"/proj.limits.disk.pool.*; do
+      n="${f##*.pool.}"; [ ! -e "$f" ] || [ "$n" = default ] || [ -e "$st/pool-$n" ] || { echo "Error: Invalid project configuration key \"limits.disk.pool.$n\"" >&2; exit 1; }
+    done ;;&
   "project set user-1500 limits.memory=1GiB") echo "Error: uses more than that" >&2; exit 1 ;;
   "project set "*) echo "${4#*=}" >"$st/proj.${4%%=*}"; log "$*" ;;
   "project unset "*) rm -f "$st/proj.$4"; log "$*" ;;
@@ -2567,6 +2574,11 @@ check "grant --pool: a failed create says why" 1 "could not create pool 'gig': E
   env GS_CREATE_FAIL=1 PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 1GiB svc
 check "grant --pool without --pool-size is a usage error" 2 "--pool and --pool-size go together" gs_grant --pool gig svc
 check "grant --pool default is refused" 2 "the host's shared pool" gs_grant --pool default --pool-size 1GiB svc
+gs_reset; gs_grant --service --pool gig --pool-size 200GiB svc >/dev/null 2>&1
+echo 0 >"$GS/state/proj.limits.disk.pool.old"; echo 0 >"$GS/state/proj.limits.disk.pool.older"
+check "grant: limits on pools that were deleted by hand do not stop the next grant (#335)" 0 "the limits of old, older went" gs_grant --service svc
+gs_limits() { (cd "$GS/state" && echo proj.limits.disk.pool.*) | grep -v 'pool\.old'; }
+check "grant: ...they are gone, and the others are not (#335)" 0 "proj.limits.disk.pool.default" gs_limits
 check "grant --pool with a bad name is refused" 2 "lower-case name" gs_grant --pool 'Gig;x' --pool-size 1GiB svc
 check "grant --pool-size must be a size" 2 "a size like 200GiB" gs_grant --pool gig --pool-size lots svc
 check "grant --pool needs a value" 2 "--pool needs a value" gs_grant --pool --pool-size 1GiB svc
@@ -3356,6 +3368,7 @@ case "$*" in
     for d in ${FAKE_REMOTE_DIRS:-}; do [ "$d" != "${*: -1}" ] || { rm "$t/$n"; mkdir "$t/$n"; echo x > "$t/$n/inner"; }; done
     tar -C "$t" -cf - -- "$n"; rm -rf "$t"; exit 0 ;;
   "exec work -- sh -c "*)
+    [ -z "${FAKE_CP_DOWN:-}" ] || { echo "Error: Instance is not running" >&2; exit 1; }
     for d in ${FAKE_REMOTE_DIRS:-}; do [ "$d" = "${*: -1}" ] && { echo d; exit 0; }; done; echo f; exit 0 ;;
   "file pull "*) [ -z "${FAKE_PULL_FAIL:-}" ] || { echo "Error: not found" >&2; exit 1; } ;;&
   "file pull -- "*"/big.bin /dev/stdout") head -c 300000 /dev/zero; exit "${FAKE_CP_RC:-0}" ;;
@@ -3405,6 +3418,14 @@ check "cp: ...and arrives whole" 0 "300000 bytes" cat "$CPW/pushed"
 check "cp: a big box file → stdout is streamed too (#328)" 0 "300000" cpbig out
 cpbroken() { FAKE_CP_RC=1 cpbig out; }
 check "cp: a pull that breaks off after some bytes is an error (#328)" 1 "300000" cpbroken
+cp_down() { local rc=0; FAKE_CP_DOWN=1 cpbox "$CPL" cp "$@" || rc=$?; ! grep -q '^incus \[file\]' "$CPL" || echo "TRIED ALL THE SAME"; return "$rc"; }
+cp_down_stops() { ! cp_down "$@" 2>&1 | grep 'TRIED'; }
+for a in "- work:in.txt" "work:in.txt -" "notes.md work:" "dist work:"; do
+  # shellcheck disable=SC2086  # two words
+  check "cp: from or to a box that is down, an error: $a (#335)" 1 "could not reach work to copy" cp_down $a
+  # shellcheck disable=SC2086
+  check "cp: ...and it stops there: $a (#335)" 0 "" cp_down_stops $a
+done
 check "cp: a push that breaks off is an error, with Incus's reason (#328)" 1 "box: Error: no space" cpin "$CPL" "$(head -c 5000 /dev/zero | tr '\0' x)" cp - work:cut.bin
 check "cp: ...and says that the file may be short" 1 "work:/root/cut.bin may be missing or cut short" cpin "$CPL" xx cp - work:cut.bin
 check "cp: stdin refuses a directory target (no name to land under)" 2 "name the remote FILE" \
@@ -4720,9 +4741,10 @@ LATE="$(mktemp -d)"
 cat > "$LATE/incus" <<'SHIM'
 #!/usr/bin/env bash
 case "$1 $2 $FAKE_THERE" in
+  "launch "*" unstarted") grep -o 'user\.box\.id=[0-9a-f-]*' <<<"$*" | cut -d= -f2 > "$LATE/id"; echo "Error: no room to start it" >&2; exit 1 ;;
   "launch "*) grep -o 'user\.box\.id=[0-9a-f-]*' <<<"$*" | cut -d= -f2 > "$LATE/id"; exec /bin/sleep 20 ;;
   "config get dead"|"list "*" dead"|"info "*" dead"|"config get none"|"info "*" none") exit 1 ;;
-  "config get ours") [ "$4" != user.box.id ] || cat "$LATE/id"; exit ;;
+  "config get ours"|"config get unstarted") [ "$4" != user.box.id ] || cat "$LATE/id"; exit ;;
   "config get other") [ "$4" != user.box.id ] || echo 11111111-2222-4333-8444-555555555555; exit ;;
   "list "*" none") exit ;;
   "list "*) echo late; exit ;;
@@ -4746,6 +4768,7 @@ check "launch overrun: with no id of its own, box cannot tell either (#307)" 1 "
 check "launch overrun: ...nothing was deleted (#307)" 1 "0" late_deleted other "$NOUUID"
 check "launch overrun: an Incus that does not answer is said to be that (#307)" 1 "does not say whether there is an instance 'late'" late dead
 check "launch overrun: ...nothing was deleted (#307)" 1 "0" late_deleted dead
+check "launch: a box that was made and did not start is named, with the way out (#335)" 1 "Remove it: box rm late" late unstarted
 check "launch overrun: no instance is the wedge, and a retry is right (#93)" 1 "retry the same command" late none
 check "launch overrun: ...told as such (#93)" 0 "there is no instance 'late'" cat "$MWORK/late.log.out"
 check "launch overrun: ...and with the doctor as the next move (#93)" 0 "box doctor" cat "$MWORK/late.log.out"
@@ -7359,6 +7382,16 @@ colon() { (cd "$IWORK" && importfile "$CLOG" a:b.tar.gz); }
 named_art 'name: 2nd-box\n'
 check "import: a name that begins with a digit" 0 "imported 2nd-box" importfile "$CLOG" "$IWORK/named.tar.gz"
 rm "$IWORK/named.tar.gz"
+# In a tree whose host scripts only say that they ran: without the refusal the
+# real ones would start on the machine under test.
+RTREE="$(mktemp -d)"; cp -r "$ROOT/bin" "$ROOT/VERSION" "$RTREE/"; mkdir "$RTREE/host" "$RTREE/drill"
+for f in host/setup-host.sh host/teardown-host.sh host/grant-user.sh host/revoke-user.sh host/box-incus-update.sh drill/doctor.sh; do
+  printf '#!/bin/sh\necho ran\n' > "$RTREE/$f"; chmod +x "$RTREE/$f"
+done
+for c in import doctor setup-host updates teardown-host grant revoke uninstall; do
+  check "$c: --remote is refused, as it acts on this host (#335)" 2 "'box $c' acts on the host it runs on" \
+    env PATH="$SHIMDIR:$PATH" "$RTREE/bin/box" "$c" --remote lab nothere
+done
 check "import: a file with a colon in its name" 0 "imported on" colon
 named_art 'name: work\nconfig:\n  volatile.a\033]0;x\007: 1\n'
 keys_shown() { SHIM_PREFIX="$RESTRICTED" importfile "$CLOG" "$IWORK/named.tar.gz" | od -An -c | grep -c 033; }
@@ -9626,6 +9659,7 @@ cat > "$DOCSHIM/sudo" <<'SHIM'
 #!/usr/bin/env bash
 # nft table present (exit 0), 'bridge -d link show' empty (no attached taps),
 # ufw absent from its own answer. The doctor must never touch this machine.
+[ "$*" != "bridge -d link show" ] || printf '%b' "${FAKE_DOC_PORTS:-}"
 [ "$*" != "ufw status verbose" ] || printf '%s\n' "${FAKE_DOC_UFW:-Status: inactive}"
 # The nft rules as one text (#312). FAKE_DOC_CHAINS=none is a host where Incus's
 # were flushed; =unreadable is a reader without root.
@@ -9716,6 +9750,14 @@ DFW="$DOCSTATE/fw"; mkdir -p "$DFW"; printf '10.88.0.1/24' > "$DFW/ipv4.address"
 printf 'none' > "$DFW/ipv6.address"; printf 'none' > "$DFW/dns.mode"; printf 'no-resolv;server=1.1.1.1' > "$DFW/raw.dnsmasq"
 # shellcheck disable=SC2163  # the arguments are assignments
 docfw() { ( export "$@"; rundoctor "$DFW" ); }   # docfw VAR=val
+PORT_ON='5: veth1: <UP> master boxnet state forwarding\n    hairpin off isolated on\n' PORT_OFF='6: tap2: <UP> master boxnet state forwarding\n    hairpin off isolated off\n'
+check "doctor: bridge ports that are all isolated pass" 0 "the bridge ports are ISOLATED" docfw FAKE_DOC_PORTS="$PORT_ON$PORT_ON"
+check "doctor: one that is not is a problem, beside one that is (#335)" 1 "not every bridge port is isolated" docfw FAKE_DOC_PORTS="$PORT_ON$PORT_OFF"
+mkdir "$DOCSTATE/users"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\n[ "$1 $2" = "passwd boxdrillsvc" ] || [ "$1 $2" = "passwd boxdrill5" ]\n' > "$DOCSTATE/users/getent"; chmod +x "$DOCSTATE/users/getent"
+docusers() { DOCSHIM="$DOCSTATE/users:$DOCSHIM" docfw FAKE_DOC_UNIT= | grep -c 'leftover rehearsal user'; }
+check "doctor: every user that a drill made and left is found (#335)" 0 "2" docusers
 check "doctor: with another default remote, looks at this host (#312)" 0 "" here_only docfw FAKE_DOC_UNIT=
 for a in "" --fix; do
   docleft() { FAKE_DOC_LEFT="archive payroll" rundoctor "$DFW" ${a:+"$a"}; }
@@ -13255,6 +13297,12 @@ drill_nonft() {
   # shellcheck disable=SC2016  # expands in the child shell
   "$BASH" -c 'PATH="$2:$3"; . "$1"; echo "absent=$fw_absent_pre"' _ "$TDW/part" "$TDW/empty" "$([ "$1" != ufw ] || echo "$TDW/ufw")"
 }
+# What runs beside the drill, such as a 'box new &', ends with it.
+# shellcheck disable=SC2016  # expands in the child shell
+drill_bg() { bash -c 'set -u; no_interrupt() { :; }; eval "$(sed -n "/^drill_restore() {/,/^}/p" "$1")"; trap drill_restore EXIT
+  sleep 60 >/dev/null 2>&1 & echo "$!"' _ "$ROOT/drill/drill.sh"; }
+drill_bg_left() { local p; p="$(drill_bg)"; sleep 0.2; [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; }
+check "drill: what it runs in the background ends with it (#335)" 0 "" drill_bg_left
 check "drill: a host with UFW and no nft has none (#313)" 0 "absent=1" drill_nonft ufw
 check "drill: ...and one whose nft is in sbin has it (#313)" 0 "absent=0" drill_nonft sbin
 int_td() {   # int_td <the call> <script>

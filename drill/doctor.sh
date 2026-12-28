@@ -877,10 +877,10 @@ if [ -n "$BRIDGE" ]; then
     inf "no instance is attached to boxnet right now (mint a box to check the taps)"
   else
     printf '%s\n' "$ports" | sed 's/^/        /'
-    if printf '%s' "$ports" | grep -q 'isolated on'; then
+    if grep -q 'isolated on' <<<"$ports" && ! grep -q 'isolated off' <<<"$ports"; then
       ok "the bridge ports are ISOLATED — boxes cannot exchange frames at L2"
     else
-      no "the bridge ports are NOT isolated ('isolated off') — BOXES CAN REACH EACH OTHER"
+      no "not every bridge port is isolated ('isolated off') — BOXES CAN REACH EACH OTHER"
       inf "security.port_isolation in the profile is a claim; this line is the fact."
       inf "if the profile says true and the kernel says off, the flag is not being"
       inf "applied to VM taps and the isolation needs a different mechanism."
@@ -901,7 +901,7 @@ done
 # An interrupted multiuser.sh leaves its users (and their projects) behind —
 # and nothing else on this host will ever mention them. Its own cleanup is
 # 'box revoke --purge + userdel'; say so rather than absorbing them silently.
-for u in boxdrill1 boxdrill2 boxdrill3 boxdrill4; do
+for u in boxdrill1 boxdrill2 boxdrill3 boxdrill4 boxdrill5 boxdrillsvc; do
   if getent passwd "$u" >/dev/null 2>&1; then
     no "leftover rehearsal user: $u (an interrupted drill/multiuser.sh run)"
     inf "fix:  sudo BOX_YES=1 box revoke $u --purge && sudo userdel -r $u"

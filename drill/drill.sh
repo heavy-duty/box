@@ -1829,7 +1829,9 @@ drill_restore() {
     sudo rm -f /etc/box/firewall.d/cbdrill.conf
     sudo systemctl restart box-firewall.service >/dev/null 2>&1 || sudo /usr/local/sbin/box-firewall >/dev/null 2>&1
   fi
-  [ -z "${DROPIN_PID:-}" ] || kill "$DROPIN_PID" 2>/dev/null || true
+  local bg; bg="$(jobs -p) ${DROPIN_PID:-}"   # ^C does not end what runs beside the drill
+  # shellcheck disable=SC2086  # one word a process
+  [ -z "${bg// }" ] || kill $bg 2>/dev/null || true
 }
 trap drill_restore EXIT
 cp "$seedenv" /tmp/cbdrill-seed.env && printf 'BOX_NETWORK="lan"\n' >>"$seedenv"

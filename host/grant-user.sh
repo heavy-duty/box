@@ -417,6 +417,17 @@ if incus --project "$project" profile device get default eth0 type >/dev/null 2>
   echo "profile: removed the private-bridge eth0 from $project's default profile"
 fi
 
+# A pool deleted by hand leaves its limit behind (7b), and Incus refuses every
+# change of a project, 'unset' too, while one names no pool (#335).
+all_pools="$(incus storage list --format csv -c n </dev/null)"
+config="$(incus project show "$project" </dev/null)"
+gone="$(sed -n 's/^  limits\.disk\.pool\.\([^:]*\): .*/\1/p' <<<"$config" | grep -vxF -e "$all_pools" || true)"
+if [ -n "$gone" ]; then
+  while read -r g; do config="$(grep -vF "  limits.disk.pool.$g: " <<<"$config")"; done <<<"$gone"
+  incus project edit "$project" <<<"$config"
+  echo "pool: the limits of ${gone//$'\n'/, } went, there is no such pool any more"
+fi
+
 # 4. boxnet, and ONLY boxnet. The auto-created incusbr-<uid> is a stock NAT
 # bridge with none of box's hardening — listing it here would keep a
 # one-flag escape from the isolation contract open forever. Narrowed, the

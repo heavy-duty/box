@@ -357,7 +357,8 @@ OPTIONS
                           a box that will not stop gracefully (down); overwrite
                           the file (export); skip the restricted tier's
                           pre-flight refusal (import)
-  --remote <r>          Act on Incus remote <r>                       (any)
+  --remote <r>          Act on Incus remote <r>  (any but import and the
+                        commands for the host itself, such as doctor)
   --help, -h            Help; after a command, help for that command
   --version, -V         Print the box version
 
@@ -1608,7 +1609,7 @@ booted="" wait_timeout=""
 # the rehearsal caught exactly that. Only a help request is box's.
 case "$cmd" in
   setup-host|updates|teardown-host|grant|revoke)
-    for a in "$@"; do case "$a" in --help|-h) want_help=1 ;; esac; done
+    for a in "$@"; do case "$a" in --help|-h) want_help=1 ;; --remote) remote="$a" ;; esac; done
     args=("$@"); set -- ;;
 esac
 while [ $# -gt 0 ]; do
@@ -1675,6 +1676,13 @@ fi
 
 if [ -n "$booted$wait_timeout" ] && [ "$cmd" != wait-ready ]; then
   usage_error "--booted and --timeout are 'box wait-ready' flags (got one on '$cmd')"
+fi
+
+# These act on this host, so with --remote they would do it to the wrong one (#335).
+if [ -n "$remote" ]; then
+  case "$cmd" in import|doctor|setup-host|updates|teardown-host|grant|revoke|uninstall)
+    usage_error "'box $cmd' acts on the host it runs on, so it takes no --remote — run it on that host" ;;
+  esac
 fi
 
 # --- preconditions ---------------------------------------------------------
@@ -3204,7 +3212,11 @@ cmd_new() {
       echo "box: (a genuinely slower mint can raise the budget: BOX_LAUNCH_TIMEOUT=<seconds>)" >&2
       die "$late — retry the same command (#93)"
     elif [ "$rc" -ne 0 ]; then
-      # Not a wedge: incus refused and said why on stderr, right above.
+      # Not a wedge: incus refused and said why on stderr, right above. When it
+      # was the start that failed, the instance is there.
+      if [ -n "$bid" ] && [ "$(bounded 15 incus config get "$instance" user.box.id </dev/null 2>/dev/null)" = "$bid" ]; then
+        not_started "$instance"
+      fi
       die "incus launch failed (exit $rc)"
     fi
     made_id="$bid"
@@ -3810,11 +3822,13 @@ cmd_cp() {
     *)      abs="$home/$rpath" ;;
   esac
 
-  local name target parent
+  # Asked on lines of its own: inside a test, its failure would stop nothing (#335).
+  local name target parent kind
   if [ "$push" -eq 1 ] && [ "$hpath" = - ]; then
     # stdin → one remote FILE. There is no name to land under, so the remote
     # side must name the file itself, not a directory.
-    if [[ "$abs" == */ ]] || [ "$(cp_remote_kind "$inst" "$box" "$abs")" = d ]; then
+    kind="$(cp_remote_kind "$inst" "$box" "$abs")" || exit 1
+    if [[ "$abs" == */ ]] || [ "$kind" = d ]; then
       usage_error "cp: from stdin, name the remote FILE, not a directory — e.g. $box:${rpath%/}/notes.md"
     fi
     # Streamed: a copy in /tmp would be in RAM (#328).
@@ -3834,7 +3848,8 @@ cmd_cp() {
       # a missing path ending in the tree's own name becomes it.
       local t="${abs%/}"; [ -n "$t" ] || t=/
       local made=""
-      if [ "$(cp_remote_kind "$inst" "$box" "$t")" = d ]; then
+      kind="$(cp_remote_kind "$inst" "$box" "$t")" || exit 1
+      if [ "$kind" = d ]; then
         parent="$t"; target="${parent%/}/$name"
         cp_incus file push -r -p -- "$srcdir" "$inst${parent%/}/" || exit 1
       else
@@ -3862,7 +3877,8 @@ cmd_cp() {
       # and so are any parents this copy created.
       cp_incus exec "$inst" -- chown -R -h -- "$uid:$gid" "${made:-$target}" || exit 1
     else
-      if [[ "$abs" == */ ]] || [ "$(cp_remote_kind "$inst" "$box" "$abs")" = d ]; then
+      kind="$(cp_remote_kind "$inst" "$box" "$abs")" || exit 1
+      if [[ "$abs" == */ ]] || [ "$kind" = d ]; then
         target="${abs%/}/${hpath##*/}"
       else
         target="$abs"
@@ -3880,7 +3896,8 @@ cmd_cp() {
   case "$name" in .|..) usage_error "cp: name a file or directory to copy, not '$rpath'" ;; esac
   if [ "$hpath" = - ]; then
     # one remote FILE → stdout. A tree has no single byte stream.
-    [ "$(cp_remote_kind "$inst" "$box" "$rsrc")" != d ] \
+    kind="$(cp_remote_kind "$inst" "$box" "$rsrc")" || exit 1
+    [ "$kind" != d ] \
       || usage_error "cp: $box:$rsrc is a directory — stdout carries one file; tar it in the box first (box exec $box$at_remote -- tar -C … -cf - …)"
     # Streamed (#328). Not '-': Incus takes that for a directory ./- where there
     # is one, and a box that turns the file into a folder could make one.
