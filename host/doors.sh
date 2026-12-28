@@ -12,7 +12,10 @@ doors() {   # fails when Incus does not answer; the ip is "-" where a door has n
     devices="$(incus --project default config device list "$name")" || return 1
     for d in $devices; do
       [[ "$d" =~ ^expose-[0-9]+$ ]] || continue
-      ip="$(incus --project default config device get "$name" eth0 ipv4.address 2>/dev/null)" || ip=""
+      ip=""   # with no eth0 of its own, or with one that has no address
+      if grep -qx eth0 <<<"$devices"; then
+        ip="$(incus --project default config device get "$name" eth0 ipv4.address)" || return 1
+      fi
       echo "${ip:--} ${d#expose-} $name"
     done
   done

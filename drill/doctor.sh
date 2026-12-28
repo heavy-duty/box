@@ -486,9 +486,11 @@ if incus network show boxnet >/dev/null 2>&1; then
     inf "fix:  re-run:  box setup-host   (it converges this key now, #227)"
     [ "$FIX" = 1 ] && { network_set boxnet ipv6.address=none && inf "set: ipv6.address=none"; }
   fi
-else
+elif nets="$(incus network list -f csv 2>/dev/null)" && ! grep -q '^boxnet,' <<<"$nets"; then
   FRESH=1
   inf "boxnet does not exist (a fresh host — setup-host.sh will create it)"
+else   # a failed read is not a fresh host (#312)
+  no "cannot read boxnet, so it was NOT checked (see why: incus network show boxnet)"
 fi
 
 head_ "Firewall — the box-to-box drop"
@@ -583,7 +585,8 @@ fi
 # to compare against (a fresh host has neither).
 ufw_out=""
 if command -v ufw >/dev/null 2>&1; then
-  ufw_out="$($SUDO ufw status verbose 2>/dev/null)"
+  ufw_out="$($SUDO ufw status verbose 2>/dev/null)" || [ "$FRESH" = 1 ] ||
+    no "cannot read UFW's rules, so they were NOT checked (see why: sudo ufw status)"
   ufw_gw="$(incus network get boxnet ipv4.address 2>/dev/null | cut -d/ -f1)"
   if printf '%s\n' "$ufw_out" | grep -q "Status: active" && [ -n "$ufw_gw" ]; then
     findings="$(ufw_dns_findings "$ufw_out" boxnet "$ufw_gw")"
@@ -680,8 +683,11 @@ if [ -n "$PROFILES" ]; then
     done
   done
   inf "resources are per-box since 0.4.0 (stamped from the template at mint; BOX_CPU/BOX_MEMORY override)"
-else
+elif [ "$FRESH" = 1 ]; then
   inf "box-profile does not exist (a fresh host — setup-host.sh will create it)"
+else
+  no "box-profile is missing or cannot be read, so it was NOT checked"
+  inf "fix:  box setup-host"
 fi
 
 # A surviving box-net is drift, and unlike claude-dev above it is drift this
@@ -826,8 +832,11 @@ if incus network acl show box-isolate >/dev/null 2>&1; then
       ok "no ACL drop covers boxnet's gateway — drop-in ports can reach the host (#298)"
     fi
   fi
-else
+elif [ "$FRESH" = 1 ]; then
   inf "box-isolate does not exist (a fresh host)"
+else
+  no "box-isolate is missing or cannot be read, so it was NOT checked"
+  inf "fix:  box setup-host"
 fi
 
 # Config is a claim; the bridge port is the fact. Incus can accept

@@ -188,6 +188,7 @@ if [ -n "$busy" ]; then
 fi
 
 cleanup() {
+  no_interrupt
   [ "$KEEP" = 1 ] && { echo "(--keep: users and boxes left for inspection)"; return; }
   echo
   echo "── cleanup"

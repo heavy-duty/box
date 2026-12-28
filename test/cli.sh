@@ -2436,7 +2436,7 @@ check "grant: the touch's stderr is kept, not swallowed (#281)" 0 "" \
 check "grant: the old swallowing touch is gone" 1 "" \
   grep -qF 'incus project list >/dev/null 2>&1 || true' "$ROOT/host/grant-user.sh"
 check "grant --service: the throwaway home is removed on every exit" 0 "" \
-  grep -qF "trap 'cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT" "$ROOT/host/grant-user.sh"
+  grep -qF "trap 'no_interrupt; cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT" "$ROOT/host/grant-user.sh"
 check "grant --service: the throwaway home lives under /tmp, never root's TMPDIR" 0 "" \
   grep -qF 'mktemp -d /tmp/box-grant.XXXXXX' "$ROOT/host/grant-user.sh"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
@@ -2496,6 +2496,16 @@ esac'
 gs_reset() { rm -rf "$GS/state" "$GS/log"; mkdir -p "$GS/state"; : >"$GS/log"; }
 gs_grant() { env PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" "$@"; }
 gs_log() { cat "$GS/log"; }
+# ^C while a grant makes its pool, and again while the rollback takes the group (#312).
+mkdir "$GS/int"
+# shellcheck disable=SC2016  # expands in the stubs
+{ printf '#!/bin/bash\n[[ "$*" != "storage create"* ]] || { kill -INT 0; exit 1; }\nexec "$GS/bin/incus" "$@"\n' > "$GS/int/incus"
+  printf '#!/bin/bash\nkill -INT 0\nexec "$GS/bin/gpasswd" "$@"\n' > "$GS/int/gpasswd"; }
+chmod +x "$GS/int"/*
+gs_int() { env --default-signal=INT setsid -w env PATH="$GS/int:$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 200GiB svc; }
+gs_reset
+check "grant: a second ^C does not end the rollback (#312)" 130 "removed svc from 'incus' again" gs_int
+check "grant: ...which took the group (#312)" 0 "" grep -qx "gpasswd -d svc incus" "$GS/log"
 
 # The scripts that change or delete act on this host's Incus, also where the client
 # has another default remote (#312). The stubs write what they are asked with.
@@ -2808,10 +2818,11 @@ SHIM
 # sudo's command has a terminal of its own: of that ^C only sudo itself dies.
 cat > "$INTSHIM/sudo" <<'SHIM'
 #!/bin/bash
-case "$*" in *"$INT_AT"*) echo "$*" >> "$INT_LOG"; kill -INT $$ ;; *) [ ! -s "$INT_LOG" ] || echo "$*" >> "$INT_LOG" ;; esac
+case "$*" in "ufw show added") echo "ufw route allow in on boxnet" ;; *"$INT_AT"*) echo "$*" >> "$INT_LOG"; kill -INT $$ ;; *) [ ! -s "$INT_LOG" ] || echo "$*" >> "$INT_LOG" ;; esac
 SHIM
 printf '#!/bin/sh\nexec /usr/bin/timeout "$@"\n' > "$INTSHIM/timeout"
-chmod +x "$INTSHIM/incus" "$INTSHIM/sudo" "$INTSHIM/timeout"
+printf '#!/bin/sh\n' > "$INTSHIM/ufw"
+chmod +x "$INTSHIM/incus" "$INTSHIM/sudo" "$INTSHIM/timeout" "$INTSHIM/ufw"
 int_at() {   # int_at <the call> <dir of the next incus> <command...>: how it ended, and the calls from there on
   local rc=0 p i; export INT_AT="$1" INT_NEXT="$2" INT_LOG="$INTSHIM/log"; shift 2; : > "$INT_LOG"
   env --default-signal=INT setsid "$@" </dev/null >/dev/null 2>&1 & p=$!
@@ -7130,6 +7141,7 @@ case "$*" in
   "config device list "*)
     [ "${FAKE_DOORS:-}" != HALF ] || exit 1
     case "$4" in web) printf 'eth0\nexpose-8000\nexpose-3000\nexpose-lan\nroot\n' ;; *) printf 'eth0\nexpose-8000\n' ;; esac ;;
+  "config device get web eth0 ipv4.address") [ "${FAKE_DOORS:-}" != ADDRESS ] || exit 1; echo 10.88.0.5 ;;
   "config device get old eth0 ipv4.address") echo 10.99.0.7 ;;
   "config device get "*" eth0 ipv4.address") echo 10.88.0.5 ;;
   "profile show box-profile")         [ -n "${FAKE_HAVE_PROFILE:-}" ] || exit 1 ;;
@@ -7463,7 +7475,7 @@ YAML
 check "setup-host: ...and keeps each other one's rule, once, and no more than that (#312)" 0 "" diff "$W313/want" <(acl_ingress "$W313/doors")
 check "setup-host: ...reading the default project alone (#312)" 1 "" grep -q 'incus list user.box' "$W313/doors"
 check "setup-host: without a door nothing may come in (#312)" 0 "ingress: []" acl_ingress "$W313/done.incus"
-for k in FAIL HALF; do
+for k in FAIL HALF ADDRESS; do
   check "setup-host: doors that cannot be read end the run (#312): $k" 1 "without them would shut them" \
     runsetup "${READY[@]}" FAKE_DOORS=$k FAKE_INCUS_LOG="$W313/doors-$k"
   check "setup-host: ...with the ACL as it was (#312): $k" 1 "" grep -q 'acl edit' "$W313/doors-$k"
@@ -12305,6 +12317,8 @@ echo "${0##*/} $*" >> "$TD_LOG"
 case "${0##*/} $*" in
   "ufw show added") [ -z "${TD_BADUFW:-}" ] || exit 1; [ -n "${TD_NOUFW:-}" ] || { [ -z "${TD_KEEPUFW:-}" ] && grep -q '^ufw delete' "$TD_LOG"; } || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
   "systemctl stop "*) [ -z "${TD_NOSTOP:-}" ]; exit ;;
+  "apt-get "*" purge "*) [ -z "${TD_LOCKED:-}" ]; exit ;;
+  "apt-get "*" autoremove "*) [ -z "${TD_NOAUTO:-}" ]; exit ;;
   "nft list tables") [ -z "${TD_NONFT:-}" ] || exit 1; echo "table inet incus"; [ -z "${TD_NFT:-}" ] || echo "table inet box" ;;
 esac
 SHIM
@@ -12323,10 +12337,14 @@ check "teardown-host: ...or UFW's that cannot (#312)" 1 "cannot read UFW's rules
 purge() { TDARG=--purge-incus nosudo 0 host/teardown-host.sh "$@"; }
 check "teardown-host: --purge-incus uninstalls an Incus with nothing in it (#312)" 0 "Teardown complete" purge
 # The data is incus-base's, and its removal does not stop the daemon.
-purged() { sed -n 's/^systemctl stop .* incus\.service incus\.socket$/stop/p; s/^apt-get //p' "$TDW/log" | paste -sd,; }
-check "teardown-host: ...with its data, once it is stopped (#312)" 0 "stop,purge -y incus incus-base,autoremove -y" purged
+purged() { sed -n 's/^systemctl stop .* incus\.service incus\.socket$/stop/p; s/^systemctl start incus.socket incus-user.socket$/start/p; s/^apt-get -o DPkg::Lock::Timeout=300 //p' "$TDW/log" | paste -sd,; }
+check "teardown-host: ...with its data, once it is stopped (#312)" 0 "stop,purge -y incus incus-base incus-client,autoremove -y" purged
 check "teardown-host: ...not one that does not stop (#312)" 1 "so it stays installed" purge TD_NOSTOP=1
 check "teardown-host: ...really not (#312): running" 1 "" grep apt-get "$TDW/log"
+check "teardown-host: ...and starts it again, for the next run (#312)" 0 "stop,start" purged
+check "teardown-host: an Incus that apt does not remove is said (#312)" 1 "but Incus was not uninstalled" purge TD_LOCKED=1
+check "teardown-host: ...and runs again, for the next run (#312)" 0 "stop,purge -y incus incus-base incus-client,start" purged
+check "teardown-host: what apt leaves of the rest is named (#312)" 0 "sudo apt-get autoremove" purge TD_NOAUTO=1
 check "teardown-host: ...not one with an instance in another project (#312)" 0 "1 non-box instance(s) remain" purge TD_OTHER=1
 check "teardown-host: ...really not (#312)" 1 "" grep apt-get "$TDW/log"
 check "teardown-host: ...nor one whose instances cannot be read (#312)" 0 "could not read which instances, volumes and buckets remain" purge TD_NOCOUNT=1
@@ -12442,6 +12460,7 @@ int_td() {   # int_td <the call> <script>
 check "teardown-host: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" int_td "delete -f" host/teardown-host.sh
 check "teardown-host: ...at one whose failure it would shrug off (#312)" 0 "exit 130, calls: 1" int_td "delete box-profile" host/teardown-host.sh
 check "teardown-host: ...and at a command of sudo's (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" host/teardown-host.sh
+check "teardown-host: ...one for UFW too (#312)" 0 "exit 130, calls: 1" int_td "ufw route delete" host/teardown-host.sh
 check "wipe: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" int_td "delete -f" drill/wipe.sh
 check "wipe: ...and at a command of sudo's in teardown-host (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" drill/wipe.sh
 unset BOX_SUDOERS_D BOX_SHARE_DIR
