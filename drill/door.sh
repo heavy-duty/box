@@ -45,9 +45,10 @@ PERL
 chmod 644 "$d/server" "$d/client"
 
 state() {   # what must not change: the ACL, every nft rule, the box's config
-  # Of a counter only the numbers go, which other traffic moves.
+  # Of a counter only the numbers go, which other traffic moves. A VM's clock offset
+  # is written down by the VM itself, at any time.
   incus network acl show box-isolate && "${root[@]}" nft list ruleset | sed -E 's/packets [0-9]+ bytes [0-9]+//' \
-    && incus "${project[@]}" config show --expanded "$box"
+    && incus "${project[@]}" config show --expanded "$box" | sed '/volatile\.vm\.rtc_offset:/d'
 }
 open_door() {   # sets 'pid' and 'sock'
   local _; : > "$d/said"; sock=""

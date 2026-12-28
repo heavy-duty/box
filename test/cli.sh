@@ -3926,7 +3926,11 @@ for who in own tenant; do
   check "expose, $who: kill -9 cuts the open connections (#324)" 0 "cut" cat "$DR/held"
   check "expose, $who: ...and nothing runs on (#324)" 0 "" no_door
   door "${as[@]}" expose work "$DP"
-  check "expose, $who: nothing of an open door looks at a clock (#324)" 0 "[]" asleep
+  # Debian's tail sleeps. That of Ubuntu 26.04, where CI runs this, is another
+  # program and looks once a second: box does not run there.
+  if [[ "$(tail --version 2>/dev/null)" == *"GNU coreutils"* ]]; then
+    check "expose, $who: nothing of an open door looks at a clock (#324)" 0 "[]" asleep
+  else echo "skip: expose, $who: nothing of an open door looks at a clock: no GNU tail here (#324)"; fi
   check "expose, $who: the socket that it left does not block the next door (#324)" 0 "" echoed "$DS"
   held TERM
   check "expose, $who: a TERM cuts them too (#324)" 0 "cut" cat "$DR/held"
