@@ -2079,7 +2079,8 @@ printf '%s\n' "$ck" | grep -qE '^SEED +seed/3$' && ok "box checkup runs and repo
                                             || no "box checkup did not report seed/3: $(printf '%s' "$ck" | head -2 | tr '\n' ' ')"
 printf '%s\n' "$ck" | grep -qE '^TMP +tmpfs at 1\.0 GiB' && ok "/tmp is the fixed 1.0 GiB tmpfs, read through box checkup (#178)" \
                                                      || no "/tmp is not the 1.0 GiB cap: $(printf '%s' "$ck" | grep '^TMP')"
-in_box archive sh -c 'dd if=/dev/zero of=/tmp/fill bs=1M count=1100 2>&1; rm -f /tmp/fill' | grep -q 'No space left on device' \
+# Not in_box: on a slow host 1 GiB takes longer than its 20 seconds (#266).
+timeout -k 5 300 incus exec archive -- sh -c 'dd if=/dev/zero of=/tmp/fill bs=1M count=1100 2>&1; rm -f /tmp/fill' </dev/null 2>/dev/null | grep -q 'No space left on device' \
   && ok "a write past the /tmp cap gives ENOSPC (#178)" || no "a 1.1 GiB write into /tmp did not hit the cap"
 if [ "$gtyp" = VM ]; then
   if ! sw="$(in_box archive swapon --show 2>/dev/null)"; then no "could not run swapon in the guest — the no-swap probe proves nothing"

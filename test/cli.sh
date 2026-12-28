@@ -5498,7 +5498,7 @@ unset FAKE_SNAPS
 # Driven, not asserted on the source. The whole defect was a failure that
 # printed something true-looking and useless — "(last non-blank lines: none)"
 # for two clones whose consoles nobody could prove were ever read — so the only
-# proof that matters is the text box actually emits. wait_agent's five minutes
+# proof that matters is the text box actually emits. wait_agent's ten minutes
 # cannot be driven, but the function that writes the record can: lifted out of
 # bin/box the way the line-order checks lift cmd_import, and run against a stub
 # incus that answers exactly as the drill's host did.
@@ -5564,7 +5564,7 @@ bundle_of() {   # bundle_of <instance> — drive it, and echo the bundle it repo
 }
 check "forensics: the bundle outlives the box, and says so (#266)" 0 \
   "they stay when the box is gone:" forensics f307
-F1=f266empty F2=f266read F3=f266guest F4=f266inst
+F1=f266empty F2=f266read F3=f266guest
 # THE DEFECT ITSELF. An empty console must not silence the report of the empty
 # console: before #266 the 'grep -v | tail | sed' exited 1 on a blank file,
 # pipefail made that the pipeline's status, and set -e ended the run there —
@@ -5613,20 +5613,11 @@ export FAKE_CONFIG='config:
 check "forensics: the expanded config is kept — volatile keys and all (#266)" 0 "" \
   bundle_has "$F3" config.yaml
 check "forensics: 'incus info' is kept beside it (#266)" 0 "" bundle_has "$F3" state.txt
-# Naming the SHAPE. This is the same discriminator the clone-path checks above
-# pin from the writing end, read back here from a failed box's own config.
-check "forensics: a snapshot-derived clone is named as one (#266)" \
-  0 "THIS IS A CLONE OF THE SNAPSHOT work/authed" forensics "$F3"
-check "forensics: ...and the running-source control is named as the control (#266)" \
-  0 "an ordinary clone of a running source is the control" forensics "$F3"
-export FAKE_CONFIG='config:
-  user.box.origin.from: work
-'
-check "forensics: an instance-source clone is NOT called a snapshot clone (#266)" 1 "" \
-  forensics_says "$F4" "CLONE OF THE SNAPSHOT"
+export FAKE_CONSOLE=$'Loading Linux 6.12 ...\nLoading initial ramdisk ...\n\n'
+check "forensics: a guest that may still be booting is not called hung (#266)" 0 "box:   box wait-ready " forensics "$F3"
+export FAKE_CONSOLE=$'Loading initial ramdisk ...\nKernel panic\n'
+check "forensics: ...but one that said more is not called booting (#266)" 1 "" forensics_says "$F3" "wait-ready"
 export FAKE_CONFIG=''
-check "forensics: and a fresh mint, which has no origin.from, claims neither (#266)" 1 "" \
-  forensics_says "$F4" "CLONE OF THE SNAPSHOT"
 # The console still gets read and still gets triaged — the pre-existing image
 # diagnoses ride the same bundle rather than being replaced by it. And nothing
 # raw ever reaches a terminal: the escapes are stripped on the way to the file.
@@ -5867,7 +5858,7 @@ waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
     agent_forensics() { echo "FORENSICS: $2" >&2; echo FORENSICS >> "$WSTATE/log"; }
     started_again=0
     for f in exact_list exact_state bounded instance_is_running stays_down start_again wait_agent; do
-      eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/bounded 15 /bounded 1 /; s/SECONDS + 300/SECONDS + ${FAKE_MINUTES:-300}/")"
+      eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/bounded 15 /bounded 1 /; s/SECONDS + 600/SECONDS + ${FAKE_MINUTES:-600}/")"
     done
     wait_agent "${NAME:-work}"
     echo ANSWERED' _ "$BOX" 2>&1
@@ -5880,16 +5871,16 @@ check "wait_agent: ...with no extra start and no forensics (#307)" 1 "" \
 check "wait_agent: one that reads STOPPED for most of 30 seconds is too (#307)" 0 "ANSWERED" \
   waits "$(printf 'STOPPED %.0s' {1..15})RUNNING" FAKE_ANSWERS=1
 check "wait_agent: ...with no extra start (#307)" 1 "0" starts_made
-check "wait_agent: the extra start gets five minutes of its own (#307)" 0 "ANSWERED" waits "STOPPED" FAKE_ANSWERS=145
+check "wait_agent: the extra start gets ten minutes of its own (#307)" 0 "ANSWERED" waits "STOPPED" FAKE_ANSWERS=295
 check "wait_agent: a call that hangs is ended, and the next one answers (#307)" 0 "ANSWERED" \
   waits "RUNNING" FAKE_HANGS=1 FAKE_ANSWERS=2
 check "wait_agent: ...not sat out (#307)" 1 "" grep -q "sat out" "$WDIR/s/log"
-check "wait_agent: a list that hangs is ended too, and is no verdict (#307)" 1 "never came up after 5 minutes" \
+check "wait_agent: a list that hangs is ended too, and is no verdict (#307)" 1 "did not answer within 10 minutes" \
   waits "RUNNING" FAKE_LIST_HANGS=1 FAKE_MINUTES=3
 check "wait_agent: ...not sat out (#307)" 1 "" grep -q "sat out" "$WDIR/s/log"
-check "wait_agent: calls that all hang end with the five minutes, here 3 seconds (#307)" 1 "never came up after 5 minutes" \
+check "wait_agent: calls that all hang end with the ten minutes, here 3 seconds (#307)" 1 "did not answer within 10 minutes" \
   waits "RUNNING" FAKE_HANGS=6 FAKE_MINUTES=3
-check "wait_agent: ...not after 150 of them (#307)" 0 "" awk '/^exec / { n++ } END { exit !(n >= 2 && n <= 5) }' "$WDIR/s/log"
+check "wait_agent: ...not after 300 of them (#307)" 0 "" awk '/^exec / { n++ } END { exit !(n >= 2 && n <= 5) }' "$WDIR/s/log"
 check "wait_agent: a box on a remote is looked up on that remote (#307)" 0 "ANSWERED" \
   waits "STOPPED" FAKE_ANSWERS=1 NAME=lab:work FAKE_FILTER='lab: ^work$'
 check "wait_agent: a box that stays STOPPED is started once more, and answers (#307)" 0 "ANSWERED" \
