@@ -278,6 +278,12 @@ jobs:
             echo 'collision was not refused'; exit 1
           fi
           sudo box rm keeper2 --force
+      - name: a clone without name lookups is ready as fast (#320)
+        run: |
+          set -eux
+          sudo box new --name golden --container
+          sudo bash /opt/box/current/drill/clone-offline.sh golden
+          sudo box rm golden --force
       - name: uninstall drill — revoke clean, teardown, uninstall, ZERO residue
         # The full-removal order, end to end on the real daemon: revoke a
         # granted user (--purge asserts its own absence, incl. the incus-user

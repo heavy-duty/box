@@ -58,7 +58,7 @@
 #   G. Guest interiors — what a fresh box holds, measured from inside (#292).
 #      chrony, skew, no tenant, root entry, /tmp, no swap, drop-ins, cp.    [19]
 #   C. Isolation baseline — does the trust boundary actually hold?
-#      (#15 section A)                                                     [11]
+#      (#15 section A)                                                     [12]
 #   E. box expose — a deliberate loopback door, opened and shut (#55).      [7]
 #   D. The isolation contract, STATED — not rehearsed. What it used to apply
 #      live is shipped, so C tests the real stack and a run leaves no
@@ -294,8 +294,8 @@ declare -A PHASE_EXPECT=(
             # a container) + no tenant + box root + checkup seed + /tmp cap +
             # ENOSPC + no swap + no converger + no stamp + role refused +
             # --autostart + restart + drop-in 2 + box cp 3 (#278)
-  [C]=11    # C1–C7, plus archive-is-up, the peer clone, and what a clone is:
-            # its boots and its identity (#311)
+  [C]=12    # C1–C7, plus archive-is-up, the peer clone, what a clone is: its
+            # boots and its identity (#311), and one without name lookups (#320)
   [E]=7     # box expose: add, list, info, the door, per-port, remove, shut
   [D]=0     # D states the settled contract; it judges only a failed baseline
             # M was migration — 10 probes that built a pre-0.4.0 stack to prove
@@ -1330,7 +1330,7 @@ mint_box() {   # mint_box <log> <box-new args...> → box new's exit code
   wait "$pid"
 }
 
-DRILL_NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl codex grok"
+DRILL_NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut tpl codex grok"
 
 # --- stage 1: consent, install, then re-enter inside the incus-admin group ---
 if [ "${IN_GROUP:-0}" != 1 ]; then
@@ -2206,6 +2206,14 @@ else
   no "a source and its two clones share an identity, or one could not be read (#311): $(paste -sd';' <<<"$ids")"
 fi
 box rm twin --force >/dev/null 2>&1
+
+# A clone does not repeat what needs the network (#320).
+printf '\n  timing two clones, one of them without name lookups…\n'
+if bash "$CHECKOUT/drill/clone-offline.sh" archive/authed >/tmp/clone-offline.log 2>&1; then
+  ok "$(tail -n1 /tmp/clone-offline.log) (#320)"
+else
+  no "a clone without name lookups is not ready as fast as one with them (#320): $(tail -n 3 /tmp/clone-offline.log | tr '\n' ' ')"
+fi
 
 # C1 — public egress (#15 A1; resolving the hostname also proves A5, gateway DNS)
 BASELINE_OK=1

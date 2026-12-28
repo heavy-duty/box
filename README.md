@@ -617,13 +617,16 @@ skips the prompt, and scripts must pass it: with no terminal to ask on, box
 refuses rather than assuming yes). Doors opened with `box expose` stay with the
 source.
 
-cloud-init runs its first-boot steps again in a clone (Incus gives every copy a
-new instance-id): the package update, the packages and the seed's commands.
-`box new --from` returns while they run, so wait for them before you use `apt`:
+`box new --from` returns while the clone finishes its first boot, in which
+cloud-init runs again to set it up under its own name. To wait for that:
 
 ```sh
 box wait-ready feature --booted
 ```
+
+A clone installs and updates nothing by itself, as its image has the packages, so
+it is ready as fast without a network. Its package lists are as old as its
+source's: run `apt update` in it before `apt install`.
 
 Forgotten what you called a checkpoint? `box info work` prints the box's
 snapshot labels and the `--from` line to clone one.
@@ -1033,7 +1036,7 @@ drill installs the whole stack, mints the seed cold (box has one since
 0.11.0, #288), snapshots and
 clones, probes every boundary from inside the boxes, opens and shuts the
 `expose` door (and checks the contract survives it), and removes what it
-minted — currently **94 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
+minted — currently **95 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #320 one on a clone without name lookups, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
 history, including every trap that fooled a run into a wrong verdict.
 
 ### Run the drill yourself
