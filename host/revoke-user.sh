@@ -327,6 +327,14 @@ if [ -n "$grant_pool" ]; then
       fp="${ref#/1.0/images/}"; fp="${fp%%\?*}"
       incus storage volume delete "$grant_pool" "image/$fp" >/dev/null 2>&1 || true
     done < <(incus storage show "$grant_pool" | pool_refs | sort -u)
+    # The other grants' limit on this pool goes first: Incus takes no change to a
+    # project that names a pool it does not know (#317).
+    list="$(incus project list -f csv -c n)" || stopped "Incus did not list its projects"
+    while IFS= read -r other; do
+      other="${other% (current)}"
+      limit="$(incus project get "$other" "limits.disk.pool.$grant_pool")" || stopped "Incus did not say the limits of $other"
+      [ -z "$limit" ] || incus project unset "$other" "limits.disk.pool.$grant_pool" || stopped "the limit on $grant_pool stayed in $other"
+    done <<<"$list"
     incus storage delete "$grant_pool" \
       || stopped "could not delete pool $grant_pool (incus storage show $grant_pool)"
     echo "purge: grant pool $grant_pool removed"

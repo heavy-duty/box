@@ -233,7 +233,7 @@ a host whose Incus is not 7.0 or not Debian's package, it stops before it change
 migrate a host, so recreate it.
 
 From then on the host updates Incus by itself. `box-incus-update.timer` runs
-once a day, between 05:00 and 06:00, and installs the newest 7.0 build in backports,
+once a day, between 05:00 and 06:00 (within an hour of the next boot if the host was off then), and installs the newest 7.0 build in backports,
 Incus's own packages and nothing else. Running boxes keep running through it, but
 on a night with a new build Incus restarts: every open `box shell` and `box exec`
 ends, after up to five minutes in which box can change nothing, so a `box new` may

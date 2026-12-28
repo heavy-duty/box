@@ -450,6 +450,31 @@ echo "snapshots: allowed"
 incus project set "$project" restricted.backups=allow </dev/null
 echo "backups: allowed ('box export' rides them, #70)"
 
+# Nothing of the project may live on another pool: Incus takes a limit of 0 under
+# it, and then refuses every later change in the project (#317). Before 6b, so
+# that a refusal leaves the grant as it was.
+target="${pool:-$(incus project get "$project" user.box.pool </dev/null)}"
+if [ -n "$target" ]; then
+  others="$(incus storage list --format csv -c n </dev/null)"
+  while read -r other; do
+    if [ -z "$other" ] || [ "$other" = "$target" ]; then continue; fi
+    refs="$(incus storage show "$other" </dev/null)"
+    # The two profiles that this grant moves itself, and image caches, may be there.
+    refs="$(awk -v p="?project=$project" '
+      /^used_by:/ { on = 1; next } on && !/^ *- / { on = 0 }
+      on { r = $2; n = length(r) - length(p)
+           if (n < 1 || substr(r, n + 1) != p) next
+           r = substr(r, 6, n - 5)
+           if (r !~ /^images\// && r != "profiles/default" && r != "profiles/box-profile") print "    " r }' <<<"$refs")"
+    if [ -n "$refs" ]; then
+      echo "box grant: $project cannot be confined to pool '$target': on pool '$other' it still has" >&2
+      echo "$refs" >&2
+      echo "  Move or delete that, then re-run." >&2
+      exit 1
+    fi
+  done <<<"$others"
+fi
+
 # 6b. A pool of the grant's own (#282). A full tenant pool then fails that
 # tenant and never 'default', which carries every other guest. Created as a
 # btrfs loop file of the given size, or adopted when an earlier grant of THIS

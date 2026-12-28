@@ -2485,7 +2485,8 @@ case "$*" in
     # GS_TIMES: how often it is refused, with GS_REASON.
     [ "$(grep -c " profile edit " "$GS/log")" -le "${GS_TIMES:-0}" ] || exit 0
     printf "Error: The following instances failed to update (profile change still saved):\n%b\n" "$GS_REASON" >&2; exit 1 ;;
-  "storage list --format csv -c n") [ "$*" != "$GS_NOREAD" ] || exit 1; echo default; for f in "$st"/pool-*; do [ -e "$f" ] && basename "$f" | sed s/^pool-//; done ;;
+  "storage list --format csv -c n") [ "$*" != "$GS_NOREAD" ] || exit 1; echo default; for f in "$st"/pool-*; do [ -e "$f" ] && basename "$f" | sed s/^pool-//; done; exit 0 ;;
+  "storage show default") printf "driver: btrfs\nused_by:\n  - /1.0/images/a?project=user-1500\n  - /1.0/profiles/default?project=user-1500\n  - /1.0/instances/other?project=user-15001\n%b" "${GS_ON_DEFAULT:-}" ;;
   "storage show "*) [ -e "$st/pool-$3" ] || exit 1; echo "driver: $(cat "$st/pool-$3")" ;;
   "storage get "*) cat "$st/pool-$3.$4" 2>/dev/null; exit 0 ;;
   "storage create "*) [ -z "${GS_CREATE_FAIL:-}" ] || { echo "Error: no space"; exit 1; }
@@ -2555,6 +2556,12 @@ echo btrfs >"$GS/state/pool-gig"; echo other >"$GS/state/pool-gig.user.box.grant
 check "grant --pool: someone else's pool is refused" 1 "is not svc's grant pool (user.box.grant=other)" gs_grant --service --pool gig --pool-size 100GiB svc
 gs_reset; echo btrfs >"$GS/state/pool-shared"; echo 1TiB >"$GS/state/pool-shared.size"
 check "grant --pool: a pool box did not make is refused" 1 "user.box.grant=unset" gs_grant --service --pool shared --pool-size 100GiB svc
+for on in instances/work profiles/gig storage-pools/default/volumes/custom/cache; do
+  gs_reset
+  check "grant --pool: refuses while the project still has $on on another pool (#317)" 1 "    $on" \
+    env GS_ON_DEFAULT="  - /1.0/$on?project=user-1500\n" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 1GiB svc
+  check "grant --pool: ...with no pool made, and none marked (#317)" 1 "" grep -E "storage create|user.box.pool" "$GS/log"
+done
 gs_reset
 check "grant --pool: a failed create says why" 1 "could not create pool 'gig': Error: no space" \
   env GS_CREATE_FAIL=1 PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 1GiB svc
@@ -2783,7 +2790,10 @@ p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 [ ! -e "$st/dies" ] || [ "$*" != "$(cat "$st/dies")" ] || : >"$st/down"
 [ ! -e "$st/down" ] || { echo "Error: connection refused" >&2; exit 1; }
 case "$*" in
-  "project list -f csv -c n") echo "default (current)"; [ -e "$st/project-gone" ] || echo user-1500 ;;
+  "project list -f csv -c n") echo "default (current)"; [ -e "$st/project-gone" ] || echo user-1500; echo user-1600 ;;
+  "project get user-1600 limits.disk.pool.gig") echo 0 ;;
+  "project get "*" limits.disk.pool.gig") exit 0 ;;
+  "project unset user-1600 limits.disk.pool.gig") log "$*" ;;
   "network list -f csv") echo "eth0,physical,NO,,,,0,"; [ ! -e "$st/bridge" ] || echo "incusbr-1500,bridge,YES,,,,0,CREATED" ;;
   "project get user-1500 user.box.service") cat "$st/service" 2>/dev/null; exit 0 ;;
   "project get user-1500 user.box.pool") cat "$st/pool" 2>/dev/null; exit 0 ;;
@@ -2858,6 +2868,9 @@ check "revoke --purge: 'default' is never deleted" 1 "" grep -q "profile delete 
 check "revoke --purge: the pool survives a plain purge" 1 "" grep -q "storage delete gig" "$RS/log"
 rs_reset
 check "revoke --purge --purge-pool deletes the grant pool" 0 "purge: grant pool gig removed" rs_revoke svc --purge --purge-pool
+# shellcheck disable=SC2016  # expands in the child shell
+check "revoke --purge-pool: ...after the other grants' limit on it, which would block their projects (#317)" 0 "incus project unset user-1600 limits.disk.pool.gig incus storage delete gig" \
+  bash -c 'grep -E "project unset|storage delete" "$1" | paste -sd" "' _ "$RS/log"
 rs_reset; printf '  - /1.0/images/abc123\n  - /1.0/images/abc123?project=user-1002\n' >"$RS/state/foreign"
 check "revoke --purge-pool: image caches on the pool are not 'foreign' (rehearsal finding)" 0 "purge: grant pool gig removed" \
   rs_revoke svc --purge --purge-pool
@@ -9011,10 +9024,11 @@ printf '#!/bin/sh\nexit 1\n' > "$DOCSHIM/ufw"   # there; what it says comes thro
 cat > "$DOCSHIM/systemctl" <<'SHIM'
 #!/bin/sh
 # Every unit is enabled and active, and none has failed, but for the one state named in
-# FAKE_DOC_UNIT, as "<is-enabled|is-active> <unit> <what systemctl prints>".
+# FAKE_DOC_UNIT, as "<is-enabled|is-active|show> <unit> <what systemctl prints>".
+[ "$1 $2 $3" != "show -P Result" ] || set -- show "$4"
 set -- "$1" "$2" ${FAKE_DOC_UNIT:-}
-if [ "$1 $2" = "${3:-} ${4:-}" ]; then echo "$5"; [ "$5" != failed ] || exit 0; exit 3; fi
-case "$1" in is-enabled) echo enabled ;; is-active) echo active ;; is-failed) echo inactive; exit 1 ;; esac
+if [ "$1 $2" = "${3:-} ${4:-}" ]; then echo "$5"; [ "$1" != show ] || exit 0; exit 3; fi
+case "$1" in is-enabled) echo enabled ;; is-active) echo active ;; show) echo success ;; esac
 SHIM
 # shellcheck disable=SC2016  # expands in the stub
 printf '#!/bin/sh\necho "${FAKE_DOC_LOCALNET:-1}"\n' > "$DOCSHIM/sysctl"   # route_localnet on boxnet
@@ -9341,7 +9355,7 @@ docunit() { ( export FAKE_DOC_UNIT="$1"; rundoctor "$D229" ) }
 check "doctor: Incus's daily update is on (#317)" 0 "box-incus-update.timer is active" rundoctor "$D229"
 check "doctor: ...and off is a problem (#317)" 1 "so Incus gets no updates" docunit "is-active box-incus-update.timer inactive"
 check "doctor: ...and so is an update that failed (#317)" 1 "the last Incus update failed" \
-  docunit "is-failed box-incus-update.service failed"
+  docunit "show box-incus-update.service exit-code"
 docres()    { ( BOX_TIER=restricted; export BOX_TIER; rundoctor "$D229" ) }
 docresfix() { ( BOX_TIER=restricted; export BOX_TIER; rundoctor "$D229" --fix ) }
 docresold() { ( BOX_TIER=restricted FAKE_DOC_NO_PROFILE=1 FAKE_DOC_STALE=default

@@ -6,7 +6,8 @@ After=network-online.target
 [Service]
 Type=oneshot
 Environment=DEBIAN_FRONTEND=noninteractive
-ExecStart=/usr/bin/apt-get -o DPkg::Lock::Timeout=600 update
+# A source that cannot be fetched is a failure too, not "nothing new".
+ExecStart=/usr/bin/apt-get -o DPkg::Lock::Timeout=600 -o APT::Update::Error-Mode=any update
 # Only incus, and through it the Incus packages of the same build. A changed
 # file under /etc keeps the operator's version, and nothing is ever removed.
 ExecStart=/usr/bin/apt-get -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -y --no-remove --only-upgrade incus

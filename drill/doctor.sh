@@ -596,7 +596,8 @@ if [ "$FRESH" = 0 ]; then
     no "box-incus-update.timer is ${is:-not active}, so Incus gets no updates"
     inf "fix:  box setup-host"
   fi
-  if systemctl is-failed box-incus-update.service >/dev/null 2>&1; then
+  # Result, not is-failed: between two tries the unit is 'activating'.
+  if [ "$(systemctl show -P Result box-incus-update.service 2>/dev/null)" != success ]; then
     no "the last Incus update failed"
     inf "see:  journalctl -u box-incus-update"
     inf "then: sudo systemctl start box-incus-update"
