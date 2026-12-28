@@ -3728,6 +3728,7 @@ case "$*" in
   'list lab: ^work$ '*user.box) echo work,1 ;;
   'list lab: ^work$ '*) echo STOPPED ;;
   "exec "*) exit 1 ;;
+  "config get "*) echo 1 ;;
 esac
 SHIM
 chmod +x "$WRDIR/r/incus"
@@ -3817,8 +3818,42 @@ check "wait-ready: --timeout wants seconds (#310)" 2 "whole seconds" wready -- -
 check "wait-ready: ...at least one (#310)" 2 "whole seconds" wready -- --timeout 0
 check "wait-ready: a second name is a usage error (#310)" 2 "usage: box wait-ready" wready -- other
 check "wait-ready: its flags are refused elsewhere (#310)" 2 "'box wait-ready' flags" "$BOX" list --booted
-check "help: names wait-ready's exit statuses (#310)" 0 "3, 4  'box wait-ready' only" "$BOX" help
+check "help: names wait-ready's exit statuses (#310)" 0 "3, 4  'box wait-ready', and the wait of start" "$BOX" help
 check "help: ...and its flags (#310)" 0 "--timeout <seconds>" "$BOX" help
+
+# --- start, restart and restore wait (#336) ---------------------------------
+started() {   # started [VAR=val ...] -- <box args...>
+  local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  : > "$WRDIR/log"
+  env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "${e[@]+"${e[@]}"}" "$WRDIR/box" "$@" </dev/null 2>&1
+}
+asked() { grep -cx 'exec work -- true' "$WRDIR/log"; }
+for c in "start work" "restart work" "restore work s1 --force"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "$c: returns when box exec works (#336)" 0 "ready: work" started FAKE_AGENT_AFTER=2 -- $c
+  check "$c: ...asked until then (#336)" 0 "2" asked
+  # shellcheck disable=SC2086
+  check "$c --no-wait: returns at once (#336)" 0 "ed work" started FAKE_AGENT_AFTER=99 -- $c --no-wait
+  check "$c --no-wait: ...and asks nothing (#336)" 1 "0" asked
+done
+check "start: a box that stops again is exit 4 (#336)" 4 "the start itself worked, and work is left as it is. To wait again: box wait-ready work" \
+  started FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED -- start work
+check "start --remote: ...and the hint names the remote (#336)" 4 "To wait again: box wait-ready work --remote lab" \
+  env PATH="$WRDIR/r:$PATH" "$WRDIR/box" start work --remote lab
+check "restore: a box that was stopped stays so, and is not waited for (#336)" 0 "restored work" \
+  started FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED -- restore work s1 --force
+check "restore: ...not one call (#336)" 1 "0" asked
+check "--no-wait is refused elsewhere (#336)" 2 "--no-wait is for" "$BOX" down work --no-wait
+check "help: ...and is named (#336)" 0 "--no-wait" "$BOX" help
+start_ctrl_c() {   # ^C while box waits: the group is stopped, as a terminal does it
+  local p rc=0; : > "$WRDIR/log"; : > "$WRDIR/log.pids"
+  setsid env --default-signal=INT PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_HANGS=1 \
+    "$WRDIR/box" start work </dev/null >"$WRDIR/out" 2>&1 & p=$!
+  for _ in {1..100}; do [ ! -s "$WRDIR/log.pids" ] || break; /bin/sleep 0.1; done
+  kill -s INT -- "-$p"; wait "$p" || rc=$?
+  cat "$WRDIR/out"; return "$rc"
+}
+check "start: ^C ends the wait, and it was said before that the box is started (#336)" 130 "box: started work" start_ctrl_c
 rm -rf "$WRDIR"
 
 # A 'timeout' for the front of PATH that makes every limit of box one second.
@@ -12592,6 +12627,9 @@ case "${1:-}" in
         done ;;
     esac
     exit 0 ;;
+  exec)   # FAKE_MUTE: names that never answer (#336)
+    case " ${FAKE_MUTE:-} " in *" $2 "*) exit 1 ;; esac
+    exit 0 ;;
   config)
     # resolve_box()'s boundary read, for the single-box path.
     # Read --expanded since #284; the flag is skipped so both spellings answer.
@@ -12769,6 +12807,26 @@ check "mixed: 'start all' names the already-running box" 0 "one is already runni
 check "mixed: ...and starts only the stopped one" 0 "started two" \
   mixedbox "two=STOPPED" "one two" "" start all
 check "mixed: ...one call, not two" 0 "1" fleet_calls start
+
+# --- 'all' waits once every box is started (#336) ---------------------------
+FBOX="$FWORK/box"; sed 's/SECONDS + 300/SECONDS + 3/; s/ : 15))/ : 2))/; s/"${2:-300}" 1/"${2:-3}" 1/; s/- down)) -ge 30/- down)) -ge 1/' "$BOX" > "$FBOX"; chmod +x "$FBOX"
+waitbox() {   # waitbox <mute> <boxes> <failing> <box args...>
+  local mute="$1"; shift; FAKE_MUTE="$mute" BOX="$FBOX" fleetbox "$@"
+}
+check "restart all: each box is waited for, and has its line (#336)" 0 "ready: two" fleetbox "one two" "" restart all
+# shellcheck disable=SC2016  # $1 is bash -c's
+check "restart all: ...once all are started (#336)" 0 "incus restart one,incus restart two,incus exec one -- true,incus exec two -- true" \
+  bash -c 'grep -E "^incus (restart|exec) " "$1" | paste -sd,' _ "$FLOG"
+check "restart all --no-wait: asks none (#336)" 0 "restarted two" fleetbox "one two" "" restart all --no-wait
+check "restart all --no-wait: ...really (#336)" 1 "0" fleet_calls exec
+check "restart all: a box that never answers is exit 3 (#336)" 3 "one was not ready within 300 seconds" waitbox one "one two" "" restart all
+check "restart all: ...is counted (#336)" 3 "1 of 2 succeeded, 1 failed" waitbox one "one two" "" restart all
+check "restart all: ...and the next one still has time to answer (#336)" 3 "ready: two" waitbox one "one two" "" restart all
+check "restart all: one that did not start is exit 1, whatever the others do (#336)" 1 "1 of 3 succeeded, 2 failed" \
+  waitbox one "one two three" "two" restart all
+check "restart all: ...and is not waited for (#336)" 1 "" grep -q '^incus exec two' "$FLOG"
+check "down all: waits for nothing (#336)" 0 "stopped two" fleetbox "one two" "" down all
+check "down all: ...really (#336)" 1 "0" fleet_calls exec
 
 # The issue's test plan, line one: two boxes up, one down — 'restart all'
 # reports three outcomes and leaves all three running.

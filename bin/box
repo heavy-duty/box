@@ -174,13 +174,13 @@ CMDS=(
   "exec^[--user <user>] <box> -- <cmd...>^box^Run a command inside a box — as root unless --user names one^fn:cmd_exec^"
   "cp^[--user <user>] <src> <dst>^^Copy files between the host and a box (<box>:<path>) — no SSH^fn:cmd_cp^"
   "snapshot^<box> [<label>] | rm <box> <label> [--force]^box^Checkpoint a box (label defaults to manual-<epoch>), or delete one checkpoint^fn:cmd_snapshot^"
-  "restore^<box> <snapshot> [--force]^box,arg2,confirm^Roll a box back to one of its snapshots — irreversible, and it asks first^incus:snapshot restore^restored {} to {1}^roll {} back to snapshot '{1}' and discard everything in the box since it was taken"
+  "restore^<box> <snapshot> [--force] [--no-wait]^box,arg2,confirm^Roll a box back to one of its snapshots — irreversible, and it asks first^incus:snapshot restore^restored {} to {1}^roll {} back to snapshot '{1}' and discard everything in the box since it was taken"
   "export^<box> [<file>] [--instance-only]^box^Export a stopped box to one portable file — it survives 'box rm' and this host^fn:cmd_export^"
   "import^<file> [--name <box>]^^Mint a box from an exported file, re-stamped onto this host's stack^fn:cmd_import^"
   "rename^<box> <new-name>^box,arg2,newname,stopped^Rename a box (it must be stopped first)^incus:rename^renamed {} to {1}"
   "down^<box>|all [--force]^box,fleet,forceable^Stop a box — or all of yours — keeping state ('start' resumes it); --force if it is wedged^incus:stop^stopped {}"
-  "start^<box>|all^box,fleet^Start a stopped box, or all of yours^incus:start^started {}"
-  "restart^<box>|all^box,fleet^Restart a box, or all of yours — one incus call, not stop-then-start^incus:restart^restarted {}"
+  "start^<box>|all [--no-wait]^box,fleet^Start a stopped box, or all of yours, and wait until it takes 'box exec'^incus:start^started {}"
+  "restart^<box>|all [--no-wait]^box,fleet^Restart a box, or all of yours, and wait until it takes 'box exec'^incus:restart^restarted {}"
   "wait-ready^<box> [--booted] [--timeout <seconds>]^^Wait until a box takes 'box exec' — or, with --booted, until its system has finished starting^fn:cmd_wait_ready^"
   "rm^<box> [--force]^box,confirm^Delete a box and its snapshots — irreversible, and it asks first^fn:cmd_rm^^delete {} and all its snapshots"
   "expose^<box> <port> [--tcp <host-port>]^^See a box's dev server: a private door to one port, open until Ctrl-C^fn:cmd_expose^"
@@ -279,6 +279,7 @@ OPTIONS
   --json                Emit Incus JSON instead of a table     (list, info)
   --booted              Until its system has finished starting too  (wait-ready)
   --timeout <seconds>   How long to wait; 300 unless given    (wait-ready)
+  --no-wait             Return before 'box exec' works (start, restart, restore)
   --instance-only       Export the live state only, no snapshots   (export)
   --force, -f           Destroy without asking (rm, restore); pull the plug on
                           a box that will not stop gracefully (down); overwrite
@@ -325,7 +326,8 @@ EXIT STATUS
   0  ok
   1  it went wrong (Incus failed, no such box, aborted at a prompt)
   2  you asked wrong (unknown command, bad flag, destructive act without --force)
-  3, 4  'box wait-ready' only: not ready in time; stopped or failed
+  3, 4  'box wait-ready', and the wait of start, restart and restore:
+        not ready in time; stopped or failed
   3     'box updates now' too: a session is open, so the build waits
 
 THE MODEL
@@ -478,6 +480,12 @@ EOF
     down|start|restart) cat <<'EOF'
 A lifecycle verb: it takes one box, or the word 'all'.
 
+'start' and 'restart' return when 'box exec' works, as 'box new' does. They wait
+up to 300 seconds; the exit status is then 3, or 4 for a box that stopped again,
+and the box is left as it is. --no-wait returns as soon as Incus has started it.
+With 'all' every box is started first, then all are waited for. For the end of
+the whole boot: box wait-ready <box> --booted
+
 'restart' is a single Incus restart, not 'down' followed by 'start' — there
 is no window in which the box is stopped and only your shell remembers it is
 meant to come back.
@@ -485,7 +493,7 @@ meant to come back.
 'all' means exactly the boxes 'box list' prints for you, which is the tier
 boundary already in force: an admin's 'all' never reaches a restricted user's
 boxes, and a restricted user's never reaches anything but their own. Every
-box is reported, one line each; one box failing does not stop the others, and
+box is reported, one line for each step; one box failing does not stop the others, and
 the exit status is non-zero if any of them failed. With no boxes at all it
 succeeds and says so. It does not prompt — these are reversible acts on your
 own boxes — and 'rm' deliberately has no 'all' form.
@@ -550,9 +558,10 @@ with the --from line to clone one.
 EOF
 ;;
     wait-ready) cat <<'EOF'
-Wait until a box can be used, in one call.
+Wait until a box can be used, in one call. 'box start' and 'box restart' do so
+by themselves.
 
-  box start work && box wait-ready work
+  box start work --no-wait && box wait-ready work
   box wait-ready work --booted --timeout 120
 
 It returns when 'box exec' works: for a VM that is when its guest agent
@@ -732,6 +741,9 @@ box does not require the box to be stopped for this. Snapshots here are
 stateless — no live memory is captured — so a rollback is crash-consistent:
 the box comes back the way a machine comes back from losing power. 'box down
 <box>' first if that matters.
+
+A box that was running is started again, and the command returns when 'box exec'
+works in it, like 'box start'; --no-wait returns before that.
 EOF
 ;;
     export) cat <<'EOF'
@@ -1499,7 +1511,7 @@ case "$cmd" in
 esac
 
 args=()
-booted="" wait_timeout=""
+booted="" wait_timeout="" no_wait=""
 door_tcp="" door_step=""
 # The host verbs hand EVERY argument to the script they wrap, verbatim
 # (#282, #283): box's own flags (--memory, --cpu, --force, --name …) must not
@@ -1517,6 +1529,7 @@ while [ $# -gt 0 ]; do
     --autostart) autostart=1; shift ;;
     --require-vm) require_vm=1; shift ;;
     --booted) booted=1; shift ;;
+    --no-wait) no_wait=1; shift ;;
     --timeout) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--timeout needs a value"; fi; wait_timeout="$2"; shift 2 ;;
     --size) [ $# -ge 2 ] || usage_error "--size needs a value"; size="$2"; shift 2 ;;
     --user) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--user needs a value"; fi; user="$2"; shift 2 ;;
@@ -1575,6 +1588,9 @@ fi
 
 if [ -n "$booted$wait_timeout" ] && [ "$cmd" != wait-ready ]; then
   usage_error "--booted and --timeout are 'box wait-ready' flags (got one on '$cmd')"
+fi
+if [ -n "$no_wait" ]; then
+  case "$cmd" in start|restart|restore) ;; *) usage_error "--no-wait is for 'box start', 'box restart' and 'box restore' (got it on '$cmd')" ;; esac
 fi
 
 # These act on this host, so with --remote they would do it to the wrong one (#335).
@@ -1768,7 +1784,7 @@ fleet_op() {   # $1 = incus subcommand, $2 = the box's state. Echoes the sub to
 
 run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
                 # $3 = "--force" or "" (the 'forceable' token, resolved)
-  local sub="$1" tmpl="$2" fflag="${3:-}" rows fleet n st stu op opflag err rc=0 ran=0 failed=0
+  local sub="$1" tmpl="$2" fflag="${3:-}" rows fleet n st stu op opflag err rc=0 ran=0 failed=0 begun=() end w
   # Captured first, then read — never 'boxes_csv | awk'. A multi-line writer
   # piped into a line reader is the racing read #134 swept out of this file,
   # and the sweep names boxes_csv as a writer for exactly this reason.
@@ -1815,6 +1831,7 @@ run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
     # not a complaint. The state names itself, so this line cannot fall silent
     # if fleet_op ever learns another pair.
     if [ -z "$op" ]; then
+      begun+=("$n")   # it may still be booting
       echo "box: $n is already $(printf '%s' "$stu" | tr '[:upper:]' '[:lower:]')."
       continue
     fi
@@ -1832,6 +1849,7 @@ run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
     # word-split intentionally, as in the single-box path below.
     # shellcheck disable=SC2086
     if incus $op $opflag "$(iname_of "$n")" </dev/null >/dev/null 2>"$err"; then
+      begun+=("$n")
       if [ "$op" != "$sub" ]; then
         # 'restart' on a stopped box. Say what happened, not what was typed.
         echo "box: started $n — it was stopped."
@@ -1849,6 +1867,17 @@ run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
     fi
   done <<<"$fleet"
   rm -f "$err"
+  # They boot side by side, so one clock serves them all (#336). A box whose turn
+  # comes after its end still gets 15 seconds to answer. A start that failed is 1,
+  # whatever the waits say; of those the highest counts.
+  if [ "$sub" != stop ] && [ -z "$no_wait" ]; then
+    end=$((SECONDS + 300))
+    for n in "${begun[@]+"${begun[@]}"}"; do
+      w=0; wait_started "$n" $((end - SECONDS > 15 ? end - SECONDS : 15)) || w=$?
+      [ "$w" -eq 0 ] || failed=$((failed + 1))
+      case "$rc,$w" in 0,*|3,[14]|4,1) rc="$w" ;; esac
+    done
+  fi
   if [ "$failed" -gt 0 ]; then
     echo "box: $((ran - failed)) of $ran succeeded, $failed failed." >&2
   fi
@@ -3338,11 +3367,16 @@ cmd_info() {
 # and is sent once.
 cmd_wait_ready() {
   need_name
-  local box="${args[0]}" limit="${wait_timeout:-300}" end left known="" down="" why="" said
+  local limit="${wait_timeout:-300}"
   [ ${#args[@]} -eq 1 ] || usage_error "usage: $(synopsis_of wait-ready)"
   [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || usage_error "--timeout takes whole seconds, at least 1 (got '$limit')"
   command -v incus >/dev/null || die "there is no incus command here, so nothing to wait for"
-  end=$((SECONDS + limit)); inst="$(iname_of "$box")"
+  wait_ready "${args[0]}" "$limit"
+}
+
+wait_ready() {   # wait_ready <box> <seconds> [<seconds left of them> <1: box knows it is there>]
+  local box="$1" limit="$2" end=$((SECONDS + ${3:-$2})) known="${4:-}" left down="" why="" said inst
+  inst="$(iname_of "$box")"
   while left=$((end - SECONDS)); [ "$left" -ge 1 ]; do
     # resolve_box's question, asked here because an Incus that hangs or restarts
     # has to count against --timeout: only a list that was read says "no box".
@@ -3381,7 +3415,7 @@ cmd_wait_ready() {
             echo "box: $box is not running, so it will not become ready. Start it: box start $box$at_remote" >&2
             return 4
           fi ;;
-        "") die "there is no box called $box any more (see 'box list$at_remote')" ;;
+        "") echo "box: there is no box called $box any more (see 'box list$at_remote')" >&2; return 1 ;;
         *)  down="" why="" ;;
       esac
     fi
@@ -3389,6 +3423,15 @@ cmd_wait_ready() {
   done
   echo "box: $box was not ${booted:+fully }ready within $limit seconds${why:+ ($why)}" >&2
   return 3
+}
+
+# The end of start, restart and restore (#336). They have said by now that their own
+# part is done, so ^C needs no word here, but a wait without an answer does.
+wait_started() {   # wait_started <box> [<seconds left>]
+  local rc=0
+  wait_ready "$1" 300 "${2:-300}" 1 || rc=$?
+  case "$rc" in 3|4) echo "box: the $cmd itself worked, and $1 is left as it is. To wait again: box wait-ready $1$at_remote" >&2 ;; esac
+  return "$rc"
 }
 
 # exact_list, and when it fails the last line of what Incus said about it.
@@ -4986,5 +5029,11 @@ case "$action" in
     if [ -n "$ok" ]; then
       echo "box: $(fill "$ok" "${args[0]}")"
     fi
+    # Incus starts a box again after a restore only if it was running.
+    case "$cmd" in start|restart|restore)
+      if [ -z "$no_wait" ] && { [ "$cmd" != restore ] || instance_is_running "$inst"; }; then
+        wait_started "${args[0]}" || exit $?
+      fi ;;
+    esac
     ;;
 esac

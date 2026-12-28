@@ -80,7 +80,7 @@ box socket "$b" "$dir/box.sock:$at" </dev/null || fail "box socket failed"
 given=1
 reached "after box socket"
 [[ "$(box info "$b" </dev/null)" == *"$dir/box.sock → $at"* ]] || fail "box info does not show the socket"
-{ box down "$b" && box start "$b" && box wait-ready "$b"; } </dev/null || fail "$b did not come back"
+{ box down "$b" && box start "$b"; } </dev/null || fail "$b did not come back"
 reached "after a stop and a start"
 # shellcheck disable=SC2016  # $1 is the box's shell's
 seen="$(timeout -k 5 30 incus exec "$b" -- sh -c 'test -e "$1" && echo yes || echo no' _ "$dir" </dev/null)"

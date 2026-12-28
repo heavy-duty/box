@@ -768,7 +768,7 @@ box exec [--user <u>] <box> -- <cmd...>   # run a command in the box (root by de
 box cp [--user <u>] <src> <dst>           # copy files host ↔ box, scp-style (<box>:<path>)
 box snapshot <box> [label]   # checkpoint (label defaults to manual-<epoch>)
 box snapshot rm <box> <label> [--force]   # delete one checkpoint
-box restore <box> <snap> [--force]
+box restore <box> <snap> [--force] [--no-wait]
                              # roll back to a snapshot — destructive, asks first
                              # 'pristine' is auto-marked at mint: back to
                              # pristine Debian + box's seed, before anything
@@ -781,8 +781,10 @@ box rename <box> <new>       # rename a box (stop it first)
 box down <box>|all [--force]
                              # stop (state kept; `start` resumes) — `--force`
                              # pulls the plug on a guest that will not stop
-box start <box>|all          # start a stopped box
-box restart <box>|all        # restart — one incus call, not down-then-start
+box start <box>|all [--no-wait]
+                             # start a stopped box; returns when 'box exec' works
+box restart <box>|all [--no-wait]
+                             # restart — one incus call, not down-then-start; waits too
 box rm <box> [--force]       # delete the box + its snapshots (asks first)
 box expose <box> <port> [--tcp <host-port>]
                              # see a dev server: a private door, open until Ctrl-C
@@ -803,7 +805,8 @@ box help [<command>]         # full help, or one command's page
 Every command takes `--help`, and options come after the command
 (`box list --json`). Exit status: `0` ok, `1` it went wrong, `2` you asked
 wrong. `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed
-for 30 seconds; `setup-host` and `install.sh` use `3` for a host that is not ready yet;
+for 30 seconds, and so do `box start`, `restart` and `restore`, which wait up to 300
+seconds for a box that they started (`--no-wait`: not at all); `setup-host` and `install.sh` use `3` for a host that is not ready yet;
 `uninstall --everything` uses `3` for something in Incus that box did not make.
 
 The three lifecycle verbs also take `all` where a box name goes — `box

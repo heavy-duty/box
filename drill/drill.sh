@@ -2076,8 +2076,8 @@ case "$(in_box archive sh -c 'command -v rig || echo ABSENT')" in
 esac
 [ "$(incus config get archive boot.autostart 2>/dev/null)" = true ] \
   && ok "--autostart stamped boot.autostart on a real mint (#288)" || no "the drill box minted with --autostart carries no boot.autostart"
-box restart archive >/dev/null 2>&1 && wait_box archive \
-  && ok "box restart brings the box back (#179)" || no "box restart did not bring the box back"
+box restart archive >/dev/null 2>&1 && box exec archive -- true </dev/null >/dev/null 2>&1 \
+  && ok "box restart brings the box back, and box exec works at once (#179, #336)" || no "box restart did not bring the box back"
 # Firewall drop-ins (#279): a port listed in /etc/box/firewall.d is reachable
 # from boxnet on the GATEWAY only, every other gateway port stays dropped.
 GWD="$(boxnet_gw)"; DP=9917
@@ -2149,7 +2149,7 @@ if [ "$gtyp" = VM ]; then
     esac
   done
   # Phase C starts from a healthy agent, whatever the step left behind.
-  box restart archive >/dev/null 2>&1; wait_box archive >/dev/null || inf "archive did not answer after the post-clock restart — phase C will say so"
+  box restart archive >/dev/null 2>&1 || inf "archive did not answer after the post-clock restart — phase C will say so"
 else
   skipped G 3 "the box is a container: it shares the host clock and runs no chronyd, so tracking and skew have no guest verdict"
 fi
@@ -2157,9 +2157,8 @@ fi
 # ===========================================================================
 phase C "C. Isolation baseline — does the boundary actually hold? (#15 section A)"
 # ===========================================================================
-box start archive >/dev/null 2>&1
-wait_box archive && ok "archive is back up (agent answering)" \
-                 || no "archive did not come back within 2 min of start"
+box start archive >/dev/null 2>&1 && ok "archive is back up (agent answering)" \
+                 || no "archive did not come back within 5 min of start"
 
 # Sibling isolation needs a sibling. Clone from the snapshot — fast, no cold mint.
 printf '\n  cloning a peer for the sibling probes…\n'
