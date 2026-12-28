@@ -1,0 +1,10 @@
+[Unit]
+Description=box: update Incus once a day (#317)
+
+[Timer]
+OnCalendar=*-*-* 05:00
+RandomizedDelaySec=60min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -5,7 +5,7 @@
 # busy, say still stopping (#318). Only that is waited out: ten tries, two
 # seconds apart. The profile itself is saved even then, so a second try finds
 # nothing to change and succeeds: it would hide an instance that failed for
-# another reason, and so one such line ends it (doProfileUpdate, Incus 6.0.4).
+# another reason, and so one such line ends it (doProfileUpdate, Incus 7.0.2).
 profile_update() {   # profile_update <project> <the profile's YAML>
   local project="$1" busy='Instance is busy running a "' try err
   for try in 1 2 3 4 5 6 7 8 9 10; do

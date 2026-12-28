@@ -1,0 +1,4 @@
+Explanation: box runs on Incus 7.0 LTS (#317): never 6.0 from trixie, never a later series.
+Package: incus incus-agent incus-base incus-client incus-extra
+Pin: version 7.0.*
+Pin-Priority: 990

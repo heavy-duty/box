@@ -53,8 +53,8 @@
 #   I. The installer's contract — the stack install.sh left, asserted before
 #      anything else here touches it (#64).                                 [1]
 #   A. Incus semantics — the assumptions box is built on, probed directly.
-#      These were only ever verified against a stub.                        [8]
-#   B. The box surface — the whole CLI, end to end, including the boundary. [47]
+#      These were only ever verified against a stub.                        [9]
+#   B. The box surface — the whole CLI, end to end, including the boundary. [48]
 #   G. Guest interiors — what a fresh box holds, measured from inside (#292).
 #      chrony, skew, no tenant, root entry, /tmp, no swap, drop-ins, cp.    [19]
 #   C. Isolation baseline — does the trust boundary actually hold?
@@ -283,9 +283,10 @@ aud()  { audit+=("$*"); }                       # a measurement, for the record
 PHASE_ORDER=(I A B G C E D T)
 declare -A PHASE_EXPECT=(
   [I]=1     # install.sh left a complete host stack (#64)
-  [A]=8     # A1–A6, A8, A9 — Incus semantics (A7 prints, it does not judge)
-  [B]=47    # the box surface: seed/version 5 + blank 12 + #171 clone 3
-            # + the drill box, its clone and the CLI contract 27. It was 51 until
+  [A]=9     # A0–A6, A8, A9 — Incus semantics (A7 prints, it does not judge)
+  [B]=48    # the box surface: seed/version 5 + blank 12 + #171 clone 3
+            # + the drill box, its clone and the CLI contract 27 + boxes made
+            # at once 1 (#317). It was 51 until
             # #214 took the role axis out: the two per-role mints proved a payload
             # box no longer installs (6 probes), and the drill box's own two agent
             # probes became two seed-payload probes, which is a swap and not a cut.
@@ -1341,7 +1342,7 @@ This will, ON THIS HOST ($(hostname)):
   · create a network (boxnet), an ACL, and a profile
   · rewrite firewall rules (nft or UFW, and Docker's DOCKER-USER chain)
   · delete the box installation at $BOX_SHARE, every version of it, and $BOX_BINDIR/box
-  · create and destroy instances named: ${DRILL_NAMES// /, }
+  · create and destroy instances named: ${DRILL_NAMES// /, }, cbpar-*
 Only do this on a machine you can format.
 EOF
     [ -t 0 ] || { echo "drill: no TTY to confirm on — pass --yes if you mean it." >&2; exit 2; }
@@ -1406,9 +1407,9 @@ EOF
   # Pre-setup observations must be READ BEFORE install.sh, because install.sh
   # is now what runs setup-host. Read after it and setup has already had its
   # chance to act, so the observation says nothing.
-  # setup-host.sh installs nftables itself where there is no nft, with UFW or
-  # without (a stock Debian 13 cloud image ships neither). Looked for in the sbin
-  # directories too, which a Debian user's PATH leaves out.
+  # Where there is no nft (a stock Debian 13 cloud image has none), it comes with
+  # Incus's package. Looked for in the sbin directories too, which a Debian user's
+  # PATH leaves out.
   fw_absent_pre=0
   if ! PATH="$PATH:/usr/sbin:/sbin" command -v nft >/dev/null 2>&1; then
     fw_absent_pre=1
@@ -1532,7 +1533,7 @@ EOF
 
   phase - "Host setup (Incus, boxnet, ACL, profile, firewall)"
   if [ "$fw_absent_pre" = 1 ]; then
-    note "no nft pre-setup — setup-host.sh must install nftables itself (it fixed this once; watch that it still does)"
+    note "no nft pre-setup — it has to come with Incus"
   fi
 
   # apt's lock is held by apt-daily / unattended-upgrades on a fresh cloud
@@ -1705,6 +1706,13 @@ KVM=0; [ -e /dev/kvm ] && KVM=1
 # ===========================================================================
 phase A "A. Incus semantics — the assumptions box is built on"
 # ===========================================================================
+# A0 — the version (#317). Every other verdict here is about this Incus.
+iv="$(incus info 2>/dev/null | awk '$1 == "server_version:" { gsub(/"/, "", $2); v = $2 } END { print v }')"
+case "$iv" in
+  7.0|7.0.*) ok "the Incus server is $iv, the 7.0 LTS" ;;
+  *) no "the Incus server is '${iv:-unreadable}' — box runs on 7.0 only" ;;
+esac
+
 incus launch images:debian/13 cbprobe --config user.box=1 >/dev/null 2>&1
 incus launch images:debian/13 cbnotours >/dev/null 2>&1      # untagged: not ours
 sleep 3
@@ -1852,7 +1860,7 @@ if mint_box /tmp/mint-tpl.log --name tpl --cpu 1 --memory 1GiB; then
                        || no "inline resource flags did not land — limits are $rc, expected 1/1GiB"
   [ -z "$(incus config get tpl user.box.user 2>/dev/null)" ] \
     && ok "no user stamped — box creates none since 0.11.0 (#291)" || no "a 0.11.0 mint stamped user.box.user"
-  incus config show tpl 2>/dev/null | grep -q '^- box-profile' \
+  incus config show tpl 2>/dev/null | grep -q '^ *- box-profile' \
     && ok "blank box launched with the box-profile profile — same placement contract" \
     || no "blank box is NOT on box-profile — a template picked its own placement?!"
   u="$(timeout -k 5 30 box exec tpl -- id -u </dev/null 2>/dev/null | tr -d '[:space:]')"
@@ -2017,6 +2025,21 @@ box rm clone --force 2>&1 | grep -q 'removed' && ok "rm --force removes the clon
 box lst 2>&1 | grep -q "did you mean 'list'" && ok "typo → did-you-mean, exit 2" || no "unknown command not suggested"
 box list archive 2>&1 | grep -q 'box info archive' && ok "'list <box>' points at info" || no "'list <box>' does not point at info"
 box snapshot archive --labl x 2>&1 | grep -q 'unknown option' && ok "typo'd flag rejected (not swallowed as a label)" || no "unknown flag was swallowed"
+
+# --- several at once (#317) -------------------------------------------------
+# A new VM's first reboot is where Incus 7.0 can still lose a box (#307), and it
+# shows only now and then, so: many, and in parallel.
+if [ "$KVM" = 1 ]; then
+  printf '\n  minting 5 rounds of 4 boxes at once…\n'
+  if bash "$CHECKOUT/drill/parallel-new.sh" >/tmp/mint-parallel.log 2>&1; then
+    ok "$(tail -n1 /tmp/mint-parallel.log)"
+  else
+    no "boxes made at once did NOT all come up: $(grep '^parallel-new:' /tmp/mint-parallel.log) (/tmp/mint-parallel.log)"
+  fi
+  aud "parallel mints: $(grep '^parallel-new:' /tmp/mint-parallel.log)"
+else
+  skipped B 1 "boxes made at once: what it looks for happens to VMs only, and this host has no /dev/kvm"
+fi
 
 # ===========================================================================
 phase G "G. Guest interiors — what a fresh box holds, measured from inside (#292)"

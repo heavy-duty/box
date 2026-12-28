@@ -1,0 +1,7 @@
+# box: Debian's backports, for Incus 7.0 (#317). box-incus.pref beside it in
+# /etc/apt/preferences.d says which packages come from here.
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie-backports
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg

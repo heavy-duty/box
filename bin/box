@@ -493,8 +493,8 @@ rather than writing a device that is not a root disk.
 
 To change a box's resources after it exists, the escape hatch is the path:
 
-  box incus <box> -- config set {} limits.cpu 4
-  box incus <box> -- config set {} limits.memory 8GiB
+  box incus <box> -- config set {} limits.cpu=4
+  box incus <box> -- config set {} limits.memory=8GiB
   box incus <box> -- config device set {} root size=60GiB
 
 The {} is where the box name goes ('box help incus'). STOP THE BOX before that
@@ -1128,8 +1128,9 @@ creates an unhardened project.
 limits.disk.pool.<name> is 0 — so a full tenant pool fails that tenant and
 never 'default'. Their box-profile roots on it, and 'box new' sizes every
 root disk (containers too), as Incus requires under disk limits. A pool box
-did not make, a non-btrfs pool or one smaller than SIZE is refused; box never
-resizes or deletes a pool here. Re-run the grant after adding a host pool, so
+did not make, a non-btrfs pool or one smaller than SIZE is refused, and so is
+the grant while the project has a box, volume or profile on another pool (#317);
+box never resizes or deletes a pool here. Re-run the grant after adding a host pool, so
 the new pool is confined too.
 
 --memory SIZE, --cpu N and --instances N cap the project (#283) with its own
@@ -1566,8 +1567,9 @@ has_box_tag() {   # $1 = instance
 exact_list() {   # exact_list <instance, with its remote in front if it has one> <columns>
   local r=""
   case "$1" in *:*) r="${1%%:*}:" ;; esac
-  # The remote stays outside the anchor: Incus reads '^r:name$' as a remote '^r'.
-  bounded 15 incus list "$r^${1#"$r"}\$" --format csv --columns "$2" </dev/null
+  # The remote is an argument of its own: Incus 7 answers 'r:name' with an empty
+  # list and no error (#317).
+  bounded 15 incus list ${r:+"$r"} "^${1#"$r"}\$" --format csv --columns "$2" </dev/null
 }
 
 exact_state() { exact_list "$1" s 2>/dev/null | tr -d '" '; }
@@ -2058,11 +2060,11 @@ stays_down() {   # $1 = instance
   done
 }
 
-# The one extra start (#307). On a new VM's first reboot Incus 6.0 sometimes
-# stops it and never starts it again (lxc/incus#4407). Once per run of box, and
-# only from wait_agent, whose callers all wait for an instance this same run
-# made: 'new' (mint and clone), 'import', and reset_identity inside those two.
-# Never for a box that was there before.
+# The one extra start (#307). On a new VM's first reboot Incus sometimes stops it
+# and never starts it again (lxc/incus#4407; 7.0.2 has a part of the fix). Once
+# per run of box, and only from wait_agent, whose callers all wait for an instance
+# this same run made: 'new' (mint and clone), 'import', and reset_identity inside
+# those two. Never for a box that was there before.
 started_again=0
 start_again() {   # $1 = instance. True when there is something to wait for.
   [ "$started_again" -eq 0 ] || return 1
@@ -2682,7 +2684,7 @@ narrate_resources() {   # narrate_resources <instance> <box-name>
   # attached — and test/cli.sh runs these lines verbatim, so a trailing clause
   # is not a style question here, it is arguments.
   echo "box: to change them ({} is where the box name goes, 'box help incus'):"
-  echo "box:   box incus $box -- config set {} limits.cpu <n>"
+  echo "box:   box incus $box -- config set {} limits.cpu=<n>"
 }
 
 # Resolve the public fresh-mint arguments to one internal seed. Kept before the
@@ -3056,9 +3058,14 @@ cmd_new() {
     # and boots must never be failed over a provenance field. Every failure
     # here is silent and leaves the alias standing as the honest partial answer
     # — a stamp with no fingerprint, which is exactly how cmd_info renders it.
+    #
+    # Only once the agent answers (#317). A 'config set' on a running VM makes
+    # Incus 7 rebuild the VM at its next reboot. When that is the one of its first
+    # boot, the rebuilt VM can get its first-boot files again, and then it reboots
+    # without end.
+    wait_agent "$instance"
     local fp; fp="$(bounded 60 incus config get "$instance" volatile.base_image 2>/dev/null || true)"
     [ -z "$fp" ] || bounded 60 incus config set "$instance" user.box.image.fingerprint="$fp" >/dev/null 2>&1 || true
-    wait_agent "$instance"
     seed_arrived "$instance"
     echo "box: waiting for phase-1 (cloud-init)..."
     echo "box: (its full narration, live:  incus exec $name -- tail -f /var/log/cloud-init-output.log)"
@@ -3320,7 +3327,7 @@ box_provenance() {
 
 cmd_info() {
   local box="${args[0]}" row rows
-  if [ "$json" -eq 1 ]; then incus list "$remote^$box\$" --format json; return; fi
+  if [ "$json" -eq 1 ]; then incus list ${remote:+"$remote"} "^$box\$" --format json; return; fi
 
   rows="$(boxes_csv)"
   row="$(awk -F, -v b="$box" '$1 == b { print; exit }' <<<"$rows")"
@@ -3376,7 +3383,8 @@ cmd_info() {
 }
 
 # One call that returns when the box can be used (#310). It asks once a second:
-# the Incus that Debian ships has no event for an agent that has connected.
+# the event that Incus has for an agent, 'instance-agent-started', is for VMs only
+# and is sent once.
 cmd_wait_ready() {
   need_name
   local box="${args[0]}" limit="${wait_timeout:-300}" end left known="" down="" why="" said
@@ -3840,7 +3848,7 @@ cmd_rm() {
   [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list')"
   while ! err="$(incus delete -f "$inst" </dev/null 2>&1)"; do
     case "$err" in
-      *"Instance is protected"*) end=0 ;;
+      *"has delete protection enabled"*) end=0 ;;
       *) # At once, not after the 30 seconds: the caller may have less patience.
          [ -n "$said" ] || echo "box: incus said \"${err##*$'\n'}\"; trying again for up to 30 seconds" >&2
          said=1
@@ -3901,6 +3909,8 @@ cmd_export() {
   # is the explicit opt-out, passed through to incus verbatim.
   [ "$instance_only" -eq 1 ] && extra+=(--instance-only)
   echo "box: exporting $box → $file ..."
+  # Without its own --force, Incus 7 keeps a file that is there (#317).
+  [ "$force" -ne 1 ] || extra+=(--force)
   incus export "$inst" "$file" "${extra[@]}"
   echo "box: exported $box → $file"
   [ "$instance_only" -eq 1 ] || echo "box: (snapshots included — 'box import' brings them back too)"
@@ -3985,8 +3995,8 @@ artifact_profile_names() {
     }
     in_instance && /^  [^[:space:]]/ { exit }
     in_instance && /^    profiles:[[:space:]]*$/ { in_profiles = 1; next }
-    in_profiles && /^    -[[:space:]]+/ {
-      sub(/^    -[[:space:]]+/, "")
+    in_profiles && /^     *- / {
+      sub(/^ *- /, "")
       gsub(/^['\''"]|['\''"]$/, "")
       print
       next

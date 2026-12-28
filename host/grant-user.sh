@@ -224,8 +224,8 @@ err="$(incus network show boxnet 2>&1 >/dev/null </dev/null)" \
   || { echo "box grant: Incus does not show boxnet: ${err:-no reason given}" >&2
        echo "           If this host has no box stack yet, build it first: box setup-host" >&2; exit 1; }
 
-# incus-user is the mechanism under the whole tier. Debian 13 and Ubuntu 24.04
-# ship it in the incus package; a host without it cannot hold this tier at all.
+# incus-user is the mechanism under the whole tier. Debian's
+# incus package ships it; a host without it cannot hold this tier at all.
 if ! systemctl is-active --quiet incus-user.socket; then
   $SUDO systemctl enable --now incus-user.socket 2>/dev/null \
     || { echo "box grant: incus-user.socket is not available — this Incus cannot serve the restricted tier (see #74)." >&2; exit 1; }
@@ -421,7 +421,7 @@ fi
 # hardened network is not the default placement but the only one possible.
 # This can fail honestly: an instance the user already parked on the private
 # bridge blocks the narrowing, and incus's error names it.
-if ! err="$(incus project set "$project" restricted.networks.access boxnet 2>&1 </dev/null)"; then
+if ! err="$(incus project set "$project" restricted.networks.access=boxnet 2>&1 </dev/null)"; then
   echo "box grant: could not restrict $project to boxnet:" >&2
   echo "  $err" >&2
   echo "  (an instance still on the private bridge blocks this — move or delete it, then re-run)" >&2
@@ -436,32 +436,52 @@ echo "network: $project restricted to boxnet (the private $bridge is unreference
 
 # 5. Snapshots. incus-user projects block them by default, and box's whole
 # reuse story — log in once, snapshot, clone forever — is snapshots.
-incus project set "$project" restricted.snapshots allow </dev/null
+incus project set "$project" restricted.snapshots=allow </dev/null
 echo "snapshots: allowed"
 
 # 6. Backups. 'box export' rides incus's backup API — an export IS "create a
 # backup, download it, delete it" — and a restricted project blocks that by
-# default: restricted.backups=block the moment restricted=true (incus 6.0,
+# default: restricted.backups=block the moment restricted=true (Incus,
 # internal/server/project/permissions.go, enforced by AllowBackupCreation).
 # 'box import' needs no key of its own — restoring a backup file is plain
 # instance creation. Same convergence as snapshots, for the same reason: the
 # tier is the same workflows on your own boxes, and export/import are
 # workflows (#70).
-incus project set "$project" restricted.backups allow </dev/null
+incus project set "$project" restricted.backups=allow </dev/null
 echo "backups: allowed ('box export' rides them, #70)"
+
+# Nothing of the project may live on another pool: Incus takes a limit of 0 under
+# it, and then refuses every later change in the project (#317). Before 6b, so
+# that a refusal leaves the grant as it was.
+target="${pool:-$(incus project get "$project" user.box.pool </dev/null)}"
+if [ -n "$target" ]; then
+  others="$(incus storage list --format csv -c n </dev/null)"
+  while read -r other; do
+    if [ -z "$other" ] || [ "$other" = "$target" ]; then continue; fi
+    refs="$(incus storage show "$other" </dev/null)"
+    # The two profiles that this grant moves itself, and image caches, may be there.
+    refs="$(awk -v p="?project=$project" '
+      /^used_by:/ { on = 1; next } on && !/^ *- / { on = 0 }
+      on { r = $2; n = length(r) - length(p)
+           if (n < 1 || substr(r, n + 1) != p) next
+           r = substr(r, 6, n - 5)
+           if (r !~ /^images\// && r != "profiles/default" && r != "profiles/box-profile") print "    " r }' <<<"$refs")"
+    if [ -n "$refs" ]; then
+      echo "box grant: $project cannot be confined to pool '$target': on pool '$other' it still has" >&2
+      echo "$refs" >&2
+      echo "  Move or delete that, then re-run." >&2
+      exit 1
+    fi
+  done <<<"$others"
+fi
 
 # 6b. A pool of the grant's own (#282). A full tenant pool then fails that
 # tenant and never 'default', which carries every other guest. Created as a
 # btrfs loop file of the given size, or adopted when an earlier grant of THIS
 # user made it (the user.box.grant marker); anything else is refused and never
 # resized or deleted here. Confinement is limits.disk.pool.<other>=0 for every
-# other pool, which needs the projects_limits_disk_pool API extension.
+# other pool, in 7b.
 if [ -n "$pool" ]; then
-  # Captured, never piped into grep -q: under pipefail an early-exiting grep
-  # SIGPIPEs the much longer 'incus info' and the check reads as a refusal.
-  server_info="$(incus info </dev/null 2>/dev/null || true)"
-  grep -Eq '^[[:space:]]*-[[:space:]]+projects_limits_disk_pool[[:space:]]*$' <<<"$server_info" \
-    || { echo "box grant --pool: this Incus lacks the projects_limits_disk_pool extension (Incus 6.0 LTS has it) — cannot confine $project to one pool" >&2; exit 1; }
   if incus storage show "$pool" >/dev/null 2>&1 </dev/null; then
     driver="$(incus storage show "$pool" </dev/null | awk '/^driver:/{print $2}')"
     owner="$(incus storage get "$pool" user.box.grant </dev/null 2>/dev/null || true)"
@@ -482,30 +502,11 @@ if [ -n "$pool" ]; then
   # (AllowVolumeCreation returns early without it — measured in the
   # rehearsal, and read in internal/server/project/permissions.go). So the
   # pool's size is the project's total disk budget too; without it the zero
-  # limits above would bind nothing.
-  if ! err="$(incus project set "$project" limits.disk "$pool_size" </dev/null 2>&1)"; then
+  # limits of 7b would bind nothing.
+  if ! err="$(incus project set "$project" limits.disk="$pool_size" </dev/null 2>&1)"; then
     echo "box grant --pool: could not set limits.disk=$pool_size on $project: $err" >&2; exit 1
   fi
-  incus project set "$project" user.box.pool "$pool" </dev/null
-fi
-# The confinement itself runs on EVERY grant of a pooled project — given
-# --pool or read back from the marker — so a pool added to the host since is
-# zeroed by a plain re-run, exactly as the help promises.
-# A read that fails ends the grant: taken for "no pool", it would put the tenant
-# on the shared one (#312).
-confine_pool="${pool:-$(incus project get "$project" user.box.pool </dev/null)}"
-if [ -n "$confine_pool" ]; then
-  pools="$(incus storage list --format csv -c n </dev/null)"
-  incus project unset "$project" "limits.disk.pool.$confine_pool" </dev/null 2>/dev/null || true
-  while read -r other; do
-    if [ -z "$other" ] || [ "$other" = "$confine_pool" ]; then continue; fi
-    if ! err="$(incus project set "$project" "limits.disk.pool.$other" 0 </dev/null 2>&1)"; then
-      echo "box grant: could not confine $project away from pool '$other': $err" >&2
-      echo "  (something of $project's already lives on '$other' — move or delete it, then re-run)" >&2
-      exit 1
-    fi
-  done <<<"$pools"
-  echo "pool: $project confined to $confine_pool (every other pool's limit is 0)"
+  incus project set "$project" user.box.pool="$pool" </dev/null
 fi
 
 # 6c. Caps (#283): the project's own limits.* — 'none' unsets. Incus then
@@ -517,7 +518,7 @@ for c in "memory:$cap_memory" "cpu:$cap_cpu" "instances:$cap_instances"; do
   if [ "$v" = none ]; then
     incus project unset "$project" "$k" </dev/null 2>/dev/null || true
     echo "caps: $k unset"
-  elif ! err="$(incus project set "$project" "$k" "$v" </dev/null 2>&1)"; then
+  elif ! err="$(incus project set "$project" "$k=$v" </dev/null 2>&1)"; then
     echo "box grant: could not set $k=$v on $project: $err" >&2
     echo "  (Incus refuses a cap below what the project already uses — see: incus project info $project)" >&2
     exit 1
@@ -529,7 +530,7 @@ done
 if [ "$service" -eq 1 ]; then
   # No host paths for a service (#281): managed volumes only. An instance that
   # already carries a host-path disk blocks this — say which way out.
-  if ! err="$(incus project set "$project" restricted.devices.disk managed 2>&1 </dev/null)"; then
+  if ! err="$(incus project set "$project" restricted.devices.disk=managed 2>&1 </dev/null)"; then
     echo "box grant --service: could not limit $project to managed disks:" >&2
     echo "  $err" >&2
     echo "  (an instance with a host-path disk blocks this — remove the device or the instance, then re-run)" >&2
@@ -538,7 +539,7 @@ if [ "$service" -eq 1 ]; then
   echo "disks: managed volumes only (a service never mounts host paths)"
   # The marker that tells a service grant from a person's (revoke reads it
   # with #285; tools such as gig check it before they act).
-  incus project set "$project" user.box.service true </dev/null
+  incus project set "$project" user.box.service=true </dev/null
   echo "service: $project marked as a service grant"
   if [ "$preexisting" -eq 1 ]; then
     echo "service: $project existed before this grant — every step above re-hardened it"
@@ -552,13 +553,44 @@ incus --project "$project" profile show box-profile >/dev/null 2>&1 </dev/null \
   || incus --project "$project" profile create box-profile >/dev/null </dev/null
 # The shipped profile roots on 'default'. A grant pool (#282) takes its place in
 # the one edit, so that no failure leaves the tenant on the shared pool (#318).
-# Read back from the project's marker, so a re-run WITHOUT --pool keeps it.
+# Read back from the project's marker, so a re-run WITHOUT --pool keeps it. A
+# read that fails ends the grant: taken for "no pool", it would put the tenant on
+# the shared one (#312).
 grant_pool="$(incus project get "$project" user.box.pool </dev/null)"
+if [ -n "$grant_pool" ]; then
+  pools="$(incus storage list --format csv -c n </dev/null)"   # for 7b, read before anything changes
+  # A pool that an earlier grant moved away from still has the limit 0, and Incus 7
+  # lets no profile root there (#317).
+  incus project unset "$project" "limits.disk.pool.$grant_pool" </dev/null 2>/dev/null || true
+fi
 profile_update "$project" "$(sed "s/^    pool: default\$/    pool: ${grant_pool:-default}/" "$here/profiles/box-profile.yaml")"
 if [ -n "$grant_pool" ]; then
   echo "profile: box-profile installed in $project, rooted on $grant_pool"
 else
   echo "profile: box-profile installed in $project"
+fi
+
+# 7b. The confinement itself, on EVERY grant of a pooled project — given
+# --pool or read back from the marker — so a pool added to the host since is
+# zeroed by a plain re-run, exactly as the help promises.
+#
+# After the profiles: with one of them still rooted on a pool whose limit is 0,
+# Incus 7 refuses every change to a profile, volume or instance in the project
+# (#317). So the default profile, which incus-user roots on 'default', moves too.
+if [ -n "$grant_pool" ]; then
+  if incus --project "$project" profile device get default root pool >/dev/null 2>&1 </dev/null \
+     && ! err="$(incus --project "$project" profile device set default root pool="$grant_pool" 2>&1 </dev/null)"; then
+    echo "box grant: could not move $project's default profile to pool '$grant_pool': $err" >&2; exit 1
+  fi
+  while read -r other; do
+    if [ -z "$other" ] || [ "$other" = "$grant_pool" ]; then continue; fi
+    if ! err="$(incus project set "$project" "limits.disk.pool.$other=0" </dev/null 2>&1)"; then
+      echo "box grant: could not confine $project away from pool '$other': $err" >&2
+      echo "  (something of $project's already lives on '$other' — move or delete it, then re-run)" >&2
+      exit 1
+    fi
+  done <<<"$pools"
+  echo "pool: $project confined to $grant_pool (every other pool's limit is 0)"
 fi
 
 # Prove the grant from the USER's side of the socket — the only side that

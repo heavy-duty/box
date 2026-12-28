@@ -2407,11 +2407,11 @@ check "new: pre-flights the stack (require_stack)" 0 "" bash -c '
 # grant converges to boxnet and ONLY boxnet — "boxnet,incusbr" would keep the
 # unhardened private bridge one --network flag away (the #74 measured hole).
 check "grant: narrows access to boxnet alone" 0 "" \
-  grep -qE 'restricted\.networks\.access boxnet($| )' "$ROOT/host/grant-user.sh"
+  grep -qE 'restricted\.networks\.access=boxnet($| )' "$ROOT/host/grant-user.sh"
 check "grant: never grants the private bridge" 1 "" \
   grep -qE 'networks\.access[^#]*incusbr' "$ROOT/host/grant-user.sh"
 check "grant: allows snapshots (the clone workflow)" 0 "" \
-  grep -qF 'restricted.snapshots allow' "$ROOT/host/grant-user.sh"
+  grep -qF 'restricted.snapshots=allow' "$ROOT/host/grant-user.sh"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "grant: installs the SHIPPED profile into the project" 0 "" \
   grep -qE '^profile_update .*"\$here/profiles/box-profile.yaml"' "$ROOT/host/grant-user.sh"
@@ -2422,9 +2422,9 @@ check "grant: an incus-admin member is provisioned, not refused (#99)" 1 "" \
 # --service (#281): the three differences from a person's grant, and the
 # refusal that keeps the fence honest.
 check "grant --service: pins managed disks (no host paths)" 0 "" \
-  grep -qE 'restricted\.devices\.disk managed' "$ROOT/host/grant-user.sh"
+  grep -qE 'restricted\.devices\.disk=managed' "$ROOT/host/grant-user.sh"
 check "grant --service: marks the project a service grant" 0 "" \
-  grep -qE 'user\.box\.service true' "$ROOT/host/grant-user.sh"
+  grep -qE 'user\.box\.service=true' "$ROOT/host/grant-user.sh"
 check "grant --service: refuses an incus-admin member" 0 "" \
   grep -qF 'which no grant can fence' "$ROOT/host/grant-user.sh"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
@@ -2471,15 +2471,22 @@ p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 case "$*" in
   "network show boxnet") exit 0 ;;
   "project show user-1500"|"project list") exit 0 ;;
-  "info") echo "api_extensions:"; [ -n "${GS_NO_EXT:-}" ] || echo "- projects_limits_disk_pool"; echo "- other" ;;
   "profile device get default eth0 type") exit 1 ;;
+  "profile device get default root pool") cat "$st/root" 2>/dev/null || echo default ;;
+  "profile device set default root pool="*) log "--project $p $*"; echo "${6#pool=}" >"$st/root" ;;
   "profile show box-profile") exit 0 ;;
   "profile edit box-profile")
     log "--project $p $*"; cat >"$GS/profile"; echo "fed $(cksum <"$GS/profile")" >>"$GS/log"
+    r="$(sed -n "s/^    pool: //p" "$GS/profile")"
+    [ "$(cat "$st/proj.limits.disk.pool.$r" 2>/dev/null)" != 0 ] || { echo "Error: Storage pool \"$r\" is not accessible from this project" >&2; exit 1; }
+    # Incus 7 looks at every profile of the project, not only at this one (#317).
+    r="$(cat "$st/root" 2>/dev/null || echo default)"
+    [ "$(cat "$st/proj.limits.disk.pool.$r" 2>/dev/null)" != 0 ] || { echo "Error: Storage pool \"$r\" is not accessible from this project" >&2; exit 1; }
     # GS_TIMES: how often it is refused, with GS_REASON.
     [ "$(grep -c " profile edit " "$GS/log")" -le "${GS_TIMES:-0}" ] || exit 0
     printf "Error: The following instances failed to update (profile change still saved):\n%b\n" "$GS_REASON" >&2; exit 1 ;;
-  "storage list --format csv -c n") [ "$*" != "$GS_NOREAD" ] || exit 1; echo default; for f in "$st"/pool-*; do [ -e "$f" ] && basename "$f" | sed s/^pool-//; done ;;
+  "storage list --format csv -c n") [ "$*" != "$GS_NOREAD" ] || exit 1; echo default; for f in "$st"/pool-*; do [ -e "$f" ] && basename "$f" | sed s/^pool-//; done; exit 0 ;;
+  "storage show default") printf "driver: btrfs\nused_by:\n  - /1.0/images/a?project=user-1500\n  - /1.0/profiles/default?project=user-1500\n  - /1.0/instances/other?project=user-15001\n%b" "${GS_ON_DEFAULT:-}" ;;
   "storage show "*) [ -e "$st/pool-$3" ] || exit 1; echo "driver: $(cat "$st/pool-$3")" ;;
   "storage get "*) cat "$st/pool-$3.$4" 2>/dev/null; exit 0 ;;
   "storage create "*) [ -z "${GS_CREATE_FAIL:-}" ] || { echo "Error: no space"; exit 1; }
@@ -2487,8 +2494,8 @@ case "$*" in
   "storage set "*) echo "$5" >"$st/pool-$3.$4"; log "$*" ;;
   "$GS_NOREAD") echo "Error: connection refused" >&2; exit 1 ;;
   "project get user-1500 "*) cat "$st/proj.$4" 2>/dev/null; exit 0 ;;
-  "project set user-1500 limits.memory 1GiB") echo "Error: uses more than that" >&2; exit 1 ;;
-  "project set "*) echo "$5" >"$st/proj.$4"; log "$*" ;;
+  "project set user-1500 limits.memory=1GiB") echo "Error: uses more than that" >&2; exit 1 ;;
+  "project set "*) echo "${4#*=}" >"$st/proj.${4%%=*}"; log "$*" ;;
   "project unset "*) rm -f "$st/proj.$4"; log "$*" ;;
   *) echo "STUB: unexpected incus ${p:+--project $p }$*" >&2; exit 3 ;;
 esac'
@@ -2523,21 +2530,25 @@ check "grant --pool: creates the btrfs pool, marks it, confines and roots the pr
   gs_grant --service --pool gig --pool-size 200GiB svc
 check "grant --pool: the pool is created at the asked size" 0 "storage create gig btrfs size=200GiB" gs_log
 check "grant --pool: the pool is marked as this user's" 0 "storage create gig btrfs size=200GiB user.box.grant=svc" gs_log
-check "grant --pool: every other pool is limited to 0" 0 "project set user-1500 limits.disk.pool.default 0" gs_log
-check "grant --pool: its own pool is never limited" 1 "" grep -q "limits.disk.pool.gig 0" "$GS/log"
-check "grant --pool: limits.disk is the pool size — Incus enforces per-pool limits only under it" 0 "project set user-1500 limits.disk 200GiB" gs_log
-check "grant --pool: the project carries the pool marker" 0 "project set user-1500 user.box.pool gig" gs_log
-gs_pool() { grep -E '^ +pool:' "$GS/profile"; [ "$(grep -c ' profile ' "$GS/log")" = 1 ]; }   # what the ONE edit was fed
+check "grant --pool: every other pool is limited to 0" 0 "project set user-1500 limits.disk.pool.default=0" gs_log
+check "grant --pool: the project's default profile moves to the pool too (#317)" 0 "profile device set default root pool=gig" gs_log
+check "grant --pool: its own pool is never limited" 1 "" grep -q "limits.disk.pool.gig=0" "$GS/log"
+check "grant --pool: limits.disk is the pool size — Incus enforces per-pool limits only under it" 0 "project set user-1500 limits.disk=200GiB" gs_log
+check "grant --pool: the project carries the pool marker" 0 "project set user-1500 user.box.pool=gig" gs_log
+gs_pool() { grep -E '^ +pool:' "$GS/profile"; [ "$(grep -c ' profile edit ' "$GS/log")" = 1 ]; }   # what the ONE edit was fed
 check "grant --pool: box-profile roots on the grant pool, in one edit (#318)" 0 "    pool: gig" gs_pool
 : >"$GS/log"
 check "grant: a re-run without --pool keeps the profile's root on the grant pool" 0 "rooted on gig" gs_grant --service svc
 check "grant: the re-run's one edit has the grant pool too (#318)" 0 "    pool: gig" gs_pool
 check "grant: the re-run creates no pool" 1 "" grep -q "storage create" "$GS/log"
-check "grant: a plain re-run re-applies the zero limits to every other pool (#282 T2)" 0 "project set user-1500 limits.disk.pool.default 0" gs_log
+check "grant: a plain re-run re-applies the zero limits to every other pool (#282 T2)" 0 "project set user-1500 limits.disk.pool.default=0" gs_log
 
 : >"$GS/log"
 check "grant --pool: re-run adopts the user's own pool" 0 "pool: gig already exists (200GiB, btrfs, svc's)" \
   gs_grant --service --pool gig --pool-size 100GiB svc
+check "grant --pool: a move to a second pool (#317)" 0 "confined to gig2" gs_grant --service --pool gig2 --pool-size 100GiB svc
+check "grant --pool: ...and back to the first, whose limit is 0 by now (#317)" 0 "confined to gig " gs_grant --service --pool gig --pool-size 100GiB svc
+rm "$GS/state"/pool-gig2*
 check "grant --pool: an undersized pool is refused" 1 "smaller than 300GiB" gs_grant --service --pool gig --pool-size 300GiB svc
 echo zfs >"$GS/state/pool-gig"
 check "grant --pool: a non-btrfs pool is refused" 1 "is zfs, not btrfs" gs_grant --service --pool gig --pool-size 100GiB svc
@@ -2545,10 +2556,12 @@ echo btrfs >"$GS/state/pool-gig"; echo other >"$GS/state/pool-gig.user.box.grant
 check "grant --pool: someone else's pool is refused" 1 "is not svc's grant pool (user.box.grant=other)" gs_grant --service --pool gig --pool-size 100GiB svc
 gs_reset; echo btrfs >"$GS/state/pool-shared"; echo 1TiB >"$GS/state/pool-shared.size"
 check "grant --pool: a pool box did not make is refused" 1 "user.box.grant=unset" gs_grant --service --pool shared --pool-size 100GiB svc
-gs_reset
-check "grant --pool: refused without the disk-pool limits extension" 1 "projects_limits_disk_pool" \
-  env GS_NO_EXT=1 PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 1GiB svc
-check "grant --pool: no pool is made without the extension" 1 "" grep -q "storage create" "$GS/log"
+for on in instances/work profiles/gig storage-pools/default/volumes/custom/cache; do
+  gs_reset
+  check "grant --pool: refuses while the project still has $on on another pool (#317)" 1 "    $on" \
+    env GS_ON_DEFAULT="  - /1.0/$on?project=user-1500\n" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 1GiB svc
+  check "grant --pool: ...with no pool made, and none marked (#317)" 1 "" grep -E "storage create|user.box.pool" "$GS/log"
+done
 gs_reset
 check "grant --pool: a failed create says why" 1 "could not create pool 'gig': Error: no space" \
   env GS_CREATE_FAIL=1 PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 1GiB svc
@@ -2560,8 +2573,8 @@ check "grant --pool needs a value" 2 "--pool needs a value" gs_grant --pool --po
 gs_reset
 check "grant caps: sets limits.memory, limits.cpu, limits.instances" 0 "caps: limits.instances=6" \
   gs_grant --service --memory 16GiB --cpu 6 --instances 6 svc
-check "grant caps: memory" 0 "project set user-1500 limits.memory 16GiB" gs_log
-check "grant caps: cpu" 0 "project set user-1500 limits.cpu 6" gs_log
+check "grant caps: memory" 0 "project set user-1500 limits.memory=16GiB" gs_log
+check "grant caps: cpu" 0 "project set user-1500 limits.cpu=6" gs_log
 : >"$GS/log"
 check "grant caps: none unsets" 0 "caps: limits.cpu unset" gs_grant --service --cpu none svc
 check "grant caps: none is an unset, not a set" 0 "project unset user-1500 limits.cpu" gs_log
@@ -2777,14 +2790,17 @@ p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 [ ! -e "$st/dies" ] || [ "$*" != "$(cat "$st/dies")" ] || : >"$st/down"
 [ ! -e "$st/down" ] || { echo "Error: connection refused" >&2; exit 1; }
 case "$*" in
-  "project list -f csv -c n") echo "default (current)"; [ -e "$st/project-gone" ] || echo user-1500 ;;
+  "project list -f csv -c n") echo "default (current)"; [ -e "$st/project-gone" ] || echo user-1500; echo user-1600 ;;
+  "project get user-1600 limits.disk.pool.gig") echo 0 ;;
+  "project get "*" limits.disk.pool.gig") exit 0 ;;
+  "project unset user-1600 limits.disk.pool.gig") log "$*" ;;
   "network list -f csv") echo "eth0,physical,NO,,,,0,"; [ ! -e "$st/bridge" ] || echo "incusbr-1500,bridge,YES,,,,0,CREATED" ;;
   "project get user-1500 user.box.service") cat "$st/service" 2>/dev/null; exit 0 ;;
   "project get user-1500 user.box.pool") cat "$st/pool" 2>/dev/null; exit 0 ;;
   "storage get gig user.box.grant") cat "$st/pool-owner" 2>/dev/null; exit 0 ;;
   "storage get default user.box.grant") exit 0 ;;
   "storage list --format csv -c n") echo default; [ -e "$st/pool-gone" ] || echo gig ;;
-  "storage show gig") printf "name: gig\nused_by:\n- /1.0/instances/r1?project=user-1500\n%s\nstatus: Created\n" "$(cat "$st/foreign" 2>/dev/null)" ;;
+  "storage show gig") printf "name: gig\nused_by:\n  - /1.0/instances/r1?project=user-1500\n%s\nstatus: Created\n" "$(cat "$st/foreign" 2>/dev/null)" ;;
   "storage delete gig") log "$*"; : >"$st/pool-gone" ;;
   "list --format csv --columns n") echo r1 ;;
   "delete -f r1") log "--project $p $*" ;;
@@ -2852,11 +2868,14 @@ check "revoke --purge: 'default' is never deleted" 1 "" grep -q "profile delete 
 check "revoke --purge: the pool survives a plain purge" 1 "" grep -q "storage delete gig" "$RS/log"
 rs_reset
 check "revoke --purge --purge-pool deletes the grant pool" 0 "purge: grant pool gig removed" rs_revoke svc --purge --purge-pool
-rs_reset; printf -- '- /1.0/images/abc123\n- /1.0/images/abc123?project=user-1002\n' >"$RS/state/foreign"
+# shellcheck disable=SC2016  # expands in the child shell
+check "revoke --purge-pool: ...after the other grants' limit on it, which would block their projects (#317)" 0 "incus project unset user-1600 limits.disk.pool.gig incus storage delete gig" \
+  bash -c 'grep -E "project unset|storage delete" "$1" | paste -sd" "' _ "$RS/log"
+rs_reset; printf '  - /1.0/images/abc123\n  - /1.0/images/abc123?project=user-1002\n' >"$RS/state/foreign"
 check "revoke --purge-pool: image caches on the pool are not 'foreign' (rehearsal finding)" 0 "purge: grant pool gig removed" \
   rs_revoke svc --purge --purge-pool
 check "revoke --purge-pool: ...the image cache volume is dropped before the pool" 0 "storage volume delete gig image/abc123" rs_log
-rs_reset; echo "- /1.0/instances/other?project=user-1600" >"$RS/state/foreign"
+rs_reset; echo "  - /1.0/instances/other?project=user-1600" >"$RS/state/foreign"
 check "revoke --purge-pool: refused while the pool is shared, before anything is purged" 1 "used outside user-1500" rs_revoke svc --purge --purge-pool
 check "revoke --purge-pool: the refusal deleted nothing" 1 "" grep -q "delete" "$RS/log"
 rs_reset; echo other >"$RS/state/pool-owner"
@@ -3062,11 +3081,11 @@ check "grant: ...and names the group that has to go for it to bind" 0 "gpasswd -
 check "grant: the admin member IS added to 'incus' — the user socket's group (#101)" 0 "" \
   grep -qF 'usermod -aG incus dev1' "$A/sudo.log"
 check "grant: their project is still narrowed to boxnet" 0 "" \
-  grep -qF 'project set user-1000 restricted.networks.access boxnet' "$A/incus.log"
+  grep -qF 'project set user-1000 restricted.networks.access=boxnet' "$A/incus.log"
 check "grant: their project still gets snapshots" 0 "" \
-  grep -qF 'project set user-1000 restricted.snapshots allow' "$A/incus.log"
+  grep -qF 'project set user-1000 restricted.snapshots=allow' "$A/incus.log"
 check "grant: their project still gets backups" 0 "" \
-  grep -qF 'project set user-1000 restricted.backups allow' "$A/incus.log"
+  grep -qF 'project set user-1000 restricted.backups=allow' "$A/incus.log"
 check "grant: box-profile is still installed INTO their project" 0 "" \
   grep -qF -- '--project user-1000 profile edit box-profile' "$A/incus.log"
 # The socket pin (#99's teeth): incus's client takes the DAEMON socket when it
@@ -3167,12 +3186,12 @@ check "setup-host: the restricted gate precedes the sudo resolution" 0 "" bash -
   gate="$(grep -n "restricted tier" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   sudo="$(grep -n "^elif command -v sudo" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$gate" ] && [ -n "$sudo" ] && [ "$gate" -lt "$sudo" ]'
-# dnsmasq-base (#280): installed where apt is the manager, skipped once there,
+# dnsmasq-base (#280): installed when missing, skipped once there,
 # and BEFORE the bridge is created (Incus needs it to serve boxnet).
 check "setup-host: installs dnsmasq-base when it is missing" 0 "" \
   grep -qF 'apt_get install -y dnsmasq-base' "$ROOT/host/setup-host.sh"
-check "setup-host: ...only when /usr/sbin/dnsmasq is absent and apt exists" 0 "" \
-  grep -qF 'if [ ! -x /usr/sbin/dnsmasq ] && command -v apt-get >/dev/null 2>&1; then' "$ROOT/host/setup-host.sh"
+check "setup-host: ...only when /usr/sbin/dnsmasq is absent" 0 "" \
+  grep -qF '[ -x /usr/sbin/dnsmasq ] || apt_get install' "$ROOT/host/setup-host.sh"
 # shellcheck disable=SC2016  # the $-strings expand in the child shell, by design
 check "setup-host: ...before boxnet is created" 0 "" bash -c '
   f="'"$ROOT"'/host/setup-host.sh"
@@ -3667,7 +3686,8 @@ case "$*" in
   list*) n="$(cat "$RSTATE/tries")"
          if [ "$n" -gt 0 ] && [ "${FAKE_LIST_BLINKS:-0}" -ge "$(grep -c '^list' "$RSTATE/log")" ]; then exit 1; fi
          [ "${FAKE_LIST_DEAD:-999}" -gt "$n" ] || { echo "Error: no daemon here" >&2; exit 1; }
-         [ "$2" = "${FAKE_REMOTE:-}^work\$" ] || exit 0
+         if [ -n "${FAKE_REMOTE:-}" ]; then [ "$2" = "$FAKE_REMOTE" ] || exit 0; shift; fi
+         [ "$2" = "^work\$" ] || exit 0
          if [ "$n" -ge "${FAKE_REMADE_AFTER:-999}" ]; then echo work,uuid-2
          elif [ ! -e "$RSTATE/gone" ]; then echo work,uuid-1; fi ;;
 esac
@@ -3696,14 +3716,14 @@ check "rm: ...at once, so a caller with a shorter limit has the reason (#307)" 1
 check "rm: a failed try after which the box is gone is a success, and says what was seen (#307)" 0 "there is no work any more: it was removed or renamed" \
   rms FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
 check "rm: ...after that one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
-check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance is protected" \
-  rms FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force
+check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance has delete protection enabled" \
+  rms FAKE_REFUSE=99 FAKE_REASON="Instance has delete protection enabled" -- work --force
 check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: a box that is never removed fails within the bound, naming the last error (#307)" 1 \
   "busy running" timeout 20 env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 "$RDIR/box" rm work --force
 check "rm: ...a bound of 30 seconds, which the copy above really shortened (#307)" 1 "" cmp -s "$BOX" "$RDIR/box"
-check "rm: an unreadable list is no proof that a refused delete worked (#307)" 1 "is protected" \
-  rms FAKE_REFUSE=99 FAKE_LIST_DEAD=1 FAKE_REASON="Instance is protected" -- work --force
+check "rm: an unreadable list is no proof that a refused delete worked (#307)" 1 "has delete protection" \
+  rms FAKE_REFUSE=99 FAKE_LIST_DEAD=1 FAKE_REASON="Instance has delete protection enabled" -- work --force
 echo 0 > "$RDIR/tries"; rm -f "$RDIR/gone"
 check "rm: ...nor a reason to delete again without knowing what (#307)" 1 "busy running" \
   env PATH="$RDIR:$PATH" RSTATE="$RDIR" FAKE_REFUSE=99999 FAKE_LIST_DEAD=1 "$RDIR/box" rm work --force
@@ -3723,8 +3743,8 @@ check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
 check "rm: ...also when the delete was refused first (#307)" 0 "the name work belongs to another box now" \
   rms FAKE_REFUSE=99 FAKE_REMADE_AFTER=1 -- work --force
 check "rm: ...one try there too (#307)" 0 "" grep -qx 1 "$RDIR/tries"
-check "rm --remote: the list is read on that remote, not here (#307)" 1 "is protected" \
-  rms FAKE_REMOTE=lab: FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force --remote lab
+check "rm --remote: the list is read on that remote, not here (#307)" 1 "has delete protection" \
+  rms FAKE_REMOTE=lab: FAKE_REFUSE=99 FAKE_REASON="Instance has delete protection enabled" -- work --force --remote lab
 check "rm: a box that the list never had is no absence but an error (#307)" 1 "no such box: work" \
   rms FAKE_REMOTE=elsewhere: -- work --force
 check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
@@ -3813,8 +3833,8 @@ check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310
 mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
 #!/bin/sh
 case "$*" in
-  'list lab:^work$ '*user.box) echo work,1 ;;
-  'list lab:^work$ '*) echo STOPPED ;;
+  'list lab: ^work$ '*user.box) echo work,1 ;;
+  'list lab: ^work$ '*) echo STOPPED ;;
   "exec "*) exit 1 ;;
 esac
 SHIM
@@ -3940,7 +3960,7 @@ case "$*" in
   "config device get "*) exit 1 ;;
   "list user."*) [[ "$*" != *user.box=1* ]] || printf 'work,STOPPED,CONTAINER,0\nwork2,RUNNING,CONTAINER,0\n' ;;
   "list "*)
-    f="$2"; case "$f" in lab:*) f="${f#lab:}" ;; *:*) echo "Error: no such remote" >&2; exit 1 ;; esac
+    f="$2"; case "$f" in lab:) f="$3" ;; *:*) echo "Error: no such remote" >&2; exit 1 ;; esac
     [ -z "${FAKE_LIST_HANGS:-}" ] || /bin/sleep 6
     [ -z "${FAKE_LIST_FAILS:-}" ] || exit 1
     for b in work:STOPPED: "work2:RUNNING:10.1.2.4 (eth0)"; do
@@ -4043,6 +4063,63 @@ check "info --json: carries the VM's vsock CID beside the box id (#309)" 0 '"use
 info_others() { env PATH="$VSDIR:$PATH" "$BOX" info work --json | grep -c work2; }
 check "info --json: ...and no other box whose name begins the same (#309)" 1 "0" info_others
 rm -rf "$VSDIR"
+
+# --- Incus 7: the remote is an argument of its own (#317) -------------------
+# 'incus list lab:work' answers with nothing and exit 0 there. One helper knows.
+# shellcheck disable=SC2016  # literals of the shipped scripts
+check "incus list: no shipped script puts a name or a remote in one argument (#317)" 1 "" \
+  bash -c 'cd "$1" && grep -nE "incus list \"?(\\\$[a-z0-9]|\^)" bin/box host/*.sh drill/*.sh | grep -vE "\\\$tag|\\{target}"' _ "$ROOT"
+LODIR="$(mktemp -d)"; awk '/^exact_list\(\) \{/,/^\}/' "$BOX" > "$LODIR/fn"
+lone() { bash -c 'bounded() { shift 2; printf "[%s]" "$@"; }; . "$1"; shift; exact_list "$@"' _ "$LODIR/fn" "$@"; }
+# shellcheck disable=SC2016  # the $ is the filter's
+check "exact_list: a name alone (#317)" 0 '[list][^work$][--format][csv][--columns][s]' lone work s
+# shellcheck disable=SC2016
+check "exact_list: a name on a remote (#317)" 0 '[list][lab:][^work$][--format][csv][--columns][s]' lone lab:work s
+rm -rf "$LODIR"
+
+# --- Incus 7: an export onto a file that is there needs Incus's --force (#317)
+EXDIR="$(mktemp -d)"
+cat > "$EXDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+case "$*" in
+  "config get --expanded work user.box") echo 1 ;;
+  "list "*) echo STOPPED ;;
+  "export "*) if [ -e "$3" ] && [[ " $* " != *" --force "* ]]; then echo "Error: Target path \"$3\" already exists" >&2; exit 1; fi
+              echo new > "$3" ;;
+esac
+SHIM
+chmod +x "$EXDIR/incus"; echo old > "$EXDIR/a.tar.gz"
+exwork() { env PATH="$EXDIR:$PATH" "$BOX" export work "$@"; }
+check "export: a file that is there is refused (#317)" 1 "already exists" exwork "$EXDIR/a.tar.gz"
+check "export --force: replaces it (#317)" 0 "exported work" exwork "$EXDIR/a.tar.gz" --force
+check "export --force: ...really (#317)" 0 "new" cat "$EXDIR/a.tar.gz"
+rm -rf "$EXDIR"
+
+# --- drill/parallel-new.sh: several at once, and all of them (#317) ---------
+PNDIR="$(mktemp -d)"
+# shellcheck disable=SC2016  # expands in the child shell
+printf '#!/bin/sh\necho "${FAKE_LEFT:-other}"\n' > "$PNDIR/incus"
+cat > "$PNDIR/box" <<'SHIM'
+#!/usr/bin/env bash
+echo "$*" >> "$PNLOG"
+[ "$1" = new ] || exit 0
+[ "$3" != "${FAKE_AGAIN:-}" ] || echo "box: $3 stopped. Starting it once more (#307)."
+[ "$3" != "${FAKE_DEAD_BOX:-}" ] || { echo "box: instance not running"; exit 1; }
+SHIM
+chmod +x "$PNDIR/incus" "$PNDIR/box"
+pnew() { : > "$PNDIR/log"; env PATH="$PNDIR:$PATH" PNLOG="$PNDIR/log" TMPDIR="$PNDIR" "$@"; }
+PN="$ROOT/drill/parallel-new.sh"
+check "parallel-new: all came up (#317)" 0 "6 of 6 came up; 0 needed" pnew bash "$PN" 2 3
+check "parallel-new: ...by six mints (#317)" 0 "6" grep -c '^new' "$PNDIR/log"
+check "parallel-new: ...all removed again (#317)" 0 "6" grep -c '^rm' "$PNDIR/log"
+check "parallel-new: twenty, when nothing is said (#317)" 0 "20 of 20" pnew bash "$PN"
+check "parallel-new: one that does not come up is a failure (#317)" 1 "5 of 6 came up" pnew FAKE_DEAD_BOX=cbpar-2-3 bash "$PN" 2 3
+check "parallel-new: ...with what box said (#317)" 1 "instance not running" pnew FAKE_DEAD_BOX=cbpar-2-3 bash "$PN" 2 3
+check "parallel-new: box's second start is counted, not failed (#317)" 0 "6 of 6 came up; 1 needed" pnew FAKE_AGAIN=cbpar-1-2 bash "$PN" 2 3
+check "parallel-new: boxes of an earlier run stop it (#317)" 2 "Remove them first" pnew FAKE_LEFT=cbpar-1-1 bash "$PN" 2 3
+check "parallel-new: ...and none is removed (#317)" 1 "" grep -q . "$PNDIR/log"
+check "parallel-new: a count of zero is a usage error (#317)" 2 "usage:" pnew bash "$PN" 0
+rm -rf "$PNDIR"
 
 # --- snapshot rm (#308) -----------------------------------------------------
 SDIR="$(mktemp -d)"
@@ -4275,7 +4352,7 @@ check "import: reset_identity follows the start" 0 "" bash -c '
 # The restricted tier can export: grant converges restricted.backups (the
 # backup API is what 'incus export' rides; blocked by default — #70).
 check "grant: allows backups (the export workflow)" 0 "" \
-  grep -qF 'restricted.backups allow' "$ROOT/host/grant-user.sh"
+  grep -qF 'restricted.backups=allow' "$ROOT/host/grant-user.sh"
 
 # ---------------------------------------------------------------------------
 # The mint stamp (#103) — DRIVEN on both halves, write and read.
@@ -4708,6 +4785,10 @@ check "mint: does NOT stamp the tier — it describes the asker, not the box (#1
 # the launch and records what it landed on; box reads that back and pins it.
 check "mint: pins the RESOLVED image fingerprint after the launch (#103)" 0 "" \
   grep -qF "config set w1 user.box.image.fingerprint=$FAKE_BASE_IMAGE" "$MLOG"
+# shellcheck disable=SC2016  # expands in the child shell
+check "mint: ...only once the agent has answered, or a VM may reboot without end (#317)" 0 "" bash -c '
+  a="$(grep -n "exec w1 -- true" "$1" | head -1 | cut -d: -f1)"; s="$(grep -n "config set w1 user.box.image" "$1" | cut -d: -f1)"
+  [ -n "$a" ] && [ -n "$s" ] && [ "$a" -lt "$s" ]' _ "$MLOG"
 check "mint: ...and it is a SECOND call, not something the launch could know" 1 "" \
   launch_has "$MLOG" 'image\.fingerprint'
 # The load-bearing half of that design: a box that exists and boots must never
@@ -4881,7 +4962,8 @@ printf '#!/bin/sh\nexit 0\n' > "$LOST/sleep"
 cat > "$LOST/incus" <<'SHIM'
 #!/usr/bin/env bash
 up() { [ "$(grep -cE '^incus start (lab:)?w5' "$FAKE_INCUS_LOG")" -ge "$FAKE_UP_AT" ]; }
-case "${*/lab:/}" in
+a="$*"; a="${a/lab: /}"   # an argument of its own for a list, else before the name
+case "${a/lab:/}" in
   "list ^w5$ "*"--columns s") if up; then echo RUNNING; else echo STOPPED; fi; exit ;;
   "exec w5 -- true") up; exit ;;
   "exec w5 -- sh -c "*nocloud-net*)
@@ -5331,13 +5413,13 @@ run_printed_hints() {  # run_printed_hints <output-file> <incus-log>
 }
 "$BOX" help new > "$MWORK/help-new.out" 2>&1
 run_printed_hints "$MWORK/help-new.out" "$HINTLOG"
-# Position, not presence: 'config set <inst> limits.cpu 4' is the contract, and
-# 'config set limits.cpu 4 <inst>' is the bug the issue's message would have
+# Position, not presence: 'config set <inst> limits.cpu=4' is the contract, and
+# 'config set limits.cpu=4 <inst>' is the bug the issue's message would have
 # shipped. '<box>' is the help's own placeholder and resolves like any name.
 check "new --help: the printed cpu handle RUNS, instance first (#171 D5)" 0 "" \
-  grep -qE '^incus config set <box> limits\.cpu 4 *$' "$HINTLOG"
+  grep -qE '^incus config set <box> limits\.cpu=4 *$' "$HINTLOG"
 check "new --help: the memory handle lands the same way (#171 D5)" 0 "" \
-  grep -qE '^incus config set <box> limits\.memory 8GiB *$' "$HINTLOG"
+  grep -qE '^incus config set <box> limits\.memory=8GiB *$' "$HINTLOG"
 check "new --help: and the root device handle too (#171 D5)" 0 "" \
   grep -qE '^incus config device set <box> root size=60GiB *$' "$HINTLOG"
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
@@ -5350,7 +5432,7 @@ mintbox "$MWORK/hint-clone.log" new --name w16 --from work/authed >/dev/null 2>&
 unset FAKE_CFG
 run_printed_hints "$MWORK/hint-clone.log.out" "$NARRHINT"
 check "clone: the narration's own handle RUNS, instance first (#171 D5)" 0 "" \
-  grep -qE '^incus config set w16 limits\.cpu <n> *$' "$NARRHINT"
+  grep -qE '^incus config set w16 limits\.cpu=<n> *$' "$NARRHINT"
 
 # ---------------------------------------------------------------------------
 # THE TWO CLONE PATHS, TOLD APART (#266)
@@ -5761,7 +5843,7 @@ cat > "$WDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$WSTATE/log"
 case "$1" in
-  list) [ "$2" = "${FAKE_FILTER:-^work\$}" ] || exit 0   # another name, or a remote nobody has
+  list) [[ "$*" == "list ${FAKE_FILTER:-^work\$} --"* ]] || exit 0   # another name, or a remote nobody has
         if [ -n "${FAKE_LIST_HANGS:-}" ]; then /bin/sleep 6; echo "sat out" >> "$WSTATE/log"; exit 1; fi
         read -r now rest < "$WSTATE/states" || now=""
         [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
@@ -5809,7 +5891,7 @@ check "wait_agent: calls that all hang end with the five minutes, here 3 seconds
   waits "RUNNING" FAKE_HANGS=6 FAKE_MINUTES=3
 check "wait_agent: ...not after 150 of them (#307)" 0 "" awk '/^exec / { n++ } END { exit !(n >= 2 && n <= 5) }' "$WDIR/s/log"
 check "wait_agent: a box on a remote is looked up on that remote (#307)" 0 "ANSWERED" \
-  waits "STOPPED" FAKE_ANSWERS=1 NAME=lab:work FAKE_FILTER='lab:^work$'
+  waits "STOPPED" FAKE_ANSWERS=1 NAME=lab:work FAKE_FILTER='lab: ^work$'
 check "wait_agent: a box that stays STOPPED is started once more, and answers (#307)" 0 "ANSWERED" \
   waits "STOPPED" FAKE_ANSWERS=1
 check "wait_agent: ...once (#307)" 0 "1" starts_made
@@ -6163,7 +6245,7 @@ write_import_index() {  # write_import_index <path> <container|instance> <used> 
     echo '      volatile.uuid.generation: 8f4a1c22-0000-4000-8000-000000000000'
     echo '    profiles:'
     local profile
-    for profile in $used; do printf '    - %s\n' "$profile"; done
+    for profile in $used; do printf '      - %s\n' "$profile"; done
     echo '    devices:'
     echo '      root:'
     echo '        path: /'
@@ -7109,12 +7191,8 @@ if [ -n "${FAKE_PROFILE_STATE:-}" ]; then
   esac
 fi
 case "$*" in
-  # FAKE_DRIVER_STATE (a file, written by the sudo shim) is what a restart chose.
-  "info")                         d="$(cat "${FAKE_DRIVER_STATE:-/dev/null}" 2>/dev/null)"; d="${d:-${FAKE_DRIVER:-}}"
-                                  [ -z "$d" ] || printf '  firewall: %s\n' "$d" ;;
-  "list --all-projects --format csv --columns ns")
-                                  [ "${FAKE_INSTANCES:-}" != FAIL ] || exit 1
-                                  printf '%s\n' "${FAKE_INSTANCES:-}" ;;
+  "info local:")                  [ "${FAKE_INCUS_VERSION:-7.0.2}" != none ] || exit 1
+                                  printf 'environment:\n  server: incus\n  server_version: %s\n' "${FAKE_INCUS_VERSION:-7.0.2}" ;;
   "storage show default")         [ -n "${FAKE_HAVE_STORAGE:-}" ] || exit 1 ;;
   # The live pool's placement (#180): FAKE_POOL_SOURCE unset answers the way a
   # pool whose source was never recorded does — an empty line, not a refusal.
@@ -7162,19 +7240,14 @@ cat > "$SETUPSHIM/sudo" <<'SHIM'
 # setup-host must never mutate the machine running this suite.
 [ -n "${FAKE_SUDO_LOG:-}" ] && printf 'sudo %s\n' "$*" >> "$FAKE_SUDO_LOG"
 [ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
+# The one question it passes on: the version of the server, asked before anything
+# is written (#317).
+[ "$*" != "incus info local:" ] || exec incus info local:
 case "$*" in
-  *"/box-firewall.sh") [ -z "${FAKE_PATH_LOG:-}" ] || echo "$PATH:" > "$FAKE_PATH_LOG" ;;&
+  *"/box-firewall.sh") [ -z "${FAKE_PATH_LOG:-}" ] || echo "$PATH:" > "$FAKE_PATH_LOG" ;;
   *"nft list chain inet incus acl.boxnet") [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || exit 1 ;;
   "systemctl restart incus") [ -n "${FAKE_RACE_LOST:-}" ] || rm -f "${FAKE_FLUSHED:-/nonexistent}" ;;
 esac
-# A host with legacy xtables rules (#313): Incus takes nftables at a restart only
-# if nft rules are loaded by then, and here box-firewall alone loads some.
-if [ -n "${FAKE_DRIVER_STATE:-}" ]; then
-  case "$*" in
-    *"/box-firewall.sh")       : > "$FAKE_DRIVER_STATE.rules" ;;
-    "systemctl restart incus") [ ! -e "$FAKE_DRIVER_STATE.rules" ] || echo nftables > "$FAKE_DRIVER_STATE" ;;
-  esac
-fi
 exit 0
 SHIM
 cat > "$SETUPSHIM/lsblk" <<'SHIM'
@@ -7191,7 +7264,19 @@ dev="${*: -1}"
 [ "$dev" = "${FAKE_DEV_UUID_FOR:-/dev/sdb}" ] || exit 32
 printf '%s\n' "$FAKE_DEV_UUID"
 SHIM
-chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/sudo" "$SETUPSHIM/lsblk"
+cat > "$SETUPSHIM/apt-get" <<'SHIM'
+#!/usr/bin/env bash
+# Fake apt-get, for the one call that needs no root: which suites the host has.
+[ "$1" = indextargets ] || exit 100
+printf '%s\n' trixie trixie-updates ${FAKE_SUITES:-}
+SHIM
+# Which 'incus' package the host has: Debian's, unless FAKE_INCUS_PKG says otherwise (#317).
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\n[ "${FAKE_INCUS_PKG:-}" != none ] || exit 1\nprintf %%s "${FAKE_INCUS_PKG:-7.0.2-1~bpo13+1}"\n' > "$SETUPSHIM/dpkg-query"
+chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/sudo" "$SETUPSHIM/lsblk" "$SETUPSHIM/apt-get" "$SETUPSHIM/dpkg-query"
+# The host these runs are on: Debian 13, whatever this machine is (#317).
+printf 'ID=debian\nVERSION_ID="13"\n' > "$SETUPSHIM/os-release"
+export BOX_OS_RELEASE="$SETUPSHIM/os-release"
 
 runsetup() { # runsetup [VAR=val ...] — the real setup-host, under shims
   env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" \
@@ -7324,15 +7409,15 @@ UB_PROFILES='config:
   ipv4.address: 10.88.0.1/24
 name: boxnet
 used_by:
-- /1.0/profiles/box-profile
-- /1.0/profiles/box-profile?project=user-1000
-- /1.0/profiles/box-profile?project=user-1001
+  - /1.0/profiles/box-profile
+  - /1.0/profiles/box-profile?project=user-1000
+  - /1.0/profiles/box-profile?project=user-1001
 managed: true'
 UB_ATTACHED='name: boxnet
 used_by:
-- /1.0/instances/work
-- /1.0/profiles/box-profile
-- /1.0/instances/scratch?project=user-1000
+  - /1.0/instances/work
+  - /1.0/profiles/box-profile
+  - /1.0/instances/scratch?project=user-1000
 managed: true'
 check "used_by_instances: profiles alone are not an attachment" 0 "" ubempty "$UB_PROFILES"
 check "used_by_instances: an empty list is not an attachment" 0 "" ubempty 'name: boxnet
@@ -7351,9 +7436,9 @@ check "used_by_instances: ...two instances in, two lines out" 0 "" ubcount "$UB_
 # A list that ENDS is a list that ends: a later top-level key with its own
 # entries must not read as more of used_by.
 check "used_by_instances: a later list does not leak into the answer" 0 "" ubis 'used_by:
-- /1.0/instances/work
+  - /1.0/instances/work
 locations:
-- /1.0/instances/not-a-user' work
+  - /1.0/instances/not-a-user' work
 rm -f "$UBFN"
 
 # --- boxnet's contract keys are CONVERGED, not written once (#227) ----------
@@ -7411,7 +7496,7 @@ check "setup-host: ...naming what is attached" 0 "work" "${RUNATT[@]}"
 check "setup-host: ...including the one in another project" 0 "scratch (project user-1000)" \
   "${RUNATT[@]}"
 check "setup-host: ...and the exact command that converges it once they are down" 0 \
-  "incus network set boxnet ipv4.address 10.88.0.1/24" "${RUNATT[@]}"
+  "incus network set boxnet ipv4.address=10.88.0.1/24" "${RUNATT[@]}"
 check "setup-host: ...restated at the end, where it has not scrolled away" 0 \
   "is still <unset>" "${RUNATT[@]}"
 
@@ -7425,21 +7510,10 @@ check "setup-host: ...so the address is left alone" 1 "" \
   grep -qF 'network set boxnet ipv4.address' "$W227/blind.log"
 check "setup-host: ...and the run still completes" 0 "Host ready" "${RUNBLIND[@]}"
 
-# --- nft before Incus, and an Incus that chose without it (#313) ------------
-W313="$(mktemp -d)"; mkdir "$W313/host"; cp "$ROOT"/host/* "$W313/host/"; cp -r "$ROOT/VERSION" "$ROOT/profiles" "$W313/"
-sed -i 's/command -v nft /command -v no-nft /' "$W313/host/setup-host.sh"
-check "setup-host: the copy without nft really lacks it (guards the sed)" 0 "" \
-  grep -qxF 'command -v no-nft >/dev/null || apt_get install -y nftables' "$W313/host/setup-host.sh"
+# --- a complete run, and the note of an installer (#313) --------------------
+W313="$(mktemp -d)"
 READY=(FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="$B_88"
        FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_HAVE_ACL=1 FAKE_HAVE_PROFILE=1)
-nonft() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
-  "${READY[@]}" "$@" bash "$W313/host/setup-host.sh"; }
-check "setup-host: completes on a host without nft (#313)" 0 "Host ready" nonft FAKE_SUDO_LOG="$W313/log"
-check "setup-host: ...after installing nftables, with Incus already there (#313)" 0 "" grep -q 'apt-get .*install -y nftables' "$W313/log"
-# shellcheck disable=SC2016  # expands in the child shell
-check "setup-host: ...before Incus is installed (#313)" 0 "" bash -c '
-  n="$(grep -n "apt_get install -y nftables" "$1" | cut -d: -f1)"; i="$(grep -n "apt_get install -y incus" "$1" | cut -d: -f1)"
-  [ -n "$n" ] && [ -n "$i" ] && [ "$n" -lt "$i" ]' _ "$ROOT/host/setup-host.sh"
 # An installed copy, with the note its installer left beside versions/.
 mkdir -p "$W313/i/versions/1"; cp -r "$ROOT/host" "$ROOT/VERSION" "$ROOT/profiles" "$W313/i/versions/1/"
 installed() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
@@ -7488,29 +7562,13 @@ for k in FAIL HALF ADDRESS; do
     runsetup "${READY[@]}" FAKE_DOORS=$k FAKE_INCUS_LOG="$W313/doors-$k"
   check "setup-host: ...with the ACL as it was (#312): $k" 1 "" grep -q 'acl edit' "$W313/doors-$k"
 done
-check "setup-host: an Incus on xtables is restarted when nothing runs (#313)" 0 "no instance is running" \
-  runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_DRIVER_STATE="$W313/drv" FAKE_INSTANCES='old,STOPPED' FAKE_SUDO_LOG="$W313/idle"
-check "setup-host: ...really (#313)" 0 "" grep -qxF 'sudo systemctl restart incus' "$W313/idle"
-check "setup-host: ...with box's nft rules loaded first, so that legacy xtables rules do not win (#313)" 0 "nftables" cat "$W313/drv"
-check "setup-host: ...and an Incus still on xtables after it is exit 3, not a warning (#313)" 3 "still runs with the xtables" \
-  runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES='old,STOPPED'
-for state in RUNNING FROZEN ERROR; do
-  check "setup-host: ...and never under a $state instance: exit 3 and what to do (#313)" 3 "incus list --all-projects). Stop them, then:" \
-    runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES=$'old,STOPPED\nwork,'"$state" FAKE_SUDO_LOG="$W313/busy"
-done
-check "setup-host: ...nor when the list cannot be read (#313)" 3 "could not be listed" \
-  runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_INSTANCES=FAIL FAKE_SUDO_LOG="$W313/busy"
-check "setup-host: ...no restart was issued (#313)" 1 "" grep -q 'restart incus' "$W313/busy"
-check "setup-host: an Incus on nftables is left alone (#313)" 0 "Host ready" \
-  runsetup "${READY[@]}" FAKE_DRIVER=nftables FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/nft"
-check "setup-host: ...with no restart (#313)" 1 "" grep -q 'restart incus' "$W313/nft"
 runsetup "${READY[@]}" FAKE_INCUS_LOG="$W313/acl" >/dev/null 2>&1
 acl_drops() { sed -n '/^  | - action: drop/{n;s/.*: //p}' "$W313/acl" | paste -sd' '; }
 check "setup-host: the ACL drops every private range that box-firewall has (#312)" 0 \
   "10.0.0.0-10.88.0.0,10.88.0.2-10.255.255.255 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10" acl_drops
 : > "$W313/flushed"
 check "setup-host: Incus's nft rules gone from under boxnet are repaired (#312)" 0 "a door of 'box expose' needs: box restart <box>" \
-  runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_INSTANCES=work,RUNNING FAKE_SUDO_LOG="$W313/flush"
+  runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_SUDO_LOG="$W313/flush"
 check "setup-host: ...by one restart of Incus (#312)" 0 "1" grep -cxF 'sudo systemctl restart incus' "$W313/flush"
 : > "$W313/flushed"
 runsetup "${READY[@]}" FAKE_BOXNET_ACLS=box-isolate FAKE_FLUSHED="$W313/flushed" FAKE_PATH_LOG="$W313/path" PATH="$SETUPSHIM:$SHIMDIR:$NOSUDO" >/dev/null 2>&1
@@ -7534,6 +7592,95 @@ check "setup-host: a firewall that could not be applied is a failure (#313)" 1 "
 notready() { local o; o="$(nofw 2>&1)"; ! grep -q "Host ready" <<<"$o"; }
 check "setup-host: ...and the host is not called ready (#313)" 0 "" notready
 rm -rf "$W313"
+
+# --- the host: Debian 13 with Incus 7.0, or none yet (#317) ------------------
+W317="$(mktemp -d)"
+sh317() { : > "$W317/sudo"; : > "$W317/incus"
+  runsetup "${READY[@]}" FAKE_SUDO_LOG="$W317/sudo" FAKE_INCUS_LOG="$W317/incus" "$@"; }
+untouched() {   # nothing but the version was asked for, and whether sudo works
+  ! grep -vxF -e 'sudo true' -e 'sudo incus info local:' "$W317/sudo" && ! grep -vxF 'incus info local:' "$W317/incus"; }
+for os in 'ubuntu 24.04' 'debian 12' 'debian 14' 'debian '; do
+  printf 'ID=%s\nVERSION_ID="%s"\n' "${os% *}" "${os#* }" > "$W317/os"
+  check "setup-host: refuses a host that is '$os' (#317)" 1 "Debian 13 hosts only, and this one says '$os'" sh317 BOX_OS_RELEASE="$W317/os"
+  check "setup-host: ...with nothing changed (#317)" 0 "" untouched
+done
+check "setup-host: ...and one that does not say (#317)" 1 "says 'nothing'" sh317 BOX_OS_RELEASE="$W317/none"
+for v in 6.0.4 6.23 7.1 7.8.0 70.0; do
+  check "setup-host: refuses a host with Incus $v (#317)" 1 "this host runs Incus $v, and box needs Incus 7.0" sh317 FAKE_INCUS_VERSION="$v"
+  check "setup-host: ...before the pin or anything else is written (#317)" 0 "" untouched
+done
+check "setup-host: ...and says to recreate the host (#317)" 1 "recreate the host as a fresh Debian 13" sh317 FAKE_INCUS_VERSION=6.0.4
+check "setup-host: an Incus that does not answer is refused too (#317)" 1 "does not say which version" sh317 FAKE_INCUS_VERSION=none
+check "setup-host: ...with nothing changed (#317)" 0 "" untouched
+for p in 1:7.0.2-debian13-202612181624 none; do
+  check "setup-host: refuses an Incus 7.0 that is not Debian's package: $p (#317)" 1 "not Debian's 'incus' package (found: $p)" sh317 FAKE_INCUS_PKG="$p"
+  check "setup-host: ...with nothing changed (#317)" 0 "" untouched
+done
+check "setup-host: takes 7.0 as Incus writes a bare one (#317)" 0 "incus: server 7.0" sh317 FAKE_INCUS_VERSION='"7.0"'
+check "setup-host: completes on Incus 7.0.2 (#317)" 0 "Host ready" sh317
+installs() { grep -qE "^sudo install .*/host/$1 .*$2\$" "$W317/sudo"; }
+check "setup-host: ...with the pin (#317)" 0 "" installs box-incus.pref /etc/apt/preferences.d/box-incus.pref
+check "setup-host: ...Debian's backports, which this host lacked (#317)" 0 "" \
+  installs box-backports.sources /etc/apt/sources.list.d/box-backports.sources
+check "setup-host: ...the guard for running boxes (#317)" 0 "" \
+  installs incus-startup-box.conf /etc/systemd/system/incus-startup.service.d/box.conf
+check "setup-host: ...the update (#317)" 0 "" installs box-incus-update.service "box-incus-update.timer /etc/systemd/system/"
+check "setup-host: ...and its timer on (#317)" 0 "" grep -qxF 'sudo systemctl enable --now box-incus-update.timer' "$W317/sudo"
+check "setup-host: a host that has backports gets no second source (#317)" 0 "Host ready" sh317 FAKE_SUITES=trixie-backports
+check "setup-host: ...really (#317)" 1 "" grep -q box-backports.sources "$W317/sudo"
+# A host with no Incus: the 'sudo' puts it there when apt is asked for it.
+mkdir "$W317/fresh"; cp "$SETUPSHIM"/{lsblk,apt-get} "$W317/fresh/"
+cat > "$W317/fresh/sudo" <<SHIM
+#!/usr/bin/env bash
+case "\$*" in *"apt-get "*"install -y incus=7.0.*") [ -n "\${FAKE_NO_70:-}" ] && exit 100; cp "$SETUPSHIM/incus" "$W317/fresh/" ;; esac
+exec "$SETUPSHIM/sudo" "\$@"
+SHIM
+chmod +x "$W317/fresh/sudo"
+fresh317() { rm -f "$W317/fresh/incus"; : > "$W317/sudo"
+  env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$W317/fresh:$SHIMDIR:$PATH" \
+    "${READY[@]}" FAKE_SUDO_LOG="$W317/sudo" "$@" bash "$ROOT/host/setup-host.sh"; }
+# Where the machine that runs this suite has an Incus of its own, there is no
+# such host to play.
+if ! command -v incus >/dev/null; then
+  check "setup-host: installs Incus on a host without it (#317)" 0 "Host ready" fresh317
+  # shellcheck disable=SC2016  # expands in the child shell
+  check "setup-host: ...source, update, pin, install, in that order (#317)" 0 "source update pin install" bash -c '
+    grep -oE "box-backports.sources|apt-get .* update|box-incus.pref|install -y incus=7.0.\*" "$1" | uniq \
+      | sed "s/box-back.*/source/;s/.* update/update/;s/box-incus.*/pin/;s/install -y.*/install/" | tail -n 4 | paste -sd" "' _ "$W317/sudo"
+  check "setup-host: stops where apt has no 7.0 any more (#317)" 100 "" fresh317 FAKE_NO_70=1
+  check "setup-host: ...and an install that brought another version is an error (#317)" 1 \
+    "box needs an Incus 7.0 server, and this one says '6.0.4'" fresh317 FAKE_INCUS_VERSION=6.0.4
+fi
+# The guard for running boxes, driven: the stop command of the drop-in.
+stops() { local d="$W317/stop"; mkdir -p "$d"
+  printf '#!/bin/sh\necho %s\n' "$1" > "$d/systemctl"; printf '#!/bin/sh\necho SHUTDOWN\n' > "$d/shutdown"; chmod +x "$d"/*
+  PATH="$d:$PATH" sh -c "$(sed -n "s/^ExecStop=\/bin\/sh -c '\(.*\)'\$/\1/p" "$ROOT/host/incus-startup-box.conf" | sed "s#/usr/libexec/incus/#$d/#")"; }
+for st in running degraded starting; do
+  check "incus-startup: an update on a host that is $st leaves the boxes up (#317)" 1 "" grep -q SHUTDOWN <(stops $st)
+done
+for st in stopping maintenance ""; do
+  check "incus-startup: a host that is '${st:-unknown}' shuts its boxes down (#317)" 0 "SHUTDOWN" stops "$st"
+done
+check "incus-startup: ...and it replaces Debian's own command (#317)" 0 "" grep -qxF 'ExecStop=' "$ROOT/host/incus-startup-box.conf"
+# The update, driven: <what 'update' ends with> <what 'install' ends with>.
+updates() { mkdir -p "$W317/apt"; : > "$W317/apt/log"
+  printf '#!/bin/sh\necho "$*" >> "%s"\ncase "$*" in *" update") exit %s ;; *) exit %s ;; esac\n' "$W317/apt/log" "$1" "$2" > "$W317/apt/apt-get"; chmod +x "$W317/apt/apt-get"
+  PATH="$W317/apt:$PATH" sh -c "$(sed -n "/^ExecStart=/,/'\$/p" "$ROOT/host/box-incus-update.service" | sed "s/^ExecStart=\/bin\/sh -c '//;s/'\$//;s/[$][$]/$/g")"; }
+check "update: installs Incus (#317)" 0 "" updates 0 0
+check "update: ...only Incus, and removes nothing (#317)" 0 "" grep -qE 'install -y --no-remove --only-upgrade incus$' "$W317/apt/log"
+check "update: a source that fails is a failure (#317)" 100 "" updates 100 0
+check "update: ...but Incus is updated all the same (#317)" 0 "" grep -q 'only-upgrade incus$' "$W317/apt/log"
+check "update: an install that fails is one too (#317)" 100 "" updates 0 100
+# shellcheck disable=SC2016  # expands in the child shell
+check "pin: the five Incus packages, 7.0 only (#317)" 0 "" bash -c '
+  grep -qxF "Package: incus incus-agent incus-base incus-client incus-extra" "$1" && grep -qxF "Pin: version 7.0.*" "$1" && grep -qxF "Pin-Priority: 990" "$1"' _ "$ROOT/host/box-incus.pref"
+for f in /etc/apt/sources.list.d/box-backports.sources /etc/apt/preferences.d/box-incus.pref \
+         /etc/systemd/system/box-incus-update.service /etc/systemd/system/box-incus-update.timer \
+         /etc/systemd/system/incus-startup.service.d/box.conf; do
+  check "teardown-host: removes $f (#317)" 0 "" grep -qF "$f" "$ROOT/host/teardown-host.sh"
+done
+check "teardown-host: stops the update timer (#317)" 0 "" grep -qF 'disable --now box-incus-update.timer' "$ROOT/host/teardown-host.sh"
+rm -rf "$W317"
 
 # --- Where the pool LIVES (#180) -------------------------------------------
 # pool_block is pure — driver and source in, the preseed's storage block out —
@@ -8064,7 +8211,7 @@ rm -rf "$W180"
 # placement across the rename. That is Incus's behaviour, not this script's,
 # and it was answered where it lives (#229 D6): instances_profiles stores the
 # association by profile id and the rename is an UPDATE of the name column
-# alone, on main and on the stable-6.0 line setup-host installs. What IS
+# alone, on main and on the stable-6.0 line, which setup-host installed then. What IS
 # asserted here is the consequence for this script — that it makes no
 # reassignment pass, because none is owed.
 # ---------------------------------------------------------------------------
@@ -8354,14 +8501,14 @@ check "setup-host: ...and the contract is there afterwards" 0 "" \
   test -f "$S229F/default.box-profile"
 rm -rf "$W229"
 
-rm -rf "$W80" "$SETUPSHIM"
+rm -rf "$W80" "$SETUPSHIM"; unset BOX_OS_RELEASE
 
 # The decision must be the FIRST effective act — before the incus install, the
 # usermod, every apt call. Line order, fail-closed on either grep missing.
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "setup-host: the subnet decision precedes the first mutation" 0 "" bash -c '
   guard="$(grep -n "^BOX_SUBNET=\"\$(choose_subnet " "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^if ! command -v nft " "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^command -v incus >/dev/null || apt_get update" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # The placement gate says "Nothing was changed" too, and that is only true
 # ABOVE the apt calls — the suite's shim pre-installs incus, so no driven check
@@ -8370,7 +8517,7 @@ check "setup-host: the subnet decision precedes the first mutation" 0 "" bash -c
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
 check "setup-host: the placement gate precedes the first mutation too (#180)" 0 "" bash -c '
   guard="$(grep -n "^case \"\$BOX_STORAGE_SOURCE\" in" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^if ! command -v nft " "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^command -v incus >/dev/null || apt_get update" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # box-firewall follows the bridge, wherever BOX_SUBNET put it.
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
@@ -8799,6 +8946,7 @@ case "$1 $2" in
     exit 0 ;;
 esac
 case "$*" in
+  "info") printf 'environment:\n  server_version: %s\n' "${FAKE_INCUS_VERSION-7.0.2}" ;;
   "network show boxnet")  printf '%s\n' "${FAKE_BOXNET_SHOW:-}" ;;
   "network acl show box-isolate")
     # FAKE_ACL_WHOLE8 is a host set up before #298: the whole 10/8 dropped,
@@ -8882,11 +9030,12 @@ SHIM
 printf '#!/bin/sh\nexit 1\n' > "$DOCSHIM/ufw"   # there; what it says comes through sudo
 cat > "$DOCSHIM/systemctl" <<'SHIM'
 #!/bin/sh
-# Both firewall units are enabled and active, but for the one state named in
-# FAKE_DOC_UNIT, as "<is-enabled|is-active> <unit> <what systemctl prints>".
+# Every unit is enabled and active, and none has failed, but for the one state named in
+# FAKE_DOC_UNIT, as "<is-enabled|is-active|show> <unit> <what systemctl prints>".
+[ "$1 $2 $3" != "show -P Result" ] || set -- show "$4"
 set -- "$1" "$2" ${FAKE_DOC_UNIT:-}
-if [ "$1 $2" = "${3:-} ${4:-}" ]; then echo "$5"; exit 3; fi
-case "$1" in is-enabled) echo enabled ;; is-active) echo active ;; esac
+if [ "$1 $2" = "${3:-} ${4:-}" ]; then echo "$5"; [ "$1" != show ] || exit 0; exit 3; fi
+case "$1" in is-enabled) echo enabled ;; is-active) echo active ;; show) echo success ;; esac
 SHIM
 # shellcheck disable=SC2016  # expands in the stub
 printf '#!/bin/sh\necho "${FAKE_DOC_LOCALNET:-1}"\n' > "$DOCSHIM/sysctl"   # route_localnet on boxnet
@@ -9201,6 +9350,19 @@ check "doctor: ...and --fix holds on it exactly as on the silent refusal" 1 \
 # re-grant, which installs box-profile BESIDE the stale copy instead of
 # converging it. That is a wrong fix offered to the person least able to see it
 # is wrong.
+docver() { ( export FAKE_INCUS_VERSION="$1"; shift; "$@" "$D229" ) }
+check "doctor: names the version of the Incus server (#317)" 0 "the Incus server is 7.0.2, the 7.0 LTS" docver 7.0.2 rundoctor
+for v in 6.0.4 7.1.0 70.0; do
+  check "doctor: Incus $v is a problem (#317)" 1 "the Incus server is $v, and box runs on 7.0 only" docver "$v" rundoctor
+done
+check "doctor: ...and so is one that does not say (#317)" 1 "of a version it does not say" docver "" rundoctor
+docverres() { ( export BOX_TIER=restricted; docver 6.0.4 rundoctor ) }
+check "doctor: ...also on the restricted tier (#317)" 1 "the Incus server is 6.0.4" docverres
+docunit() { ( export FAKE_DOC_UNIT="$1"; rundoctor "$D229" ) }
+check "doctor: Incus's daily update is on (#317)" 0 "box-incus-update.timer is active" rundoctor "$D229"
+check "doctor: ...and off is a problem (#317)" 1 "so Incus gets no updates" docunit "is-active box-incus-update.timer inactive"
+check "doctor: ...and so is an update that failed (#317)" 1 "the last Incus update failed" \
+  docunit "show box-incus-update.service exit-code"
 docres()    { ( BOX_TIER=restricted; export BOX_TIER; rundoctor "$D229" ) }
 docresfix() { ( BOX_TIER=restricted; export BOX_TIER; rundoctor "$D229" --fix ) }
 docresold() { ( BOX_TIER=restricted FAKE_DOC_NO_PROFILE=1 FAKE_DOC_STALE=default
@@ -9677,14 +9839,14 @@ check "probe ledger: the extracted block is valid bash" 0 "" bash -n "$LEDGERFN"
 # script around it, so the harness supplies it, exactly as the drill does.
 led() { bash -c "set -u; findings=(); . '$LEDGERFN'; $1"; }
 # A complete run: every phase emits what it declared.
-FULL='PHASE_RAN=([I]=1 [A]=8 [B]=47 [G]=19 [C]=12 [E]=7 [D]=0 [T]=1)'
+FULL='PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=7 [D]=0 [T]=1)'
 
 # shellcheck disable=SC2016  # the snippet is evaluated by led(), not here
-check "probe ledger: the declared total is 95" 0 "[95]" led 'printf "[%s]" "$(ledger_declared)"'
+check "probe ledger: the declared total is 97" 0 "[97]" led 'printf "[%s]" "$(ledger_declared)"'
 # The number CONTRIBUTING and drills/README.md have quoted all along with
 # nothing checking it. If a phase gains probes, both move together or this reds.
 check "probe ledger: ...which is the contract CONTRIBUTING states" 0 "" \
-  grep -qF '95-probe' "$ROOT/CONTRIBUTING.md"
+  grep -qF '97-probe' "$ROOT/CONTRIBUTING.md"
 # The README quotes the total too, and it was the ONE copy nothing checked —
 # so it sat at "84 checks, 84 passing" through a cut that moved every other
 # copy to 81. Driven off ledger_declared() like the rest, rather than a
@@ -9731,33 +9893,33 @@ check "probe ledger: ...and the total the README advertises (#214)" 0 "" \
 # The guard's own test, on the axis the round moved it: the denominator is
 # pinned and the numerator is free, so a run that HAD a failure is reportable.
 RQPROBE="$(mktemp)"
-printf 'currently **95 checks, 94 passing**\n' > "$RQPROBE"
-check "probe ledger: ...and a run with a failure is still quotable, 94/95" 0 "" \
+printf 'currently **97 checks, 96 passing**\n' > "$RQPROBE"
+check "probe ledger: ...and a run with a failure is still quotable, 96/97" 0 "" \
   readme_quotes_the_total "$RQPROBE"
 printf 'currently **84 checks, 84 passing**\n' > "$RQPROBE"
 check "probe ledger: ...while the drift that started this, 84/84, reds" 1 "advertises 84" \
   readme_quotes_the_total "$RQPROBE"
-printf 'currently **95 checks, 99 passing**\n' > "$RQPROBE"
+printf 'currently **97 checks, 99 passing**\n' > "$RQPROBE"
 check "probe ledger: ...and so does passing more probes than exist" 1 "more probes than exist" \
   readme_quotes_the_total "$RQPROBE"
 # The second copy, which 'head -1' would have read straight past: the first
 # total is correct here and the guard must still red.
-printf 'currently **95 checks, 94 passing**\nand elsewhere **84 checks, 84 passing**\n' > "$RQPROBE"
+printf 'currently **97 checks, 96 passing**\nand elsewhere **84 checks, 84 passing**\n' > "$RQPROBE"
 check "probe ledger: ...and a second total nothing would have read reds too" 1 "quotes 2 totals" \
   readme_quotes_the_total "$RQPROBE"
 rm -f "$RQPROBE"
 
 check "probe ledger: a complete run is short in nothing" 0 "[]" \
   led "$FULL; printf '[%s]' \"\$(ledger_short)\""
-check "probe ledger: a complete run's floor is the declared total" 0 "[95]" \
+check "probe ledger: a complete run's floor is the declared total" 0 "[97]" \
   led "$FULL; printf '[%s]' \"\$(ledger_expected)\""
 
 # THE regression. A phase that never executed used to be invisible: the pass
 # count simply ended lower and exit 0 vouched for it.
 check "probe ledger: a phase that never ran is named, not silently dropped" 0 "C(0/12)" \
   led "$FULL; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
-check "probe ledger: ...and one missing probe inside a phase is named too" 0 "B(46/47)" \
-  led "$FULL; PHASE_RAN[B]=46; printf '[%s]' \"\$(ledger_short)\""
+check "probe ledger: ...and one missing probe inside a phase is named too" 0 "B(47/48)" \
+  led "$FULL; PHASE_RAN[B]=47; printf '[%s]' \"\$(ledger_short)\""
 
 # A floor, not an equality: adding a probe must not red the commit that adds it.
 check "probe ledger: overshooting a phase is not a shortfall" 0 "[]" \
@@ -9765,7 +9927,7 @@ check "probe ledger: overshooting a phase is not a shortfall" 0 "[]" \
 
 # A declared skip is honest — it lowers the expectation by exactly its probes
 # and says so. The whole point is that the floor is never tuned down silently.
-check "probe ledger: a declared skip lowers the floor by its probes" 0 "[83]" \
+check "probe ledger: a declared skip lowers the floor by its probes" 0 "[85]" \
   led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_expected)\""
 check "probe ledger: ...so a declared skip is not a shortfall" 0 "[]" \
   led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
@@ -9787,7 +9949,7 @@ check "probe ledger: tally returns 0 so ok/no still do" 0 "[0][0]" \
 # A verdict emitted outside any ledgered phase means the table has drifted.
 check "probe ledger: an unattributed verdict is surfaced, not swallowed" 0 "unattributed" \
   led "PHASE=-; tally; ledger_line"
-check "probe ledger: the per-phase line is what a single total cannot say" 0 "B 47/47" \
+check "probe ledger: the per-phase line is what a single total cannot say" 0 "B 48/48" \
   led "$FULL; ledger_line"
 
 # The wiring, so the ledger cannot be left correct-but-unused.
@@ -9893,39 +10055,39 @@ summary_lacks() {   # 0 when the composed run does NOT say $1
   local needle="$1"; shift
   ! run_summary "$1" 2>&1 | grep -qF -e "$needle"
 }
-COMPLETE="$FULL; pass=95; fail=0"
+COMPLETE="$FULL; pass=97; fail=0"
 
-check "drill summary: a complete run reports 95/95 and EXITS 0" 0 "95/95 passed, 0 failed" \
+check "drill summary: a complete run reports 97/97 and EXITS 0" 0 "97/97 passed, 0 failed" \
   run_summary "$COMPLETE"
 
 # THE regression, end to end. Phase C never executed: 62 verdicts, none of them
 # failing, and the drill used to leave here 0 with "62 passed, 0 failed" on the
 # line an operator transcribes into drills/<version>.md as proof.
 check "drill summary: a phase that never ran EXITS NON-ZERO" 1 "the drill ran SHORT:" \
-  run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
+  run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=85"
 check "drill summary: ...naming the short phase, against the full denominator" 1 \
-  "short in: C(0/12)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
-check "drill summary: ...and the record carries 83/95, not a clean 83" 1 \
-  "83/95 passed, 1 failed" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
+  "short in: C(0/12)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=85"
+check "drill summary: ...and the record carries 85/97, not a clean 85" 1 \
+  "85/97 passed, 1 failed" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=85"
 # The verdict names both roads to a short phase, not just the commoner one.
 check "drill summary: ...and does not diagnose 'never ran' as the only cause" 1 \
-  "or failed before emitting the rest" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
+  "or failed before emitting the rest" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=85"
 
 # A DECLARED skip is the line between honest and tuned-down: same 62 verdicts,
 # but the run said which nine it was not going to emit, and why.
 check "drill summary: a declared skip lowers the floor and EXITS 0" 0 \
-  "83/83 passed, 0 failed" \
-  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=83"
+  "85/85 passed, 0 failed" \
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=85"
 check "drill summary: ...and the SKIP survives into the findings block" 0 \
   "SKIP: no isolation stack" \
-  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=83"
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=85"
 
 # The other road to non-zero: nothing short, one thing genuinely failed. Both
 # roads have to work, and the second must not be reported as the first.
 check "drill summary: a complete run with one real FAIL EXITS NON-ZERO" 1 \
-  "94/95 passed, 1 failed" run_summary "$COMPLETE; pass=94; fail=1"
+  "96/97 passed, 1 failed" run_summary "$COMPLETE; pass=96; fail=1"
 check "drill summary: ...and is not mislabelled as a short run" 0 "" \
-  summary_lacks "the drill ran SHORT:" "$COMPLETE; pass=94; fail=1"
+  summary_lacks "the drill ran SHORT:" "$COMPLETE; pass=96; fail=1"
 
 # ---------------------------------------------------------------------------
 # The record emitter (#152). drills/README.md asks a record for six things and
@@ -10327,7 +10489,7 @@ check "drill record: a tree dirtied AFTER the install records the clean ref" 0 \
 # --- the record itself ------------------------------------------------------
 # A finished drill, pinned so every field is assertable. record_collect fills
 # only what is not already set, which is what lets a test pin the world away.
-RECSTATE="PHASE_RAN=([I]=1 [A]=8 [B]=47 [G]=19 [C]=12 [E]=7 [D]=0 [M]=10 [T]=1)
+RECSTATE="PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=7 [D]=0 [M]=10 [T]=1)
 REC_VERSION=9.9.9; REC_DATE=2026-07-21; REC_HOST='bare Debian 13, Incus 6.0.2'
 REC_RUN_ID=drill-9.9.9-20260721-01; REC_TREE_SHA=abc1234
 REC_TREE_REF=release/9.9.9; REC_TREE_REPO=heavy-duty/box
@@ -10337,7 +10499,7 @@ emit() {   # emit <state> → the record that state produces, on stdout
   rec "$RECSTATE; $1; record_write '$RECOUT'" >/dev/null 2>&1
   cat "$RECOUT" 2>/dev/null
 }
-CLEAN='pass=95; fail=0'
+CLEAN='pass=97; fail=0'
 
 # drills/README.md:34-42 asks for six things. One check each, because a record
 # missing one of them is the hand-transcription this replaces, reintroduced.
@@ -10373,15 +10535,15 @@ record_invocation_names_a_tree() { emit "$1" | grep -qE '^`.*--(repo|ref) '; }
 check "drill record: ...and names no repo or ref in it, there being none to get wrong" \
   1 "" record_invocation_names_a_tree "$CLEAN"
 check "drill record: gives the numbers and the wall clock" 0 \
-  "**95/95 passed, 0 failed.** 41 minutes wall clock." emit "$CLEAN"
+  "**97/97 passed, 0 failed.** 41 minutes wall clock." emit "$CLEAN"
 check "drill record: carries the per-phase ledger a single total cannot say" 0 \
-  "B 47/47" emit "$CLEAN"
+  "B 48/48" emit "$CLEAN"
 check "drill record: states the floor and the table's total as two facts" 0 \
-  "Probe floor: 95 expected this run; the table declares 95." emit "$CLEAN"
+  "Probe floor: 97 expected this run; the table declares 97." emit "$CLEAN"
 # DRILL_EXPECT can raise the floor above the table, and the record must not read
 # that as an error — the operator is deliberately demanding more than the table.
 check "drill record: ...which stays readable when DRILL_EXPECT raises the floor" 0 \
-  "Probe floor: 100 expected this run; the table declares 95." \
+  "Probe floor: 100 expected this run; the table declares 97." \
   emit "DRILL_EXPECT=100; $CLEAN"
 # The record is pasted into a file and read months later. Escape codes in it are
 # the peculiar thing this issue found: every script emitted ANSI unconditionally.
@@ -10404,19 +10566,19 @@ check "drill record: ...and says the judgement is the operator's to write" 0 \
 # 62 of 71 and failed none is not "62/62 passed" — and the record is precisely
 # where that fraction used to get written down as proof a release was drilled.
 check "drill record: a short run's denominator is the FLOOR, not what ran" 0 \
-  "**83/95 passed" emit "pass=83; fail=0; PHASE_RAN[C]=0"
+  "**85/97 passed" emit "pass=85; fail=0; PHASE_RAN[C]=0"
 check "drill record: ...and the short phase is named in it" 0 "C 0/12" \
-  emit "pass=83; fail=0; PHASE_RAN[C]=0"
+  emit "pass=85; fail=0; PHASE_RAN[C]=0"
 # A DECLARED skip is the honest half: the floor moves, and the record says which
 # probes were not expected and why — recorded as skipped, never as passing.
 check "drill record: a declared skip lowers the record's denominator" 0 \
-  "**83/83 passed" emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  "**85/85 passed" emit "pass=85; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the skip is recorded AS a skip, beside the failures" 0 \
   "- SKIP: no isolation stack" \
-  emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  emit "pass=85; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the waived probes are visible in the ledger line" 0 \
   "12 waived by declared skips" \
-  emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  emit "pass=85; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: failures land in it verbatim, uncoloured" 0 "- FAIL: the boundary held open" \
   emit "pass=86; fail=1; no 'the boundary held open' >/dev/null"
 check "drill record: a clean run says so rather than leaving a bare heading" 0 \
@@ -10457,7 +10619,7 @@ run_emit() {   # run_emit <state> — EXIT STATUS is the drill's own
 }
 check "drill emit: a clean run writes the record and still EXITS 0" 0 \
   "record written:" run_emit "$CLEAN"
-check "drill emit: ...and the file on disk is the record" 0 "**95/95 passed, 0 failed.**" \
+check "drill emit: ...and the file on disk is the record" 0 "**97/97 passed, 0 failed.**" \
   cat "$RECOUT"
 check "drill emit: ...pinned to the run ID the drill announced at install time" 0 \
   "drill-9.9.9-20260721-01" cat "$RECOUT"
@@ -10475,15 +10637,15 @@ check "drill: ...and no phase header sends the operator to the closed audit" 1 "
 # before that `no` fires would put a clean sweep in the record on a short run,
 # which is the defect #153 closed.
 check "drill emit: a short run EXITS NON-ZERO with a record written" 1 \
-  "record written:" run_emit "pass=83; fail=0; PHASE_RAN[C]=0"
+  "record written:" run_emit "pass=85; fail=0; PHASE_RAN[C]=0"
 check "drill emit: ...and the record it wrote carries the shortfall, not a sweep" 0 \
   "FAIL: the drill ran SHORT:" cat "$RECOUT"
-check "drill emit: ...against the full denominator, 80/89" 0 "**83/95 passed" cat "$RECOUT"
+check "drill emit: ...against the full denominator, 80/89" 0 "**85/97 passed" cat "$RECOUT"
 check "drill emit: a short run has no unattributed summary probe" 1 "" \
   grep -q 'unattributed' "$RECOUT"
 short_ledgers_agree() {
   local out terminal emitted
-  out="$(run_emit 'pass=83; fail=0; PHASE_RAN[C]=0')"
+  out="$(run_emit 'pass=85; fail=0; PHASE_RAN[C]=0')"
   terminal="$(printf '%s\n' "$out" | grep '^  probes')"
   # shellcheck disable=SC2016
   emitted="$(sed -n '/^```$/,/^```$/p' "$RECOUT" | grep '^  probes')"
@@ -12236,18 +12398,18 @@ case "$*" in
   "network list -f csv") echo 'eth0,physical,NO,,,,0,'; ! there || echo 'boxnet,bridge,YES,10.88.0.1/24,none,,2,CREATED' ;;
   "network show boxnet")
     there || exit 1
-    printf 'used_by:\n- /1.0/profiles/box-profile\n'
-    grep -q '^incus.* delete -f mine' "$TD_LOG" || printf -- '- /1.0/instances/mine\n'
-    [ -z "${TD_USES:-}" ] || printf -- '- /1.0/%s\n' "$TD_USES"
-    [ -z "${TD_GRANT:-}" ] || printf -- '- /1.0/instances/web?project=user-0\n- /1.0/profiles/box-profile?project=user-0\n'
-    [ -z "${TD_LAB:-}" ] || printf -- '- /1.0/instances/web?project=root\n'
-    [ -z "${TD_GONE:-}" ] || printf -- '- /1.0/profiles/box-profile?project=user-%s\n' "$TD_GONE" ;;
+    printf 'used_by:\n  - /1.0/profiles/box-profile\n'
+    grep -q '^incus.* delete -f mine' "$TD_LOG" || printf '  - /1.0/instances/mine\n'
+    [ -z "${TD_USES:-}" ] || printf '  - /1.0/%s\n' "$TD_USES"
+    [ -z "${TD_GRANT:-}" ] || printf '  - /1.0/instances/web?project=user-0\n  - /1.0/profiles/box-profile?project=user-0\n'
+    [ -z "${TD_LAB:-}" ] || printf '  - /1.0/instances/web?project=root\n'
+    [ -z "${TD_GONE:-}" ] || printf '  - /1.0/profiles/box-profile?project=user-%s\n' "$TD_GONE" ;;
   "network acl show box-isolate")
-    printf 'ingress:\n- action: drop\nused_by:\n- /1.0/networks/boxnet\n'; [ -z "${TD_ACL:-}" ] || printf -- '- /1.0/networks/labbr\n' ;;
+    printf 'ingress:\n  - action: drop\nused_by:\n  - /1.0/networks/boxnet\n'; [ -z "${TD_ACL:-}" ] || printf '  - /1.0/networks/labbr\n' ;;
   "profile show box-profile")
     printf 'devices:\n  eth0:\n    network: boxnet\nused_by:\n'
-    grep -q '^incus.* delete -f mine' "$TD_LOG" || printf -- '- /1.0/instances/mine\n'
-    [ -z "${TD_ON_PROFILE:-}" ] || printf -- '- /1.0/%s\n' "$TD_ON_PROFILE" ;;
+    grep -q '^incus.* delete -f mine' "$TD_LOG" || printf '  - /1.0/instances/mine\n'
+    [ -z "${TD_ON_PROFILE:-}" ] || printf '  - /1.0/%s\n' "$TD_ON_PROFILE" ;;
   "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || [ "$p" != "${TD_PROFILE_IN:-default}" ] || echo 'box-profile,,1' ;;
   "project show "*) [ -n "${TD_NONAME:-}" ] || echo 'description: User restricted project for "gig" (4000000001)' ;;
   "list user.box=1 "*) [ -z "${TD_NOLIST:-}" ] || exit 1; [ "$p" != default ] || grep -q '^incus.* delete -f mine' "$TD_LOG" || echo mine ;;
@@ -12364,6 +12526,12 @@ check "teardown-host: ...nor one with a bucket (#312)" 0 "leaving Incus installe
 check "teardown-host: ...really not (#312): bucket" 1 "" grep apt-get "$TDW/log"
 check "teardown-host: ...nor one whose buckets cannot be read (#312)" 0 "could not read which instances" purge TD_NOBUCKET=1
 check "teardown-host: with another default remote, deletes on this host (#312)" 0 "" here_only purge
+check "teardown-host: ...and an Incus that stays is said to get no updates now (#317)" 0 "nothing updates it now" purge TD_OTHER=1
+unsaid() { TDARG=--purge-incus nosudo 0 host/teardown-host.sh | grep "nothing updates it"; }
+check "teardown-host: ...one that went is not (#317)" 1 "" unsaid
+sed "s|/etc/apt/preferences.d/|$TDW/pref-|" "$ROOT/host/teardown-host.sh" > "$TDW/pinned.sh"; cp "$ROOT"/host/{interrupt,incus}.sh "$TDW/"; : > "$TDW/pref-box-incus.pref"
+pinleft() { env TD_LOG="$TDW/log" FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$TDW/pinned.sh" --yes 2>&1; }
+check "teardown-host: is not complete with the pin left (#317)" 1 "still there: $TDW/pref-box-incus.pref" pinleft
 mv "$TDR/incus" "$TDW/away"
 check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardown complete" purge
 check "teardown-host: ...taking box's rules (#312)" 0 "" grep -qx 'nft delete table inet box' "$TDW/log"

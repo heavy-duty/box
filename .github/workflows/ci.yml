@@ -3,8 +3,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Hosts take each new Incus build from Debian's backports by themselves, so the
+  # rehearsal runs on the newest one every night, before their 05:00 (#317). A red
+  # one shows in the README's badge, and GitHub mails whoever last changed the
+  # line below. GitHub stops the schedule after 60 days without a commit.
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
 jobs:
   check:
+    # Not at night: what it checks changes with a commit only.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -208,21 +217,24 @@ jobs:
   # boundary itself; that stays a real-hardware ritual (drill/RUNS.md), same
   # as the full drill. So: every PR proves the tier's semantics, and a
   # release still proves the boundary.
+  #
+  # In a Debian 13 VM on the runner (#317), because that is the only host box
+  # runs on, with the Incus that hosts get: the newest 7.0 in backports. Every
+  # step with 'debian-vm.sh run' as its shell runs in there.
   rehearsal:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: install incus
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y incus
+      - name: boot a Debian 13 VM
+        run: bash test/debian-vm.sh up
       - name: global install, via install.sh itself (the #71 layout, versioned)
         # install.sh, not a cp -r mimic: BOX_INSTALL_SOURCE points it at this
         # checkout, so CI proves the INSTALLER under review — the versioned
         # layout, the current symlink, the PATH chain — not a hand-built
         # imitation of it. Setup is run explicitly in the next step, so its
         # output is its own CI section.
+        shell: bash test/debian-vm.sh run {0}
         run: |
           sudo BOX_YES=1 BOX_SKIP_SETUP_HOST=1 BOX_INSTALL_SOURCE="$GITHUB_WORKSPACE" bash install.sh
           # assert what landed: the layout, the chain, and that it answers
@@ -230,10 +242,34 @@ jobs:
           /usr/local/bin/box --version
           /usr/local/bin/box versions
       - name: setup-host
+        shell: bash test/debian-vm.sh run {0}
         run: sudo bash /opt/box/current/host/setup-host.sh
       - name: doctor — the baseline is provable before anything is judged
+        shell: bash test/debian-vm.sh run {0}
         run: sudo BOX_TIER=admin bash /opt/box/current/drill/doctor.sh
+      # What the nightly update does to a host with running boxes. The reinstall
+      # runs the same package scripts as an upgrade, and the load is there because
+      # an idle host hides the fault: without incus-startup-box.conf, a daemon that
+      # is slow to stop takes every box down with it.
+      - name: an Incus update leaves running boxes alone (#317)
+        shell: bash test/debian-vm.sh run {0}
+        run: |
+          set -x
+          sudo box new --name upd --container
+          sudo systemctl start box-incus-update.service
+          pid="$(sudo incus list '^upd$' --format csv --columns p)"
+          test "$pid" -gt 0
+          load=()
+          for _ in $(seq 1 16); do timeout 600 sh -c 'while :; do :; done' >/dev/null 2>&1 & load+=($!); done
+          for _ in 1 2 3 4 5; do
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall incus incus-base incus-client incus-agent
+            test "$(sudo incus list '^upd$' --format csv --columns p)" = "$pid"
+          done
+          kill "${load[@]}"
+          sudo BOX_TIER=admin bash /opt/box/current/drill/doctor.sh
+          sudo box rm upd --force
       - name: multi-user rehearsal (criteria a-l, container mode)
+        shell: bash test/debian-vm.sh run {0}
         run: sudo BOX_MULTIUSER_REHEARSAL=1 bash /opt/box/current/drill/multiuser.sh --yes --container
       # The #70 round-trip, on the SAME live daemon: a box's state must
       # survive 'box rm' via export → import. Container mode for the same
@@ -243,6 +279,7 @@ jobs:
       # is state observed AFTER the original box was deleted: the file
       # written pre-export, the snapshot, the boundary tag, a live agent.
       - name: export/import round-trip — state survives 'box rm' (#70)
+        shell: bash test/debian-vm.sh run {0}
         run: |
           set -eux
           sudo box new --name keeper --container
@@ -279,6 +316,7 @@ jobs:
           fi
           sudo box rm keeper2 --force
       - name: a clone without name lookups is ready as fast (#320)
+        shell: bash test/debian-vm.sh run {0}
         run: |
           set -eux
           sudo box new --name golden --container
@@ -291,6 +329,7 @@ jobs:
         # NOTHING survived: no networks, profiles, ACLs, nft tables, systemd
         # units, files or symlinks. The uninstall was flaky exactly because
         # nobody measured this.
+        shell: bash test/debian-vm.sh run {0}
         run: |
           set -x
           # not '! sudo ...': bash -e never ends a run on a negated command
@@ -298,6 +337,9 @@ jobs:
           sudo useradd -m -s /bin/bash uninstdrill
           sudo BOX_YES=1 /usr/local/bin/box grant uninstdrill
           uid="$(id -u uninstdrill)"
+          # refused while a tenant is here, which teardown reads off Incus's own output
+          if out="$(sudo /usr/local/bin/box teardown-host --yes 2>&1)"; then exit 1; fi
+          grep -F 'box revoke uninstdrill --purge' <<<"$out"
           sudo BOX_YES=1 /usr/local/bin/box revoke uninstdrill --purge
           sudo test ! -e "/var/lib/incus/users/$uid"
           gone incus project show "user-$uid"
@@ -319,12 +361,55 @@ jobs:
           sudo test ! -e /etc/systemd/system/box-firewall-early.service
           sudo test ! -e /etc/systemd/system/nftables.service.d/box.conf
           sudo test ! -e /usr/local/sbin/box-firewall
+          # ...what kept Incus on 7.0 and updated (#317)...
+          sudo test ! -e /etc/apt/sources.list.d/box-backports.sources
+          sudo test ! -e /etc/apt/preferences.d/box-incus.pref
+          sudo test ! -e /etc/systemd/system/box-incus-update.timer
+          sudo test ! -e /etc/systemd/system/incus-startup.service.d/box.conf
           # ...and the install itself: files AND symlinks, both name generations
           sudo test ! -e /opt/box
           sudo test ! -e /usr/local/bin/box
           sudo test ! -L /usr/local/bin/box
           sudo test ! -e /usr/local/bin/claudebox
           sudo test ! -L /usr/local/bin/claudebox
+
+  # The main risk of an Incus 7.0 build: a new VM reboots once on its first boot,
+  # and a build that loses that reboot loses every new box (#307, #317).
+  # Containers do not show it, so these are VMs. In a container on the runner and
+  # not in the rehearsal's VM: a level deeper they come up on GitHub's Intel
+  # machines and hang on its AMD ones. A job of its own, so that a failure here
+  # does not hide the rehearsal's.
+  new-vms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: start a Debian 13 container
+        run: bash test/debian-ctr.sh up
+      - name: install and setup-host
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          BOX_YES=1 BOX_SKIP_SETUP_HOST=1 BOX_INSTALL_SOURCE="$GITHUB_WORKSPACE" bash install.sh
+          bash /opt/box/current/host/setup-host.sh
+      - name: new VMs come up, three at once, ten times
+        shell: bash test/debian-ctr.sh run {0}
+        run: bash /opt/box/current/drill/parallel-new.sh 10 3
+      - name: a VM clone without name lookups is ready as fast (#320)
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          box new --name golden --vm --cpu 2 --memory 2GiB
+          bash /opt/box/current/drill/clone-offline.sh golden
+          box rm golden --force
+      - name: what the boxes that failed left behind
+        if: failure()
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          uname -r; grep -m1 'model name' /proc/cpuinfo; ls -l /dev/kvm /dev/vhost-vsock || true
+          dmesg | tail -n 60
+          grep -H '^accel' /tmp/box-forensics-*/qemu.conf || true
+          for f in /tmp/box-forensics-*/*; do
+            if [ -f "$f" ]; then echo "=== $f"; tail -n 80 "$f"; fi
+          done
 
   # NOT run here: the full drill (drill/drill.sh). It rehearses the whole
   # surface — cold template mints, expose, migration — and wants a real host

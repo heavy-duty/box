@@ -1,5 +1,7 @@
 # box
 
+[![rehearsal on tonight's Incus 7.0](https://github.com/heavy-duty/box/actions/workflows/ci.yml/badge.svg?event=schedule)](https://github.com/heavy-duty/box/actions/workflows/ci.yml?query=event%3Aschedule)
+
 **Headless, trust-less, throwaway dev VMs.** One command mints a fresh,
 network-isolated Incus box. **box provisions and manages VMs, and it does not
 converge them** ([#214](https://github.com/heavy-duty/box/issues/214)): every
@@ -215,7 +217,7 @@ is exactly the bug the root branch fixes. When both tiers are installed, PATH
 order decides which `box` wins — the installer warns when it sees the other
 tier's tree.
 
-## One-time host setup (Ubuntu 24.04 / Debian 13)
+## One-time host setup (Debian 13)
 
 The installer already does this. Run it directly to set up a host you
 installed with `BOX_SKIP_SETUP_HOST=1`, or to re-apply the stack by hand:
@@ -223,6 +225,29 @@ installed with `BOX_SKIP_SETUP_HOST=1`, or to re-apply the stack by hand:
 ```sh
 box setup-host   # one run is enough
 ```
+
+A host is a Debian 13 that has no Incus yet. box runs on Incus 7.0 LTS, which
+`setup-host` installs from Debian's backports
+([#317](https://github.com/heavy-duty/box/issues/317)). On another system, or on
+a host whose Incus is not 7.0 or not Debian's package, it stops before it changes anything: box does not
+migrate a host, so recreate it.
+
+From then on the host updates Incus by itself. `box-incus-update.timer` runs
+once a day, between 05:00 and 06:00 (within an hour of the next boot if the host was off then), and installs the newest 7.0 build in backports,
+Incus's own packages and nothing else. Running boxes keep running through it, but
+on a night with a new build Incus restarts: every open `box shell` and `box exec`
+ends, after up to five minutes in which box can change nothing, so a `box new` may
+fail. An update that fails shows in `box
+doctor`, and `journalctl -u box-incus-update` says why. The files are:
+
+- `/etc/apt/preferences.d/box-incus.pref`: Incus only as 7.0, from wherever apt has it.
+- `/etc/apt/sources.list.d/box-backports.sources`: only on a host without backports.
+- `incus-startup.service.d/box.conf` in `/etc/systemd/system`: without it, an update of a busy
+  host could shut down every box.
+
+To choose the moment yourself, run `sudo systemctl disable --now
+box-incus-update.timer`. Then nothing updates Incus, and `box doctor` says so,
+until the next `box setup-host` turns it on again. box does not touch the updates of any other package.
 
 Idempotent. Installs Incus and creates the isolation stack: the `boxnet` NAT
 bridge (sibling-name resolution off, resolver pinned to public upstreams —
@@ -264,9 +289,8 @@ So keep nftables rules of your own in a file you load by itself.
 Debian cloud images skip as a Recommends (#280).
 
 Exit status: `0` the host is ready (or you are in the restricted tier, for whom
-it checks nothing and says so), `3` Incus has to get off the xtables
-firewall first and the message says how. Any other status is a fault, `1` for
-most. (`install.sh` exits `3` whenever the host setup it was asked for did not
+it checks nothing and says so), any other status is a fault, `1` for most.
+(`install.sh` exits `3` whenever the host setup it was asked for did not
 finish, whatever the reason.)
 
 The stack's subnet is `10.88.0.0/24` when free. setup-host **never builds on
@@ -359,7 +383,7 @@ box revoke dev1 --purge     # ...or end their sessions and delete everything the
 
 `grant` is an idempotent convergence, not a flag flip, because incus-user's
 defaults miss box's contract three ways (measured on Debian 13 / Incus 6.0.4,
-see [the plan doc](docs/plans/2026-07-18-restricted-tier.md)): it pins each
+with the same defaults in 7.0; see [the plan doc](docs/plans/2026-07-18-restricted-tier.md)): it pins each
 user to a private _unhardened_ NAT bridge, it blocks snapshots, and it cannot
 see the `box-profile` profile. Granting rewires all three: the user's project is
 restricted to `boxnet` **and only boxnet** — the hardened network is not their
@@ -765,7 +789,7 @@ box wait-ready <box>         # wait until 'box exec' works; --booted: until it h
 box checkup <box>            # is this guest fit for work? read-only fitness report
 box doctor [--fix|--pin-dns] # is this host fit to mint boxes? diagnose from ground truth
 box setup-host               # one-time host setup: Incus, the boxnet stack, the firewall
-box teardown-host [--purge-incus]   # remove the host stack (both name generations)
+box teardown-host [--purge-incus]   # remove the host stack (both name generations), and Incus's updates
 box status                   # deprecated alias for `list`
 box help [<command>]         # full help, or one command's page
 ```
@@ -1036,7 +1060,7 @@ drill installs the whole stack, mints the seed cold (box has one since
 0.11.0, #288), snapshots and
 clones, probes every boundary from inside the boxes, opens and shuts the
 `expose` door (and checks the contract survives it), and removes what it
-minted — currently **95 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #320 one on a clone without name lookups, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
+minted — currently **97 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
 history, including every trap that fooled a run into a wrong verdict.
 
 ### Run the drill yourself

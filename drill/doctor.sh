@@ -189,7 +189,7 @@ yaml_value() {
 used_by_instances() {
   printf '%s\n' "$1" | awk '
     /^used_by:/ { in_list = 1; next }
-    in_list && /^-[[:space:]]/ {
+    in_list && /^ *- / {
       url = $2
       if (url !~ /^\/1\.0\/instances\//) next
       sub(/^\/1\.0\/instances\//, "", url)
@@ -265,7 +265,7 @@ probe_sig() {
     while IFS= read -r line; do no "inside '$b': $line"; done <<<"$sig"
     inf "a box stack was installed INSIDE this box — its nested bridge claims the"
     inf "box's own uplink subnet, and egress blacks out intermittently (issue #80)."
-    inf "fix, inside the box:  sudo incus network set boxnet ipv4.address 10.89.0.1/24"
+    inf "fix, inside the box:  sudo incus network set boxnet ipv4.address=10.89.0.1/24"
     inf "      (or remove the nested stack there:  box teardown-host)"
   else
     ok "no #80 signature inside '$b' — nothing is squatting on its gateway"
@@ -288,7 +288,7 @@ if [ -n "$sig" ]; then
   inf "everything looks healthy. setup-host now auto-picks a free subnet for the"
   inf "nested case, so this stack predates the fix (or was pinned onto the uplink)."
   inf "fix:  move the nested bridge off the uplink's subnet:"
-  inf "        sudo incus network set boxnet ipv4.address 10.89.0.1/24"
+  inf "        sudo incus network set boxnet ipv4.address=10.89.0.1/24"
   inf "      (or remove the nested stack:  box teardown-host)"
 else
   ok "the default gateway is not held locally, and the uplink subnet has one connected route"
@@ -301,6 +301,14 @@ timeout --foreground 10 incus list >/dev/null 2>&1 || {
   echo "  sudo systemctl start incus.socket incus.service"
   exit 1
 }
+
+head_ "Incus — the version box runs on (#317)"
+ver="$(timeout 10 incus info </dev/null 2>/dev/null | awk '$1 == "server_version:" { gsub(/"/, "", $2); v = $2 } END { print v }')"
+case "$ver" in
+  7.0|7.0.*) ok "the Incus server is $ver, the 7.0 LTS" ;;
+  *) no "the Incus server is ${ver:-of a version it does not say}, and box runs on 7.0 only"
+     inf "fix:  recreate the host as a fresh Debian 13, then box setup-host" ;;
+esac
 
 # The tier changes what this doctor can SEE, so it changes what it may JUDGE.
 # bin/box exports BOX_TIER; unset means a hand-run, which was always admin.
@@ -576,6 +584,23 @@ if [ "$FRESH" = 0 ]; then
   if [ -n "$down_fw" ]; then
     inf "see:  systemctl status box-firewall-early box-firewall"
     inf "fix:  box setup-host"
+  fi
+fi
+
+if [ "$FRESH" = 0 ]; then
+  head_ "Incus — its daily update within 7.0 (#317)"
+  is="$(systemctl is-active box-incus-update.timer 2>/dev/null)" || true
+  if [ "$is" = active ]; then
+    ok "box-incus-update.timer is active"
+  else
+    no "box-incus-update.timer is ${is:-not active}, so Incus gets no updates"
+    inf "fix:  box setup-host"
+  fi
+  # Result, not is-failed: between two tries the unit is 'activating'.
+  if [ "$(systemctl show -P Result box-incus-update.service 2>/dev/null)" != success ]; then
+    no "the last Incus update failed"
+    inf "see:  journalctl -u box-incus-update"
+    inf "then: sudo systemctl start box-incus-update"
   fi
 fi
 
