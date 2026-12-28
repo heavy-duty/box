@@ -1128,8 +1128,9 @@ creates an unhardened project.
 limits.disk.pool.<name> is 0 — so a full tenant pool fails that tenant and
 never 'default'. Their box-profile roots on it, and 'box new' sizes every
 root disk (containers too), as Incus requires under disk limits. A pool box
-did not make, a non-btrfs pool or one smaller than SIZE is refused; box never
-resizes or deletes a pool here. Re-run the grant after adding a host pool, so
+did not make, a non-btrfs pool or one smaller than SIZE is refused, and so is
+the grant while the project has a box, volume or profile on another pool (#317);
+box never resizes or deletes a pool here. Re-run the grant after adding a host pool, so
 the new pool is confined too.
 
 --memory SIZE, --cpu N and --instances N cap the project (#283) with its own

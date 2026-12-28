@@ -7662,8 +7662,15 @@ for st in stopping maintenance ""; do
   check "incus-startup: a host that is '${st:-unknown}' shuts its boxes down (#317)" 0 "SHUTDOWN" stops "$st"
 done
 check "incus-startup: ...and it replaces Debian's own command (#317)" 0 "" grep -qxF 'ExecStop=' "$ROOT/host/incus-startup-box.conf"
-check "update: touches Incus only, and removes nothing (#317)" 0 "" \
-  grep -qE '^ExecStart=/usr/bin/apt-get .*install -y --no-remove --only-upgrade incus$' "$ROOT/host/box-incus-update.service"
+# The update, driven: <what 'update' ends with> <what 'install' ends with>.
+updates() { mkdir -p "$W317/apt"; : > "$W317/apt/log"
+  printf '#!/bin/sh\necho "$*" >> "%s"\ncase "$*" in *" update") exit %s ;; *) exit %s ;; esac\n' "$W317/apt/log" "$1" "$2" > "$W317/apt/apt-get"; chmod +x "$W317/apt/apt-get"
+  PATH="$W317/apt:$PATH" sh -c "$(sed -n "/^ExecStart=/,/'\$/p" "$ROOT/host/box-incus-update.service" | sed "s/^ExecStart=\/bin\/sh -c '//;s/'\$//;s/[$][$]/$/g")"; }
+check "update: installs Incus (#317)" 0 "" updates 0 0
+check "update: ...only Incus, and removes nothing (#317)" 0 "" grep -qE 'install -y --no-remove --only-upgrade incus$' "$W317/apt/log"
+check "update: a source that fails is a failure (#317)" 100 "" updates 100 0
+check "update: ...but Incus is updated all the same (#317)" 0 "" grep -q 'only-upgrade incus$' "$W317/apt/log"
+check "update: an install that fails is one too (#317)" 100 "" updates 0 100
 # shellcheck disable=SC2016  # expands in the child shell
 check "pin: the five Incus packages, 7.0 only (#317)" 0 "" bash -c '
   grep -qxF "Package: incus incus-agent incus-base incus-client incus-extra" "$1" && grep -qxF "Pin: version 7.0.*" "$1" && grep -qxF "Pin-Priority: 990" "$1"' _ "$ROOT/host/box-incus.pref"
