@@ -40,7 +40,7 @@ Roughly 20–40 minutes, most of it cold boxes.
 
 Boxes it creates and deletes by name: `drill`, `clone`, `archive`, `peer`,
 `twin`, `tpl`, plus the throwaway `cbprobe`, `cbcopy`,
-`cbnotours` and `payroll` probes, and `cbopen` and `cbcut`. While `cbcut` boots, no box on the host can look up a
+`cbnotours` and `payroll` probes, `cbopen` and `cbcut`, and `tripct` and `tripback`. While `cbcut` boots, no box on the host can look up a
 name (#320). The per-role `codex` and `grok` mints went
 with #214: they proved a payload box no longer installs. It refuses to touch any other instance,
 including an operator's own boxes on a shared host.
@@ -59,7 +59,7 @@ including an operator's own boxes on a shared host.
 | `NO_COLOR` | drop the ANSI, as does any stdout that is not a terminal — a record is pasted at least as often as it is read |
 
 `--help` prints the script's own header block. That block **is** the help text
-(`sed -n '2,69p' "$0"`), so a line added above it moves the window: keep the
+(`sed -n '2,71p' "$0"`), so a line added above it moves the window: keep the
 two together. `test/cli.sh` checks both halves of that — the window still covers
 the whole phase list, and the range quoted here and in `CONTRIBUTING.md` is the
 range the script runs, read out of the script rather than trusted.
@@ -70,11 +70,11 @@ drilled.
 
 ## What it checks
 
-The script prints **eight ledgered phases**, in this order, plus unkeyed
+The script prints **nine ledgered phases**, in this order, plus unkeyed
 sections (the install, the host setup, the summary, the audit answers) that
 emit no verdicts. Each phase declares how many verdicts a complete run of it
 emits; the table below is that declaration, and the summary grades the run
-against it as a floor. **99 probes** total.
+against it as a floor. **101 probes** total.
 
 **What a box drill proves is what box owns**: that a mint comes up, at the size
 it was asked for, on the shared placement contract and behind the real trust
@@ -93,6 +93,7 @@ else's contract.
 | **G** | **Guest interiors (#292).** What a fresh box holds, measured from inside it: `chronyc tracking` names a reference source and a ±3h `date -s` skew converges unattended to within 2s of the host clock inside 300s (VM only — a container shares the host clock and runs no chronyd, three declared skips); no regular user exists (#291); `box root` reaches uid 0 with `HOME=/root`; `box checkup` reports `seed/3` and the fixed 1.0 GiB `/tmp`, and a write past it gives ENOSPC; an unconverged VM has no swap (#290, a declared skip in a container); no converger on `PATH`, no retired stamp, `--role` refused creating nothing; `--autostart` stamped on a real mint (#288); `box restart` brings the box back; a `firewall.d` drop-in port is reachable on the gateway and the next port stays dropped (#279); `box cp` round-trips a file and a directory through `/root` root-owned, and `--user` owns the file and the parents it made (#278). The clock probes run last, inside the guest, against its monotonic clock (#300). | 19 |
 | **C** | **Isolation baseline (#15 section A).** From inside a real box: public egress works; the box cannot reach a listener on the host's gateway; RFC1918 is dropped; a **sibling box is unreachable** (a listener runs on the peer so "refused" — the packet arrived — cannot masquerade as "dropped"); DNS does not enumerate the sibling; IPv6 is off; and the host cannot connect **into** a box. Before those, two clones of one snapshot are made with their source running: a clone boots at most twice (once, for a container), and source and clones differ in machine-id, hostname, MAC and address (#311), and `drill/clone-offline.sh` requires a clone to be ready about as fast while the host drops the boxes' name lookups (#320). | 12 |
 | **E** | **The doors: `box expose` (#55), and from a box to the host (#309).** A listener is started inside a box and the port exposed: the host's loopback must reach it, `expose --list` and `box info` must say the box has a hole in it, a **non**-exposed port must still be dropped (the feature is per-port, never a global ingress opening), and `--remove` must shut the door. Then `drill/host-reach.sh`: a container box, minted for it, reaches the one host socket that `box socket` gave it, also after a stop and a start, and its clone does not; and a VM box reaches a vsock listener on the host, which knows it by the CID in `box info --json` (a declared skip without `/dev/kvm`). | 9 |
+| **X** | **A used box out and back in (#334).** `box import` refuses every setting that box does not write and Incus does not stamp, so a stamp that its list misses would refuse an honest box. A box with a snapshot taken while it ran and a restart behind it is exported and imported, and the result makes the trip again: the drill's VM, and a container. The VM's is a declared skip without KVM. | 2 |
 | **D** | **The isolation contract, stated.** Not a rehearsal — see below. It judges only one thing: if phase C's baseline box could not reach the internet at all, it says out loud that every isolation result above is suspect rather than a pass. | 0 |
 | **T** | **Teardown.** Every box the drill minted is gone — and only those; a pre-existing operator box is left alone rather than counted as a failure. Skipped, declared, under `--keep-boxes`. | 1 |
 

@@ -9,7 +9,7 @@ root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 # ^C ends box, also where the call under way takes the signal for itself and
 # box would go on after it (#307).
 trap 'exit 130' INT
-remote=""; mode="auto"; name=""; from=""; template=""; size=""; user=""
+remote=""; at_remote=""; mode="auto"; name=""; from=""; template=""; size=""; user=""
 force=0; json=0; want_help=0; cp_stream=""
 cpu=""; memory=""; disk=""; instance_only=0
 autostart=0; require_vm=0   # boot demands as flags (#288)
@@ -710,7 +710,7 @@ EOF
     cp) cat <<'EOF'
 Copy one file or directory between the host and a box, scp-style: exactly one
 side is <box>:<path>, the other a host path. Directories copy recursively. It
-rides 'incus file push/pull' on the host socket — no SSH, no inbound route.
+rides the host's Incus socket — no SSH, no inbound route.
 
 As root by default (#291): a relative or ~ remote path resolves against /root,
 and pushed files are owned root:root. With --user NAME (which must exist in the
@@ -722,16 +722,23 @@ A directory copied onto an existing directory lands inside it; onto a missing
 path it becomes that path, under any name, as with scp. A host path with a
 colon is written ./a:b.
 
+What comes out of a box is checked before it lands: it keeps the name you asked
+for, and a device, a fifo or a symlink that points outside the copied tree is
+refused, with the link's name. So is a symlink with '..' behind a name, as in
+a/../b. To copy a symlink, name what it points to.
+
+A directory of that name on the host is never merged into, so a second copy of
+the same directory is refused: remove the first, or name a new path. A file is
+replaced, and so is a symlink, not what it points to. The copy is unpacked in a
+hidden folder beside its destination, so you must be able to write there.
+
 '-' as the host side is stdin or stdout, for one file of any size: it is
 streamed, not kept on the host. A copy that breaks off exits 1, and what came
 through until then stays. So do not read and write the same box file in one pipe.
 
 A shared tenant's members (box --as) use the same grammar, directories too: box
 reads and writes the host side AS THE MEMBER, before sudo, and hands the service
-only a tar stream, so the service never touches a host path for them (#287). A
-pulled stream is checked before it lands: one top entry, itself no symlink, no
-absolute or '..' path, no symlink that is absolute or has '..' in it, also where
-that would stay inside the tree.
+only a tar stream, so the service never touches a host path for them (#287).
 
   box cp ./notes.md work:                  # → /root/notes.md
   box cp --user ops ./dist work:proj/dist  # → ~ops/proj/dist, owned by ops
@@ -869,8 +876,8 @@ snapshots). What box then re-stamps is THIS host's truth:
   · the user.box=1 boundary tag (a legacy user.claudebox=1 stays honored)
   · the box-profile placement — re-assigned if the artifact's profile list
     differs — the placement contract is this host's, not the artifact's
-  · the devices — only the root disk is taken along. The network card is this
-    host's, and doors, extra disks and the like are left behind and named
+  · the doors of 'box expose' and the host socket of 'box socket' — left behind
+    and named, and the fixed address of the doors with them
   · a fresh machine identity (reset_identity, exactly like a clone), so its
     DHCP lease can never collide with the box it was exported from
   · a fresh box id (user.box.id, #181) — importing is minting, and the box
@@ -887,6 +894,21 @@ reads as a clone, and still names the box it was cloned from.
 
 A box that makes the trip more than once keeps both ends: the first import is
 pinned forever, the latest is refreshed each time, and a count says how many.
+
+Before the first start, box checks what the file configures on the host's side:
+settings, devices and snapshots. Only what box writes itself and what Incus
+stamps may be there: CPU, memory and disk size, --autostart, the doors of 'box
+expose', the host socket of 'box socket', user.* keys. Anything else, such as a
+shared host folder, a raw.lxc key or a second NIC, is refused by name, and the
+import is removed again. There is no override: for a box of your own, take it off
+before 'box export' ('box incus <box> -- config unset {} <key>') and add it again
+after the import.
+
+What is INSIDE the box stays its maker's: programs, users, keys and whatever
+runs at boot. Import a file from a stranger as you would run their program in a
+box, and give it no logins. Its snapshots can hold doors of 'box expose', and
+those open again with 'box restore'. A host socket in one does not: 'box restore'
+refuses a socket that the box does not have.
 
 Auth state rides along by design — the artifact carries the box's whole disk,
 logins included. That is the point (log in once, keep the file), and the same
@@ -908,7 +930,8 @@ here because the refusal is read off the ARTIFACT and not off your project:
 only the VM case has been measured, so a container artifact may well land
 where box declined to try. Priced honestly — if the project does refuse, you
 pay the whole transfer and then incus's error, which is the cost the refusal
-exists to save. Nothing else about the import changes.
+exists to save. Nothing else about the import changes: what the file configures
+is checked with --force too.
 
   box import work-20260718T120000Z.tar.gz
   box import work-20260718T120000Z.tar.gz --name work2
@@ -1346,6 +1369,112 @@ show_help() {   # "" → general help
   esac
 }
 
+# Strip whole escape sequences FIRST (while the ESC byte is present), then drop
+# any residual control bytes — otherwise 'tr' alone leaves the visible
+# '[1m[37m' halves behind. Result is clean, readable text.
+#
+# A shared filter, not a line inside the console capture, because #266 gave the
+# capture a second source: an instance log carries qemu's own escapes, and the
+# host side of a failure is no more printable raw than the guest side is.
+strip_ansi() {   # stdin -> stdout: printable ASCII, tab and newline. Nothing else.
+  sed -E $'s/\x1b\\[[0-9;:?]*[ -/]*[@-~]//g; s/\x1b[()#][0-9A-Za-z]//g; s/\x1b[=>PX^_].*?(\x1b\\\\|\x07)//g; s/\x1b.//g' \
+    2>/dev/null | tr -cd '\11\12\40-\176'
+}
+
+# The way out of a box for every copy: <command...> writes a tar stream, and one
+# entry of it lands as $final. What sends the stream is the box, and a box is
+# untrusted, so it is unpacked and judged in a private directory first (#334).
+# That is also why it is not 'incus file pull': it makes a symlink of the box one
+# on the host, and the next copy to that name is written to where it points.
+cp_land() {   # cp_land <the name it must have, or ''> <final> <command...>
+  local want="$1" final="$2" parent; shift 2
+  parent="$(dirname -- "$final")"
+  case "$parent" in -*) parent="./$parent" ;; esac   # no option of find or tar
+  if [ -d "$final" ] && [ ! -L "$final" ]; then
+    echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
+  fi
+  # The mv below would put a file in the place of /dev/null, too.
+  if [ -e "$final" ] && [ ! -f "$final" ]; then
+    echo "box: $final exists and is not a file — pick another destination, or '-' for stdout" >&2; return 1
+  fi
+  trap cp_clean EXIT
+  if ! tmp="$(mktemp -d -- "$parent/.box-cp.XXXXXXXX" 2>/dev/null)"; then
+    echo "box: cannot write in $parent, where a copy is unpacked before it lands" >&2; return 1
+  fi
+  mkdir -- "$tmp/x" || return 1
+  # tar refuses names with '..', and drops the '/' in front of others. Its words
+  # in English, for the grep below. --no-same-permissions: no setuid or setgid
+  # bits, also when root copies.
+  local rcs=(0 0)
+  "$@" | LC_ALL=C tar -x -f - -C "$tmp/x" --no-same-owner --no-same-permissions 2>"$tmp/err" || rcs=("${PIPESTATUS[@]}")
+  if [ "${rcs[1]}" -ne 0 ]; then
+    # Nothing came: what tar says of that is not the reason.
+    if [ "${rcs[0]}" -ne 0 ] && grep -qF 'This does not look like a tar archive' "$tmp/err"; then
+      echo "box: the copy ended early, nothing was copied" >&2; return "${rcs[0]}"
+    fi
+    strip_ansi <"$tmp/err" >&2
+    echo "box: could not unpack what the box sent" >&2; return 1
+  fi
+  if [ "${rcs[0]}" -ne 0 ]; then
+    echo "box: the copy ended early, nothing was copied" >&2; return "${rcs[0]}"
+  fi
+  # Everything is judged as it is on disk, where nobody but the caller can change it.
+  local tops top
+  mapfile -d '' -t tops < <(find "$tmp/x" -mindepth 1 -maxdepth 1 -printf '%f\0')
+  [ "${#tops[@]}" -eq 1 ] || { echo "box: refusing the archive: no single top entry" >&2; return 1; }
+  top="${tops[0]}"
+  if [ -n "$want" ] && [ "$top" != "$want" ]; then
+    printf "box: refusing the archive: it holds %q, not %q — to take it anyway, name a destination that does not exist yet\n" "$top" "$want" >&2; return 1
+  fi
+  if [ -L "$tmp/x/$top" ]; then
+    printf "box: %q is a symlink in the box — name what it points to\n" "$top" >&2; return 1
+  fi
+  # Written out whole, then judged: a directory that cannot be read is refused too.
+  local special to link
+  if ! special="$(find "$tmp/x/$top" ! -type f ! -type d ! -type l)" \
+     || ! find "$tmp/x/$top" -type l -printf '%d %l\0%P\0' >"$tmp/links"; then
+    echo "box: refusing the archive: could not read all of it" >&2; return 1
+  fi
+  if [ -n "$special" ]; then
+    echo "box: refusing the archive: it holds a device, a fifo or a socket" >&2; return 1
+  fi
+  while IFS= read -r -d '' to && IFS= read -r -d '' link; do
+    link_stays "${to%% *}" "${to#* }" && continue
+    printf "box: refusing the archive: a symlink in it could point outside the copied tree: %q -> %q\n" \
+      "$top/$link" "${to#* }" >&2
+    return 1
+  done <"$tmp/links"
+  # Only a directory that its owner may write to can be moved; its mode is put back.
+  local mode=""
+  if [ -d "$tmp/x/$top" ] && [ ! -w "$tmp/x/$top" ]; then
+    mode="$(stat -c %a -- "$tmp/x/$top")" && chmod u+w -- "$tmp/x/$top" || return 1
+  fi
+  mv -fT -- "$tmp/x/$top" "$final" || return 1
+  [ -z "$mode" ] || chmod "$mode" -- "$final" || return 1
+}
+
+# Whether a symlink stays in its tree, judged by its text alone: what it leads to
+# may be too long or closed for us to follow, and open to the kernel. '..' may
+# stand only at the start, and once for each directory above the link. The kernel
+# reads those from the directory that holds the link, so they end in the tree;
+# after them it only goes down, or into another link, which begins again from
+# where that one is.
+link_stays() {   # link_stays <its depth, 1 is directly in the tree> <its target>
+  local LC_ALL=C up=0 rest="$2"
+  while [ "$rest" = .. ] || [[ "$rest" == ../* ]]; do
+    rest="${rest#..}"; rest="${rest#/}"; up=$((up + 1))
+  done
+  [ -n "$2" ] && [[ "$rest" != /* && "/$rest/" != */../* ]] && [ "$up" -lt "$1" ]
+}
+
+tmp="" own_conf=""   # not from the environment: they are removed
+# The one EXIT trap of a copy, also on ^C. The chmod is for directories that the
+# box sent read-only.
+cp_clean() {
+  [ -z "${tmp:-}" ] || { chmod -R u+rwx -- "$tmp" 2>/dev/null || true; rm -rf -- "$tmp"; }
+  rm -rf -- ${own_conf:+"$own_conf"}
+}
+
 # --- box --as NAME cp: the member's half (#278, #287) -------------------------
 # Runs as the MEMBER. Push: tar the host path and pipe it to the service's
 # 'cp --tar-in'. Pull: take the service's 'cp --tar-out' stream into a fresh
@@ -1400,61 +1529,7 @@ as_cp() {
     case "$want" in ""|"~") want="${opts[1]:-root}" ;; esac
     final="${parent%/}/$want"
   fi
-  # tmp is global: the trap runs after this function, also on ^C. The chmod is
-  # for directories the box sent read-only.
-  tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")" || return 1
-  trap 'chmod -R u+rwx -- "$tmp" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
-  "${svc[@]}" --tar-out "$bside" > "$tmp/stream.tar" || return $?
-  # The stream comes from a box, and a box is untrusted: one top entry, no
-  # absolute path, no '..', nothing outside that entry — checked by NAME before
-  # anything is written, and by link target after it lands in the private dir.
-  local names top n
-  names="$(tar -tf "$tmp/stream.tar")" || { echo "box: the box sent an unreadable archive" >&2; return 1; }
-  top="${names%%$'\n'*}"; top="${top%%/*}"
-  case "$top" in ""|.|..) echo "box: refusing the archive: no single top entry" >&2; return 1 ;; esac
-  while IFS= read -r n; do
-    case "$n" in
-      /*|..|../*|*/../*|*/..) echo "box: refusing the archive: unsafe path '$n'" >&2; return 1 ;;
-      "$top"|"$top"/*) ;;
-      *) echo "box: refusing the archive: '$n' is outside '$top'" >&2; return 1 ;;
-    esac
-  done <<<"$names"
-  mkdir -- "$tmp/x"
-  # --no-same-permissions: no setuid or setgid bits, also when root copies.
-  tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner --no-same-permissions || { echo "box: could not unpack what the box sent" >&2; return 1; }
-  # From here the name as it is on disk: tar's listing escapes an ñ in LC_ALL=C.
-  top="$(find "$tmp/x" -mindepth 1 -maxdepth 1 -printf '%f')"
-  [ -n "$top" ] || { echo "box: refusing the archive: no single top entry" >&2; return 1; }
-  if [ -n "$want" ] && [ "$top" != "$want" ]; then
-    echo "box: refusing the archive: it holds ${top@Q}, not '$want' — to take it anyway, name a destination that does not exist yet" >&2; return 1
-  fi
-  # Its target would be looked up beside it, among the member's own files.
-  if [ -L "$tmp/x/$top" ]; then
-    echo "box: refusing the archive: $bside is itself a symlink — copy what it points to" >&2; return 1
-  fi
-  # Read whole, then judged: piped into grep -q, find dies of the first match
-  # and the bad link passes. A directory that cannot be read is refused too.
-  local links special
-  if ! links="$(find "$tmp/x" -type l -printf '%l\n')" \
-     || ! special="$(find "$tmp/x" ! -type f ! -type d ! -type l)"; then
-    echo "box: refusing the archive: could not read all of it" >&2; return 1
-  fi
-  if [ -n "$special" ]; then
-    echo "box: refusing the archive: it holds a device, a fifo or a socket" >&2; return 1
-  fi
-  if LC_ALL=C grep -qE '^/|(^|/)\.\.(/|$)' <<<"$links"; then
-    echo "box: refusing the archive: a symlink in it is absolute or has '..' in it, and may point outside the copied tree" >&2; return 1
-  fi
-  if [ -d "$final" ] && [ ! -L "$final" ]; then
-    echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
-  fi
-  # Only a directory that its owner may write to can be moved; its mode is put back.
-  local mode=""
-  if [ -d "$tmp/x/$top" ] && [ ! -w "$tmp/x/$top" ]; then
-    mode="$(stat -c %a -- "$tmp/x/$top")"; chmod u+w -- "$tmp/x/$top"
-  fi
-  mv -fT -- "$tmp/x/$top" "$final" || return 1
-  [ -z "$mode" ] || chmod "$mode" -- "$final" || return 1
+  cp_land "$want" "$final" "${svc[@]}" --tar-out "$bside" || return $?
   echo "box: copied $bside → $final"
 }
 
@@ -1494,7 +1569,8 @@ if [ -z "${INCUS_CONF:-}" ] && [ ! -w "${HOME:-/nonexistent}" ]; then
   INCUS_CONF="$(mktemp -d "${TMPDIR:-/tmp}/box-incus.XXXXXXXX")" \
     || die "no writable home and no private temp dir for the incus client — set INCUS_CONF"
   export INCUS_CONF
-  trap 'rm -rf -- "$INCUS_CONF"' EXIT
+  own_conf="$INCUS_CONF"
+  trap 'rm -rf -- "$own_conf"' EXIT
 fi
 
 # Acting AS a shared tenant (#287): this process runs as a shared service user
@@ -1550,7 +1626,7 @@ while [ $# -gt 0 ]; do
     --cpu) [ $# -ge 2 ] || usage_error "--cpu needs a value"; cpu="$2"; shift 2 ;;
     --memory) [ $# -ge 2 ] || usage_error "--memory needs a value"; memory="$2"; shift 2 ;;
     --disk) [ $# -ge 2 ] || usage_error "--disk needs a value"; disk="$2"; shift 2 ;;
-    --remote) [ $# -ge 2 ] || usage_error "--remote needs a value"; remote="$2:"; shift 2 ;;
+    --remote) [ $# -ge 2 ] || usage_error "--remote needs a value"; remote="$2:"; at_remote=" --remote $2"; shift 2 ;;
     --vm) mode=vm; shift ;;
     --container) mode=container; shift ;;
     --instance-only) instance_only=1; shift ;;
@@ -1616,7 +1692,7 @@ resolve_box() {
     # Its own last line goes along: a mistyped --remote ends here too.
     said="$(bounded 10 incus list ${remote:+"$remote"} --format csv --columns n 2>&1 >/dev/null </dev/null)" \
       || { said="${said##*$'\n'}"; die "the incus daemon is not answering${said:+ (${said//[[:cntrl:]]/})} — diagnose it: box doctor"; }
-    has_box_tag "$i" || die "no such box: $box (see 'box list')"
+    has_box_tag "$i" || die "no such box: $box (see 'box list$at_remote')"
   fi
   echo "$i"
 }
@@ -1666,7 +1742,7 @@ require_stopped() {
   local i="$1" box="$2" why="${3:-Incus needs it stopped for this}" st; st="$(exact_state "$i")" || st=""
   case "$st" in
     STOPPED|Stopped|stopped) return 0 ;;
-    *) die "box '$box' is ${st:-not stopped} — $why. Stop it: box down $box" ;;
+    *) die "box '$box' is ${st:-not stopped} — $why. Stop it: box down $box$at_remote" ;;
   esac
 }
 
@@ -1903,18 +1979,6 @@ template_mode_allowed() {
   [ "$no_container_fallback" != 1 ] || [ "$effective" = vm ] || [ "$requested" = container ]
 }
 
-# Strip whole escape sequences FIRST (while the ESC byte is present), then drop
-# any residual control bytes — otherwise 'tr' alone leaves the visible
-# '[1m[37m' halves behind. Result is clean, readable text.
-#
-# A shared filter, not a line inside the console capture, because #266 gave the
-# capture a second source: an instance log carries qemu's own escapes, and the
-# host side of a failure is no more printable raw than the guest side is.
-strip_ansi() {   # stdin -> stdout: printable ASCII, tab and newline. Nothing else.
-  sed -E $'s/\x1b\\[[0-9;:?]*[ -/]*[@-~]//g; s/\x1b[()#][0-9A-Za-z]//g; s/\x1b[=>PX^_].*?(\x1b\\\\|\x07)//g; s/\x1b.//g' \
-    2>/dev/null | tr -cd '\11\12\40-\176'
-}
-
 # One line of the bundle's index, and it never claims a file that holds nothing
 # (#266 round 1). $3, when given, is where that capture's stderr went — so a
 # capture that failed is reported WITH the reason it failed, rather than as a
@@ -1927,6 +1991,13 @@ forensic_line() {   # $1 = path, $2 = what it is, $3 = its stderr file or ''
   else
     echo "box:   (not captured — $2: it produced nothing at all)" >&2
   fi
+}
+
+client_project() {
+  # INCUS_PROJECT overrides the client's project, and 'get-current' does not say so.
+  local proj="${INCUS_PROJECT:-}"
+  [ -n "$proj" ] || proj="$(bounded 15 incus project get-current </dev/null 2>/dev/null)" || proj=""
+  echo "${proj:-default}"
 }
 
 # THE FORENSIC BUNDLE (#266). A timeout that prints nothing is a timeout nobody
@@ -1974,10 +2045,7 @@ forensic_line() {   # $1 = path, $2 = what it is, $3 = its stderr file or ''
 keep_qemu_logs() {   # $1 = instance, $2 = the bundle
   local n="$1" dir="$2" q proj run
   case "$n" in *:*) return 0 ;; esac
-  # INCUS_PROJECT overrides the client's project, and 'get-current' does not say so.
-  proj="${INCUS_PROJECT:-}"
-  [ -n "$proj" ] || proj="$(bounded 15 incus project get-current </dev/null 2>/dev/null)" || proj=""
-  proj="${proj:-default}"
+  proj="$(client_project)"
   for q in qemu.log qemu.early.log qemu.qmp.log; do
     bounded 15 incus query "/1.0/instances/$n/logs/$q?project=$proj" \
       </dev/null 2>/dev/null | strip_ansi >"$dir/$q" 2>/dev/null || true
@@ -2097,7 +2165,7 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
   if [ "${3:-}" = running ] && grep -v '^[[:space:]]*$' "$clog" 2>/dev/null | tail -1 | grep -q 'Loading initial ramdisk'; then
     echo "box: that last line is no sign of a hang: a guest prints nothing more until its" >&2
     echo "box: login prompt. It may still be booting; to see whether it comes up:" >&2
-    echo "box:   box wait-ready ${n##*:}${remote:+ --remote ${remote%:}}" >&2
+    echo "box:   box wait-ready ${n##*:}$at_remote" >&2
     echo "box: Use it only to look around: box had not finished with it, and it may still have" >&2
     echo "box: the identity of the box it came from. Then remove it, and make it again." >&2
   fi
@@ -2129,17 +2197,36 @@ stays_down() {   # $1 = instance
   done
 }
 
+# The user.box.id of the box that this run made. While box waits, another program
+# may remove that box and make one of the same name, and that one is not ours to
+# start, to restart or to hand over. Not known without a UUID source: nothing to
+# compare then.
+made_id=""
+still_ours() {   # $1 = instance, $2 = anything: no answer is 1, and not the end
+  local now
+  [ -n "$made_id" ] || return 0
+  now="$(bounded 15 incus config get "$1" user.box.id </dev/null 2>/dev/null)" || { [ -z "${2:-}" ] || return 1; now=""; }
+  [ "$now" = "$made_id" ] \
+    || die "box cannot see that '${1##*:}' is still the box this run made: another one may have its name now. It was left alone. Look at it: box info ${1##*:}$at_remote"
+}
+
 # The one extra start (#307). On a new VM's first reboot Incus sometimes stops it
 # and never starts it again (lxc/incus#4407; 7.0.2 has a part of the fix). Once
 # per run of box, and only from wait_agent, whose callers all wait for an instance
 # this same run made: 'new' (mint and clone), 'import', and reset_identity inside
 # those two. Never for a box that was there before.
 started_again=0
+not_started() {   # $1 = the instance this run made
+  local b="${1##*:}"
+  die "$b is here, but it did not start, for the reason above. Look at it: box info $b$at_remote. Remove it: box rm $b$at_remote"
+}
+
 start_again() {   # $1 = instance. True when there is something to wait for.
   [ "$started_again" -eq 0 ] || return 1
   started_again=1
   # Evidence first: the start below moves this boot's qemu.log aside.
   agent_forensics "$1" "$1 stopped during its first boot and stayed stopped. Starting it once more (#307)."
+  still_ours "$1"
   bounded 600 incus start "$1" </dev/null >&2 || instance_is_running "$1"
 }
 
@@ -2169,7 +2256,7 @@ seed_arrived() {   # $1 = an instance 'new' made, its agent answering
     end="the box is incomplete"
   fi
   agent_forensics "$1" "$1 runs after its second start, but $what"
-  die "$end, so refusing to hand it over. Remove it (box rm ${1##*:}${remote:+ --remote ${remote%:}}) and make it again (#307)"
+  die "$end, so refusing to hand it over. Remove it (box rm ${1##*:}$at_remote) and make it again (#307)"
 }
 
 # Ten minutes, because the first start of a new VM is two boots: Incus's agent
@@ -2179,13 +2266,16 @@ seed_arrived() {   # $1 = an instance 'new' made, its agent answering
 # forensics: the VM's console says why, and the box is torn down by whoever
 # called us before anyone can read it.
 wait_agent() {
-  local n="$1" i end=$((SECONDS + 600))
+  local n="$1" i end=$((SECONDS + 600)) answered=""
   echo "box: waiting for instance agent..."
   for i in $(seq 1 300); do
     # The clock ends it too, because a call that hangs takes 15 seconds. It is
     # read only here, so everything called in this loop needs a limit of its own.
     [ "$SECONDS" -lt "$end" ] || break
-    if bounded 15 incus exec "$n" -- true </dev/null >/dev/null 2>&1; then return; fi
+    if bounded 15 incus exec "$n" -- true </dev/null >/dev/null 2>&1; then
+      answered=1
+      if still_ours "$n" or-ask-again; then return; fi
+    fi
     # An instance that is no longer running will never answer, and sitting out
     # the remaining minutes buys nothing but a worse record: #266's two clones
     # each burned the full five before saying anything at all, and criterion 1
@@ -2202,24 +2292,23 @@ wait_agent() {
     fi
     sleep 2
   done
+  [ -z "$answered" ] || die "Incus did not say within 10 minutes whether '${n##*:}' is still the box this run made, so it was left as it is. Look at it: box info ${n##*:}$at_remote"
   agent_forensics "$n" "the instance agent did not answer within 10 minutes." running
   die "agent unreachable (inspect live: incus console $n)"
 }
 
 # The doors of 'box expose' stay with the box they were opened for (#311): their
 # host port and the fixed address they need are that box's, and Incus does not
-# start a second box with either. A file's other devices stay behind too: the
-# placement is this host's, and a disk or proxy from a stranger's file would
-# reach into the host. Needs the source's MAC gone, or Incus refuses the change.
+# start a second box with either. Neither goes the host socket of 'box socket'.
+# Needs the source's MAC gone, or Incus refuses the change.
 SOCKET_DEV="host-socket"   # the device of 'box socket' (#309)
-leave_devices() {   # leave_devices <instance> <clone|import>
+leave_devices() {   # $1 = instance
   local i="$1" devices d drop=()
   devices="$(bounded 60 incus config device list "$i" </dev/null)" || exit 1
   while IFS= read -r d; do
-    case "$d" in ""|root) continue ;; esac
-    case "$2:$d" in
-      clone:expose-*|"clone:$SOCKET_DEV"|import:*) drop+=("$d") ;;
-      clone:eth0) bounded 60 incus config device unset "$i" eth0 ipv4.address </dev/null || exit 1 ;;
+    case "$d" in
+      expose-*|"$SOCKET_DEV") drop+=("$d") ;;
+      eth0) bounded 60 incus config device unset "$i" eth0 ipv4.address </dev/null || exit 1 ;;
     esac
   done <<<"$devices"
   [ "${#drop[@]}" -gt 0 ] || return 0
@@ -2256,7 +2345,8 @@ reset_identity() {
   # minute (#311), and nobody has worked in it yet: so write out what it holds,
   # and restart it outright.
   bounded 60 incus exec "$i" -- sync </dev/null >/dev/null 2>&1 || true
-  bounded 600 incus restart -f "$i" </dev/null || exit 1
+  still_ours "$i"
+  bounded 600 incus restart -f "$i" </dev/null || not_started "$i"
   wait_agent "$i"
 }
 
@@ -2518,7 +2608,7 @@ snapshot_mark() {
     echo "box: NOT taking the '$label' snapshot — this host's storage pool is the 'dir'" >&2
     echo "box: driver, which has no copy-on-write, so the mark would be a full multi-GB copy" >&2
     echo "box: of the root disk on every mint rather than the near-free btrfs one." >&2
-    echo "box: take it by hand if you want it here:  box snapshot $name $label" >&2
+    echo "box: take it by hand if you want it here:  box snapshot $name $label$at_remote" >&2
     echo "box: or fix the host (btrfs is what 'box setup-host' installs by default)." >&2
     return 0
   fi
@@ -2538,7 +2628,7 @@ snapshot_mark() {
     return 0
   fi
   marks="$marks $label"
-  echo "box: roll back to it any time with:  box restore $name $label"
+  echo "box: roll back to it any time with:  box restore $name $label$at_remote"
 }
 
 # Did THIS run actually create <label>? The only honest source for a message
@@ -2741,7 +2831,7 @@ narrate_resources() {   # narrate_resources <instance> <box-name>
   # indistinguishable from the bug, and the operator's next move ('box info')
   # is the same one either way.
   if [ "${#parts[@]}" -eq 0 ]; then
-    echo "box: incus reported no resource figures for '$box' — 'box info $box' has"
+    echo "box: incus reported no resource figures for '$box' — 'box info $box$at_remote' has"
     echo "box: whatever the instance carries."
     return 0
   fi
@@ -2754,7 +2844,7 @@ narrate_resources() {   # narrate_resources <instance> <box-name>
   # attached — and test/cli.sh runs these lines verbatim, so a trailing clause
   # is not a style question here, it is arguments.
   echo "box: to change them ({} is where the box name goes, 'box help incus'):"
-  echo "box:   box incus $box -- config set {} limits.cpu=<n>"
+  echo "box:   box incus $box$at_remote -- config set {} limits.cpu=<n>"
 }
 
 # Resolve the public fresh-mint arguments to one internal seed. Kept before the
@@ -2902,6 +2992,7 @@ cmd_new() {
     local bid; bid="$(box_id || true)"
     [ -z "$bid" ] || restamp+=(user.box.id="$bid")
     bounded 60 incus config set "$instance" "${restamp[@]}" || exit 1
+    made_id="$bid"
     # Cleared, not set-to-empty: an empty value is still a key, and a reader
     # that greps the config would find it. Tolerated failure because the source
     # may predate the stamp and never have carried the key at all — a clone
@@ -2914,9 +3005,9 @@ cmd_new() {
       bounded 60 incus config unset "$instance" user.box.id >/dev/null 2>&1 || true
       echo "box: note — no host UUID source, so this clone gets no stable id (#181)" >&2
     fi
-    leave_devices "$instance" clone
+    leave_devices "$instance"
     template_identity "$instance" || true
-    bounded 600 incus start "$instance" </dev/null || exit 1
+    bounded 600 incus start "$instance" </dev/null || not_started "$instance"
     wait_agent "$instance"
     seed_arrived "$instance"
     if identity_took "$instance"; then
@@ -2926,7 +3017,7 @@ cmd_new() {
     fi
     echo "box: cloned $srcref — isolation and auth state carry over from the source."
     echo "box: the clone is still finishing its first boot. To wait for that:"
-    echo "box:   box wait-ready $name --booted${remote:+ --remote ${remote%:}}"
+    echo "box:   box wait-ready $name --booted$at_remote"
     # A clone gets NO 'pristine' of its own (#104). cloud-init does run again,
     # because Incus gives a copy a new instance-id, but on a disk the source has
     # used, so the pristine MOMENT never happens here — anything box marked at
@@ -2958,10 +3049,10 @@ cmd_new() {
     if grep -q '^pristine,' <<<"$snaps"; then
       echo "box: it inherited the source's snapshots, 'pristine' among them. Clone one rather than"
       echo "box: restoring it here, where it would bring the source's network identity along:"
-      echo "box:   box new --name <new> --from $name/pristine${remote:+ --remote ${remote%:}}"
+      echo "box:   box new --name <new> --from $name/pristine$at_remote"
     else
       echo "box: no 'pristine' mark here — a clone has no pristine moment to capture, and box"
-      echo "box: will not label the source's state as one. 'box info $name' lists what it did inherit."
+      echo "box: will not label the source's state as one. 'box info $name$at_remote' lists what it did inherit."
     fi
   else
     local m extra=()
@@ -3095,9 +3186,9 @@ cmd_new() {
         echo "box: 'incus launch' OVERRAN its ${budget}s budget (killed), and Incus had made the" >&2
         echo "box: instance: a slow launch, not the #93 client wedge. Removing what it made..." >&2
         bounded 30 incus delete --force "$instance" </dev/null >/dev/null 2>&1 \
-          || die "$late, and what it made could not be removed. Remove it, then retry: box rm $name${remote:+ --remote ${remote%:}}"
+          || die "$late, and what it made could not be removed. Remove it, then retry: box rm $name$at_remote"
       elif ! there="$(exact_list "$instance" n 2>/dev/null)"; then
-        die "$late, and Incus does not say whether there is an instance '$name' now. Nothing was removed. Look before you retry: box list${remote:+ --remote ${remote%:}}"
+        die "$late, and Incus does not say whether there is an instance '$name' now. Nothing was removed. Look before you retry: box list$at_remote"
       elif [ -n "$there" ]; then
         if [ -z "$bid" ] || [ -z "$got" ]; then die "$late. There is an instance '$name', and box cannot tell whether this run made it, so it was left alone. Look at it, then remove it or take another name: incus info $instance"; fi
         die "$late. There is an instance '$name' that this run did not make, and it was left alone. Take another name"
@@ -3107,7 +3198,7 @@ cmd_new() {
         echo "box: hangs with NO server-side operation ('incus operation list' is empty, the" >&2
         echo "box: daemon journal is quiet). An immediate retry of the exact same 'box new' has" >&2
         echo "box: been observed to succeed, both times it was measured. If Incus is still at it" >&2
-        echo "box: instead, the retry says that the name is taken: see 'box list' then." >&2
+        echo "box: instead, the retry says that the name is taken: see 'box list$at_remote' then." >&2
       fi
       echo "box: if it persists, diagnose the host:  box doctor" >&2
       echo "box: (a genuinely slower mint can raise the budget: BOX_LAUNCH_TIMEOUT=<seconds>)" >&2
@@ -3116,6 +3207,7 @@ cmd_new() {
       # Not a wedge: incus refused and said why on stderr, right above.
       die "incus launch failed (exit $rc)"
     fi
+    made_id="$bid"
     # The one field the launch line could not know: 'user.box.image' above is
     # the ALIAS, and an alias on a moving remote is not a reproducible fact.
     # Incus resolves it during the launch and records what it landed on in
@@ -3138,7 +3230,7 @@ cmd_new() {
     [ -z "$fp" ] || bounded 60 incus config set "$instance" user.box.image.fingerprint="$fp" >/dev/null 2>&1 || true
     seed_arrived "$instance"
     echo "box: waiting for phase-1 (cloud-init)..."
-    echo "box: (its full narration, live:  incus exec $name -- tail -f /var/log/cloud-init-output.log)"
+    echo "box: (its full narration, live:  incus exec $instance -- tail -f /var/log/cloud-init-output.log)"
     # A failed cloud-init used to print a screen of dots and the word "error",
     # with nothing to act on — the box's own log holds the reason, and nobody
     # was told it existed. Show it, and leave the box up to inspect.
@@ -3166,8 +3258,8 @@ cmd_new() {
       printf '  %s\n' "${cloud_errors//$'\n'/$'\n  '}" >&2
       echo >&2
       echo "box: '$name' is still up — inspect it, then delete it:" >&2
-      echo "  box incus $name -- exec {} -- tail -50 /var/log/cloud-init-output.log" >&2
-      echo "  box rm $name" >&2
+      echo "  box incus $name$at_remote -- exec {} -- tail -50 /var/log/cloud-init-output.log" >&2
+      echo "  box rm $name$at_remote" >&2
       echo "box: a failed mint is usually the HOST's fault (a wedged daemon, a dnsmasq" >&2
       echo "  not serving, a VPN resolver the box inherits). Diagnose it:  box doctor" >&2
       die "cloud-init failed — the box is incomplete, so refusing to hand it over"
@@ -3219,18 +3311,20 @@ cmd_new() {
   # A legacy clone still carries its tenant's name; since #291 a bare 'box
   # shell' is root, so the hint names the user to enter as.
   local lu; lu="$(bounded 60 incus config get "$instance" user.box.user 2>/dev/null || true)"
+  # It may come from a stranger's file, and is printed in a command to copy.
+  [[ "$lu" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || lu=""
   if [ -z "$lu" ] && { [ "$eff" = claude-box ] || [ "$eff" = claude ]; }; then lu=claude; fi
   if [ "$eff" = claude-box ] || [ "$eff" = claude ]; then
-    echo "box: ready — 'box shell --user $lu $name'. Log into Claude inside: run 'claude' then /login."
+    echo "box: ready — 'box shell --user $lu $name$at_remote'. Log into Claude inside: run 'claude' then /login."
   elif [ "$eff" = staging-box ] || [ "$eff" = staging ]; then
     # Server-CLASS and creds-free: the posture and the tailnet join are both
     # operator-run now, and the join always was — it holds a key box must
     # never see. 'box root' is the door (#176); what to run behind it is the
     # README's, not box's.
-    echo "box: ready — 'box shell${lu:+ --user $lu} $name'. The server posture is yours to converge, from"
-    echo "box: inside the box ('box root $name') — the tailnet join included."
+    echo "box: ready — 'box shell${lu:+ --user $lu} $name$at_remote'. The server posture is yours to converge, from"
+    echo "box: inside the box ('box root $name$at_remote') — the tailnet join included."
   else
-    echo "box: ready — 'box shell $name'."
+    echo "box: ready — 'box shell $name$at_remote'."
   fi
 }
 
@@ -3284,7 +3378,7 @@ short_type() {
 list_all() {
   local rows; rows="$(boxes_csv)"
   if [ -z "$rows" ]; then
-    echo "box: no boxes yet — create one with: box new --name work" >&2
+    echo "box: no boxes yet — create one with: box new --name work$at_remote" >&2
     return 0
   fi
   {
@@ -3304,7 +3398,7 @@ list_all() {
 # guess we can answer, not a surprise: point at the command that does want one.
 cmd_list() {
   if [ "${#args[@]}" -ge 1 ] && [ -n "${args[0]}" ]; then
-    die "list takes no box — for one box, use: box info ${args[0]}"
+    die "list takes no box — for one box, use: box info ${args[0]}$at_remote"
   fi
   if [ "$json" -eq 1 ]; then
     incus list ${remote:+"$remote"} "user.box=1" --format json
@@ -3316,7 +3410,8 @@ cmd_list() {
 # One instance config key. 'incus config get' on an UNSET key prints empty and
 # exits 0 (audit B4) — so the '|| true' here covers the daemon refusing, not the
 # key being absent, and every caller below reads absence as an empty string.
-box_cfg() { incus config get "$1" "$2" 2>/dev/null || true; }
+# Cleaned, as an import brings the values of a file from somewhere else.
+box_cfg() { { incus config get "$1" "$2" 2>/dev/null || true; } | strip_ansi; }
 
 # The mint stamp (#103), read back for 'box info'. Every key is optional and so
 # is the whole block: a box minted before the stamp existed carries none of it
@@ -3401,7 +3496,7 @@ cmd_info() {
 
   rows="$(boxes_csv)"
   row="$(awk -F, -v b="$box" '$1 == b { print; exit }' <<<"$rows")"
-  [ -n "$row" ] || die "no such box: $box (see 'box list')"
+  [ -n "$row" ] || die "no such box: $box (see 'box list$at_remote')"
 
   local state type snaps
   IFS=, read -r _ state type snaps <<<"$row"
@@ -3442,18 +3537,19 @@ cmd_info() {
     ''|0)
       echo "SNAPSHOTS  (none)"
       echo
-      echo "Take one:   box snapshot $box authed"
+      echo "Take one:   box snapshot $box authed$at_remote"
       return 0 ;;
   esac
   echo "SNAPSHOTS"
   local first="" sname taken
   while IFS=, read -r sname taken _; do
     [ -n "$sname" ] || continue
-    [ -n "$first" ] || first="$sname"
+    # A name out of a stranger's file goes into a command only when it is plain.
+    [ -n "$first" ] || ! [[ "$sname" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || first="$sname"
     printf '  %-14s%s\n' "$sname" "$taken"
-  done < <(incus snapshot list "$inst" --format csv 2>/dev/null)
+  done < <(incus snapshot list "$inst" --format csv 2>/dev/null | strip_ansi)
   echo
-  echo "Clone one:  box new --name <new> --from $box/${first:-<snapshot>}"
+  echo "Clone one:  box new --name <new> --from $box/${first:-<snapshot>}$at_remote"
 }
 
 # One call that returns when the box can be used (#310). It asks once a second:
@@ -3473,8 +3569,9 @@ cmd_wait_ready() {
       if ! said="$(last_line_of_list "$inst" n,user.box)"; then
         why="Incus did not answer${said:+: $said}"; sleep 1; continue
       fi
-      [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list')"
+      [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list$at_remote')"
       known=1 why=""
+      continue   # that took its time: read the clock again
     fi
     # 15 seconds at most: one call that hangs must not use up the whole wait.
     if bounded $((left < 15 ? left : 15)) incus exec "$inst" -- true </dev/null >/dev/null 2>&1; then
@@ -3489,7 +3586,7 @@ cmd_wait_ready() {
       case "$said" in
         running)  echo "ready: $box"; return 0 ;;
         degraded) echo "ready: $box"
-                  echo "box: note — $box has started, but some of its units failed: box exec $box -- systemctl --failed" >&2
+                  echo "box: note — $box has started, but some of its units failed: box exec $box$at_remote -- systemctl --failed" >&2
                   return 0 ;;
         ?*)       why="its system says: $said" ;;
       esac
@@ -3500,10 +3597,10 @@ cmd_wait_ready() {
         STOPPED|ERROR)
           down="${down:-$SECONDS}" why="it is stopped or failed"
           if [ $((SECONDS - down)) -ge 30 ]; then
-            echo "box: $box is not running, so it will not become ready. Start it: box start $box" >&2
+            echo "box: $box is not running, so it will not become ready. Start it: box start $box$at_remote" >&2
             return 4
           fi ;;
-        "") die "there is no box called $box any more (see 'box list')" ;;
+        "") die "there is no box called $box any more (see 'box list$at_remote')" ;;
         *)  down="" why="" ;;
       esac
     fi
@@ -3514,7 +3611,11 @@ cmd_wait_ready() {
 }
 
 # exact_list, and when it fails the last line of what Incus said about it.
-last_line_of_list() { exact_list "$1" "$2" 2>&1 | tail -n1 | tr -d '[:cntrl:]'; }
+last_line_of_list() {
+  # The list goes past the inner $(), which takes stderr: a warning is no answer.
+  local e
+  { e="$(exact_list "$1" "$2" 2>&1 >&3)" || { printf '%s\n' "$e"; false; }; } 3>&1 | tail -n1 | tr -d '[:cntrl:]'
+}
 
 # Guest fitness is a different question from host fitness (#258). The probe is
 # shipped as a standalone, testable reader and streamed over stdin: nothing is
@@ -3615,13 +3716,12 @@ cmd_exec() {
 
 # --- cp (#278, amended for #291): scp for boxes, over the Incus socket ------
 #
-# 'incus file push/pull', dressed: one side is <box>:<path>, the other a host
-# path. The entry model is exec's — root by default (paths against /root,
-# files root:root), --user NAME opt-in and refusing a missing NAME before
-# anything moves, never a root fallback. A remote ~ is expanded HERE against
-# the guest's passwd home, so the host shell and the host's $HOME never see
-# it. Never 'incus exec … cat': the only exec calls are the passwd lookup,
-# a directory probe and the chown of a pushed tree.
+# 'incus file push' on the way in, a checked tar stream on the way out (cp_land
+# says why). One side is <box>:<path>, the other a host path. The entry model is
+# exec's — root by default (paths against /root, files root:root), --user NAME
+# opt-in and refusing a missing NAME before anything moves, never a root
+# fallback. A remote ~ is expanded HERE against the guest's passwd home, so the
+# host shell and the host's $HOME never see it.
 #
 # A side names a box when it starts with an Incus instance name and a colon
 # before any slash — scp's rule, so './a:b' and '/x/a:b' stay host paths.
@@ -3650,7 +3750,7 @@ cp_remote_kind() {
   k="$(incus exec "$1" -- sh -c 'if [ -d "$1" ]; then echo d; else echo f; fi' _ "$3" </dev/null 2>/dev/null || true)"
   case "$k" in
     d|f) echo "$k" ;;
-    *) die "could not reach $2 to copy (is it running? see 'box info $2')" ;;
+    *) die "could not reach $2 to copy (is it running? see 'box info $2$at_remote')" ;;
   esac
 }
 
@@ -3777,39 +3877,32 @@ cmd_cp() {
   local rsrc="${abs%/}"
   [ -n "$rsrc" ] || usage_error "cp: refusing to copy a box's whole / to the host"
   name="${rsrc##*/}"
+  case "$name" in .|..) usage_error "cp: name a file or directory to copy, not '$rpath'" ;; esac
   if [ "$hpath" = - ]; then
     # one remote FILE → stdout. A tree has no single byte stream.
     [ "$(cp_remote_kind "$inst" "$box" "$rsrc")" != d ] \
-      || usage_error "cp: $box:$rsrc is a directory — stdout carries one file; tar it in the box first (box exec $box -- tar -C … -cf - …)"
+      || usage_error "cp: $box:$rsrc is a directory — stdout carries one file; tar it in the box first (box exec $box$at_remote -- tar -C … -cf - …)"
     # Streamed (#328). Not '-': Incus takes that for a directory ./- where there
     # is one, and a box that turns the file into a folder could make one.
     cp_incus file pull -- "$inst$rsrc" /dev/stdout || exit 1
     echo "box: copied $box:$rsrc → stdout" >&2
     return 0
   fi
-  if [ "$(cp_remote_kind "$inst" "$box" "$rsrc")" = d ]; then
-    if [ -d "$hpath" ]; then
-      target="${hpath%/}/$name"
-      cp_incus file pull -r -- "$inst$rsrc" "$hpath" || exit 1
-    else
-      # Missing host path: it BECOMES the tree (scp's rule). incus pulls
-      # into a directory, so pull into a private one beside it, then move.
-      [[ "$hpath" != */ ]] || die "no such host directory: $hpath"
-      [ ! -e "$hpath" ] || die "$hpath exists and is not a directory — a directory cannot replace it"
-      parent="$(dirname -- "$hpath")"
-      [ -d "$parent" ] || die "no such host directory: $parent"
-      local tmp; tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")"
-      cp_incus file pull -r -- "$inst$rsrc" "$tmp" || { rm -rf -- "$tmp"; exit 1; }
-      mv -- "$tmp/$name" "$hpath" || { rm -rf -- "$tmp"; die "could not move the pulled tree to $hpath"; }
-      rmdir -- "$tmp"
-      target="$hpath"
-    fi
-  else
-    if [ -d "$hpath" ]; then target="${hpath%/}/$name"; else target="$hpath"; fi
-    [[ "$target" != */ ]] || die "no such host directory: $hpath"
-    cp_incus file pull -- "$inst$rsrc" "$target" || exit 1
-  fi
+  # In a directory it lands under the name asked for, never one the box picks.
+  local want=""
+  if [ -d "$hpath" ]; then want="$name" target="${hpath%/}/$name"; else target="$hpath"; fi
+  [[ "$target" != */ ]] || die "no such host directory: $hpath"
+  [ -d "$(dirname -- "$target")" ] || die "no such host directory: $(dirname -- "$target")"
+  cp_land "$want" "$target" cp_tar_out "$rsrc" || exit 1
   echo "box: copied $box:$rsrc → $target"
+}
+
+# One path of the box $inst as a tar stream. tar's status 1 is a file that
+# changed while it was read, as a log does: it arrives as it was then.
+cp_tar_out() {   # cp_tar_out <absolute path in the box>
+  # shellcheck disable=SC2016  # expands inside the guest
+  incus exec "$inst" -- sh -c '[ -e "$1" ] || { echo "no such path in the box: $1" >&2; exit 3; }
+    cd "$(dirname "$1")" || exit 3; tar -cf - -- "$(basename "$1")" || [ $? -eq 1 ]' sh "$1" </dev/null
 }
 
 # The service's half of 'box --as NAME cp' (#278): a tar stream on stdin or
@@ -3839,8 +3932,7 @@ cp_stream_mode() {
   esac
   if [ "$cp_stream" = out ]; then
     local rsrc="${abs%/}"; [ -n "$rsrc" ] || usage_error "cp: refusing to copy a box's whole / to the host"
-    # shellcheck disable=SC2016  # expands inside the guest
-    incus exec "$inst" -- sh -c '[ -e "$1" ] || { echo "no such path in the box: $1" >&2; exit 3; }; cd "$(dirname "$1")" && exec tar -cf - -- "$(basename "$1")"' sh "$rsrc" || exit 1
+    cp_tar_out "$rsrc" || exit 1
     return
   fi
   # shellcheck disable=SC2016  # expands inside the guest
@@ -3887,7 +3979,7 @@ snapshot_rm() {
   # CSV puts some labels in quotes (a comma, a space in front), and doubles their own.
   cell="\"${label//\"/\"\"}\""
   if ! grep -qxF -e "$label" -e "$cell" <<<"$snaps"; then
-    [ "$force" -eq 1 ] || die "$box has no snapshot '$label' (see 'box info $box')"
+    [ "$force" -eq 1 ] || die "$box has no snapshot '$label' (see 'box info $box$at_remote')"
     echo "box: $box has no snapshot '$label', nothing to delete"
     return 0
   fi
@@ -3919,7 +4011,7 @@ cmd_rm() {
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
   first="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
   # An absence counts only for a box that was seen.
-  [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list')"
+  [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list$at_remote')"
   while ! err="$(incus delete -f "$inst" </dev/null 2>&1)"; do
     case "$err" in
       *"has delete protection enabled"*) end=0 ;;
@@ -4079,6 +4171,104 @@ artifact_profile_names() {
   '
 }
 
+# What an instance carries that box did not write and Incus did not stamp: one
+# line for each, from the JSON of 'incus query'. A list of what is allowed, as a
+# list of what is bad would miss the next key that Incus gets. Snapshots count
+# too: they have settings, devices and profiles of their own, and 'box restore'
+# and 'box new --from' bring those back. Status 1: this is not an instance.
+#
+# 'incus query' prints one key or list element a line, one tab a level, sorted,
+# with every string escaped. So what a line is, is its depth and the keys above.
+foreign_config() {
+  LC_ALL=C awk '
+    # The id map of the file does no harm: Incus writes its own on an import.
+    function config_ok(k) {
+      return k ~ /^(user|image)\./ \
+        || k ~ /^(limits\.(cpu|memory)|boot\.autostart|security\.(nesting|secureboot)|cloud-init\.user-data)$/ \
+        || k ~ /^volatile\.(base_image|uuid|uuid\.generation|vsock_id|apply_template|apply_nvram|cloud-init\.instance-id)$/ \
+        || k ~ /^volatile\.(last_state\.(power|ready|idmap|agent|agent\.once)|idmap\.(base|current|next))$/ \
+        || k ~ /^volatile\.vm\.(needs_reset|rtc_adjustment|rtc_offset)$/ \
+        || k ~ /^volatile\.(eth0\.(host_name|hwaddr|name)|root\.(apply_quota|io\.bus))$/
+    }
+    # The root disk, the NIC of box-profile with the address that box expose
+    # pins, the doors of box expose and the socket of box socket: whole devices,
+    # not keys. The doors and the socket go before the first start (leave_devices).
+    function device_ok(k, v) {
+      if (k == "root") return v ~ /^ path=\/ pool=[^ ]+( size=[0-9A-Za-z.]+)? type=disk$/
+      if (k == "eth0") return v ~ /^( ipv4\.address=[0-9.]+)? name=eth0 network=boxnet security\.port_isolation=true type=nic$/
+      if (k ~ /^expose-[0-9]+$/)
+        return v ~ /^ bind=host connect=tcp:0\.0\.0\.0:[0-9]+ listen=tcp:127\.0\.0\.1:[0-9]+ nat=true type=proxy$/
+      if (k == "host-socket")
+        return v ~ /^ bind=instance connect=unix:\/[A-Za-z0-9._\/-]+ listen=unix:\/[A-Za-z0-9._\/-]+ mode=0666 security\.gid=[0-9]+ security\.uid=[0-9]+ type=proxy$/
+      return 0
+    }
+    {
+      match($0, /^\t*/); d = RLENGTH; s = substr($0, d + 1); sub(/,$/, "", s)
+      if (s == "{") { if (d == 2 && at[1] == "snapshots") snap++; next }
+      if (s !~ /^"/) next
+      if (match(s, /^"([^"\\]|\\.)*": /)) {
+        k = substr(s, 2, RLENGTH - 4); v = substr(s, RLENGTH + 1); at[d] = k
+      } else { k = s; v = "" }
+      gsub(/^"|"$/, "", k); gsub(/^"|"$/, "", v)
+      if (d == 1 && k == "config") seen = 1
+      in_snap = (at[1] == "snapshots"); n = in_snap ? snap : 0
+      if (in_snap) d -= 2
+      part = in_snap ? at[3] : at[1]
+      if (d == 1 && in_snap && k == "name") name[n] = v
+      # Incus deletes the one when it stops, and starts the other from saved memory.
+      if (d == 1 && (k == "ephemeral" || k == "stateful") && v != "false") { of[++m] = n; text[m] = k ": " v }
+      if (d == 2 && part == "config" && !config_ok(k)) { of[++m] = n; text[m] = "config " k }
+      if (d == 2 && part == "profiles" && in_snap && k != "box-profile") { of[++m] = n; text[m] = "profile " k }
+      if (d == 2 && part == "devices") { dev[++q] = k; dev_of[q] = n }
+      if (d == 3 && part == "devices") props[q] = props[q] " " k "=" v
+    }
+    END {
+      if (!seen) exit 1
+      for (i = 1; i <= q; i++) if (!device_ok(dev[i], props[i])) { of[++m] = dev_of[i]; text[m] = "device " dev[i] ":" props[i] }
+      for (i = 1; i <= m; i++) print (of[i] ? "snapshot " name[of[i]] ": " : "") text[i]
+    }' | strip_ansi
+}
+
+# The EXIT trap of an import. Incus may finish one that box no longer waits for,
+# and the file may have set it to start with this host.
+unchecked=""
+import_ended() {
+  [ -z "$unchecked" ] || echo "box: ended before '$unchecked' was checked. If there is a '$unchecked' now (incus list), do not start it. Look whether it is this import or somebody else's: incus config show $unchecked. Only if it is this import, remove it: incus delete $unchecked" >&2
+  rm -rf -- ${own_conf:+"$own_conf"}
+}
+
+# Run between 'incus import' and everything that could start the instance. It
+# reads what Incus made, not the file's index.yaml: Incus takes the settings from
+# a second list inside the box's own directory, and the two can differ.
+refuse_foreign_config() {   # $1 = instance, $2 = the volatile.uuid that the file names
+  local t="$1" json found now left="It is still here, stopped, but may be set to start with this host"
+  if ! json="$(bounded 60 incus query "/1.0/instances/$t?recursion=1&project=$(client_project)" </dev/null)" \
+     || ! found="$(foreign_config <<<"$json")"; then
+    unchecked=""
+    die "could not read what '$t' brought along, so it was not started. $left. Remove it: incus delete $t"
+  fi
+  unchecked=""
+  [ -n "$found" ] || return 0
+  {
+    echo "box: this file configures more than box does, and it could reach this host:"
+    printf '  %s\n' "${found//$'\n'/$'\n  '}"
+    echo "box: if the box is your own, take these off it, delete the snapshots named, and export it again."
+  } >&2
+  # Incus deletes a disk marked 'dependent' along with its instance, and the
+  # file may have named one of this host's.
+  if [[ "$found" == *" dependent="* ]]; then
+    die "refused, and not started. $left. Deleting it also deletes the volumes of its 'dependent' disks: look whose they are first (incus config show $t)"
+  fi
+  # Only what this run made: no --force, so nothing that runs, and Incus kept the file's uuid.
+  now="$(bounded 60 incus config get "$t" volatile.uuid </dev/null 2>/dev/null)" || now=""
+  if [ -z "$2" ] || [ "$now" != "$2" ]; then
+    die "refused, and not started. box cannot tell whether '$t' is what it imported, so it was not removed. $left. Look at it: incus config show $t"
+  fi
+  bounded 600 incus delete "$t" </dev/null >/dev/null \
+    || die "refused, and not started, but it could not be removed. $left. Remove it: incus delete $t"
+  die "refused, and '$t' was removed again. The file is untouched"
+}
+
 # The way back in. Everything 'incus import' restores is the ARTIFACT's truth
 # (disk, config, devices, snapshots); everything box then re-stamps is THIS
 # host's truth (the boundary tag, the placement contract, a fresh machine
@@ -4094,10 +4284,15 @@ cmd_import() {
   # because pipefail would otherwise kill the script on a non-tarball with
   # tar's status instead of reaching the die below that names the problem.
   local embedded index
-  index="$(tar -xOf "$file" backup/index.yaml 2>/dev/null || true)"
-  embedded="$(awk '$1 == "name:" { print $2; exit }' <<<"$index")"
+  # --force-local: a ':' in the path is no host's name.
+  index="$(tar --force-local -xOf "$file" backup/index.yaml 2>/dev/null || true)"
+  embedded="$(sed -n 's/^name: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' <<<"$index" | head -n1)"
   [ -n "$embedded" ] || die "$file is not an incus/box export (no backup/index.yaml inside)"
   local target="${name:-$embedded}"
+  # What Incus allows in a name, asked before it is used or printed: the file may
+  # be a stranger's.
+  [[ "$target" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] \
+    || die "$(printf '%q' "${target:0:80}") is not a name for a box: letters, digits and '-', at most 63. Name it: box import $file --name <new>"
   # Import is a mint too, and the reserved word binds every door that can put
   # a name on this host — including the artifact's own embedded one, which no
   # --name was given to override.
@@ -4157,7 +4352,7 @@ cmd_import() {
   # box having asserted anything about it first.
   local blocked=""
   if [ "$force" -ne 1 ] && [ "$(box_tier)" = restricted ]; then
-    blocked="$(artifact_lowlevel_keys <<<"$index")"
+    blocked="$(artifact_lowlevel_keys <<<"$index" | strip_ansi)"
   fi
   if [ -n "$blocked" ]; then
     local nkeys noun; nkeys="$(printf '%s\n' "$blocked" | wc -l)"
@@ -4212,7 +4407,19 @@ cmd_import() {
   # own pool is usually 'default', which the grant holds at zero.
   local ipool; ipool="$(box_grant_pool)"
   local istore=(); [ -z "$ipool" ] || istore=(--storage "$ipool")
-  if [ -n "$name" ]; then incus import "${istore[@]}" "$file" "$name"; else incus import "${istore[@]}" "$file"; fi
+  # Always by the name that is checked next: which one Incus would read out of
+  # the file is the file's to say. If box ends before the check, it says so.
+  unchecked="$target"
+  trap import_ended EXIT
+  # 1 is a refusal by Incus. A client that was killed may leave Incus unpacking,
+  # and the instance is in no list before that is done.
+  local rc=0 there
+  incus import "${istore[@]}" "$file" "$target" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 1 ] && there="$(exact_list "$target" n)" && [ -z "$there" ]; then unchecked=""; fi
+    exit 1
+  fi
+  refuse_foreign_config "$target" "$(awk '$1 == "volatile.uuid:" { print $2; exit }' <<<"$index")"
   # Re-stamp the boundary tag. user.* keys ride inside the artifact, so a box
   # export brings its template/user stamps back on its own, and a legacy
   # user.claudebox=1 stays honored as it is everywhere else. Only an instance
@@ -4305,6 +4512,7 @@ cmd_import() {
   # imported box is never observable — not for a second, not by a concurrent
   # 'box info' — without the record of how it got here.
   bounded 60 incus config set "$target" "${istamp[@]}" || exit 1
+  made_id="$bid"
   # No id could be drawn, so the artifact's rode in unchallenged. Unset it for
   # the reason the clone path unsets its inherited one: the source box may be
   # alive, and an id two boxes share is worse than an id one box lacks.
@@ -4363,8 +4571,8 @@ cmd_import() {
   while IFS= read -r k; do
     bounded 60 incus config unset "$target" "$k" </dev/null || exit 1
   done < <(awk -F: '/^ *volatile\.(.*\.hwaddr|vsock_id):/ { gsub(/ /, "", $1); print $1 }' <<<"$config")
-  leave_devices "$target" import
-  bounded 600 incus start "$target" </dev/null || exit 1
+  leave_devices "$target"
+  bounded 600 incus start "$target" </dev/null || not_started "$target"
   wait_agent "$target"
   # The same trust boundary as a clone: the artifact's machine-id rides in
   # its disk, and the box it was exported from may still exist somewhere. A
@@ -4900,7 +5108,7 @@ refuse_old_socket() {   # $1 = the box, $2 = the snapshot
   [ -n "$was" ] || return 0
   now="$(socket_of "$inst")" || die "could not read $1's config, incus said why above"
   [ "$was" = "$now" ] \
-    || die "snapshot '$2' has the host socket $was, which $1 does not have now. If $1 may use it: box socket $1 ${was/ → /:}, and restore again. Or make a new box of it, without the socket: box new --name <new> --from $1/$2"
+    || die "snapshot '$2' has the host socket $was, which $1 does not have now. If $1 may use it: box socket $1 ${was/ → /:}, and restore again. Or make a new box of it, without the socket: box new --name <new> --from $1/$2$at_remote"
 }
 
 cmd_socket() {
@@ -4983,8 +5191,9 @@ snap_rm=0
 if [ "$cmd" = snapshot ] && [ "${args[0]:-}" = rm ]; then
   if [ "${#args[@]}" -ge 3 ]; then
     snap_rm=1; args=("${args[@]:1}")
-  elif ! (resolve_box rm) >/dev/null 2>&1; then
-    usage_error "usage: box snapshot rm <box> <label> [--force]"
+  elif ! said="$(resolve_box rm 2>&1)"; then
+    case "$said" in *"no such box"*) usage_error "usage: box snapshot rm <box> <label> [--force]" ;; esac
+    printf '%s\n' "$said" >&2; exit 1
   fi
 fi
 

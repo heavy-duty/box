@@ -321,7 +321,10 @@ jobs:
           set -eux
           sudo box new --name keeper --container
           sudo box exec keeper -- sh -c 'echo survives > /root/proof'
+          # used, so that Incus has stamped what it stamps: box import refuses
+          # a setting that it does not know
           sudo box snapshot keeper pre-export
+          sudo box restart keeper
           # The identity, on the real daemon (#181): the mocked drive proves
           # box asks for the key, only a live daemon proves it ACCEPTS it.
           id0="$(sudo incus config get keeper user.box.id)"

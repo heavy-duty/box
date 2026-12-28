@@ -252,8 +252,10 @@ backout() {
     $SUDO gpasswd -d "$user" incus >/dev/null 2>&1 || true
     # VERIFY the removal — an unverified rollback printing a security
     # guarantee is a lie waiting for its day. Exact-token match, live DB.
-    if [[ " $(id -nG "$user" 2>/dev/null) " == *" incus "* ]]; then
-      echo "box grant: ROLLBACK INCOMPLETE — the grant failed AND $user is still in the 'incus' group." >&2
+    # No answer is not a removal either.
+    local now; now="$(id -nG "$user" 2>/dev/null)" || now=incus
+    if [[ " $now " == *" incus "* ]]; then
+      echo "box grant: ROLLBACK INCOMPLETE — the grant failed AND $user is still in the 'incus' group, or their groups cannot be read." >&2
       echo "           remove it by hand NOW:  gpasswd -d $user incus   (then fix the cause and re-run)" >&2
       exit 1
     fi

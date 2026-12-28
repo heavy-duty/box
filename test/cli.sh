@@ -3123,6 +3123,17 @@ check "grant: ...and DOES roll the 'incus' membership back (this run added it)" 
 check "grant: ...while refusing to call that rollback a lockout" 1 "closed incus-user's socket, NOT" \
   rungrant "users incus-admin" "$W99/f3" FAKE_FAIL_NARROW=1
 
+# An 'id' that gives no answer after the removal is not a removal seen.
+mkdir "$W99/noid"
+cat > "$W99/noid/id" <<'SHIM'
+#!/usr/bin/env bash
+case "$*" in -nG*) ! grep -qs 'gpasswd -d' "$FAKE_STATE/sudo.log" || exit 1 ;; esac
+exec "$SHIMDIR/id" "$@"
+SHIM
+chmod +x "$W99/noid/id"
+check "grant: a rollback that cannot be checked is not called done" 1 "ROLLBACK INCOMPLETE" \
+  rungrant "users" "$W99/f4" FAKE_FAIL_NARROW=1 SHIMDIR="$SHIMDIR" PATH="$W99/noid:$GSHIM:$SHIMDIR:$PATH"
+
 # --- revoke, the mirror: it cannot take what it never gave ------------------
 # BOX_YES=1 throughout: --purge is destructive and refuses without a terminal
 # to confirm on, and this suite has none. It changes nothing for a bare revoke.
@@ -3322,11 +3333,11 @@ check "--user: an empty shell field becomes /bin/sh" 0 "SH=/bin/sh" rgshell "u:x
 check "--user: a nologin shell becomes /bin/sh, never \$SHELL=nologin" 0 "SH=/bin/sh" rgshell "u:x:1000:1000::/home/u:/usr/sbin/nologin"
 rm -f "$RGFN"
 check "shell --user on a box whose agent is down says so (exit 1), not 'no such user'" 1 "could not look up user 'claude' in work (is it running?)" user_down
-# --- box cp (#278, amended for #291): incus file push/pull, dressed ---------
+# --- box cp (#278, amended for #291) ----------------------------------------
 # A fake incus that knows one box 'work', one untagged instance 'vm', a guest
 # user 'ops' whose home is NOT /home/ops (/srv/ops, uid 1500, gid 1600), and
 # answers the directory probe from FAKE_REMOTE_DIRS. Every call is logged; a
-# 'file pull' writes what it was asked to, so the host side can be checked.
+# pull sends what it was asked for, so the host side can be checked.
 CPSHIM="$(mktemp -d)"; CPW="$(mktemp -d)"
 cat > "$CPSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
@@ -3339,13 +3350,16 @@ case "$*" in
   "exec work -- getent passwd "*) exit 2 ;;
   "exec work -- sh -c top="*) echo "${*: -1}/.box-cp.TEST"; [ -z "${FAKE_MADE:-}" ] || echo "$FAKE_MADE"; exit 0 ;;
   "exec work -- sh -c mv"*) exit 0 ;;
+  "exec work -- sh -c [ -e "*)   # a pull: the path as a tar stream
+    [ -z "${FAKE_PULL_FAIL:-}" ] || { echo "Error: not found" >&2; exit 1; }
+    n="${*: -1}"; n="${n##*/}"; t="$(mktemp -d)"; echo pulled > "$t/$n"
+    for d in ${FAKE_REMOTE_DIRS:-}; do [ "$d" != "${*: -1}" ] || { rm "$t/$n"; mkdir "$t/$n"; echo x > "$t/$n/inner"; }; done
+    tar -C "$t" -cf - -- "$n"; rm -rf "$t"; exit 0 ;;
   "exec work -- sh -c "*)
     for d in ${FAKE_REMOTE_DIRS:-}; do [ "$d" = "${*: -1}" ] && { echo d; exit 0; }; done; echo f; exit 0 ;;
   "file pull "*) [ -z "${FAKE_PULL_FAIL:-}" ] || { echo "Error: not found" >&2; exit 1; } ;;&
-  "file pull -r -- "*) mkdir -p "${*: -1}/${5##*/}" && echo x > "${*: -1}/${5##*/}/inner"; exit 0 ;;
   "file pull -- "*"/big.bin /dev/stdout") head -c 300000 /dev/zero; exit "${FAKE_CP_RC:-0}" ;;
   "file pull -- "*" /dev/stdout") echo pulled; exit 0 ;;
-  "file pull -- "*) echo pulled > "${*: -1}"; exit 0 ;;
   "file push "*" -- - work/root/big.bin") echo "$(wc -c) bytes" >"$FAKE_PUSH_COPY"; exit 0 ;;
   "file push "*" -- - work/root/cut.bin") head -c 10 >/dev/null; echo "Error: no space" >&2; exit 1 ;;
   "file push "*" -- - "*) cat > "$FAKE_PUSH_COPY"; exit 0 ;;
@@ -3461,7 +3475,7 @@ check "cp --as: ...and leaves no private temp dir behind" 0 "[]" bash -c "printf
 # A box is untrusted: a stream that would land outside the copy is refused,
 # and nothing is written to the destination.
 mkdir -p "$AC/root/root/evil"; ln -s /etc "$AC/root/root/evil/escape"
-check "cp --as: an archive with a symlink pointing outside the tree is refused" 1 "a symlink in it is absolute or has '..' in it" \
+check "cp --as: an archive with a symlink pointing outside the tree is refused" 1 "could point outside the copied tree" \
   acp work:evil evilout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/evilout"
 # Lists longer than a pipe holds, so that a reader that stops early ends the
@@ -3469,7 +3483,7 @@ check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/e
 mkdir -p "$AC/root/root/links" "$AC/root/root/files"
 for i in {1..60}; do ln -s "/etc/$(printf '%04000d' "$i" | sed 's/.\{100\}/&\//g')x" "$AC/root/root/links/$i"; done
 (cd "$AC/root/root/files" && printf '%040d\0' {1..5000} | xargs -0 touch)
-check "cp --as: many symlinks pointing outside are refused like one" 1 "a symlink in it is absolute or has '..' in it" \
+check "cp --as: many symlinks pointing outside are refused like one" 1 "could point outside the copied tree" \
   acp work:links linksout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/linksout"
 check "cp --as: a big folder that the service refuses is its refusal, not tar's (#318)" 2 "'~name' paths are not expanded" \
@@ -3497,10 +3511,24 @@ import io, sys, tarfile
 out, kind = sys.argv[1:]
 D, F, L = tarfile.DIRTYPE, tarfile.REGTYPE, tarfile.SYMTYPE
 top = [("e", D, "", 0o755)]
+abc = top + [("e/a", D, "", 0o755), ("e/a/b", D, "", 0o755), ("e/a/b/up", L, "../..", 0o777), ("e/f", F, "", 0o644)]
+# As long as a link's target can be, and longer than a path that starts at /.
+deep = "/".join(["d" * 200] * 20 + ["d" * 60])
+folders = ["e/" + deep[:i] for i in range(len(deep)) if deep[i] == "/"] + ["e/" + deep]
 sent = {
     "hidden": top + [("e/d", D, "", 0), ("e/d/l", L, "/etc", 0o777)],
-    "newline": top + [("e/l", L, "ok\n../x", 0o777)],
+    "newline": top + [("e/l", L, "ok\n/../../x", 0o777)],
+    "asked": top + [("e/l", L, "../e/f", 0o777), ("e/f", F, "", 0o644)],
+    "via": top + [("e/a", D, "", 0o755), ("e/a/b", D, "", 0o755), ("e/s", L, "a/b", 0o777), ("e/a/l", L, "../s/../../../x", 0o777)],
+    "top": [("e", L, "notes.md", 0o777)],
     "bytes": top + [("e/l", L, "\udcff/../../x", 0o777)],
+    "long": top + [(d, D, "", 0o755) for d in folders] + [("e/" + deep + "/e", L, "/etc/hostname", 0o777), ("e/l", L, deep + "/e", 0o777)],
+    "closedlink": top + [("e/d", D, "", 0o400), ("e/d/e", L, "/etc/hostname", 0o777), ("e/l", L, "d/e", 0o777)],
+    "chain": abc + [("e/l", L, "a/b/up/a/b/up/f", 0o777)],
+    "chainout": abc + [("e/l", L, "a/b/up/../../notes.md", 0o777)],
+    "label": [("e", b"V", "", 0)],
+    "two": top + [("e2", F, "", 0o644)],
+    "up": [("e/../../landed", F, "", 0o644)],
     "fifo": top + [("e/f", tarfile.FIFOTYPE, "", 0o644)],
     "setuid": top + [("e/s", F, "", 0o6755)],
     "through": top + [("e/l", L, "../../..", 0o777), ("e/l/landed", F, "", 0o644)],
@@ -3529,31 +3557,125 @@ evilcp() { # evilcp <kind> <box side> <host side>
     BOX_SHARE_BIN="$BOX" BOX_SHARE_DIR="$AC/shares" "$BOX" --as svc cp "$2" "$3")
 }
 check "cp --as: a link hidden in a directory that cannot be read is refused" 1 "could not read all of it" evilcp hidden work:e out1
-check "cp --as: a link target with a newline before the .. is refused" 1 "is absolute or has" evilcp newline work:e out1
-check "cp --as: a link target that is not text is refused"      1 "is absolute or has" evilcp bytes work:e out1
+check "cp --as: a link target with a newline before the .. is refused" 1 "could point outside" evilcp newline work:e out1
+check "cp --as: a link target that is not text is refused"      1 "could point outside" evilcp bytes work:e out1
 check "cp --as: a fifo is refused"                              1 "a device, a fifo or a socket" evilcp fifo work:e out1
 check "cp --as: a file sent through an earlier link is refused" 1 "could not unpack" evilcp through work:e out1
 check "cp --as: a hard link to a file outside is refused"       1 "could not unpack" evilcp hardlink work:e out1
-check "cp --as: a name nobody asked for does not land in a directory" 1 "it holds '.bashrc', not 'notes.md'" \
+check "cp --as: a name nobody asked for does not land in a directory" 1 "it holds .bashrc, not notes.md" \
   evilcp renamed work:notes.md .
-check "cp --as: a symlink as the entry itself is refused in a directory" 1 "work:notes.md is itself a symlink" \
+check "cp --as: a symlink as the entry itself is refused in a directory" 1 "notes.md is a symlink in the box" \
   evilcp toplink work:notes.md .
-check "cp --as: ...and under a new name" 1 "work:notes.md is itself a symlink" evilcp toplink work:notes.md out1
+check "cp --as: ...and under a new name" 1 "notes.md is a symlink in the box" evilcp toplink work:notes.md out1
 check "cp --as: ...the member's own notes.md is untouched" 0 "hello" cat "$AC/host/notes.md"
 accentcp() { LC_ALL=C evilcp accent work:informe-ñ.txt .; }
 check "cp --as: a name with an ñ arrives in LC_ALL=C" 0 "copied" accentcp
 check "cp --as: ...under that name" 0 "" test -f "$AC/host/informe-ñ.txt"
 check "cp --as: a read-only directory arrives" 0 "copied" evilcp closed work:e closed
 check "cp --as: ...whole, and still read-only" 0 "[500]" stat -c '[%a]' "$AC/host/closed" "$AC/host/closed/f"
-check "cp --as: a refused read-only tree is cleaned up too"     1 "is absolute or has" evilcp readonly work:e out1
+check "cp --as: a refused read-only tree is cleaned up too"     1 "could point outside" evilcp readonly work:e out1
 check "cp --as: ...nothing of all these landed" 1 "" \
   bash -c "ls -A '$AC/host' | grep -E '^(out1|landed|\.bashrc|\.box-cp)'"
+check "cp --as: a link out of the tree and back in by its own name is refused" 1 "could point outside" evilcp asked work:e out1
+check "cp --as: a link that leaves by way of another link is refused" 1 "could point outside" evilcp via work:e out1
+check "cp --as: a symlink by itself is refused, as it would point at a neighbour" 1 "is a symlink in the box" evilcp top work:e out1
+check "cp --as: ...none of these landed either" 1 "" test -e "$AC/host/out1" -o -L "$AC/host/out1"
+# A link is judged by its text: what it leads to can be closed to box, or too
+# long for it, and not for the one who opens the copy.
+for k in long closedlink chainout; do
+  check "cp --as: a link that box itself cannot follow is refused ($k)" 1 "refusing the archive" evilcp "$k" work:e "out-$k"
+  check "cp --as: ...and does not land ($k)" 1 "" test -e "$AC/host/out-$k"
+done
+check "cp --as: a link through another one that climbs inside the tree arrives" 0 "copied" evilcp chain work:e outchain
+check "cp --as: ...and leads to the file in it" 0 "" test "$AC/host/outchain/l" -ef "$AC/host/outchain/f"
+check "cp --as: an archive with no entry is refused" 1 "no single top entry" evilcp label work:e outlabel
+check "cp --as: ...so is one with two" 1 "no single top entry" evilcp two work:e outlabel
+check "cp --as: ...and a name that climbs" 1 "could not unpack" evilcp up work:e outlabel
+check "cp --as: ...none of them landed" 1 "" bash -c "ls -A '$AC/host' '$AC' | grep -E '^(outlabel|landed)'"
 check "cp --as: a setuid file arrives" 0 "" evilcp setuid work:e out2
 check "cp --as: ...without the bit" 0 "[755]" stat -c '[%a]' "$AC/host/out2/s"
 (cd "$AC/host" && HANG=1 PATH="$AC/evilbin:$PATH" BOX_SHARE_BIN="$BOX" BOX_SHARE_DIR="$AC/shares" \
   timeout -s INT 3 "$BOX" --as svc cp work:e out3 >/dev/null 2>&1)
 check "cp --as: ^C comes while the private temp dir is there" 0 ".box-cp." cat "$AC/during"
 check "cp --as: ...and takes it away" 1 "" bash -c "ls -A '$AC/host' | grep '^\.box-cp'"
+
+# Plain 'box cp' out of a box: the same stream and the same checks (#334). The
+# 'file pull' here recreates every link as it is, as Incus does.
+cat > "$AC/pull" <<SHIM
+#!/usr/bin/env bash
+case "\$*" in
+  "exec work -- sh -c if "*) ;;
+  "exec work -- sh -c "*) [ -z "\${EVIL:-}" ] || { cat "$AC/evil.tar"; exit "\${EVIL_RC:-0}"; } ;;
+  "file pull -r -- "*) exec cp -r --no-preserve=mode -P -- "$AC/root/\${4#work/}" "\$5" ;;
+  "file pull -- "*) exec cp -P -- "$AC/root/\${3#work/}" "\$4" ;;
+esac
+exec "$AC/bin/incus" "\$@"
+SHIM
+mkdir "$AC/plain"; mv "$AC/pull" "$AC/plain/incus"; chmod +x "$AC/plain/incus"
+pcp() { (cd "$AC/host" && umask 022 && env PATH="$AC/plain:$PATH" "$BOX" cp "$@"); }
+evilpcp() { python3 -I "$AC/mktar.py" "$AC/evil.tar" "$1" && EVIL=1 pcp "$2" "$3"; }
+G="$AC/root/root"; mkdir -p "$G/app/bin" "$G/app/lib" "$G/ro"
+echo run > "$G/app/lib/run"; ln -s ../lib/run "$G/app/bin/run"; ln -s lib/run "$G/app/first"
+ln -s /etc/hostname "$G/link"; echo ro > "$G/ro/f"; chmod 500 "$G/ro"; echo c > "$G/café"
+check "cp: a folder with a link to outside is refused" 1 "could point outside the copied tree: evil/escape -> /etc" pcp work:evil plain1
+check "cp: ...also into a directory that is there" 1 "could point outside" pcp work:evil back
+check "cp: ...and nothing of it landed" 1 "" bash -c "ls -A '$AC/host' '$AC/host/back' | grep -E 'plain1|evil|box-cp'"
+check "cp: links that stay in the folder arrive, with .. in them too" 0 "copied work:/root/app" pcp work:app app1
+check "cp: ...and lead where they led" 0 "run" cat "$AC/host/app1/bin/run"
+check "cp: a symlink by itself is refused, and box says what to name" 1 "is a symlink in the box" pcp work:link got2
+check "cp: ...and no link is left on the host" 1 "" bash -c "ls -A '$AC/host' | grep -xE 'got2|link'"
+check "cp: a read-only folder arrives" 0 "copied work:/root/ro" pcp work:ro ro1
+check "cp: ...with what is in it" 0 "ro" cat "$AC/host/ro1/f"
+c_locale() { LC_ALL=C pcp work:café back; }
+check "cp: a name that is not ASCII arrives in the C locale" 0 "copied" c_locale
+check "cp: ...under that name" 0 "c" cat "$AC/host/back/café"
+check "cp: a file replaces the one that is there" 0 "hello" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'; echo old > '$AC/host/old'; pcp work:notes.md old >/dev/null && cat '$AC/host/old'"
+check "cp: ...and not what a link of that name points to" 0 "mine" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'
+  cd '$AC/host' && echo mine > victim && ln -s victim planted && pcp work:notes.md planted >/dev/null && cat victim"
+check "cp: a folder onto a folder of that name is refused" 1 "already exists as a directory" pcp work:evil "$AC/root/root"
+check "cp: a pipe as the destination is refused, not replaced" 1 "is not a file" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'
+  mkfifo '$AC/host/pipe' && pcp work:notes.md pipe"
+check "cp: a path that is not in the box says so" 1 "no such path in the box: " pcp work:nothing got2
+cp_quiet() { pcp work:nothing got2 2>&1 | grep -c 'tar:\|unpack'; }
+check "cp: ...and nothing about an archive" 1 "0" cp_quiet
+# The box's half fails without a word: after a whole archive, and before any.
+cp_mute() { EVIL_RC=137 evilpcp chain work:e mute1; }
+check "cp: a half that fails in silence is said" 1 "box: the copy ended early, nothing was copied" cp_mute
+check "cp: ...and that is true" 1 "" test -e "$AC/host/mute1"
+cp_empty() { : > "$AC/evil.tar"; EVIL=1 EVIL_RC=137 pcp work:e mute1; }
+check "cp: ...also when nothing came" 1 "box: the copy ended early, nothing was copied" cp_empty
+mkdir "$AC/host/closed2"; echo old > "$AC/host/closed2/f"; chmod 500 "$AC/host/closed2"
+check "cp: a folder that cannot be written to is said in box's words" 1 "box: cannot write in closed2" pcp work:notes.md closed2/f
+mkdir -p "$AC/host/-dash"
+check "cp: a folder that begins with a dash" 0 "" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'
+  pcp -- work:notes.md -dash/x >/dev/null && test -f '$AC/host/-dash/x'"
+mkdir "$AC/host/foo_bar:baz"
+check "cp: a host path with a colon is no other host" 0 "hello" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'
+  pcp work:notes.md foo_bar:baz/x >/dev/null && cat '$AC/host/foo_bar:baz/x'"
+# The host's disk is full: tar stops reading, and cuts the box's half off.
+mkdir "$AC/full"
+cat > "$AC/full/tar" <<SHIM
+#!/bin/sh
+[ "\$1" != -x ] || { head -c 512 >/dev/null; echo "tar: f: Cannot write: No space left on device" >&2; exit 2; }
+exec $(command -v tar) "\$@"
+SHIM
+chmod +x "$AC/full/tar"
+cp_full() { PATH="$AC/full:$PATH" pcp work:files full1; }
+check "cp: a full disk is named, and nothing lands" 1 "No space left on device" cp_full
+check "cp: ...as a failure of the unpacking" 1 "box: could not unpack what the box sent" cp_full
+cp_env() { mkdir -p "$AC/mine"; tmp="$AC/mine" own_conf="$AC/mine" pcp work:nothing got2 >/dev/null 2>&1; test -d "$AC/mine"; }
+check "cp: a 'tmp' in the caller's environment is not taken for box's own" 0 "" cp_env
+for k in hidden newline bytes fifo through hardlink asked via top readonly long closedlink chainout label two up; do
+  check "cp: a made-up stream is refused as with --as ($k)" 1 "" evilpcp "$k" work:e out4
+done
+check "cp: a name nobody asked for does not land in a directory" 1 "it holds .bashrc, not notes.md" evilpcp renamed work:notes.md .
+check "cp: ...and none of them left anything" 1 "" bash -c "ls -A '$AC/host' | grep -E '^(out4|landed|\.bashrc|\.box-cp)'"
+# A log that grows while tar reads it: tar says so and exits 1.
+mkdir "$AC/busy"
+# shellcheck disable=SC2016  # the $-words are the script's
+printf '#!/bin/sh\n%s "$@"; [ "$1" != -cf ] || exit 1\n' "$(command -v tar)" > "$AC/busy/tar"; chmod +x "$AC/busy/tar"
+growing() { PATH="$AC/busy:$PATH" pcp work:notes.md grew; }
+check "cp: a file that changes while it is read arrives" 0 "copied" growing
 chmod -R u+rwx "$AC"
 rm -rf "$AC"
 check "cp: a relative remote path resolves against /root" 0 "work:/root/a/b.md" cpbox "$CPL" cp notes.md work:a/b.md
@@ -3590,17 +3712,16 @@ check "cp: ...then moved into place and the private dir removed" 0 "" \
   grep -qF '[mv -- "$1/$2" "$3" && rmdir -- "$1"] [sh] [/root/.box-cp.TEST] [dist] [/root/other]' "$CPL"
 check "cp: ...and owned by the entry user" 0 "" grep -qF '[chown] [-R] [-h] [--] [0:0] [/root/other]' "$CPL"
 check "cp: box → host, a file" 0 "copied work:/root/out.log → got.log" cpbox "$CPL" cp work:out.log got.log
-check "cp: ...through incus file pull" 0 "" grep -qFx 'incus [file] [pull] [--] [work/root/out.log] [got.log]' "$CPL"
+check "cp: ...and never through incus file pull, which follows links" 1 "" grep -qF '[file] [pull]' "$CPL"
 check "cp: ...and it landed" 0 "pulled" cat "$CPW/got.log"
 mkdir -p "$CPW/into"
 check "cp: box → host into an existing directory" 0 "into/report.pdf" cpbox "$CPL" cp work:/tmp/report.pdf into/
 pull_dir() { FAKE_REMOTE_DIRS=/root/tree cpbox "$CPL" cp work:tree back; }
 check "cp: box → host, a directory onto a missing path becomes it" 0 "copied work:/root/tree → back" pull_dir
-check "cp: ...pulled with -r" 0 "" grep -qF '[file] [pull] [-r] [--] [work/root/tree]' "$CPL"
 # shellcheck disable=SC2016  # expands in the child shell
 check "cp: ...the tree is at the named path, no temp dir left" 0 "x" bash -c 'cat "$1/back/inner" && ! ls -A "$1" | grep -q box-cp' _ "$CPW"
 pull_fail() { FAKE_REMOTE_DIRS=/root/tree FAKE_PULL_FAIL=1 cpbox "$CPL" cp work:tree back2; }
-check "cp: a failed pull says Incus's reason, prefixed, and leaves no temp dir" 1 "box: Error: not found" pull_fail
+check "cp: a failed pull says Incus's reason, and leaves no temp dir" 1 "Error: not found" pull_fail
 # shellcheck disable=SC2016  # expands in the child shell
 check "cp: ...nothing left behind" 1 "" bash -c 'ls -A "$1" | grep -qE "box-cp|back2"' _ "$CPW"
 check "cp --user: pulling resolves ~ against the user's home" 0 "work:/srv/ops/f.txt" cpbox "$CPL" cp --user ops 'work:~/f.txt' f.txt
@@ -3781,6 +3902,8 @@ for c in "rm work --force" "info work" "snapshot rm work authed --force" "down w
   check "an Incus that does not answer is not a missing box: box $c (#307)" 1 "the incus daemon is not answering" \
     env PATH="$RDIR/down:$PATH" "$BOX" $c
 done
+check "snapshot rm: one word with an Incus that does not answer is no usage error (#308)" 1 "the incus daemon is not answering" \
+  env PATH="$RDIR/down:$PATH" "$BOX" snapshot rm work
 check "...and Incus's own line is in the message, as for a mistyped --remote (#307)" 1 "not answering (Error: no daemon) — diagnose it" \
   env PATH="$RDIR/down:$PATH" "$BOX" info work --remote nope
 check "...and with a --remote it is that remote that is asked (#307)" 1 "no such box: work" \
@@ -3810,6 +3933,8 @@ case "$*" in
   "list ^work$ --format csv --columns n,user.box")
     if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
     [ "$(grep -c 'n,user.box$' "$WRLOG")" -gt "${FAKE_REFUSED:-0}" ] || exit 1
+    [ -z "${FAKE_WARNS:-}" ] || { trap 'echo "Warning: old client" >&2' EXIT; }
+    /bin/sleep "${FAKE_LIST_SLOW:-0}"
     [ -n "${FAKE_ABSENT:-}" ] || echo "work,${FAKE_TAG-1}" ;;
   "list "*) case "${FAKE_STATE:-RUNNING}" in
       GONE) ;; DEAD) printf 'a warning\nError: no \033[1mdaemon\n' >&2; exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
@@ -3849,6 +3974,9 @@ check "wait-ready: a box still stopped when a short time runs out is 3, and the 
   env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_AFTER=99999 FAKE_STATE=STOPPED "$BOX" wait-ready work --timeout 3
 wr_slow() { wready FAKE_AGENT_AFTER=99 -- --timeout 1 | grep -c 'stopped or failed'; }
 check "wait-ready: ...and does not say it of a slow one (#310)" 1 "0" wr_slow
+wr_late() { local t=$SECONDS; wready FAKE_LIST_SLOW=3 FAKE_AGENT_HANGS=9 -- --timeout 5 || true; [ $((SECONDS - t)) -le 8 ]; }
+check "wait-ready: a first list that takes long counts against --timeout (#310)" 0 "within 5 seconds" wr_late
+check "wait-ready: a warning beside the list is not its answer (#310)" 0 "ready: work" wready FAKE_WARNS=1 --
 check "wait-ready: a moment of STOPPED is no verdict (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=2 FAKE_STATE=STOPPED --
 check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310)" 1 "" cmp -s "$BOX" "$WRDIR/box"
 mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
@@ -4501,6 +4629,13 @@ case "$*" in
       exit 1
     fi ;;
   *volatile.base_image) printf '%s\n' "${FAKE_BASE_IMAGE-}" ;;
+  # The id this run gave the box, or with FAKE_TAKEN that of somebody else's.
+  "config get "*" user.box.id")
+    if [ -n "${FAKE_TAKEN:-}" ] && [ "$(grep -c 'config get .* user.box.id' "$FAKE_INCUS_LOG")" -ge "$FAKE_TAKEN" ]; then
+      echo 11111111-2222-4333-8444-555555555555
+    elif grep -q 'user\.box\.id=' "$FAKE_INCUS_LOG"; then
+      grep -o 'user\.box\.id=[0-9a-f-]*' "$FAKE_INCUS_LOG" | tail -n1 | cut -d= -f2
+    elif [ -n "${FAKE_CFG:-}" ]; then sed -n 's/^user\.box\.id //p' "$FAKE_CFG"; fi ;;
   # Both 'config get <i> <key>' and its --expanded form (#171 reads what the
   # instance will RUN with, profiles included) — the key is the last word
   # either way, so one arm answers both.
@@ -4951,10 +5086,24 @@ check "clone: gets its machine-id template before its first start (#311)" 0 "" \
 IDCLONE="$MWORK/id-clone.log"
 idclone() { FAKE_IDSTATE="$MWORK/id" mintbox "$IDCLONE" new --name w2 --from work/authed; }
 idclone_old() { FAKE_OLD_ID=1 idclone; }
+# The stamp of an older box, out of a stranger's file.
+clone_user() { printf 'user.box.template %s\nuser.box.user %b\n' "$1" "$2" > "$MWORK/user.cfg"; FAKE_CFG="$MWORK/user.cfg" idclone; }
+check "clone: a plain user name is in the command to copy" 0 "'box shell --user dev w2'" clone_user staging dev
+check "clone: ...one with shell text is not" 0 "'box shell w2'" clone_user staging 'x;reboot'
+check "clone: ...nor one with escape codes" 0 "'box shell --user claude w2'" clone_user claude 'x\033[2J'
 check "clone: a guest that has its new machine-id is handed over (#311)" 0 "taken at its first boot" idclone
 check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
 check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
 check "clone: ...by a restart (#311)" 0 "" grep -q '^incus restart -f w2' "$IDCLONE"
+mint_taken() { FAKE_TAKEN=1 mintbox "$MWORK/taken.log" new --name w9 --container; }
+check "mint: somebody else's box of that name is not handed over" 1 "It was left alone" mint_taken
+# Another program took the name before the handover (1), or before the reset (2).
+idclone_taken() { FAKE_TAKEN=1 idclone; }
+idclone_taken_old() { FAKE_TAKEN=2 idclone_old; }
+check "clone: somebody else's box of that name is not handed over" 1 "It was left alone" idclone_taken
+check "clone: ...and gets no new machine-id" 1 "" grep '^incus exec w2 -- sh' "$IDCLONE"
+check "clone: ...nor a restart for one" 1 "It was left alone" idclone_taken_old
+check "clone: ...no restart at all" 1 "" grep '^incus restart' "$IDCLONE"
 IDQUICK="$(mktemp -d)"; quick_limits "$IDQUICK"
 idclone_hung() { FAKE_ID_HANGS=1 SHIM_PREFIX="$IDQUICK" idclone; }
 check "clone: a guest that hangs when asked for its id is reset, not waited for (#311)" 0 "giving the instance its own identity" idclone_hung
@@ -4964,6 +5113,7 @@ printf '#!/bin/bash\n[[ "$*" != ${FAKE_HANGS_ON}* ]] || { /bin/sleep 6; exit 0; 
 hung_on() { FAKE_HANGS_ON="$1" SHIM_PREFIX="$IDQUICK" idclone; }
 hung_reset() { FAKE_OLD_ID=1 hung_on "restart -f"; }
 check "clone: a start that never returns is ended, and said (#307)" 1 "'incus start' was ended" hung_on "start w2"
+check "clone: ...and the box that is left is named, with the way out" 1 "Remove it: box rm w2" hung_on "start w2"
 check "clone: ...so is a config call (#307)" 1 "'incus config' was ended" hung_on "config set w2"
 check "clone: ...and the restart of the reset (#307)" 1 "'incus restart' was ended" hung_reset
 rm "$IDQUICK/timeout"
@@ -5022,12 +5172,12 @@ rm -rf "$IDQUICK"
 # Read off the source, so that a new call cannot come in without a limit: what is
 # left is the check for the name, the copy, the import and the wait for cloud-init.
 unlimited() {
-  awk '/^(exact_list|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import)\(\) \{/ { on = 1 }
+  awk '/^(exact_list|still_ours|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|refuse_foreign_config|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import)\(\) \{/ { on = 1 }
        /^\}/ { on = 0 }
        on && !/^ *#/ && !/(echo|die|agent_forensics) .*incus/ && /(^|[ (])incus [a-z]/ && !/bounded [^ ]+ incus / { sub(/^ +/, ""); print }' "$BOX"
 }
 unlimited_count() { unlimited | wc -l; }
-limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |if \[ -n .*incus import |if ! incus exec .*cloud-init status --wait)'; }
+limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |incus import |if ! incus exec .*cloud-init status --wait)'; }
 check "new, import: every other call on the way to the handover has a limit (#307)" 1 "" limits_missing
 check "new, import: ...and those four are the ones the source has (#307)" 0 "4" unlimited_count
 # The doors of 'box expose' stay with the source (#311).
@@ -5066,6 +5216,7 @@ a="$*"; a="${a/lab: /}"   # an argument of its own for a list, else before the n
 case "${a/lab:/}" in
   "list ^w5$ "*"--columns s") if up; then echo RUNNING; else echo STOPPED; fi; exit ;;
   "exec w5 -- true") up; exit ;;
+  "exec w5 -- env "*" cloud-init "*) [ -z "${FAKE_CLOUD_FAILS:-}" ] || exit 1 ;;
   "exec w5 -- sh -c "*nocloud-net*)
     printf 'seed looked for\n' >> "$FAKE_INCUS_LOG"
     [ "$(grep -c '^seed looked for' "$FAKE_INCUS_LOG")" -gt "${FAKE_MUTE:-0}" ] || exit 1
@@ -5103,6 +5254,19 @@ lost_far() { FAKE_SNAPS="pristine,x" lost 2 "$1" --from work/authed --remote lab
 check "clone --remote: the hint to wait names the remote (#311)" 0 "box wait-ready w5 --booted --remote lab" lost_far w5
 check "clone --remote: ...so does the one to clone the snapshot (#311)" 0 "box new --name <new> --from w5/pristine --remote lab" lost_far w5
 check "clone --remote: ...and the one to remove a box that is refused (#307)" 1 "(box rm w5 --remote lab)" lost_far work
+mint_far() { lost 1 w5 --container --remote lab; }
+mint_far_fails() { FAKE_CLOUD_FAILS=1 mint_far; }
+check "mint --remote: so does the hint to enter it" 0 "box shell w5 --remote lab" mint_far
+check "mint --remote: ...the one to restore it" 0 "box restore w5 pristine --remote lab" mint_far
+check "mint --remote: ...the one to look at it when it is incomplete" 1 "box incus w5 --remote lab -- exec {}" mint_far_fails
+check "mint --remote: ...and the one to remove it then" 1 "box rm w5 --remote lab" mint_far_fails
+# Read off the source, so that a new hint cannot leave it out. An import has no
+# --remote, and a usage line is not a command to copy.
+# shellcheck disable=SC2016  # the $-words are bin/box's
+hints_without_remote() {   # not 'box expose', which #324 replaces, nor 'box socket', which has no --remote
+  sed '/^\(cmd_expose\|unpin\|cmd_socket\)() {/,/^}/s/.*//' "$BOX" | grep -nE "(echo|die|usage_error) .*box ([a-z-]+ )+(--from )?[$](box|name|2|[{](args|1|inst))|see 'box list'" | grep -vF -e '$at_remote' -e '"usage: '
+}
+check "every hint that names a box names its remote" 1 "" hints_without_remote
 check "clone: one that has its own seed after the extra start is handed over (#307)" 0 "cloned" lost 2 w5 --from work/authed
 check "clone: one that still has its source's is not (#307)" 1 "the box is incomplete" lost 2 work --from work/authed
 check "mint: without an extra start nobody looks for the seed (#307)" 1 "" grep -q nocloud-net "$MLOG"
@@ -5650,10 +5814,12 @@ forensics() {   # forensics <instance> [bundle-root] — agent_forensics, out of
   # shellcheck disable=SC2016  # $1/$2 expand in the child shell, by design
   env PATH="$FSHIM:$PATH" TMPDIR="${2:-$FTMP}" bash -c '
     set -euo pipefail
+    at_remote=""
     die() { echo "box: $*" >&2; exit 1; }
     eval "$(awk "/^bounded\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^strip_ansi\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^forensic_line\(\) \{/,/^\}/" "$1")"
+    eval "$(awk "/^client_project\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^keep_qemu_logs\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^agent_forensics\(\) \{/,/^\}/" "$1")"
     agent_forensics "$2" "the finding this bundle was opened for." ${STILL:-}
@@ -5925,7 +6091,7 @@ rm -rf "$IDIR"
 # shellcheck disable=SC2016  # the $-strings are literals in bin/box
 check "clone identity: the reset restarts outright, after a sync (#311)" 0 "" bash -c '
   fn="$(awk "/^reset_identity\(\) \{/,/^\}/" "$1")"
-  grep -A1 -- "bounded 60 incus exec .* -- sync" <<<"$fn" | grep -qF "incus restart -f" && ! grep -q "restart --timeout" <<<"$fn"' _ "$BOX"
+  grep -A2 -- "bounded 60 incus exec .* -- sync" <<<"$fn" | grep -qF "incus restart -f" && ! grep -q "restart --timeout" <<<"$fn"' _ "$BOX"
 # ---------------------------------------------------------------------------
 # One STOPPED is not the end (#307), driven: the real wait_agent against a stub
 # whose state is a script. Each 'list' takes the next word of FAKE_STATES (the
@@ -5943,6 +6109,8 @@ case "$1" in
         read -r now rest < "$WSTATE/states" || now=""
         [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
         echo "$now" > "$WSTATE/now"; echo "$now" ;;
+  config) [ "$(grep -c '^config ' "$WSTATE/log")" -gt "${FAKE_ID_BLINKS:-0}" ] || exit 1
+          cat "$WSTATE/id" ;;
   start) [ -z "${FAKE_START_FAILS:-}" ] || { echo "Error: no" >&2; exit 1; }
          echo "${FAKE_AFTER_START:-RUNNING}" > "$WSTATE/states"; echo 0 > "$WSTATE/execs" ;;
   exec) n=$(( $(cat "$WSTATE/execs") + 1 )); echo "$n" > "$WSTATE/execs"
@@ -5954,14 +6122,14 @@ printf '#!/bin/sh\nexit 0\n' > "$WDIR/sleep"
 chmod +x "$WDIR/incus" "$WDIR/sleep"
 waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
   local st="$1"; shift
-  mkdir -p "$WDIR/s"; : > "$WDIR/s/log"; echo "$st" > "$WDIR/s/states"; echo NONE > "$WDIR/s/now"; echo 0 > "$WDIR/s/execs"
+  mkdir -p "$WDIR/s"; : > "$WDIR/s/log"; echo "${THERE-b-1}" > "$WDIR/s/id"; echo "$st" > "$WDIR/s/states"; echo NONE > "$WDIR/s/now"; echo 0 > "$WDIR/s/execs"
   # shellcheck disable=SC2016  # expands in the child shell, by design
   env PATH="$WDIR:$PATH" WSTATE="$WDIR/s" "$@" bash -c '
     set -euo pipefail
     die() { echo "box: $*" >&2; exit 1; }
     agent_forensics() { echo "FORENSICS: $2${3:+ [$3]}" >&2; echo FORENSICS >> "$WSTATE/log"; }
-    started_again=0
-    for f in exact_list exact_state bounded instance_is_running stays_down start_again wait_agent; do
+    started_again=0 made_id=b-1 remote="${REMOTE:-}" at_remote="${REMOTE:+ --remote ${REMOTE%:}}"
+    for f in still_ours exact_list exact_state bounded instance_is_running stays_down start_again wait_agent; do
       eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/bounded 15 /bounded 1 /; s/SECONDS + 600/SECONDS + ${FAKE_MINUTES:-600}/")"
     done
     wait_agent "${NAME:-work}"
@@ -6002,6 +6170,19 @@ check "wait_agent: an extra start that Incus refuses fails the same way (#307)" 
   "stopped while box waited for its agent" waits "STOPPED" FAKE_START_FAILS=1
 check "wait_agent: a box in ERROR gets that one start too (#307)" 1 "box: instance not running" waits "ERROR" FAKE_AFTER_START=ERROR
 check "wait_agent: ...one (#307)" 0 "1" starts_made
+# Another program removed the box meanwhile and made one of the same name.
+taken() { THERE="$1" waits "STOPPED" FAKE_ANSWERS=1; }
+check "wait_agent: somebody else's box of that name is not started" 1 "It was left alone. Look at it: box info work" taken b-2
+check "wait_agent: ...no start at all" 1 "0" starts_made
+check "wait_agent: nor when Incus names no id" 1 "It was left alone" taken ""
+check "wait_agent: ...no start at all" 1 "0" starts_made
+check "wait_agent: an Incus that does not say the id once is asked again" 0 "ANSWERED" waits "RUNNING" FAKE_ANSWERS=1 FAKE_ID_BLINKS=1
+check "wait_agent: ...within the same ten minutes, here 3 seconds" 1 "Incus did not say within 10 minutes" \
+  waits "RUNNING" FAKE_ANSWERS=1 FAKE_ID_BLINKS=999 FAKE_MINUTES=3
+blink_start() { waits "STOPPED" FAKE_ANSWERS=1 FAKE_ID_BLINKS=1; }
+check "wait_agent: ...but nothing is started without that answer" 1 "It was left alone" blink_start
+taken_up() { THERE=b-2 waits "RUNNING" FAKE_ANSWERS=1 REMOTE=lab: NAME=lab:work FAKE_FILTER='lab: ^work$'; }
+check "wait_agent: one that runs is not handed over" 1 "box info work --remote lab" taken_up
 rm -rf "$WDIR"
 # Only a box this run made may get that start: every caller sits in new, import
 # or reset_identity, and start_again has the one caller.
@@ -6153,6 +6334,11 @@ check "info: a clone says so, and names the box it came from (#103)" \
 # on 'asked' precisely so absence renders as silence rather than as a guess;
 # TYPE above still reports VM off the instance type, so nothing is lost.
 info_has_mode() { infobox "$1" | grep -q '^MODE'; }
+info_snaps() { FAKE_SNAPS="$1" bash -c "$(declare -f infobox | sed 's/MACHINE,0/MACHINE,2/'); MSHIM='$MSHIM' BOX='$BOX'; infobox '$STAMPED'"; }
+check "info: a snapshot's name goes into the command to copy" 0 "--from work/authed" info_snaps $'authed,2026/01/01,,NO\nb,2026/01/01,,NO\n'
+check "info: ...but none with shell text, out of a stranger's file" 0 "--from work/b" info_snaps $'a;reboot,2026/01/01,,NO\nb,2026/01/01,,NO\n'
+info_esc() { info_snaps $'a\033]0;x\007,2026/01/01,,NO\n' | od -An -c | grep -c '033\|007'; }
+check "info: ...and escape codes are not printed" 1 "0" info_esc
 check "info: a clone prints no MODE line — nobody asked IT anything (#103)" 1 "" \
   info_has_mode "$CLONECFG"
 check "info: ...while TYPE still reports what it actually is (#103)" \
@@ -6283,19 +6469,31 @@ case "$*" in
         *) echo "Error: Failed importing backup: Failed loading profiles ($_p) for instance: Profile not found" >&2
            exit 1 ;;
       esac
-    done ;;
+    done
+    [ -z "${FAKE_IMPORT_ENDS:-}" ] || exit "$FAKE_IMPORT_ENDS" ;;
+  "list "*"--columns n") [ -z "${FAKE_LIST_DEAD:-}" ] || exit 1; echo "${FAKE_LEFT:-}" ;;
   "config device list "*)
     [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
     printf '%s\n' "${FAKE_DEVICES-}" ;;
+  "project get-current") echo "${FAKE_PROJECT:-default}" ;;
   # Nothing exists under that name: the collision guard passes. The same call
   # enumerates volatile hwaddrs later, where an empty answer is also correct.
   "config show "*)
     grep -q '^incus import ' "$FAKE_INCUS_LOG" || exit 1
     [ -z "${FAKE_VOLATILE:-}" ] || printf 'config:\n  volatile.eth0.hwaddr: 00:16:3e:2f:11:aa\n  volatile.vsock_id: "77"\n' ;;
+  # The id this run gave the box, or with FAKE_TAKEN that of somebody else's.
+  "config get "*" user.box.id")
+    if [ -n "${FAKE_TAKEN:-}" ] && [ "$(grep -c 'config get .* user.box.id' "$FAKE_INCUS_LOG")" -ge "$FAKE_TAKEN" ]; then
+      echo 11111111-2222-4333-8444-555555555555
+    else grep -o 'user\.box\.id=[0-9a-f-]*' "$FAKE_INCUS_LOG" | tail -n1 | cut -d= -f2; fi ;;
+  "config get "*" volatile.uuid") echo "${FAKE_UUID-8f4a1c22-0000-4000-8000-000000000000}" ;;
   "config get "*)
     [ -n "${FAKE_CFG:-}" ] || exit 0
     key="$*"; key="${key##* }"
     awk -v k="$key" '$1 == k { $1 = ""; sub(/^ /, ""); print }' "$FAKE_CFG" ;;
+  # What Incus made of the file, in the client's own layout.
+  "query /1.0/instances/"*) [ -z "${FAKE_QUERY_HANGS:-}" ] || exec sleep 20; cat "${FAKE_INSTANCE:-$PLAIN_INSTANCE}" ;;
+  "delete "*) [ -z "${FAKE_DELETE_FAILS:-}" ] || { echo "Error: Instance has delete protection enabled" >&2; exit 1; } ;;
   # The profile list the artifact rode in with. Default: already on the
   # contract, so no re-home. FAKE_ART_PROFILES drives the artifacts that are
   # not — which is how a pre-rename export is tested without new code (#229).
@@ -6314,6 +6512,50 @@ esac
 exit 0
 SHIM
 chmod +x "$ISHIM/incus"
+# instance_json <container|virtual-machine> <python that changes i, s1 or s2>: an
+# instance as 'incus query' prints it, with all that box and Incus put on one, and
+# two snapshots like it. The layout is that of the real client 7.0.2.
+instance_json() {
+  python3 -I - "$@" <<'PY'
+import copy, json, sys
+kind, change = sys.argv[1:]
+uuid = "8f4a1c22-0000-4000-8000-000000000000"
+ids = json.dumps([{"Isuid": u, "Isgid": not u, "Hostid": 1000000, "Nsid": 0, "Maprange": 1000000000} for u in (True, False)], separators=(",", ":"))
+config = {
+    "user.box": "1", "user.box.id": uuid, 'user.note "x": {': "a\nraw.lxc: b", "image.os": "Debian",
+    "limits.cpu": "4", "limits.memory": "8GiB", "boot.autostart": "true",
+    "cloud-init.user-data": '#cloud-config\n\t"raw.lxc": "x",\n',
+    "volatile.base_image": "ab", "volatile.uuid": uuid, "volatile.uuid.generation": uuid,
+    "volatile.cloud-init.instance-id": uuid, "volatile.last_state.power": "STOPPED", "volatile.last_state.ready": "false",
+    "volatile.apply_template": "copy", "volatile.eth0.hwaddr": "10:66:6a:00:00:01", "volatile.eth0.host_name": "veth1",
+}
+config.update({
+    "security.nesting": "true", "volatile.idmap.base": "0", "volatile.idmap.current": ids, "volatile.idmap.next": ids,
+    "volatile.last_state.idmap": "[]", "volatile.eth0.name": "eth0",
+} if kind == "container" else {
+    "security.secureboot": "false", "volatile.vsock_id": "77", "volatile.apply_nvram": "true",
+    "volatile.vm.needs_reset": "true", "volatile.vm.rtc_offset": "0", "volatile.vm.rtc_adjustment": "0", "volatile.root.io.bus": "virtio-scsi",
+    "volatile.last_state.agent": "started",
+})
+door = {"type": "proxy", "bind": "host", "nat": "true", "listen": "tcp:127.0.0.1:3000", "connect": "tcp:0.0.0.0:3000"}
+nic = {"type": "nic", "network": "boxnet", "name": "eth0", "security.port_isolation": "true"}
+devices = {"root": {"type": "disk", "path": "/", "pool": "default", "size": "20GiB"},
+           "eth0": dict(nic, **{"ipv4.address": "10.88.0.7"}), "expose-3000": door}
+socket = {"type": "proxy", "bind": "instance", "connect": "unix:/run/crew/work.sock", "listen": "unix:/srv/crew.sock",
+          "mode": "0666", "security.uid": "1000", "security.gid": "1000"}
+if kind == "container": devices["host-socket"] = socket
+s1, s2 = ({"name": n, "config": dict(config), "devices": copy.deepcopy(devices), "profiles": ["box-profile"],
+           "expanded_config": {"raw.lxc": "of a profile"}, "stateful": False, "size": 0} for n in ("pristine", "authed"))
+i = {"architecture": "x86_64", "backups": None, "config": config, "devices": devices, "ephemeral": False,
+     "expanded_config": {"raw.lxc": "of a profile"}, "expanded_devices": {"x": {"type": "disk", "source": "/"}},
+     "name": "work", "profiles": ["box-profile"], "snapshots": [s1, s2],
+     "state": {"disk": None, "network": {"lo": {"config": {"raw.lxc": "no"}}}}, "status": "Stopped", "type": kind}
+exec(change)
+print(json.dumps(i, indent="\t", sort_keys=True, ensure_ascii=False))
+PY
+}
+export PLAIN_INSTANCE="$IWORK/plain.json"
+instance_json container "" > "$PLAIN_INSTANCE"
 
 # One realistic index writer drives both the #241 profile boundary and the
 # #160 restricted-tier reader. Incus marshals the instance beneath config;
@@ -6411,6 +6653,8 @@ CFG
 ILOG="$IWORK/import.log"
 check "import: a shimmed 'box import' runs to completion (#131)" 0 "imported work" \
   importbox "$ILOG" "$MINTED_ART"
+import_taken() { FAKE_TAKEN=1 importbox "$IWORK/taken.log" "$MINTED_ART"; }
+check "import: somebody else's box of that name is not handed over" 1 "It was left alone" import_taken
 check "import: records WHEN the box landed here, UTC ISO 8601 (#131)" 0 "" \
   import_set "$ILOG" 'user\.box\.imported\.last=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
 check "import: records WHICH box version performed the import (#131)" 0 "" \
@@ -6451,17 +6695,16 @@ check "import: ...for the VM generation too, and not the box id (#311)" 0 "" imp
 FAKE_VOLATILE=1 importbox "$IWORK/volatile.log" "$MINTED_ART" >/dev/null 2>&1
 check "import: the source's vsock CID goes (#309)" 0 "" grep -q '^incus config unset work volatile.vsock_id' "$IWORK/volatile.log"
 check "import: ...and its MAC (#309)" 0 "" grep -q '^incus config unset work volatile.eth0.hwaddr' "$IWORK/volatile.log"
-# Of a file's devices only the root disk comes along (#311): a file may be a
-# stranger's, whose names may look like what box skips.
 import_devices() {
-  FAKE_VOLATILE=1 FAKE_DEVICES=$'expose-3000\neth0\nroot\nx:root\nx:\n-hostdisk' importbox "$IWORK/devices.log" "$MINTED_ART"
+  FAKE_VOLATILE=1 FAKE_DEVICES=$'expose-3000\neth0\nhost-socket\nroot' importbox "$IWORK/devices.log" "$MINTED_ART"
 }
-check "import: takes only the root disk along, and names the rest (#311)" 0 "box: not taken along: expose-3000 eth0 x:root x: -hostdisk" import_devices
-import_odd_name() { FAKE_VOLATILE=1 FAKE_DEVICES=$'a\033[31mb' importbox "$IWORK/odd.log" "$MINTED_ART"; }
-check "import: ...without a name's control characters (#311)" 0 "not taken along: a[31mb" import_odd_name
+check "import: the doors and the host socket stay behind, and are named (#311)" 0 "box: not taken along: expose-3000 host-socket" import_devices
+import_odd_name() { FAKE_VOLATILE=1 FAKE_DEVICES=$'expose-3\033[31m' importbox "$IWORK/odd.log" "$MINTED_ART"; }
+check "import: ...without a name's control characters (#311)" 0 "not taken along: expose-3[31m" import_odd_name
 import_devices_order() {   # Incus refuses the change while the source's MAC is there
-  awk '/config unset work volatile.eth0.hwaddr/ { m = NR } /config device remove work -- expose-3000 eth0 x:root x: -hostdisk/ { d = NR }
-       /^incus start / { s = NR } END { exit !(m && d && s && m < d && d < s) }' "$IWORK/devices.log"
+  awk '/config unset work volatile.eth0.hwaddr/ { m = NR } /config device remove work -- expose-3000 host-socket $/ { d = NR }
+       /config device unset work eth0 ipv4.address/ { a = NR }
+       /^incus start / { s = NR } END { exit !(m && a && d && s && m < a && m < d && a < s && d < s) }' "$IWORK/devices.log"
 }
 check "import: ...after the source's MAC and before the start (#311)" 0 "" import_devices_order
 # A config that cannot be read is no config without them.
@@ -7023,6 +7266,124 @@ check "import: ...is not mislabeled as the box-net boundary" 1 "" \
 check "import: an artifact already on the contract is not re-homed" 1 "" \
   grep -qF 'profile assign' "$ILOG"
 
+# --- what the file configures on the host's side ----------------------------
+# Judged on what Incus made, before the first start. The file's own list is
+# plain in all of these: Incus takes the settings from another one.
+CLOG="$IWORK/foreign.log"
+carries() {   # carries <python that changes the instance> [container|virtual-machine]
+  instance_json "${2:-container}" "$1" > "$IWORK/instance.json"
+  FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" ""
+}
+calls() { grep -cE "^incus ($1) " "$CLOG" || true; }
+check "import: a container with all that box and Incus write comes in" 0 "imported work" carries ""
+check "import: ...and a VM" 0 "imported work" carries "" virtual-machine
+check "import: ...one without snapshots or devices of its own" 0 "imported work" carries "i['snapshots'] = None; i['devices'] = {}"
+check "import: ...one whose last door was closed again" 0 "imported work" \
+  carries "del devices['eth0']['ipv4.address'], devices['expose-3000'], devices['root']['size']"
+# Its doors gone, and the stamps of an import on it.
+again="config.update({'user.box.imported': 'x', 'user.box.imported.count': '1', 'user.box.imported.last.by': '0.11.0'})
+del devices['eth0']['ipv4.address'], devices['expose-3000']"
+check "import: a box that was imported comes in again" 0 "imported work" carries "$again"
+# A granted user's, past the wall: judged in their own project.
+granted() { instance_json virtual-machine "$1" > "$IWORK/instance.json"
+            SHIM_PREFIX="$RESTRICTED" FAKE_PROJECT=user-1000 FAKE_INSTANCE="$IWORK/instance.json" \
+              importbox "$CLOG" "" box-profile box-profile 1 --force; }
+check "import: a granted user's box comes in with --force" 0 "imported work" granted ""
+check "import: ...read in their project" 0 "" grep -q '^incus query /1.0/instances/work?recursion=1&project=user-1000 ' "$CLOG"
+check "import: ...and is refused like any other" 1 "device data: " granted "devices['data'] = {'type': 'disk', 'source': '/', 'path': '/host'}"
+check "import: a setting that box does not write is refused by name" 1 "  config raw.lxc" \
+  carries "config['raw.lxc'] = 'lxc.hook.pre-start=/x'; config['security.privileged'] = 'true'"
+check "import: ...all of them" 0 "  config security.privileged" cat "$CLOG.out"
+check "import: ...it was not started, nor changed" 0 "0" calls "start|config set|profile assign"
+check "import: ...and is removed again, without force" 0 "" grep -qx 'incus delete work ' "$CLOG"
+check "import: a volatile key that Incus does not stamp on a box is refused" 1 "config volatile.container.oci" \
+  carries "config['volatile.container.oci'] = 'true'"
+check "import: a host socket that is more than box writes is refused" 1 "device host-socket: " carries "devices['host-socket']['bind'] = 'host'"
+check "import: ...so is one under another name" 1 "device sock: " carries "devices['sock'] = socket"
+check "import: a host folder is refused, with what it is" 1 "device data: path=/host source=/ type=disk" \
+  carries "devices['data'] = {'type': 'disk', 'source': '/', 'path': '/host'}"
+check "import: ...also under the name of a door" 1 "device expose-1: path=/host source=/ type=disk" \
+  carries "devices['expose-1'] = {'type': 'disk', 'source': '/', 'path': '/host'}"
+check "import: ...or as the root disk" 1 "device root: " carries "devices['root']['source'] = '/'"
+check "import: a door to a socket of the host is refused" 1 "device expose-3000: " \
+  carries "door['connect'] = 'unix:/var/lib/incus/unix.socket'"
+check "import: ...so is one that opens on every address" 1 "device expose-3000: " carries "door['listen'] = 'tcp:0.0.0.0:3000'"
+check "import: an eth0 without port isolation is refused" 1 "device eth0: " carries "del devices['eth0']['security.port_isolation']"
+check "import: ...so is a second NIC" 1 "device eth1: " carries "devices['eth1'] = nic"
+check "import: a setting in a snapshot is refused, and which" 1 "snapshot authed: config raw.qemu" \
+  carries "s2['config']['raw.qemu'] = '-x'" virtual-machine
+check "import: ...so is a device there" 1 "snapshot pristine: device data: " carries "s1['devices']['data'] = {'type': 'disk', 'source': '/'}"
+check "import: ...and a profile that is not box's" 1 "snapshot authed: profile default" carries "s2['profiles'] = ['box-profile', 'default']"
+check "import: ...one that is ours is no reason" 1 "" grep -q 'profile box-profile' "$CLOG.out"
+check "import: control characters in a name are not printed" 1 "config oci.31mx" carries "config['oci.\x9b31mx'] = '1'"
+# shellcheck disable=SC2016  # $1 expands in the child shell
+check "import: ...no byte of them" 1 "" bash -c 'LC_ALL=C grep -v "—" "$1" | LC_ALL=C grep -q "[^[:print:]]"' _ "$CLOG.out"
+# Only what this run made is removed, and only when that costs nobody a disk.
+other_uuid() { FAKE_UUID=11111111-2222-4333-8444-555555555555 carries "config['raw.lxc'] = 'x'"; }
+check "import: a refused instance that is not the file's is left alone" 1 "cannot tell whether 'work' is what it imported" other_uuid
+check "import: ...no delete" 0 "0" calls delete
+no_uuid() { FAKE_UUID="" carries "config['raw.lxc'] = 'x'"; }
+check "import: ...nor when Incus names no uuid" 1 "cannot tell" no_uuid
+check "import: a disk that goes with its instance is not deleted" 1 "'dependent' disks" \
+  carries "devices['d'] = {'type': 'disk', 'pool': 'default', 'source': 'mine', 'path': '/d', 'dependent': 'true'}"
+check "import: ...no delete" 0 "0" calls delete
+undeletable() { FAKE_DELETE_FAILS=1 carries "config['security.protection.delete'] = 'true'"; }
+check "import: one that cannot be removed is said to be there" 1 "Remove it: incus delete work" undeletable
+printf '{}\n' > "$IWORK/none.json"
+unreadable() { FAKE_INSTANCE="$1" importbox "$CLOG" ""; }
+check "import: what cannot be read is not started" 1 "so it was not started" unreadable "$IWORK/none.json"
+check "import: ...nor when Incus gives no answer" 1 "so it was not started" unreadable "$IWORK/missing.json"
+check "import: ...no start at all" 0 "0" calls start
+forced() { instance_json container "config['raw.lxc'] = 'x'" > "$IWORK/instance.json"
+           FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" "" box-profile box-profile 1 --force; }
+check "import: a box that goes when it stops is refused" 1 "  ephemeral: true" carries "i['ephemeral'] = True"
+check "import: ...and one that would start from saved memory" 1 "snapshot authed: stateful: true" carries "s2['stateful'] = True"
+# The name in the file. Incus reads the one at the top level.
+named_art() { printf '%b' "$1" > "$IWORK/profile-art/backup/index.yaml"; tar -czf "$IWORK/named.tar.gz" -C "$IWORK/profile-art" backup/index.yaml; }
+decoy() { named_art 'x-note:\n  name: decoy\nname: evil\npool: default\n'
+          instance_json container "config['raw.lxc'] = 'x'" > "$IWORK/instance.json"
+          FAKE_INSTANCE="$IWORK/instance.json" importfile "$CLOG" "$IWORK/named.tar.gz"; }
+check "import: a second 'name:' in the file does not lead box to another box" 1 "config raw.lxc" decoy
+check "import: ...the one that Incus makes is the one that is read" 0 "" grep -q '^incus query /1.0/instances/evil?' "$CLOG"
+check "import: ...and box names it to Incus itself" 0 "" grep -q '^incus import .*named.tar.gz evil ' "$CLOG"
+for n in 'a\033]0;x\007' '-x' '../x' 'a b' "$(printf 'a%.0s' {1..64})"; do
+  named_art "name: $n\n"
+  check "import: a name that is none is refused (${n:0:12})" 1 "is not a name for a box" importfile "$CLOG" "$IWORK/named.tar.gz"
+  # shellcheck disable=SC2016  # $1 expands in the child shell
+  check "import: ...before Incus has it, and printed harmlessly (${n:0:12})" 1 "" bash -c 'grep "^incus import" "$1" || LC_ALL=C grep -v "—" "$1.out" | LC_ALL=C grep "[^[:print:]]"' _ "$CLOG"
+done
+named_art 'name: "on"\n'
+check "import: a name that YAML has to quote" 0 "imported on" importfile "$CLOG" "$IWORK/named.tar.gz"
+mv "$IWORK/named.tar.gz" "$IWORK/a:b.tar.gz"
+colon() { (cd "$IWORK" && importfile "$CLOG" a:b.tar.gz); }
+named_art 'name: 2nd-box\n'
+check "import: a name that begins with a digit" 0 "imported 2nd-box" importfile "$CLOG" "$IWORK/named.tar.gz"
+rm "$IWORK/named.tar.gz"
+check "import: a file with a colon in its name" 0 "imported on" colon
+named_art 'name: work\nconfig:\n  volatile.a\033]0;x\007: 1\n'
+keys_shown() { SHIM_PREFIX="$RESTRICTED" importfile "$CLOG" "$IWORK/named.tar.gz" | od -An -c | grep -c 033; }
+check "import: the keys that the restricted tier is shown are printed harmlessly" 1 "0" keys_shown
+# Ended between the import and the check.
+cut_short() { FAKE_QUERY_HANGS=1 importbox "$CLOG" "" & local p=$! i
+  for i in {1..50}; do grep -q '^incus query' "$CLOG" && break; sleep 0.1; done
+  pkill -TERM -f "$BOX import $PROFILE_ARTIFACT"; wait "$p"; }
+check "import: one that is ended before the check says what to do" 143 "ended before 'work' was checked" cut_short
+import_whole() { importbox "$CLOG" "" | grep -c "ended before"; }
+check "import: ...one that went through does not" 1 "0" import_whole
+incus_refuses() { importbox "$CLOG" "" gone box-profile | grep -c "ended before"; }
+check "import: ...nor one that Incus refused" 1 "0" incus_refuses
+# Incus's client fails, and Incus may finish: it has the name, says nothing, or
+# the client was killed while Incus still unpacks.
+import_left() { FAKE_IMPORT_ENDS="$1" FAKE_LEFT="$2" FAKE_LIST_DEAD="${3:-}" importbox "$CLOG" ""; }
+check "import: a failed one that left a 'work' says so" 1 "ended before 'work' was checked" import_left 1 work
+check "import: ...and to look whose it is before it is removed" 1 "somebody else's: incus config show work" import_left 1 work
+check "import: ...so does one where Incus does not answer" 1 "ended before 'work' was checked" import_left 1 "" 1
+check "import: ...and one whose client was killed" 1 "ended before 'work' was checked" import_left 137 ""
+check "import: --force does not skip this" 1 "config raw.lxc" forced
+escapes() { printf 'user.box.origin mint\033]0;x\007\n' > "$IWORK/esc.cfg"; box_cfg_of "$IWORK/esc.cfg"; }
+box_cfg_of() { (eval "$(sed -n '/^strip_ansi()/,/^}/p;/^box_cfg()/p' "$BOX")"; FAKE_INCUS_LOG=/dev/null FAKE_CFG="$1" PATH="$ISHIM:$PATH" box_cfg work user.box.origin | od -An -c); }
+# shellcheck disable=SC2016  # $1 expands in the child shell
+check "info: a value from a file is shown without control characters" 1 "" bash -c 'grep -q "033" <<<"$1"' _ "$(escapes)"
 rm -rf "$ISHIM" "$IWORK"
 
 rm -rf "$MSHIM" "$MWORK"
@@ -10106,14 +10467,14 @@ check "probe ledger: the extracted block is valid bash" 0 "" bash -n "$LEDGERFN"
 # script around it, so the harness supplies it, exactly as the drill does.
 led() { bash -c "set -u; findings=(); . '$LEDGERFN'; $1"; }
 # A complete run: every phase emits what it declared.
-FULL='PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=9 [D]=0 [T]=1)'
+FULL='PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=9 [X]=2 [D]=0 [T]=1)'
 
 # shellcheck disable=SC2016  # the snippet is evaluated by led(), not here
-check "probe ledger: the declared total is 99" 0 "[99]" led 'printf "[%s]" "$(ledger_declared)"'
+check "probe ledger: the declared total is 101" 0 "[101]" led 'printf "[%s]" "$(ledger_declared)"'
 # The number CONTRIBUTING and drills/README.md have quoted all along with
 # nothing checking it. If a phase gains probes, both move together or this reds.
 check "probe ledger: ...which is the contract CONTRIBUTING states" 0 "" \
-  grep -qF '99-probe' "$ROOT/CONTRIBUTING.md"
+  grep -qF '101-probe' "$ROOT/CONTRIBUTING.md"
 # The README quotes the total too, and it was the ONE copy nothing checked —
 # so it sat at "84 checks, 84 passing" through a cut that moved every other
 # copy to 81. Driven off ledger_declared() like the rest, rather than a
@@ -10160,25 +10521,25 @@ check "probe ledger: ...and the total the README advertises (#214)" 0 "" \
 # The guard's own test, on the axis the round moved it: the denominator is
 # pinned and the numerator is free, so a run that HAD a failure is reportable.
 RQPROBE="$(mktemp)"
-printf 'currently **99 checks, 98 passing**\n' > "$RQPROBE"
-check "probe ledger: ...and a run with a failure is still quotable, 98/99" 0 "" \
+printf 'currently **101 checks, 100 passing**\n' > "$RQPROBE"
+check "probe ledger: ...and a run with a failure is still quotable, 100/101" 0 "" \
   readme_quotes_the_total "$RQPROBE"
 printf 'currently **84 checks, 84 passing**\n' > "$RQPROBE"
 check "probe ledger: ...while the drift that started this, 84/84, reds" 1 "advertises 84" \
   readme_quotes_the_total "$RQPROBE"
-printf 'currently **99 checks, 101 passing**\n' > "$RQPROBE"
+printf 'currently **101 checks, 103 passing**\n' > "$RQPROBE"
 check "probe ledger: ...and so does passing more probes than exist" 1 "more probes than exist" \
   readme_quotes_the_total "$RQPROBE"
 # The second copy, which 'head -1' would have read straight past: the first
 # total is correct here and the guard must still red.
-printf 'currently **99 checks, 98 passing**\nand elsewhere **84 checks, 84 passing**\n' > "$RQPROBE"
+printf 'currently **101 checks, 100 passing**\nand elsewhere **84 checks, 84 passing**\n' > "$RQPROBE"
 check "probe ledger: ...and a second total nothing would have read reds too" 1 "quotes 2 totals" \
   readme_quotes_the_total "$RQPROBE"
 rm -f "$RQPROBE"
 
 check "probe ledger: a complete run is short in nothing" 0 "[]" \
   led "$FULL; printf '[%s]' \"\$(ledger_short)\""
-check "probe ledger: a complete run's floor is the declared total" 0 "[99]" \
+check "probe ledger: a complete run's floor is the declared total" 0 "[101]" \
   led "$FULL; printf '[%s]' \"\$(ledger_expected)\""
 
 # THE regression. A phase that never executed used to be invisible: the pass
@@ -10194,7 +10555,7 @@ check "probe ledger: overshooting a phase is not a shortfall" 0 "[]" \
 
 # A declared skip is honest — it lowers the expectation by exactly its probes
 # and says so. The whole point is that the floor is never tuned down silently.
-check "probe ledger: a declared skip lowers the floor by its probes" 0 "[87]" \
+check "probe ledger: a declared skip lowers the floor by its probes" 0 "[89]" \
   led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_expected)\""
 check "probe ledger: ...so a declared skip is not a shortfall" 0 "[]" \
   led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
@@ -10322,39 +10683,39 @@ summary_lacks() {   # 0 when the composed run does NOT say $1
   local needle="$1"; shift
   ! run_summary "$1" 2>&1 | grep -qF -e "$needle"
 }
-COMPLETE="$FULL; pass=99; fail=0"
+COMPLETE="$FULL; pass=101; fail=0"
 
-check "drill summary: a complete run reports 99/99 and EXITS 0" 0 "99/99 passed, 0 failed" \
+check "drill summary: a complete run reports 101/101 and EXITS 0" 0 "101/101 passed, 0 failed" \
   run_summary "$COMPLETE"
 
 # THE regression, end to end. Phase C never executed: 62 verdicts, none of them
 # failing, and the drill used to leave here 0 with "62 passed, 0 failed" on the
 # line an operator transcribes into drills/<version>.md as proof.
 check "drill summary: a phase that never ran EXITS NON-ZERO" 1 "the drill ran SHORT:" \
-  run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=87"
+  run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=89"
 check "drill summary: ...naming the short phase, against the full denominator" 1 \
-  "short in: C(0/12)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=87"
-check "drill summary: ...and the record carries 87/99, not a clean 87" 1 \
-  "87/99 passed, 1 failed" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=87"
+  "short in: C(0/12)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=89"
+check "drill summary: ...and the record carries 89/101, not a clean 87" 1 \
+  "89/101 passed, 1 failed" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=89"
 # The verdict names both roads to a short phase, not just the commoner one.
 check "drill summary: ...and does not diagnose 'never ran' as the only cause" 1 \
-  "or failed before emitting the rest" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=87"
+  "or failed before emitting the rest" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=89"
 
 # A DECLARED skip is the line between honest and tuned-down: same 62 verdicts,
 # but the run said which nine it was not going to emit, and why.
 check "drill summary: a declared skip lowers the floor and EXITS 0" 0 \
-  "87/87 passed, 0 failed" \
-  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=87"
+  "89/89 passed, 0 failed" \
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=89"
 check "drill summary: ...and the SKIP survives into the findings block" 0 \
   "SKIP: no isolation stack" \
-  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=87"
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=89"
 
 # The other road to non-zero: nothing short, one thing genuinely failed. Both
 # roads have to work, and the second must not be reported as the first.
 check "drill summary: a complete run with one real FAIL EXITS NON-ZERO" 1 \
-  "98/99 passed, 1 failed" run_summary "$COMPLETE; pass=98; fail=1"
+  "100/101 passed, 1 failed" run_summary "$COMPLETE; pass=100; fail=1"
 check "drill summary: ...and is not mislabelled as a short run" 0 "" \
-  summary_lacks "the drill ran SHORT:" "$COMPLETE; pass=98; fail=1"
+  summary_lacks "the drill ran SHORT:" "$COMPLETE; pass=100; fail=1"
 
 # ---------------------------------------------------------------------------
 # The record emitter (#152). drills/README.md asks a record for six things and
@@ -10756,7 +11117,7 @@ check "drill record: a tree dirtied AFTER the install records the clean ref" 0 \
 # --- the record itself ------------------------------------------------------
 # A finished drill, pinned so every field is assertable. record_collect fills
 # only what is not already set, which is what lets a test pin the world away.
-RECSTATE="PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=9 [D]=0 [M]=10 [T]=1)
+RECSTATE="PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=9 [X]=2 [D]=0 [M]=10 [T]=1)
 REC_VERSION=9.9.9; REC_DATE=2026-07-21; REC_HOST='bare Debian 13, Incus 6.0.2'
 REC_RUN_ID=drill-9.9.9-20260721-01; REC_TREE_SHA=abc1234
 REC_TREE_REF=release/9.9.9; REC_TREE_REPO=heavy-duty/box
@@ -10766,7 +11127,7 @@ emit() {   # emit <state> → the record that state produces, on stdout
   rec "$RECSTATE; $1; record_write '$RECOUT'" >/dev/null 2>&1
   cat "$RECOUT" 2>/dev/null
 }
-CLEAN='pass=99; fail=0'
+CLEAN='pass=101; fail=0'
 
 # drills/README.md:34-42 asks for six things. One check each, because a record
 # missing one of them is the hand-transcription this replaces, reintroduced.
@@ -10802,16 +11163,16 @@ record_invocation_names_a_tree() { emit "$1" | grep -qE '^`.*--(repo|ref) '; }
 check "drill record: ...and names no repo or ref in it, there being none to get wrong" \
   1 "" record_invocation_names_a_tree "$CLEAN"
 check "drill record: gives the numbers and the wall clock" 0 \
-  "**99/99 passed, 0 failed.** 41 minutes wall clock." emit "$CLEAN"
+  "**101/101 passed, 0 failed.** 41 minutes wall clock." emit "$CLEAN"
 check "drill record: carries the per-phase ledger a single total cannot say" 0 \
   "B 48/48" emit "$CLEAN"
 check "drill record: states the floor and the table's total as two facts" 0 \
-  "Probe floor: 99 expected this run; the table declares 99." emit "$CLEAN"
+  "Probe floor: 101 expected this run; the table declares 101." emit "$CLEAN"
 # DRILL_EXPECT can raise the floor above the table, and the record must not read
 # that as an error — the operator is deliberately demanding more than the table.
 check "drill record: ...which stays readable when DRILL_EXPECT raises the floor" 0 \
-  "Probe floor: 100 expected this run; the table declares 99." \
-  emit "DRILL_EXPECT=100; $CLEAN"
+  "Probe floor: 102 expected this run; the table declares 101." \
+  emit "DRILL_EXPECT=102; $CLEAN"
 # The record is pasted into a file and read months later. Escape codes in it are
 # the peculiar thing this issue found: every script emitted ANSI unconditionally.
 # Emitted here rather than read from the check above, so the assertion owns the
@@ -10833,19 +11194,19 @@ check "drill record: ...and says the judgement is the operator's to write" 0 \
 # 62 of 71 and failed none is not "62/62 passed" — and the record is precisely
 # where that fraction used to get written down as proof a release was drilled.
 check "drill record: a short run's denominator is the FLOOR, not what ran" 0 \
-  "**87/99 passed" emit "pass=87; fail=0; PHASE_RAN[C]=0"
+  "**89/101 passed" emit "pass=89; fail=0; PHASE_RAN[C]=0"
 check "drill record: ...and the short phase is named in it" 0 "C 0/12" \
-  emit "pass=87; fail=0; PHASE_RAN[C]=0"
+  emit "pass=89; fail=0; PHASE_RAN[C]=0"
 # A DECLARED skip is the honest half: the floor moves, and the record says which
 # probes were not expected and why — recorded as skipped, never as passing.
 check "drill record: a declared skip lowers the record's denominator" 0 \
-  "**87/87 passed" emit "pass=87; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  "**89/89 passed" emit "pass=89; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the skip is recorded AS a skip, beside the failures" 0 \
   "- SKIP: no isolation stack" \
-  emit "pass=87; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  emit "pass=89; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the waived probes are visible in the ledger line" 0 \
   "12 waived by declared skips" \
-  emit "pass=87; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  emit "pass=89; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: failures land in it verbatim, uncoloured" 0 "- FAIL: the boundary held open" \
   emit "pass=86; fail=1; no 'the boundary held open' >/dev/null"
 check "drill record: a clean run says so rather than leaving a bare heading" 0 \
@@ -10886,7 +11247,7 @@ run_emit() {   # run_emit <state> — EXIT STATUS is the drill's own
 }
 check "drill emit: a clean run writes the record and still EXITS 0" 0 \
   "record written:" run_emit "$CLEAN"
-check "drill emit: ...and the file on disk is the record" 0 "**99/99 passed, 0 failed.**" \
+check "drill emit: ...and the file on disk is the record" 0 "**101/101 passed, 0 failed.**" \
   cat "$RECOUT"
 check "drill emit: ...pinned to the run ID the drill announced at install time" 0 \
   "drill-9.9.9-20260721-01" cat "$RECOUT"
@@ -10904,15 +11265,15 @@ check "drill: ...and no phase header sends the operator to the closed audit" 1 "
 # before that `no` fires would put a clean sweep in the record on a short run,
 # which is the defect #153 closed.
 check "drill emit: a short run EXITS NON-ZERO with a record written" 1 \
-  "record written:" run_emit "pass=87; fail=0; PHASE_RAN[C]=0"
+  "record written:" run_emit "pass=89; fail=0; PHASE_RAN[C]=0"
 check "drill emit: ...and the record it wrote carries the shortfall, not a sweep" 0 \
   "FAIL: the drill ran SHORT:" cat "$RECOUT"
-check "drill emit: ...against the full denominator, 80/89" 0 "**87/99 passed" cat "$RECOUT"
+check "drill emit: ...against the full denominator, 80/89" 0 "**89/101 passed" cat "$RECOUT"
 check "drill emit: a short run has no unattributed summary probe" 1 "" \
   grep -q 'unattributed' "$RECOUT"
 short_ledgers_agree() {
   local out terminal emitted
-  out="$(run_emit 'pass=87; fail=0; PHASE_RAN[C]=0')"
+  out="$(run_emit 'pass=89; fail=0; PHASE_RAN[C]=0')"
   terminal="$(printf '%s\n' "$out" | grep '^  probes')"
   # shellcheck disable=SC2016
   emitted="$(sed -n '/^```$/,/^```$/p' "$RECOUT" | grep '^  probes')"

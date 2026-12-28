@@ -743,14 +743,24 @@ does not promise migration across box releases. Everything `incus import`
 restores is the artifact's truth (disk, config, snapshots); what box re-stamps
 on import is _this_ host's truth — the `user.box=1` boundary tag, the
 `box-profile` placement when every profile named by the artifact already exists
-on this host, and a fresh machine identity, the same move a clone gets. Of the
-devices only the root disk is taken along; import names the ones it leaves
-behind, such as the doors of `box expose` or a disk that was added. If the
-artifact names a profile this host lacks, Incus refuses it before box is
-consulted. An imported box can therefore never collide with the box it was
+on this host, and a fresh machine identity, the same move a clone gets. The
+doors of `box expose` and the host socket of `box socket` stay behind, and
+import names them. If the artifact names a profile this host lacks, Incus
+refuses it before box is consulted. An imported box can therefore never collide with the box it was
 exported from, unless you restore a snapshot that came with it. Import also
 refuses a name any existing instance already holds.
 `--instance-only` exports the live state without the snapshots.
+
+**What an import trusts.** Before the first start, box checks what the file
+configures on the host's side, in the box and in each of its snapshots. Only
+what box writes itself and what Incus stamps may be there. A shared host folder,
+a `raw.lxc` key, a second network card or a snapshot with a profile that is not
+`box-profile` is refused by name, and the import is removed again. The box itself
+is put on `box-profile`, whatever profile the file names. There is no override:
+take it off your own box before `box export`, and add it again after the import. What is
+_inside_ the box stays its maker's: programs, users, keys and whatever runs at
+boot. Import a stranger's file as you would run their program in a box, and give
+it no logins.
 
 **The file is a credential.** A box's disk carries everything inside it —
 agent logins, git PATs, SSH keys, shell history. Export scrubs nothing (a
@@ -1135,7 +1145,7 @@ drill installs the whole stack, mints the seed cold (box has one since
 0.11.0, #288), snapshots and
 clones, probes every boundary from inside the boxes, opens and shuts the
 `expose` door (and checks the contract survives it), and removes what it
-minted — currently **99 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, #309 two on the ways to a program on the host, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
+minted — currently **101 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, #309 two on the ways to a program on the host, #334 two on export and import, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
 history, including every trap that fooled a run into a wrong verdict.
 
 ### Run the drill yourself
