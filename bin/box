@@ -329,6 +329,8 @@ EXIT STATUS
   3, 4  'box wait-ready', and the wait of start, restart and restore:
         not ready in time; stopped or failed
   3     'box updates now' too: a session is open, so the build waits
+  119   'box exec', 'shell' and 'root': Incus stopped or restarted meanwhile, so
+        how the command ended is not known. Otherwise theirs is the command's own
 
 THE MODEL
   A box carries NO credentials — and a fresh box carries no tooling to hold
@@ -673,6 +675,9 @@ will read your command's flags as its own.
 
   box exec work -- uname -a
   box exec --user ops work -- id
+
+The exit status is the command's own, or 119 when Incus stopped or restarted
+meanwhile: how the command ended is not known then, and it may still be running.
 
 A blank box carries the seed and nothing else, so anything else — git, gh, an
 agent CLI — runs here only once you have converged it onto the box.
@@ -3507,12 +3512,51 @@ require_guest_user() {
   local have; have="$(box_regular_users "$1" | tr '\n' ' ')"
   usage_error "no user '$3' in $2 — ${have:+it has: ${have% }}${have:-it has no users but root (box creates none; a role does when you converge)}"
 }
+# Incus's client ends with 0 when Incus stops or restarts under it, and with 1 when
+# Incus crashes (#337). So these two are believed only when the Incus of before is
+# still there and is not stopping. A command that ended by itself in that moment
+# counts as unknown too: nobody can tell.
+#
+# Local: systemd's id of this run of the service, for a few milliseconds. At a shutdown
+# of the host incus-startup.service stops first, and ends the sessions. A remote has to
+# be asked itself; one that is stopping still answers, but refuses a new session.
+INCUS_RUN="/run/systemd/units/invocation:incus.service"
+incus_run() {
+  local said
+  if [ -z "$remote" ]; then readlink "$INCUS_RUN"; return; fi
+  said="$(bounded 15 incus query "$remote/1.0" </dev/null 2>/dev/null)" && grep '"server_pid"' <<<"$said"
+}
+incus_stayed() {   # $1 = what incus_run said before
+  local said states
+  [ -n "$1" ] || return 0   # no way to tell
+  if [ -n "$remote" ]; then
+    said="$(bounded 15 incus exec "$inst" -- true 2>&1 >/dev/null </dev/null)" || true
+    [[ "$said" != *"shutting down"* ]] || return 1
+  else
+    states="$(systemctl is-active incus.service incus-startup.service)" || true
+    [[ "$states" == active* && "$states" != *deactivating* ]] || return 1
+  fi
+  [ "$(incus_run)" = "$1" ]
+}
+# 119: nothing common ends with it. 5, box's next one, is what pytest and curl use, 64
+# to 78 are sysexits.h, 120 is Python's, and 123 and up are xargs, timeout and the shells.
+session() {   # session <command...>: in the box, with the caller's stdin and stdout
+  local run rc=0
+  run="$(incus_run)" || run=""
+  incus exec "$inst" -- "$@" || rc=$?
+  case "$rc" in
+    0|1) incus_stayed "$run" || {
+      echo "box: Incus stopped or restarted meanwhile, which ends the connection. How the command ended is not known, and it may still be running in ${args[0]} (exit 119)" >&2
+      rc=119; } ;;
+  esac
+  return "$rc"
+}
 cmd_shell() {
   if [ -n "$user" ]; then
     require_guest_user "$inst" "${args[0]}" "$user"
     # runuser (util-linux, in every image) rather than sudo: a role that keeps
     # its tenant sudo-less may remove sudo entirely, and --user must not break.
-    incus exec "$inst" -- runuser -l "$user"
+    session runuser -l "$user"
     return
   fi
   # A hint, never a switch: when exactly one regular user exists (a converged
@@ -3522,9 +3566,9 @@ cmd_shell() {
   if [ -n "$people" ] && [ "$(printf '%s\n' "$people" | wc -l)" -eq 1 ]; then
     echo "box: entering as root; this box has user $people (--user $people)" >&2
   fi
-  incus exec "$inst" -- bash -l
+  session bash -l
 }
-cmd_root()  { incus exec "$inst" -- bash -l; }
+cmd_root()  { session bash -l; }
 # sudo -i joins its command argv into one shell string. In that join, a
 # backslash-newline becomes a shell continuation and silently deletes the
 # newline from a multi-line `box exec` payload (#169). Keep the login
@@ -3532,9 +3576,9 @@ cmd_root()  { incus exec "$inst" -- bash -l; }
 cmd_exec() {
   if [ -n "$user" ]; then
     require_guest_user "$inst" "${args[0]}" "$user"
-    incus exec "$inst" -- runuser -u "$user" -- env SHELL="$guest_shell" bash -lc 'cd ~ && exec "$@"' _ "${args[@]:1}"
+    session runuser -u "$user" -- env SHELL="$guest_shell" bash -lc 'cd ~ && exec "$@"' _ "${args[@]:1}"
   else
-    incus exec "$inst" -- bash -lc 'cd ~ && exec "$@"' _ "${args[@]:1}"
+    session bash -lc 'cd ~ && exec "$@"' _ "${args[@]:1}"
   fi
 }
 

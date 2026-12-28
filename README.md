@@ -214,9 +214,8 @@ box updates now --force   # install at once and end the sessions
   A program that knows stops handing out work, waits for its sessions to end, and
   runs `box updates now`.
 - A session opened between the look and the restart, some seconds, still ends.
-- **An ended session can look like a finished one**: `box exec` may exit 0, and its
-  command may go on running in the box. Do not read its exit code as the command's
-  after `now --force`.
+- A `box exec` or `box shell` that is ended so exits with 119, and its command may go
+  on running in the box ([#337](https://github.com/heavy-duty/box/issues/337)).
 - The host that is always busy gets Incus's fixes late, until somebody makes room.
 
 The files are:
@@ -808,6 +807,11 @@ wrong. `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed
 for 30 seconds, and so do `box start`, `restart` and `restore`, which wait up to 300
 seconds for a box that they started (`--no-wait`: not at all); `setup-host` and `install.sh` use `3` for a host that is not ready yet;
 `uninstall --everything` uses `3` for something in Incus that box did not make.
+`box exec` and `box shell` give the command's own status, or `119` when Incus stopped
+or restarted meanwhile: then nobody knows how the command ended, and it may still be
+running in the box. A command that ends in the same moment gives `119` too. Not seen
+is an admin who ends the session with `incus operation delete` or
+`incus admin shutdown`: that still reads as `0`.
 
 The three lifecycle verbs also take `all` where a box name goes — `box
 restart all`, `box start all`, `box down all`. `all` means exactly the boxes

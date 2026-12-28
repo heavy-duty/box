@@ -284,7 +284,7 @@ rm -rf "$CKWORK"
 # marker files.
 # ---------------------------------------------------------------------------
 EXECFN="$(mktemp)"
-awk '/^cmd_exec\(\) \{/,/^\}/' "$BOX" > "$EXECFN"
+awk '/^(session|incus_run|incus_stayed|cmd_exec)\(\) \{/,/^\}/' "$BOX" > "$EXECFN"
 check "box exec: cmd_exec extracted (guards the grep)" 0 "exec \"\$@\"" cat "$EXECFN"
 check "box exec: extracted function is valid bash" 0 "" bash -n "$EXECFN"
 check "box exec: command argv never rides sudo -i" 1 "" grep -q -- ' -i ' "$EXECFN"
@@ -304,7 +304,7 @@ exec_fixture() { # exec_fixture <command> [arg...]
       shift 6
       "$@"
     }
-    inst=fixture; user=fixture-user
+    inst=fixture; user=fixture-user remote="" INCUS_RUN=/nonexistent
     args=(fixture "$@")
     cmd_exec
   ' "$EXECFN" "$@"
@@ -320,7 +320,7 @@ exec_root_fixture() {
       shift 3
       "$@"
     }
-    inst=fixture; user=""
+    inst=fixture; user="" remote="" INCUS_RUN=/nonexistent
     args=(fixture "$@")
     cmd_exec
   ' "$EXECFN" "$@"
@@ -347,6 +347,58 @@ check "box exec (root default): plain argv remains separate" 0 "one argument" \
   exec_root_fixture printf '%s\n' "one argument"
 rm -rf "$EXEC_STATE"
 rm -f "$EXECFN"
+
+# --- Incus goes away under a session (#337) ----------------------------------
+# FAKE_MEANWHILE is what happens to Incus before its client ends with FAKE_RC. The
+# link is systemd's id of the service's run; 'pid' is what a remote answers.
+IR="$(mktemp -d)"
+cat > "$IR/incus" <<'SHIM'
+#!/usr/bin/env bash
+case "$*" in
+  "config get --expanded "*) echo 1 ;;
+  "exec lab:work -- true") [ ! -e "$IR/stopping" ] || { echo "Error: Incus is shutting down" >&2; exit 1; } ;;
+  "exec "*"getent passwd"*) echo "ann:x:1000:1000::/home/ann:/bin/bash" ;;
+  "exec "*)
+    case "${FAKE_MEANWHILE:-}" in
+      restart) ln -sfn two "$IR/run"; echo 2 > "$IR/pid" ;;
+      stop) printf 'deactivating\nactive\n' > "$IR/stopping" ;;
+      shutdown) printf 'active\ndeactivating\n' > "$IR/stopping" ;;
+    esac
+    if [ -n "${FAKE_CAT:-}" ]; then cat; fi
+    exit "${FAKE_RC:-0}" ;;
+  "query lab:/1.0") printf '{\n\t"server_pid": %s,\n}\n' "$(cat "$IR/pid")" ;;
+esac
+SHIM
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\necho "$*" >> "$IR/asked"\nif [ -e "$IR/stopping" ]; then cat "$IR/stopping"; exit 3; fi\nprintf "active\\nactive\\n"\n' > "$IR/systemctl"
+chmod +x "$IR/incus" "$IR/systemctl"
+sed "s|^INCUS_RUN=.*|INCUS_RUN=$IR/run|" "$BOX" > "$IR/box"; chmod +x "$IR/box"
+under() {   # under [VAR=val ...] -- <box args...>
+  local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  rm -f "$IR/stopping" "$IR/asked"; ln -sfn one "$IR/run"; echo 1 > "$IR/pid"
+  env IR="$IR" PATH="$IR:$PATH" "${e[@]+"${e[@]}"}" "$IR/box" "$@" 2>&1
+}
+for how in restart stop; do
+  for c in "exec work -- job" "exec --user ann work -- job" "shell work" "shell --user ann work" "root work" "exec --remote lab work -- job"; do
+    # shellcheck disable=SC2086  # words of a command line
+    check "box $c: a $how of Incus is no success (#337)" 119 "may still be running in work" under FAKE_MEANWHILE=$how -- $c
+  done
+done
+check "box exec: ...nor is a shutdown of the host, where Incus itself still runs (#337)" 119 "may still be running" \
+  under FAKE_MEANWHILE=shutdown -- exec work -- job
+check "box exec: ...nor the command's 1, which Incus's client gives after a crash (#337)" 119 "may still be running" \
+  under FAKE_MEANWHILE=restart FAKE_RC=1 -- exec work -- job
+check "box exec: a status that only the command can have is kept (#337)" 7 "" under FAKE_MEANWHILE=restart FAKE_RC=7 -- exec work -- job
+quiet() { local o rc=0; o="$(under "$@")" || rc=$?; [ -z "$o" ] || echo "SAID: $o"; return "$rc"; }
+check "box exec: 0 stays 0 while Incus stays (#337)" 0 "" quiet -- exec work -- job
+check "box exec: ...and 1 stays 1 (#337)" 1 "" quiet FAKE_RC=1 -- exec work -- job
+check "box exec --remote: ...there too (#337)" 0 "" quiet -- exec --remote lab work -- job
+under FAKE_RC=7 -- exec work -- job
+check "box exec: another status costs no question (#337)" 1 "" test -e "$IR/asked"
+exec_bytes() { head -c 300000 /dev/urandom > "$IR/in"; under FAKE_CAT=1 -- exec work -- job < "$IR/in" > "$IR/out"; cmp "$IR/in" "$IR/out"; }
+check "box exec: stdin and stdout stay the command's, byte for byte (#337)" 0 "" exec_bytes
+check "help: names 119 (#337)" 0 "119 " "$BOX" help
+rm -rf "$IR"
 
 # ---------------------------------------------------------------------------
 # A shim `id` on PATH: lets us drive install.sh's DEST branch with a canned uid +
