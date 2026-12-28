@@ -3079,6 +3079,8 @@ cat > "$CSHIM/incus" <<'SHIM'
 [ -n "${FAKE_INCUS_LOG:-}" ] && printf 'incus %s\n' "$*" >> "$FAKE_INCUS_LOG"
 case "$*" in
   "config get work user.box"|"config get --expanded work user.box") echo 1 ;;
+  "--debug monitor "*) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
+  "list "*"--columns s,user.box,user.box.id") echo RUNNING,1, ;;
   "list ^work\$ --format csv --columns n,volatile.uuid") echo work,u-1 ;;
   "exec work -- bash -l")
     if [ "${FAKE_ROOT_STOPPED:-0}" = 1 ]; then
@@ -3748,7 +3750,9 @@ check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
 rm -rf "$RDIR"
 
 # --- wait-ready (#310) ------------------------------------------------------
-# The stub answers 'exec … true' from the FAKE_AGENT_AFTER'th try on, and
+# The stub's agent is up from the FAKE_AGENT_AFTER'th look at the state on; until then
+# the box is in FAKE_STATE. Its stream tells of the box every 0.1 seconds, or with
+# FAKE_EVENT_AT once, that many seconds after its start (#339). It answers
 # is-system-running from FAKE_SYSTEM, a word a call, the last one staying.
 WRDIR="$(mktemp -d)"
 cat > "$WRDIR/incus" <<'SHIM'
@@ -3759,18 +3763,33 @@ case "$*" in
     if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
     [ -z "${FAKE_REFUSED:-}" ] || exit 1
     echo "${FAKE_TAG-1}" ;;
-  "list ^work$ --format csv --columns n,user.box")
+  "--debug monitor --type=lifecycle --format json")
+    [ "$(grep -c '^--debug' "$WRLOG")" -gt "${FAKE_REFUSED:-0}" ] || { echo "Error: no $(printf '\033')[1mdaemon"; exit 1; }
+    [ -z "${FAKE_MONITOR_HANGS:-}" ] || exec sleep 30
+    echo $$ >> "$WRLOG.monitors"
+    echo "level=debug msg=\"${FAKE_CONNECTED:-Connected to the websocket}: ws://unix.socket/1.0/events\""
+    said() { echo "{\"metadata\":{\"action\":\"instance-$1\",\"name\":\"$2\",\"source\":\"/1.0/instances/$2\"}}"; }
+    if [ -n "${FAKE_EVENT_AT:-}" ]; then
+      said agent-started work2; said exec work
+      /bin/sleep "$FAKE_EVENT_AT"; : > "$WRLOG.up"; [ -n "${FAKE_NO_EVENT:-}" ] || said agent-started work; exec sleep 30
+    fi
+    while /bin/sleep 0.1; do said agent-started work; done ;;
+  "list ^work$ --format csv --columns s,user.box,user.box.id")
     if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
-    [ "$(grep -c 'n,user.box$' "$WRLOG")" -gt "${FAKE_REFUSED:-0}" ] || exit 1
     [ -z "${FAKE_WARNS:-}" ] || { trap 'echo "Warning: old client" >&2' EXIT; }
     /bin/sleep "${FAKE_LIST_SLOW:-0}"
-    [ -n "${FAKE_ABSENT:-}" ] || echo "work,${FAKE_TAG-1}" ;;
-  "list "*) case "${FAKE_STATE:-RUNNING}" in
-      GONE) ;; DEAD) printf 'a warning\nError: no \033[1mdaemon\n' >&2; exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
-      *) echo "${FAKE_STATE:-RUNNING}" ;; esac ;;
-  "exec work -- true")
-    if [ "$(grep -cx 'exec work -- true' "$WRLOG")" -le "${FAKE_AGENT_HANGS:-0}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
-    [ "$(grep -cx 'exec work -- true' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ;;
+    [ -z "${FAKE_ABSENT:-}" ] || exit 0
+    if [ "$(grep -c 'user.box.id$' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ]; then echo "RUNNING,${FAKE_TAG-1},"; exit; fi
+    case "${FAKE_STATE:-RUNNING}" in
+      GONE) [ "$(grep -c 'user.box.id$' "$WRLOG")" -gt 1 ] || echo RUNNING,1, ;;
+      DEAD) printf 'a warning\nError: no \033[1mdaemon\n' >&2; exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
+      *) echo "${FAKE_STATE:-RUNNING},${FAKE_TAG-1}," ;; esac ;;
+  "list "*) echo "${FAKE_STATE:-RUNNING}" ;;
+  "file pull work/etc/passwd /dev/stdout")
+    n="$(grep -c '^file pull' "$WRLOG")"
+    if [ "$n" -le "${FAKE_AGENT_HANGS:-0}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
+    { [ -z "${FAKE_EVENT_AT:-}" ] || [ -e "$WRLOG.up" ]; } && [ "$(grep -c 'user.box.id$' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ||
+      { off="VM agent isn't currently running"; echo "Error: Failed getting instance SFTP connection: ${FAKE_PULL_SAYS:-$off}" >&2; exit 1; } ;;
   "exec work -- systemctl is-system-running --wait")
     # shellcheck disable=SC2206
     w=(${FAKE_SYSTEM:-running}); n="$(grep -c is-system-running "$WRLOG")"
@@ -3782,22 +3801,52 @@ case "$*" in
 esac
 SHIM
 chmod +x "$WRDIR/incus"
-sed 's/SECONDS - down)) -ge 30/SECONDS - down)) -ge 1/; s/left < 15 ? left : 15/left < 5 ? left : 5/; s/bounded 15 /bounded 4 /' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
+# shellcheck disable=SC2016  # bin/box's
+sed 's/rest=$((30 - /rest=$((1 - /; s/left < 15 ? left : 15/left < 5 ? left : 5/; s/bounded 15 /bounded 4 /' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
 wready() {   # wready [VAR=val ...] -- [flags]
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
-  : > "$WRDIR/log"
+  : > "$WRDIR/log"; rm -f "$WRDIR/log.up"
   env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "${e[@]+"${e[@]}"}" "$WRDIR/box" wait-ready work "$@" </dev/null 2>&1
 }
 wr_lacks() { ! grep -q -- "$1" "$WRDIR/log"; }
 check "wait-ready: a box that takes exec is ready (#310)" 0 "ready: work" wready --
 check "wait-ready: ...and its boot was not asked about (#310)" 0 "" wr_lacks is-system-running
 check "wait-ready: one whose agent answers later is waited for (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=3 --
-check "wait-ready: ...asked until then (#310)" 0 "3" grep -cx 'exec work -- true' "$WRDIR/log"
+check "wait-ready: ...asked until then (#310)" 0 "3" grep -c 'user.box.id$' "$WRDIR/log"
+check "wait-ready: ...and never with an exec, which can crash Incus (#339)" 0 "" wr_lacks '^exec'
+wr_event() { local t=$SECONDS; wready FAKE_EVENT_AT=3 -- --timeout 20 && [ $((SECONDS - t)) -le 8 ]; }
+check "wait-ready: an agent that starts is heard of, not asked for (#339)" 0 "ready: work" wr_event
+check "wait-ready: ...one look before the event and one after it, whatever else happens (#339)" 0 "2" grep -c 'user.box.id$' "$WRDIR/log"
+check "wait-ready: ...on one stream (#339)" 0 "1" grep -c '^--debug monitor' "$WRDIR/log"
+wr_missed() { local t=$SECONDS; wready FAKE_EVENT_AT=3 FAKE_NO_EVENT=1 FAKE_PULL_SAYS="connection reset by peer" -- --timeout 40 && [ $((SECONDS - t)) -le 12 ]; }
+wr_order() { grep -m2 -oE '^(--debug|list)' "$WRDIR/log" | paste -sd,; }
+check "wait-ready: ...that stands before the first look (#339)" 0 "--debug,list" wr_order
+wr_monitors() {   # what is left of the streams a moment later
+  local p i n; for i in {1..30}; do
+    n=0; while read -r p; do if kill -0 "$p" 2>/dev/null; then n=$((n + 1)); fi; done < "$WRDIR/log.monitors"
+    [ "$n" -gt 0 ] || break; /bin/sleep 0.1
+  done; [ -s "$WRDIR/log.monitors" ] || n="0, but none was opened"; echo "left $n;"
+}
+check "wait-ready: ...which is gone with box (#339)" 0 "left 0;" wr_monitors
+wr_kill9() {
+  local p; : > "$WRDIR/log.monitors"; : > "$WRDIR/log"; rm -f "$WRDIR/log.up"
+  env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_EVENT_AT=20 "$WRDIR/box" wait-ready work </dev/null >/dev/null 2>&1 & p=$!
+  for _ in {1..100}; do ! grep -q '^file' "$WRDIR/log" || break; /bin/sleep 0.1; done
+  kill -9 "$p"; wait "$p" 2>/dev/null; wr_monitors
+}
+check "wait-ready: ...also after a kill -9 (#339)" 0 "left 0;" wr_kill9
+check "wait-ready: a stream that words its first line differently is used all the same, later (#339)" 0 "ready: work" \
+  wready FAKE_CONNECTED=Subscribed FAKE_EVENT_AT=7 -- --timeout 20
+check "wait-ready: ...the same stream (#339)" 0 "1" grep -c '^--debug monitor' "$WRDIR/log"
+check "wait-ready: an agent whose stop Incus missed has no event when it starts, and is found all the same (#339)" 0 "ready: work" wr_missed
+check "wait-ready: an Incus whose stream hangs is exit 3 in time (#339)" 3 "within 2 seconds (Incus did not answer)" \
+  wready FAKE_MONITOR_HANGS=1 -- --timeout 2
 check "wait-ready: one call that hangs is given up, and the next one answers (#310)" 0 "ready: work" wready FAKE_AGENT_HANGS=1 -- --timeout 20
 check "wait-ready: ...within the time that was asked for, when that is shorter (#310)" 3 "within 2 seconds" wready FAKE_AGENT_HANGS=9 -- --timeout 2
 check "wait-ready: time running out is exit 3 (#310)" 3 "not ready within 1 seconds" wready FAKE_AGENT_AFTER=99 -- --timeout 1
 check "wait-ready: a box that is stopped is exit 4 (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED --
-check "wait-ready: ...so is one in error (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --
+check "wait-ready: ...so is one that an error has paused, with what to do (#339)" 4 "Make room there, then: box incus work -- resume {}" \
+  wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --
 check "wait-ready: ...and it was not started (#310)" 0 "" wr_lacks '^start'
 check "wait-ready: a box still stopped when a short time runs out is 3, and the message says so (#310)" 3 "within 3 seconds (it is stopped or failed)" \
   env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_AFTER=99999 FAKE_STATE=STOPPED "$BOX" wait-ready work --timeout 3
@@ -3811,8 +3860,8 @@ check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310
 mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
 #!/bin/sh
 case "$*" in
-  'list lab: ^work$ '*user.box) echo work,1 ;;
-  'list lab: ^work$ '*) echo STOPPED ;;
+  '--debug monitor lab: '*) echo "Connected to the websocket"; exec sleep 30 ;;
+  'list lab: ^work$ '*) echo STOPPED,1, ;;
   "exec "*) exit 1 ;;
   "config get "*) echo 1 ;;
 esac
@@ -3826,6 +3875,8 @@ check "wait-ready --booted: a degraded system has booted, and is named (#310)" 0
   wready FAKE_SYSTEM=degraded -- --booted
 check "wait-ready --booted: a guest that reboots meanwhile is waited for again (#310)" 0 "ready: work" \
   wready FAKE_SYSTEM="CUT running" -- --booted
+wr_nobus() { local t=$SECONDS; wready FAKE_EVENT_AT=0 FAKE_SYSTEM="CUT running" -- --booted --timeout 40 && [ $((SECONDS - t)) -le 10 ]; }
+check "wait-ready --booted: ...soon, where no event comes: a container's systemd that is not up yet (#339)" 0 "ready: work" wr_nobus
 check "wait-ready --booted: a system that never gets there is exit 3, with its word (#310)" 3 "its system says: maintenance" \
   wready FAKE_SYSTEM=maintenance -- --booted --timeout 3
 wr_word() { wready FAKE_SYSTEM="$1" -- --booted --timeout 3; }
@@ -3873,6 +3924,7 @@ check "wait-ready --booted: ^C ends the call that waits for the boot (#310)" 0 "
   wr_stopped INT FAKE_SYSTEM=MUTE -- --booted
 check "wait-ready --booted: ...so does TERM (#310)" 0 "asked 1, exit 143, left 0" wr_stopped TERM FAKE_SYSTEM=MUTE -- --booted
 wr_bounded() {   # an Incus that never answers, against --timeout 2: 'timeout' would give 124
+  : > "$WRDIR/log"
   timeout 20 env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "$@" "$WRDIR/box" wait-ready work --timeout 2 </dev/null 2>&1
 }
 check "wait-ready: an Incus that hangs on the first question is exit 3 in time (#310)" 3 "within 2 seconds (Incus did not answer: box: 'incus list' was ended" \
@@ -3887,7 +3939,7 @@ check "wait-ready: TERM ends the call for the state too (#310)" 0 "asked 1, exit
   wr_stopped TERM FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG --
 mkdir "$WRDIR/l" "$WRDIR/none"; LONG="$(printf 'a%.0s' {1..63})"
 # shellcheck disable=SC2016  # expands in the stub
-printf '#!/bin/sh\ncase "$1" in list) echo "%s,1" ;; esac\n' "$LONG" > "$WRDIR/l/incus"; chmod +x "$WRDIR/l/incus"
+printf '#!/bin/sh\ncase "$*" in *monitor*) echo "Connected to the websocket"; exec sleep 9 ;; *"^%s$ "*) echo RUNNING,1, ;; esac\n' "$LONG" > "$WRDIR/l/incus"; chmod +x "$WRDIR/l/incus"
 check "wait-ready: a name of 63 characters, Incus's longest, is found (#310)" 0 "ready: $LONG" \
   env PATH="$WRDIR/l:$PATH" "$BOX" wait-ready "$LONG" --timeout 3
 ln -s /usr/bin/* "$WRDIR/none/"; rm -f "$WRDIR/none/incus"
@@ -3896,7 +3948,7 @@ check "wait-ready: no incus command ends it at once (#310)" 1 "there is no incus
 check "wait-ready: somebody else's instance is refused (#310)" 1 "no such box: work" wready FAKE_TAG= --
 check "wait-ready: ...and a name that the list does not have (#310)" 1 "no such box: work" wready FAKE_ABSENT=1 --
 check "wait-ready: an Incus that refuses the connection first is waited for (#310)" 0 "ready: work" wready FAKE_REFUSED=2 --
-check "wait-ready: ...and one that never takes it is exit 3, not 'no such box' (#310)" 3 "(Incus did not answer)" \
+check "wait-ready: ...and one that never takes it is exit 3, not 'no such box' (#310)" 3 "(Incus did not answer: Error: no [1mdaemon)" \
   wready FAKE_REFUSED=999 -- --timeout 2
 check "wait-ready: an empty --timeout is refused (#310)" 2 "--timeout needs a value" wready -- --timeout ""
 check "wait-ready: no name is a usage error (#310)" 2 "usage: box wait-ready" "$BOX" wait-ready
@@ -3913,7 +3965,7 @@ started() {   # started [VAR=val ...] -- <box args...>
   : > "$WRDIR/log"
   env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "${e[@]+"${e[@]}"}" "$WRDIR/box" "$@" </dev/null 2>&1
 }
-asked() { grep -cx 'exec work -- true' "$WRDIR/log"; }
+asked() { grep -c 'user.box.id$' "$WRDIR/log"; }
 for c in "start work" "restart work" "restore work s1 --force"; do
   # shellcheck disable=SC2086  # words of a command line
   check "$c: returns when box exec works (#336)" 0 "ready: work" started FAKE_AGENT_AFTER=2 -- $c
@@ -3951,11 +4003,13 @@ in=""; [ "$(readlink "/proc/$$/fd/0")" != "$(cat "$HS/pipe" 2>/dev/null)" ] || i
 printf '%s\n' "$*$in" >> "$HS/log"
 case "$*" in
   "config get --expanded "*) echo 1 ;;
+  "--debug monitor "*) echo "Connected to the websocket"; exec sleep 30 ;;
+  "file pull "*) [ -z "${FAKE_MUTE:-}" ] ;;
+  "list "*"--columns s,user.box,user.box.id") echo "RUNNING,1," ;;
   "list "*"--columns t") echo "${FAKE_TYPE:-VIRTUAL-MACHINE}" ;;
   "list "*"--columns s") echo "${FAKE_STATE:-RUNNING}" ;;
   "list "*"--columns nstS") printf 'one,RUNNING,VIRTUAL-MACHINE,0\ntwo,RUNNING,VIRTUAL-MACHINE,0\n' ;;
   "list "*volatile.uuid) echo "work,u1" ;;
-  "exec "*" -- true") [ -z "${FAKE_MUTE:-}" ] ;;
   "exec "*"getent passwd"*) echo "ann:x:1000:1000::/home/ann:/bin/bash" ;;
   "exec "*"echo d; else echo f"*) echo f ;;
   "exec "*mktemp*) echo /root/.box-cp.x ;;
@@ -3968,13 +4022,13 @@ hears() {   # hears [VAR=val ...] -- <box args...>: box, then the calls that mat
   env HS="$HS" PATH="$HS:$PATH" "${e[@]+"${e[@]}"}" "$BOX" "$@" </dev/null >/dev/null 2>&1 || rc=$?
   grep -oE '^(stop|restart|exec [a-z:]+ -- (true|systemctl)).*' "$HS/log" | paste -sd,; return "$rc"
 }
-LOGIND="systemctl start systemd-logind.service"
-check "down: a VM's login service is up before the button is pressed (#338)" 0 "exec work -- true,exec work -- $LOGIND,stop work" hears -- down work
-check "restart: ...there too (#338)" 0 "exec work -- true,exec work -- $LOGIND,restart work" hears -- restart work --no-wait
-check "down all: ...for each box (#338)" 0 "exec one -- $LOGIND,stop one,exec two -- true,exec two -- $LOGIND,stop two" hears -- down all
-check "down --remote: ...on that remote (#338)" 0 "exec lab:work -- $LOGIND,stop lab:work" hears -- down work --remote lab
 is_just() { local want="$1" got; shift; got="$("$@")"; echo "$got"; [ "$got" = "$want" ]; }
-check "down: a guest that does not answer is stopped as it is (#338)" 0 "" is_just "exec work -- true,stop work" hears FAKE_MUTE=1 -- down work
+LOGIND="systemctl start systemd-logind.service"
+check "down: a VM's login service is up before the button is pressed (#338)" 0 "" is_just "exec work -- $LOGIND,stop work" hears -- down work
+check "restart: ...there too (#338)" 0 "exec work -- $LOGIND,restart work" hears -- restart work --no-wait
+check "down all: ...for each box (#338)" 0 "exec one -- $LOGIND,stop one,exec two -- $LOGIND,stop two" hears -- down all
+check "down --remote: ...on that remote (#338)" 0 "exec lab:work -- $LOGIND,stop lab:work" hears -- down work --remote lab
+check "down: a guest that does not answer is stopped as it is, without an exec (#338, #339)" 0 "" is_just "stop work" hears FAKE_MUTE=1 -- down work
 check "down --force: asks nothing of the guest (#338)" 0 "" is_just "stop --force work" hears -- down work --force
 check "down all --force: ...neither (#338)" 0 "" is_just "stop --force one,stop --force two" hears -- down all --force
 check "down: ...nor of a container (#338)" 0 "" is_just "stop work" hears FAKE_TYPE=CONTAINER -- down work
@@ -4217,6 +4271,8 @@ case "$*" in
   "config show "*) printf 'config:\n  connect: no\ndevices:\n  other:\n    connect: tcp:x\n'; dev "${FAKE_HAS:-}"; echo 'name: work' ;;
   "exec work -- sh -c "*) exit "${FAKE_TAKEN:-0}" ;;
   "list --all-projects "*) [ -z "${FAKE_LIST_FAILS:-}" ] || exit 1; printf 'idle,default,\n%s\n' "${FAKE_OTHERS:-}" ;;
+  "--debug monitor "*) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
+  "list "*"--columns s,user.box,user.box.id") echo RUNNING,1, ;;
   "list "*"columns t") echo "${FAKE_TYPE-CONTAINER}" ;;
   "list "*"columns s") echo "${FAKE_STATE-RUNNING}" ;;
   "list user."*) [[ "$*" != *user.box=1* ]] || echo work,RUNNING,CONTAINER,0 ;;
@@ -4670,6 +4726,8 @@ case "$*" in
   "config device get "*) printf '%s\n' "${FAKE_ROOT_SIZE-}" ;;
   "config show "*)       printf '%s\n' "${FAKE_SHOW-}"; exit "${FAKE_SHOW_RC:-0}" ;;
   *"--columns nstS") printf '%s\n' "${FAKE_ROW-}" ;;
+  "--debug monitor "*) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
+  *"--columns s,user.box,user.box.id") echo RUNNING,1, ;;
   *"--columns t")    printf '%s\n' "${FAKE_TYPE-}" ;;
   *"--columns 4")    echo '10.1.2.3 (enp5s0)' ;;
 esac
@@ -4973,10 +5031,14 @@ check "mint: pins the RESOLVED image fingerprint after the launch (#103)" 0 "" \
   grep -qF "config set w1 user.box.image.fingerprint=$FAKE_BASE_IMAGE" "$MLOG"
 # shellcheck disable=SC2016  # expands in the child shell
 check "mint: ...only once the agent has answered, or a VM may reboot without end (#317)" 0 "" bash -c '
-  a="$(grep -n "exec w1 -- true" "$1" | head -1 | cut -d: -f1)"; s="$(grep -n "config set w1 user.box.image" "$1" | cut -d: -f1)"
+  a="$(grep -n "file pull w1/" "$1" | head -1 | cut -d: -f1)"; s="$(grep -n "config set w1 user.box.image" "$1" | cut -d: -f1)"
   [ -n "$a" ] && [ -n "$s" ] && [ "$a" -lt "$s" ]' _ "$MLOG"
 check "mint: ...and it is a SECOND call, not something the launch could know" 1 "" \
   launch_has "$MLOG" 'image\.fingerprint'
+# shellcheck disable=SC2016  # expands in the child shell
+check "mint: the stream of events is closed while cloud-init runs (#339)" 0 "" bash -c '
+  c="$(grep -nxE " +events_close .*" "$1" | cut -d: -f1)"; w="$(grep -n "cloud-init status --wait </dev/null" "$1" | cut -d: -f1)"
+  [ -n "$c" ] && [ "$c" -lt "$w" ] && [ "$w" -lt $((c + 20)) ]' _ "$BOX"
 # The load-bearing half of that design: a box that exists and boots must never
 # be failed over a provenance field. With no fingerprint to be had, the mint
 # still succeeds and the alias stands alone as the honest partial answer.
@@ -5098,7 +5160,7 @@ rm -rf "$IDQUICK"
 # Read off the source, so that a new call cannot come in without a limit: what is
 # left is the check for the name, the copy, the import and the wait for cloud-init.
 unlimited() {
-  awk '/^(exact_list|still_ours|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|refuse_foreign_config|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import)\(\) \{/ { on = 1 }
+  awk '/^(exact_list|still_ours|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|refuse_foreign_config|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import|await_box|guest_answers)\(\) \{/ { on = 1 }
        /^\}/ { on = 0 }
        on && !/^ *#/ && !/(echo|die|agent_forensics) .*incus/ && /(^|[ (])incus [a-z]/ && !/bounded [^ ]+ incus / { sub(/^ +/, ""); print }' "$BOX"
 }
@@ -5136,7 +5198,8 @@ up() { [ "$(grep -cE '^incus start (lab:)?w5' "$FAKE_INCUS_LOG")" -ge "$FAKE_UP_
 a="$*"; a="${a/lab: /}"   # an argument of its own for a list, else before the name
 case "${a/lab:/}" in
   "list ^w5$ "*"--columns s") if up; then echo RUNNING; else echo STOPPED; fi; exit ;;
-  "exec w5 -- true") up; exit ;;
+  "list ^w5$ "*"--columns s,user"*) if up; then echo RUNNING,1,; else echo STOPPED,1,; fi; exit ;;
+  "file pull w5/etc/passwd "*) up; exit ;;
   "exec w5 -- env "*" cloud-init "*) [ -z "${FAKE_CLOUD_FAILS:-}" ] || exit 1 ;;
   "exec w5 -- sh -c "*nocloud-net*)
     printf 'seed looked for\n' >> "$FAKE_INCUS_LOG"
@@ -5147,6 +5210,10 @@ esac
 exec "$MSHIM/incus" "$@"
 SHIM
 chmod +x "$LOST/incus" "$LOST/sleep"
+# A copy of box whose 30 seconds of STOPPED are one.
+mkdir -p "$LOST/tree/bin"; for f in "$ROOT"/*; do [ "${f##*/}" = bin ] || ln -s "$f" "$LOST/tree/"; done
+# shellcheck disable=SC2016  # bin/box's
+sed 's/rest=$((30 - /rest=$((1 - /' "$BOX" > "$LOST/tree/bin/box"; chmod +x "$LOST/tree/bin/box"
 lost() {   # lost <the extra start's number> <name in the seed, or none> <args of new...>
   local at="$1" seed="$2"; shift 2
   rm -rf "$MWORK/seed"; mkdir "$MWORK/seed"
@@ -5155,7 +5222,7 @@ lost() {   # lost <the extra start's number> <name in the seed, or none> <args o
     echo '#cloud-config' > "$MWORK/seed/user-data"
   fi
   [ -z "${NO_USERDATA:-}" ] || : > "$MWORK/seed/user-data"
-  TMPDIR="$MWORK" MSHIM="$MSHIM" SEED="$MWORK/seed" FAKE_UP_AT="$at" SHIM_PREFIX="$LOST" FAKE_IDSTATE="$MWORK/id" \
+  TMPDIR="$MWORK" MSHIM="$MSHIM" SEED="$MWORK/seed" FAKE_UP_AT="$at" SHIM_PREFIX="$LOST" BOX="$LOST/tree/bin/box" FAKE_IDSTATE="$MWORK/id" \
     mintbox "$MWORK/lost.log" new --name w5 "$@"
 }
 lost_said() { grep -qF -- "$1" "$MWORK/lost.log"; }
@@ -5900,15 +5967,15 @@ rm -rf "$FTMP" "$FSHIM"
 # Line-order and call-site assertions, fail-closed: the timeout path is five
 # minutes of sleeps and cannot be driven, so its wiring is pinned on the source.
 # shellcheck disable=SC2016  # the $-strings are literals inside bash -c
-check "wait_agent: BOTH ways out leave a bundle (#266)" 0 "2" bash -c '
+check "wait_agent: every way out leaves a bundle (#266)" 0 "3" bash -c '
   awk "/^wait_agent\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" | grep -c "agent_forensics "'
 # Fails OPEN, and that is the load-bearing half: this check can cut a wait
 # short, so a daemon that hiccups for one poll must never end a boot that was
 # going to succeed. Only a state incus actually named ends it.
 # shellcheck disable=SC2016  # the $-strings are literals inside bash -c
-check "wait_agent: an unreadable state is not a stopped instance (#266)" 0 "" bash -c '
+check "start_again: an unreadable state is not a stopped instance (#266)" 0 "" bash -c '
   fn="$(awk "/^instance_is_running\(\) \{/,/^\}/" "'"$ROOT"'/bin/box")"
-  printf "%s\n" "$fn" | grep -qE "STOPPED\|ERROR\) return 1" &&
+  printf "%s\n" "$fn" | grep -qE "^ +STOPPED\) return 1" &&
   printf "%s\n" "$fn" | grep -qE "\*\)\s+return 0"'
 # ---------------------------------------------------------------------------
 # A clone's identity at its first boot (#311), driven against a stub that keeps
@@ -5991,10 +6058,10 @@ check "clone identity: the reset restarts outright, after a sync (#311)" 0 "" ba
   grep -A2 -- "bounded 60 incus exec .* -- sync" <<<"$fn" | grep -qF "incus restart -f" && ! grep -q "restart --timeout" <<<"$fn"' _ "$BOX"
 # ---------------------------------------------------------------------------
 # One STOPPED is not the end (#307), driven: the real wait_agent against a stub
-# whose state is a script. Each 'list' takes the next word of FAKE_STATES (the
+# whose state is a script, and whose stream tells of it all the time. Each 'list' takes the next word of FAKE_STATES (the
 # last one repeats), 'start' switches to FAKE_AFTER_START, and the agent answers
-# once the state read last is RUNNING, at the FAKE_ANSWERS'th try since the start. 'sleep' is a
-# no-op, so ten minutes of waiting cost none.
+# once the state read last is RUNNING, at the FAKE_ANSWERS'th try since the start. The 30
+# seconds of STOPPED are two here.
 # ---------------------------------------------------------------------------
 WDIR="$(mktemp -d)"
 cat > "$WDIR/incus" <<'SHIM'
@@ -6005,18 +6072,19 @@ case "$1" in
         if [ -n "${FAKE_LIST_HANGS:-}" ]; then /bin/sleep 6; echo "sat out" >> "$WSTATE/log"; exit 1; fi
         read -r now rest < "$WSTATE/states" || now=""
         [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
-        echo "$now" > "$WSTATE/now"; echo "$now" ;;
+        echo "$now" > "$WSTATE/now"; echo "$now,1,$(cat "$WSTATE/id")" ;;
+  --debug) echo "Connected to the websocket"
+        while /bin/sleep 0.1; do echo '"action":"instance-agent-started","source":"/1.0/instances/work"'; done ;;
   config) [ "$(grep -c '^config ' "$WSTATE/log")" -gt "${FAKE_ID_BLINKS:-0}" ] || exit 1
           cat "$WSTATE/id" ;;
   start) [ -z "${FAKE_START_FAILS:-}" ] || { echo "Error: no" >&2; exit 1; }
          echo "${FAKE_AFTER_START:-RUNNING}" > "$WSTATE/states"; echo 0 > "$WSTATE/execs" ;;
-  exec) n=$(( $(cat "$WSTATE/execs") + 1 )); echo "$n" > "$WSTATE/execs"
-        if [ "$n" -le "${FAKE_HANGS:-0}" ]; then /bin/sleep 6; echo "sat out" >> "$WSTATE/log"; exit 1; fi
+  file) n=$(( $(cat "$WSTATE/execs") + 1 )); echo "$n" > "$WSTATE/execs"
+        if [ "$n" -le "${FAKE_HANGS:-0}" ]; then /bin/sleep 6 2>/dev/null; echo "sat out" >> "$WSTATE/log"; exit 1; fi
         [ -n "${FAKE_ANSWERS:-}" ] && [ "$n" -ge "$FAKE_ANSWERS" ] && [ "$(cat "$WSTATE/now")" = RUNNING ] ;;
 esac
 SHIM
-printf '#!/bin/sh\nexit 0\n' > "$WDIR/sleep"
-chmod +x "$WDIR/incus" "$WDIR/sleep"
+chmod +x "$WDIR/incus"
 waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
   local st="$1"; shift
   mkdir -p "$WDIR/s"; : > "$WDIR/s/log"; echo "${THERE-b-1}" > "$WDIR/s/id"; echo "$st" > "$WDIR/s/states"; echo NONE > "$WDIR/s/now"; echo 0 > "$WDIR/s/execs"
@@ -6025,9 +6093,9 @@ waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
     set -euo pipefail
     die() { echo "box: $*" >&2; exit 1; }
     agent_forensics() { echo "FORENSICS: $2${3:+ [$3]}" >&2; echo FORENSICS >> "$WSTATE/log"; }
-    started_again=0 made_id=b-1 remote="${REMOTE:-}" at_remote="${REMOTE:+ --remote ${REMOTE%:}}"
-    for f in still_ours exact_list exact_state bounded instance_is_running stays_down start_again wait_agent; do
-      eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/bounded 15 /bounded 1 /; s/SECONDS + 600/SECONDS + ${FAKE_MINUTES:-600}/")"
+    events="" started_again=0 made_id=b-1 remote="${REMOTE:-}" at_remote="${REMOTE:+ --remote ${REMOTE%:}}"
+    for f in still_ours in_error exact_list exact_state bounded instance_is_running start_again wait_agent last_line_of_list guest_answers events_open events_close next_event await_box; do
+      eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/bounded 15 /bounded 1 /; s/left < 15 ? left : 15/1/; s/rest=\$((30 - /rest=\$((2 - /; s/\"\$n\" 600/\"\$n\" ${FAKE_MINUTES:-600}/")"
     done
     wait_agent "${NAME:-work}"
     echo ANSWERED' _ "$BOX" 2>&1
@@ -6038,18 +6106,18 @@ check "wait_agent: a box that reads STOPPED once and then runs is waited for (#3
 check "wait_agent: ...with no extra start and no forensics (#307)" 1 "" \
   grep -qE '^start |FORENSICS' "$WDIR/s/log"
 check "wait_agent: one that reads STOPPED for most of 30 seconds is too (#307)" 0 "ANSWERED" \
-  waits "$(printf 'STOPPED %.0s' {1..15})RUNNING" FAKE_ANSWERS=1
+  waits "$(printf 'STOPPED %.0s' {1..5})RUNNING" FAKE_ANSWERS=1
 check "wait_agent: ...with no extra start (#307)" 1 "0" starts_made
-check "wait_agent: the extra start gets ten minutes of its own (#307)" 0 "ANSWERED" waits "STOPPED" FAKE_ANSWERS=295
+check "wait_agent: the extra start gets ten minutes of its own (#307)" 0 "ANSWERED" waits "STOPPED" FAKE_ANSWERS=20
 check "wait_agent: a call that hangs is ended, and the next one answers (#307)" 0 "ANSWERED" \
   waits "RUNNING" FAKE_HANGS=1 FAKE_ANSWERS=2
 check "wait_agent: ...not sat out (#307)" 1 "" grep -q "sat out" "$WDIR/s/log"
-check "wait_agent: a list that hangs is ended too, and is no verdict (#307)" 1 "did not answer within 10 minutes. [running]" \
+check "wait_agent: a list that hangs is ended too, and is no verdict (#307)" 1 "did not answer within 10 minutes (Incus did not answer: box: 'incus list' was ended" \
   waits "RUNNING" FAKE_LIST_HANGS=1 FAKE_MINUTES=3
 check "wait_agent: ...not sat out (#307)" 1 "" grep -q "sat out" "$WDIR/s/log"
 check "wait_agent: calls that all hang end with the ten minutes, here 3 seconds (#307)" 1 "did not answer within 10 minutes" \
   waits "RUNNING" FAKE_HANGS=6 FAKE_MINUTES=3
-check "wait_agent: ...not after 300 of them (#307)" 0 "" awk '/^exec / { n++ } END { exit !(n >= 2 && n <= 5) }' "$WDIR/s/log"
+check "wait_agent: ...not after 300 of them (#307)" 0 "" awk '/^file / { n++ } END { exit !(n >= 2 && n <= 5) }' "$WDIR/s/log"
 check "wait_agent: a box on a remote is looked up on that remote (#307)" 0 "ANSWERED" \
   waits "STOPPED" FAKE_ANSWERS=1 NAME=lab:work FAKE_FILTER='lab: ^work$'
 check "wait_agent: a box that stays STOPPED is started once more, and answers (#307)" 0 "ANSWERED" \
@@ -6065,19 +6133,16 @@ check "wait_agent: ...the last line too (#307)" 1 "box: instance not running" \
 check "wait_agent: ...after ONE extra start, never a second (#307)" 0 "1" starts_made
 check "wait_agent: an extra start that Incus refuses fails the same way (#307)" 1 \
   "stopped while box waited for its agent" waits "STOPPED" FAKE_START_FAILS=1
-check "wait_agent: a box in ERROR gets that one start too (#307)" 1 "box: instance not running" waits "ERROR" FAKE_AFTER_START=ERROR
-check "wait_agent: ...one (#307)" 0 "1" starts_made
+check "wait_agent: a box in ERROR is paused, not stopped (#339)" 1 "box: Incus has work in state ERROR" waits "ERROR"
+check "wait_agent: ...so it gets no start (#339)" 1 "0" starts_made
 # Another program removed the box meanwhile and made one of the same name.
 taken() { THERE="$1" waits "STOPPED" FAKE_ANSWERS=1; }
 check "wait_agent: somebody else's box of that name is not started" 1 "It was left alone. Look at it: box info work" taken b-2
 check "wait_agent: ...no start at all" 1 "0" starts_made
 check "wait_agent: nor when Incus names no id" 1 "It was left alone" taken ""
 check "wait_agent: ...no start at all" 1 "0" starts_made
-check "wait_agent: an Incus that does not say the id once is asked again" 0 "ANSWERED" waits "RUNNING" FAKE_ANSWERS=1 FAKE_ID_BLINKS=1
-check "wait_agent: ...within the same ten minutes, here 3 seconds" 1 "Incus did not say within 10 minutes" \
-  waits "RUNNING" FAKE_ANSWERS=1 FAKE_ID_BLINKS=999 FAKE_MINUTES=3
 blink_start() { waits "STOPPED" FAKE_ANSWERS=1 FAKE_ID_BLINKS=1; }
-check "wait_agent: ...but nothing is started without that answer" 1 "It was left alone" blink_start
+check "wait_agent: nothing is started when Incus does not say the id" 1 "It was left alone" blink_start
 taken_up() { THERE=b-2 waits "RUNNING" FAKE_ANSWERS=1 REMOTE=lab: NAME=lab:work FAKE_FILTER='lab: ^work$'; }
 check "wait_agent: one that runs is not handed over" 1 "box info work --remote lab" taken_up
 rm -rf "$WDIR"
@@ -6329,6 +6394,8 @@ case "$*" in
       esac
     done
     [ -z "${FAKE_IMPORT_ENDS:-}" ] || exit "$FAKE_IMPORT_ENDS" ;;
+  "--debug monitor "*) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
+  "list "*"--columns s,user.box,user.box.id") echo RUNNING,1, ;;
   "list "*"--columns n") [ -z "${FAKE_LIST_DEAD:-}" ] || exit 1; echo "${FAKE_LEFT:-}" ;;
   "config device list "*)
     [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
@@ -12574,12 +12641,14 @@ inst_of() {   # the first non-flag argument after the subcommand.
   done
 }
 case "${1:-}" in
+  --debug) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
   list)
     if [ -n "${FAKE_DEAD:-}" ]; then
       echo "Error: The incus daemon doesn't appear to be started" >&2
       exit 1
     fi
     case "$*" in
+      *--columns\ s,user*) echo RUNNING,1, ;;   # await_box's look (#339)
       *--columns\ s*)
         # exact_state()'s read, which the 'stopped' precondition goes through.
         # A different --columns spelling from boxes_csv()'s 'nstS', so the two
@@ -12595,8 +12664,8 @@ case "${1:-}" in
         done ;;
     esac
     exit 0 ;;
-  exec)   # FAKE_MUTE: names that never answer (#336)
-    case " ${FAKE_MUTE:-} " in *" $2 "*) exit 1 ;; esac
+  file)   # FAKE_MUTE: names that never answer (#336)
+    case " ${FAKE_MUTE:-} " in *" ${3%%/*} "*) exit 1 ;; esac
     exit 0 ;;
   config)
     # resolve_box()'s boundary read, for the single-box path.
@@ -12777,22 +12846,23 @@ check "mixed: ...and starts only the stopped one" 0 "started two" \
 check "mixed: ...one call, not two" 0 "1" fleet_calls start
 
 # --- 'all' waits once every box is started (#336) ---------------------------
-FBOX="$FWORK/box"; sed 's/SECONDS + 300/SECONDS + 3/; s/ : 15))/ : 2))/; s/"${2:-300}" 1/"${2:-3}" 1/; s/- down)) -ge 30/- down)) -ge 1/' "$BOX" > "$FBOX"; chmod +x "$FBOX"
+FBOX="$FWORK/box"; sed 's/SECONDS + 300/SECONDS + 3/; s/ : 15))/ : 2))/; s/"${2:-300}" 1/"${2:-3}" 1/; s/rest=$((30 - /rest=$((1 - /' "$BOX" > "$FBOX"; chmod +x "$FBOX"
 waitbox() {   # waitbox <mute> <boxes> <failing> <box args...>
   local mute="$1"; shift; FAKE_MUTE="$mute" BOX="$FBOX" fleetbox "$@"
 }
 check "restart all: each box is waited for, and has its line (#336)" 0 "ready: two" fleetbox "one two" "" restart all
 # shellcheck disable=SC2016  # $1 is bash -c's
-check "restart all: ...once all are started (#336)" 0 "incus restart one,incus restart two,incus exec one -- true,incus exec two -- true" \
-  bash -c 'grep -E "^incus (restart|exec) " "$1" | paste -sd,' _ "$FLOG"
+check "restart all: ...once all are started (#336)" 0 "incus restart one,incus restart two,incus file pull one/etc/passwd /dev/stdout,incus file pull two/etc/passwd /dev/stdout" \
+  bash -c 'grep -E "^incus (restart|file) " "$1" | paste -sd,' _ "$FLOG"
+check "restart all: ...on one stream (#339)" 0 "1" grep -c '^incus --debug monitor' "$FLOG"
 check "restart all --no-wait: asks none (#336)" 0 "restarted two" fleetbox "one two" "" restart all --no-wait
-check "restart all --no-wait: ...really (#336)" 1 "0" fleet_calls exec
+check "restart all --no-wait: ...really (#336)" 1 "0" fleet_calls file
 check "restart all: a box that never answers is exit 3 (#336)" 3 "one was not ready within 300 seconds" waitbox one "one two" "" restart all
 check "restart all: ...is counted (#336)" 3 "1 of 2 succeeded, 1 failed" waitbox one "one two" "" restart all
 check "restart all: ...and the next one still has time to answer (#336)" 3 "ready: two" waitbox one "one two" "" restart all
 check "restart all: one that did not start is exit 1, whatever the others do (#336)" 1 "1 of 3 succeeded, 2 failed" \
   waitbox one "one two three" "two" restart all
-check "restart all: ...and is not waited for (#336)" 1 "" grep -q '^incus exec two' "$FLOG"
+check "restart all: ...and is not waited for (#336)" 1 "" grep -q '^incus file pull two' "$FLOG"
 check "down all: waits for nothing (#336)" 0 "stopped two" fleetbox "one two" "" down all
 check "down all: ...really (#336)" 1 "0" fleet_calls exec
 

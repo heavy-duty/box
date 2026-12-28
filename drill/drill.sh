@@ -1155,15 +1155,10 @@ tree_ident_latch "$CHECKOUT"
 ledger_check_expect || exit 2
 record_check_path "$RECORD" || exit 2
 
-wait_box() {   # poll until exec answers (the VM agent can take a while), ~4 min
+wait_box() {   # until exec answers (the VM agent can take a while), 4 min
   # 2 min was too short: run 17's box came up AFTER the window closed — the
   # drill called it dead, and then every check on it passed anyway.
-  local b="$1" _i
-  for _i in $(seq 1 120); do
-    box exec "$b" -- true >/dev/null 2>&1 && return 0
-    sleep 2
-  done
-  return 1
+  box wait-ready "$1" --timeout 240 >/dev/null 2>&1 </dev/null
 }
 
 # Read from inside a box WITHOUT ever hanging the drill.

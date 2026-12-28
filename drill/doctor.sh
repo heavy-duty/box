@@ -362,8 +362,8 @@ if [ "$TIER" = restricted ]; then
   fi
 
   head_ "Can one of your boxes actually resolve DNS?"
-  probe="$(incus list "user.box=1" --format csv --columns ns 2>/dev/null \
-           | awk -F, '$2 == "RUNNING" { print $1; exit }')"
+  probe="$(incus list "user.box=1" --format csv --columns nsN 2>/dev/null \
+           | awk -F, '$2 == "RUNNING" && $3 != "-1" { print $1; exit }')"
   if [ -n "$probe" ]; then
     inf "probing inside '$probe':"
     if timeout --foreground -k 5 25 incus exec "$probe" -- curl -sS -m 10 -o /dev/null https://1.1.1.1 </dev/null 2>/dev/null; then
@@ -797,8 +797,9 @@ fi
 
 head_ "Can a box actually resolve DNS?"
 # Any box will do — the drill's names are not the only boxes on a host.
-probe="$(incus list "user.box=1" --format csv --columns ns 2>/dev/null \
-         | awk -F, '$2 == "RUNNING" { print $1; exit }')"
+# Not a VM that has -1 processes: its agent is not up, so it cannot be asked (#339).
+probe="$(incus list "user.box=1" --format csv --columns nsN 2>/dev/null \
+         | awk -F, '$2 == "RUNNING" && $3 != "-1" { print $1; exit }')"
 if [ -n "$probe" ] && [ "$FIX" != 1 ]; then
   # Stdin MUST be pinned to /dev/null: with a TTY on stdin, 'incus exec' goes
   # interactive and puts the terminal in raw mode — the probe hangs forever,

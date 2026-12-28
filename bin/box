@@ -572,7 +572,7 @@ unless given. The answer can come up to 30 seconds later than that, because a
 call to Incus that hangs is given time to end. A --remote that Incus does not
 know counts as one that does not answer, and is waited for until then.
 
-Exit status: 0 ready, 3 not ready in time, 4 the box is stopped or failed. The
+Exit status: 0 ready, 3 not ready in time, 4 the box is stopped, or in error. The
 4 is given once the box has been down for 30 seconds: a box that restarts
 itself reads as stopped meanwhile. So 4 needs a --timeout above 30; with less, a
 stopped box gives 3 and the message says that it is stopped or failed. 1 and 2
@@ -1793,7 +1793,7 @@ fleet_op() {   # $1 = incus subcommand, $2 = the box's state. Echoes the sub to
 # A container's stop is a signal, which its init takes from the beginning.
 wake_for_stop() {   # $1 = instance
   [ "$(exact_list "$1" t 2>/dev/null)" = VIRTUAL-MACHINE ] || return 0
-  bounded 5 incus exec "$1" -- true </dev/null >/dev/null 2>&1 || return 0
+  guest_answers "$1" 5 2>/dev/null || return 0
   bounded 60 incus exec "$1" -- systemctl start systemd-logind.service </dev/null >/dev/null 2>&1 || true
 }
 
@@ -2131,23 +2131,106 @@ instance_is_running() {   # $1 = instance. False only on a state that says so.
   local st
   st="$(exact_state "$1")" || st=""
   case "$st" in
-    STOPPED|ERROR) return 1 ;;
-    *)             return 0 ;;   # RUNNING, STARTING, or nothing was read
+    STOPPED) return 1 ;;
+    *)       return 0 ;;   # RUNNING, STARTING, ERROR (paused), or nothing was read
   esac
 }
 
-# STOPPED once is not stopped (#307). Incus reads as STOPPED for the whole of a
-# start and between the two halves of a guest's own reboot, and every new VM
-# reboots itself once on its first boot. So: down only when every look over 30
-# seconds says so. A number, because Incus shows nothing better: a restart that
-# the guest began has no entry in 'incus operation list'. And not a short one: a
-# second start inside that restart is not refused, it runs beside the first.
-stays_down() {   # $1 = instance
-  local look
-  for look in {0..15}; do
-    [ "$look" -eq 0 ] || sleep 2
-    ! instance_is_running "$1" || return 1
+# --- waiting for a guest (#339) ---------------------------------------------
+# Incus tells what happens to its instances, so box blocks on that stream and does not
+# ask again and again. The order is what makes it safe: subscribe, look once, block.
+#
+# Does the guest take an exec? Asked by reading a file, which goes through the same
+# agent: an exec into a VM whose agent is not up can crash Incus 7.0.2, and with it
+# the calls of everybody on the host.
+guest_answers() {   # guest_answers <instance> <seconds at most>; if not, stderr says why
+  bounded "$2" incus file pull "$1/etc/passwd" /dev/stdout </dev/null >/dev/null
+}
+
+# One stream for a whole run of box. setpriv ends it with box, however box ends.
+# --debug is for one line, that the subscription stands: nothing else says it. An
+# Incus that words it differently costs those seconds, and not the stream.
+events="" events_pid=""
+events_open() {   # events_open <seconds>; if it fails, $why says so
+  local line last="" rc=0 end=$((SECONDS + $1))
+  [ -z "$events" ] || return 0
+  exec {events}< <(exec setpriv --pdeathsig TERM incus --debug monitor ${remote:+"$remote"} --type=lifecycle --format json </dev/null 2>&1)
+  events_pid=$!
+  while [ "$SECONDS" -lt "$end" ]; do
+    read -r -t $((end - SECONDS)) -u "$events" line || { rc=$?; break; }
+    [[ "$line" != *"Connected to the websocket"* ]] || return 0
+    last="$line"
   done
+  if [ "$rc" -eq 0 ] || [ "$rc" -gt 128 ]; then why="${why:-Incus did not answer}"; return 0; fi   # the time is up
+  events_close
+  why="Incus did not answer"
+  [[ "$last" != Error* ]] || why+=": $(tr -d '[:cntrl:]' <<<"$last")"
+  return 1
+}
+events_close() {
+  [ -n "$events" ] || return 0
+  exec {events}<&-
+  kill "$events_pid" 2>/dev/null || true
+  events=""
+}
+next_event() {   # next_event <instance> <seconds>: until something happens to it, or the stream ends
+  local line rc end=$((SECONDS + $2))
+  while [ -n "$events" ] && [ "$SECONDS" -lt "$end" ]; do
+    rc=0; read -r -t $((end - SECONDS)) -u "$events" line || rc=$?
+    [ "$rc" -le 128 ] || return 0   # the time is up
+    if [ "$rc" -ne 0 ]; then events_close; return 0; fi   # Incus stops or restarts
+    [[ "$line" != *"\"/1.0/instances/${1##*:}"[\"?]* ]] \
+      || [[ ! "$line" =~ \"action\":\"instance-(agent-)?(started|stopped|restarted|shutdown|resumed|renamed|deleted)\" ]] || return 0
+  done
+}
+
+# STOPPED once is not stopped (#307). Incus reads as STOPPED for the whole of a start
+# and between the two halves of a guest's own reboot, and every new VM reboots itself
+# once on its first boot. So: down only when it is so for 30 seconds. Not a shorter
+# time: a second start inside that restart is not refused, it runs beside the first.
+#
+# At least every 30 seconds it looks again, event or not, because two things have none:
+# a guest's reboot in which Incus fails to start it again (#307), and an agent that
+# hung and answers again. Every 2 seconds in one case: Incus can miss that an agent
+# stopped. It then says something else than that none runs, and has no event for the
+# next start.
+await_box() {   # await_box <instance> <seconds>: 0 it takes an exec, 1 it is gone, 3 the time is up, 4 it is down, 5 paused by an error
+  local i="$1" end=$((SECONDS + $2)) left rest row rc said down=""   # $why and $seen are the caller's
+  while left=$((end - SECONDS)); [ "$left" -ge 1 ]; do
+    # Of an Incus that refuses the connection there is no event either.
+    if ! events_open $((left < 15 ? left : 15)); then down=""; sleep 1; continue; fi
+    [ "$SECONDS" -lt "$end" ] || break
+    rest=30
+    if ! row="$(last_line_of_list "$i" s,user.box,user.box.id)"; then
+      down="" why="Incus did not answer${row:+: $row}" rest=1
+    elif [[ "$row" != *,1,* ]]; then
+      return 1
+    else
+      seen=1 why="" left=$((end - SECONDS))
+      # Another box may have the name by now: still_ours says so, and ends.
+      [ -z "$made_id" ] || [ "${row##*,}" = "$made_id" ] || still_ours "$i"
+      case "$row" in
+        RUNNING,*|READY,*)
+          down="" rc=0
+          # 15 seconds at most: one call that hangs must not use up the whole wait.
+          said="$(guest_answers "$i" $((left < 1 ? 1 : left < 15 ? left : 15)) 2>&1)" || rc=$?
+          case "$rc" in 0) return 0 ;; 124|137) continue ;; esac
+          [[ "$said" == *"agent isn't currently running"* ]] || rest=2 ;;
+        STOPPED,*|ERROR,*)
+          down="${down:-$SECONDS}" why="it is stopped or failed" rest=$((30 - SECONDS + down))
+          [ "$rest" -ge 1 ] || { [[ "$row" == STOPPED,* ]] || return 5; return 4; } ;;
+        *) down="" ;;
+      esac
+    fi
+    left=$((end - SECONDS))
+    next_event "$i" $((left < rest ? left : rest))
+  done
+  return 3
+}
+
+# ERROR is not down: QEMU runs, but it paused the VM after an error or does not answer.
+in_error() {   # $1 = the box
+  echo "Incus has $1 in state ERROR: the VM is paused after an error, most often because the disk of its host is full. Make room there, then: box incus $1$at_remote -- resume {}"
 }
 
 # The user.box.id of the box that this run made. While box waits, another program
@@ -2155,10 +2238,10 @@ stays_down() {   # $1 = instance
 # start, to restart or to hand over. Not known without a UUID source: nothing to
 # compare then.
 made_id=""
-still_ours() {   # $1 = instance, $2 = anything: no answer is 1, and not the end
+still_ours() {   # $1 = instance
   local now
   [ -n "$made_id" ] || return 0
-  now="$(bounded 15 incus config get "$1" user.box.id </dev/null 2>/dev/null)" || { [ -z "${2:-}" ] || return 1; now=""; }
+  now="$(bounded 15 incus config get "$1" user.box.id </dev/null 2>/dev/null)" || now=""
   [ "$now" = "$made_id" ] \
     || die "box cannot see that '${1##*:}' is still the box this run made: another one may have its name now. It was left alone. Look at it: box info ${1##*:}$at_remote"
 }
@@ -2190,12 +2273,12 @@ start_again() {   # $1 = instance. True when there is something to wait for.
 # box's name. The guest answers with a word: a call that brings none has not
 # looked, and is made again.
 seed_arrived() {   # $1 = an instance 'new' made, its agent answering
-  local said="" try
+  local said="" try why="" seen=1
   local what="box could not look for its cloud-init seed: three calls into it brought no answer."
   local end="box cannot tell whether the box is complete"
   [ "$started_again" -eq 1 ] || return 0
   for try in 1 2 3; do
-    [ "$try" -eq 1 ] || sleep 5
+    [ "$try" -eq 1 ] || { next_event "$1" 5; await_box "$1" 60 || true; }
     # shellcheck disable=SC2016  # $1 is the guest shell's
     said="$(bounded 15 incus exec "$1" -- sh -c '
       if cd /var/lib/cloud/seed/nocloud-net && [ -s user-data ] && grep -qxF "local-hostname: $1" meta-data
@@ -2219,34 +2302,20 @@ seed_arrived() {   # $1 = an instance 'new' made, its agent answering
 # forensics: the VM's console says why, and the box is torn down by whoever
 # called us before anyone can read it.
 wait_agent() {
-  local n="$1" i end=$((SECONDS + 600)) answered=""
+  local n="$1" rc=0 why="" seen=1
   echo "box: waiting for instance agent..."
-  for i in $(seq 1 300); do
-    # The clock ends it too, because a call that hangs takes 15 seconds. It is
-    # read only here, so everything called in this loop needs a limit of its own.
-    [ "$SECONDS" -lt "$end" ] || break
-    if bounded 15 incus exec "$n" -- true </dev/null >/dev/null 2>&1; then
-      answered=1
-      if still_ours "$n" or-ask-again; then return; fi
-    fi
-    # An instance that is no longer running will never answer, and sitting out
-    # the remaining minutes buys nothing but a worse record: #266's two clones
-    # each burned the full five before saying anything at all, and criterion 1
-    # asks for an early, actionable failure rather than a late, empty one.
-    #
-    # Polled every 30 seconds and not every 2, deliberately. The first seconds
-    # of a start are legitimately not RUNNING yet, and 300 extra list calls to
-    # catch a case this rare is the worse trade.
-    if [ $((i % 15)) -eq 0 ] && stays_down "$n"; then
-      # A fresh ten minutes for the second start, not what the first left over.
-      if start_again "$n"; then wait_agent "$n"; return; fi
-      agent_forensics "$n" "$n stopped while box waited for its agent — it was never going to answer."
-      die "instance not running (inspect live: incus info $n --show-log)"
-    fi
-    sleep 2
-  done
-  [ -z "$answered" ] || die "Incus did not say within 10 minutes whether '${n##*:}' is still the box this run made, so it was left as it is. Look at it: box info ${n##*:}$at_remote"
-  agent_forensics "$n" "the instance agent did not answer within 10 minutes." running
+  await_box "$n" 600 || rc=$?
+  case "$rc" in
+    0) return ;;
+    1) still_ours "$n"; die "there is no '${n##*:}' any more: another program removed it" ;;
+    4) # A fresh ten minutes for the second start, not what the first left over.
+       if start_again "$n"; then wait_agent "$n"; return; fi
+       agent_forensics "$n" "$n stopped while box waited for its agent — it was never going to answer."
+       die "instance not running (inspect live: incus info $n --show-log)" ;;
+    5) agent_forensics "$n" "$n went into state ERROR while box waited for its agent." running
+       die "$(in_error "${n##*:}")" ;;
+  esac
+  agent_forensics "$n" "the instance agent did not answer within 10 minutes${why:+ ($why)}." running
   die "agent unreachable (inspect live: incus console $n)"
 }
 
@@ -3131,6 +3200,7 @@ cmd_new() {
     local fp; fp="$(bounded 60 incus config get "$instance" volatile.base_image 2>/dev/null || true)"
     [ -z "$fp" ] || bounded 60 incus config set "$instance" user.box.image.fingerprint="$fp" >/dev/null 2>&1 || true
     seed_arrived "$instance"
+    events_close   # nobody reads it while cloud-init runs
     echo "box: waiting for phase-1 (cloud-init)..."
     echo "box: (its full narration, live:  incus exec $instance -- tail -f /var/log/cloud-init-output.log)"
     # A failed cloud-init used to print a screen of dots and the word "error",
@@ -3390,52 +3460,37 @@ cmd_wait_ready() {
   wait_ready "${args[0]}" "$limit"
 }
 
-wait_ready() {   # wait_ready <box> <seconds> [<seconds left of them> <1: box knows it is there>]
-  local box="$1" limit="$2" end=$((SECONDS + ${3:-$2})) known="${4:-}" left down="" why="" said inst
+wait_ready() {   # wait_ready <box> <seconds> [<seconds left of them> <1: box has seen it>]
+  local box="$1" limit="$2" end=$((SECONDS + ${3:-$2})) seen="${4:-}" left rest why="" said inst rc
   inst="$(iname_of "$box")"
   while left=$((end - SECONDS)); [ "$left" -ge 1 ]; do
-    # resolve_box's question, asked here because an Incus that hangs or restarts
-    # has to count against --timeout: only a list that was read says "no box".
-    if [ -z "$known" ]; then
-      if ! said="$(last_line_of_list "$inst" n,user.box)"; then
-        why="Incus did not answer${said:+: $said}"; sleep 1; continue
-      fi
-      [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list$at_remote')"
-      known=1 why=""
-      continue   # that took its time: read the clock again
-    fi
-    # 15 seconds at most: one call that hangs must not use up the whole wait.
-    if bounded $((left < 15 ? left : 15)) incus exec "$inst" -- true </dev/null >/dev/null 2>&1; then
-      [ -n "$booted" ] || { echo "ready: $box"; return 0; }
-      down="" why="" left=$((end - SECONDS))
-      # A guest that reboots here breaks the call, and the loop starts again. Its
-      # answer is the guest's own, so one short word is all that is taken of it.
-      # The exec: a TERM to box alone leaves this running, and then no part of it
-      # may hold the caller's stderr open.
-      said="$(exec 2>/dev/null; bounded $((left < 1 ? 1 : left)) incus exec "$inst" -- systemctl is-system-running --wait </dev/null | tail -c 64)" || true
-      said="${said//[^a-z-]/}"
-      case "$said" in
-        running)  echo "ready: $box"; return 0 ;;
-        degraded) echo "ready: $box"
-                  echo "box: note — $box has started, but some of its units failed: box exec $box$at_remote -- systemctl --failed" >&2
-                  return 0 ;;
-        ?*)       why="its system says: $said" ;;
-      esac
-    elif ! said="$(last_line_of_list "$inst" s)"; then
-      down="" why="Incus did not answer${said:+: $said}"
-    else
-      case "$said" in
-        STOPPED|ERROR)
-          down="${down:-$SECONDS}" why="it is stopped or failed"
-          if [ $((SECONDS - down)) -ge 30 ]; then
-            echo "box: $box is not running, so it will not become ready. Start it: box start $box$at_remote" >&2
-            return 4
-          fi ;;
-        "") echo "box: there is no box called $box any more (see 'box list$at_remote')" >&2; return 1 ;;
-        *)  down="" why="" ;;
-      esac
-    fi
-    sleep 1
+    rc=0; await_box "$inst" "$left" || rc=$?
+    case "$rc" in
+      1) [ -n "$seen" ] || die "no such box: $box (see 'box list$at_remote')"
+         echo "box: there is no box called $box any more (see 'box list$at_remote')" >&2; return 1 ;;
+      3) break ;;
+      4) echo "box: $box is not running, so it will not become ready. Start it: box start $box$at_remote" >&2; return 4 ;;
+      5) echo "box: $(in_error "$box")" >&2; return 4 ;;
+    esac
+    [ -n "$booted" ] || { echo "ready: $box"; return 0; }
+    left=$((end - SECONDS))
+    # A guest that reboots here breaks the call, and the loop starts again. Its
+    # answer is the guest's own, so one short word is all that is taken of it.
+    # The exec: a TERM to box alone leaves this running, and then no part of it
+    # may hold the caller's stderr open.
+    said="$(exec 2>/dev/null; bounded $((left < 1 ? 1 : left)) incus exec "$inst" -- systemctl is-system-running --wait </dev/null | tail -c 64)" || true
+    said="${said//[^a-z-]/}"
+    case "$said" in
+      running)  echo "ready: $box"; return 0 ;;
+      degraded) echo "ready: $box"
+                echo "box: note — $box has started, but some of its units failed: box exec $box$at_remote -- systemctl --failed" >&2
+                return 0 ;;
+      ?*)       why="its system says: $said" ;;
+    esac
+    # No answer: a container takes an exec before its systemd does, and that one says
+    # nothing to Incus when it is up, so it is asked again. Of a stop there is an event.
+    rest=1; [[ "$said" != stopping && "$said" != maintenance ]] || rest=30
+    left=$((end - SECONDS)); next_event "$inst" $((left < rest ? left : rest))
   done
   echo "box: $box was not ${booted:+fully }ready within $limit seconds${why:+ ($why)}" >&2
   return 3
@@ -3872,16 +3927,16 @@ cmd_snapshot() {
 }
 
 # Incus refuses to delete an instance that is starting (#307), so a refused
-# delete is tried again for as long as a start may need. No new try after 30
-# seconds; one under way is left to finish, because a large box on a pool without
-# copy-on-write takes its time.
+# delete is tried again for as long as a start may need. After 30 seconds there is
+# one last try; one under way is left to finish, because a large box on a pool
+# without copy-on-write takes its time.
 #
 # Before a new try the name is looked up again: another program may have deleted
 # the box meanwhile and made a new one of that name, which is not ours to
 # delete. volatile.uuid tells them apart: every instance has one, and it changes
 # only in 'box import', before the first start.
 cmd_rm() {
-  local err first now said="" end=$((SECONDS + 30))
+  local err first now said="" last="" why="" end=$((SECONDS + 30))
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
   first="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
   # An absence counts only for a box that was seen.
@@ -3891,13 +3946,19 @@ cmd_rm() {
       *"has delete protection enabled"*) end=0 ;;
       *) # At once, not after the 30 seconds: the caller may have less patience.
          [ -n "$said" ] || echo "box: incus said \"${err##*$'\n'}\"; trying again for up to 30 seconds" >&2
-         said=1
-         sleep 2 ;;
+         said=1 ;;
     esac
+    # The start says when it is done (#339). The stream comes first and then a try
+    # at once, or a start that ended in between would not be noticed. One that fails
+    # says nothing: hence the last try when the time is up.
+    if [ "$SECONDS" -ge "$end" ]; then last=1
+    elif [ -n "$events" ]; then next_event "$inst" $((end - SECONDS))
+    else events_open $((end - SECONDS)) || sleep 1
+    fi
     # An unreadable list is not an absence, and no reason to delete unseen: the
     # daemon may be restarting, so it is read again until the time is up.
     until now="$(exact_list "$inst" n,volatile.uuid 2>/dev/null)"; do
-      if [ "$SECONDS" -ge "$end" ]; then now="$first"; break; fi
+      if [ "$SECONDS" -ge "$end" ]; then now="$first" last=1; break; fi
       sleep 2
     done
     # 0 in both cases: the caller has nothing left to try again. But only what
@@ -3907,7 +3968,7 @@ cmd_rm() {
     elif [ "$now" != "$first" ]; then
       echo "box: the name ${args[0]} belongs to another box now, which was left alone"; return 0
     fi
-    if [ "$SECONDS" -ge "$end" ]; then
+    if [ -n "$last" ]; then
       printf '%s\n' "$err" >&2
       die "could not remove ${args[0]}, incus said why above"
     fi
