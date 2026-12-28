@@ -1,26 +1,47 @@
 [Unit]
-Description=Re-apply box host firewall rules
-# After Incus, whose bridge has its address by then (#312): the firewall.d
-# ports need it. box-firewall-early.service has put the rest in place before
-# Incus. Wants=, because Debian starts Incus through its socket and After= alone
-# starts nothing; not Requires=, so that the rules are applied without Incus too.
-# After docker so DOCKER-USER exists; still fine if docker is absent.
-Wants=network.target incus.service
-After=network.target nftables.service docker.service incus.service
-# No limit on how often: by default systemd refuses the sixth start in ten
-# seconds, and rules that were asked for again have to be applied.
+Description=box's host firewall, loaded before Incus starts
+# After nftables and ufw, because each replaces rules when it starts. Before the
+# daemon and not its sockets: only the daemon starts boxes, and a drop-in that orders
+# this after Incus would then hold up the whole boot, sshd too (#330).
+After=nftables.service ufw.service
+Before=incus.service incus-startup.service
+# However often it is asked for: by default systemd refuses the sixth start in ten
+# seconds.
 StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-# The unit's state must mean "the rules are applied", because that is the
-# question everyone asks it — drill.sh sends you to 'systemctl status
-# box-firewall' to diagnose exactly that. Without this, a oneshot goes
-# 'inactive (dead)' the moment it succeeds, so a host whose isolation is
-# perfectly live reads as a host whose firewall unit died. setup-host.sh's
-# comment already assumed this was set; it was not.
+# Active means that the rules are applied.
 RemainAfterExit=yes
+RuntimeDirectory=box
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/local/sbin/box-firewall
+# Brings back what #327 held: the daemon, the boxes that should run, and the socket of
+# granted users. Refused starts count towards Incus's own limit, which would outlast a
+# repair. Not Wants=: that starts incus.socket before the reset, which then fails it
+# again, and granted users stay locked out.
+ExecStartPost=-/usr/bin/systemctl reset-failed incus.service incus.socket incus-startup.service incus-user.service incus-user.socket
+ExecStartPost=-/usr/bin/systemctl --no-block start incus.service incus-startup.service incus-user.socket
+# DAC_READ_SEARCH: a file in firewall.d may be readable to its owner alone.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target

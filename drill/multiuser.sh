@@ -598,7 +598,7 @@ phase "m. a raw attach to boxnet — the scoped guarantee, measured"
 # work at all, and Incus has no allow-via-profile-only lever. What the raw
 # NIC loses is per-NIC security.port_isolation — the deliberately redundant
 # L2 twin of the host-owned nft bridge drop. Everything else binds to the
-# NETWORK (ACL, dns.mode=none, resolver pin) or the HOST (nft drop), so the
+# NETWORK (dns.mode=none, resolver pin) or the HOST (box's nft tables), so the
 # contract's claim for raw attachments is "every control except the
 # redundant per-NIC layer" — and a claim is a measurement here, not prose.
 # Same image the blank template mints (the /cloud variant): the plain image
@@ -653,8 +653,8 @@ else
     r="$(probe_up "$U1" esc2 https://1.1.1.1)"
     [ "$r" = reachable ] && ok "(m) raw NIC: public egress works ($r)" || no "(m) raw NIC: egress broken: $r"
     r="$(probe_from "$U1" esc2 "http://192.168.0.1")"
-    [ "$r" = dropped ] && ok "(m) raw NIC: RFC1918 still dropped (the ACL binds to the network, not the profile)" \
-                       || no "(m) raw NIC: reaches private space ($r) — the ACL did not cover a raw attach"
+    [ "$r" = dropped ] && ok "(m) raw NIC: RFC1918 still dropped (the host firewall binds to boxnet, not the profile)" \
+                       || no "(m) raw NIC: reaches private space ($r) — the host firewall did not cover a raw attach"
     if [ -n "$ip2" ]; then
       r="$(probe_from "$U1" esc2 "http://$ip2:9")"
       [ "$r" = dropped ] && ok "(m) raw → another user's box is DROPPED (the nft drop is host-owned)" \
@@ -668,7 +668,7 @@ else
       || ok "(m) raw NIC: name enumeration still blocked (dns.mode=none is the network's)"
   fi
   as_u "$U1" incus delete -f esc2 >/dev/null 2>&1
-  aud "m. raw boxnet attach keeps ACL + nft drop + dns.mode (measured); loses only per-NIC port_isolation — the scoped guarantee in box-design.md"
+  aud "m. raw boxnet attach keeps box's nft tables + dns.mode (measured); loses only per-NIC port_isolation — the scoped guarantee in box-design.md"
 fi
 
 phase "e. a door to their own box, with no admin (#324)"

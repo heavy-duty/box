@@ -194,7 +194,7 @@ read_incus() {
     done
   else
     # What of others uses box's network or profile holds them, and so holds box.
-    used="$(incus network show boxnet 2>/dev/null; incus network acl show box-isolate 2>/dev/null; incus profile show box-profile 2>/dev/null)" || true
+    used="$(incus network show boxnet 2>/dev/null; incus profile show box-profile 2>/dev/null)" || true
     while IFS= read -r url; do
       p=default; case "$url" in *\?project=*) p="${url#*\?project=}"; url="${url%%\?*}" ;; esac
       case "$granted" in *" $p "*) continue ;; esac
@@ -207,7 +207,7 @@ read_incus() {
 }
 
 # --- packages ---
-asked=(incus dnsmasq-base btrfs-progs)   # by name, by setup-host
+asked=(incus nftables dnsmasq-base btrfs-progs)   # by name, by setup-host
 installed() { { dpkg-query -W -f '${Package} ${db:Status-Status}\n' "$@" 2>/dev/null || true; } | awk '$2 != "not-installed" { print $1 }' | sort -u; }
 # What an apt call would take off this host.
 simulate() { apt-get -s "$@" || fail "apt cannot say what a removal would do, and says why above. Mend that first: sudo dpkg --configure -a; sudo apt-get -f install"; }
@@ -342,9 +342,10 @@ read_sysctls() {
 
 # --- files ---
 stack_files="$box_etc/apt/preferences.d/box-incus.pref $box_etc/apt/sources.list.d/box-backports.sources
-  $box_etc/systemd/system/box-firewall.service $box_etc/systemd/system/box-firewall-early.service
+  $box_etc/systemd/system/box-firewall.service $box_etc/systemd/system/incus.service.d/box.conf
   $box_etc/systemd/system/box-incus-update.service $box_etc/systemd/system/box-incus-update.timer
   $box_etc/systemd/system/incus-startup.service.d/box.conf $box_etc/systemd/system/nftables.service.d/box.conf
+  $box_etc/systemd/system/docker.service.d/box.conf
   /usr/local/sbin/box-firewall /usr/local/sbin/box-incus-update $var/lib/box/incus-update $var/lib/systemd/timers/stamp-box-incus-update.timer"
 etc_box="$(dirname "$box_record")"
 read_files() {
@@ -436,7 +437,6 @@ drop() {   # drop <kind> <name> <project>: one thing that box did not make
     bucket) incus "${p[@]}" storage bucket delete "${2%%/*}" "${2#*/}" ;;
     pool) incus storage delete "$2" ;;
     image|profile|network) incus "${p[@]}" "$1" delete "$2" ;;
-    acl) incus "${p[@]}" network acl delete "$2" ;;
     *) return 1 ;;
   esac
 }

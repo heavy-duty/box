@@ -78,9 +78,9 @@ cat <<EOF
 This wipes EVERY trace of box from this host ($(hostname)), in every project:
   · these instances, by project and name:
 $(sed '/./!d; s/^/      /' <<<"${found:-none}")
-  · network boxnet, ACL box-isolate
+  · network boxnet
   · profile $PROFILES
-  · firewall units, scripts and nft tables
+  · the firewall unit, its script, drop-ins and nft tables
 $( [ "$PURGE_STORAGE" = 1 ] && echo "  · the 'default' storage pool AND every image of the default project, your own ones too (--purge-storage)" \
                             || echo "  · (cached images are KEPT — the next mint stays fast; --purge-storage removes them with the pool)" )
 Uncommitted work inside any of them is LOST. Only do this on a drill host.
@@ -153,4 +153,4 @@ if [ -n "$left" ]; then
   say "NOT clean — still present:$left"
   exit 1
 fi
-say "clean — no instance, profile, network, ACL, nftables table or UFW rule of box is left. The drill will rebuild them."
+say "clean — no instance, profile, network, nftables table or UFW rule of box is left. The drill will rebuild them."

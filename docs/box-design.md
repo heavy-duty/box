@@ -43,7 +43,7 @@ snapshots, not a secrets store:
 - `box snapshot <n> [label]` — checkpoint after login + clone.
 - `box new --name <n2> --from <src>[/<snapshot>]` — clone an existing box
   or snapshot (authed state and all). Isolation is preserved: the clone keeps
-  the `box-profile` profile + `boxnet` + ACL.
+  the `box-profile` profile + `boxnet`.
 - `box restore <n> <snapshot>` — roll a box back to a checkpoint.
 
 Log in once → snapshot → spin up authed boxes from it.
@@ -164,7 +164,7 @@ forever — and wrapping them one at a time grows a worse `incus`. The rule:
 
 > **box owns a command when it must enforce an invariant Incus cannot see:**
 > the `user.box=1` boundary (never touch an instance we didn't mint), the
-> isolation stack (`box-profile` profile + `boxnet` + ACL), or the creds-free
+> isolation stack (`box-profile` profile + `boxnet` + the host firewall), or the creds-free
 > snapshot→clone workflow. Everything else is Incus's job.
 
 The rule cuts both ways, and that's the point:
@@ -194,23 +194,25 @@ warns and proceeds — from there the trust boundary is yours to keep.
 
 ## Isolation
 
-Dedicated NAT bridge `boxnet` + Incus `box-isolate` ACL dropping all
-RFC1918/CGNAT/link-local egress, plus host-firewall rules blocking instance →
-host. Entry is `incus exec` over the local socket — no inbound path. The VM is
+Dedicated NAT bridge `boxnet`, plus box's own nftables tables, which drop
+RFC1918/CGNAT/link-local egress, instance → host, host → instance and box → box. Entry is `incus exec` over the local socket — no inbound path. The VM is
 the trust boundary.
 
 **A box reaches the public internet and nothing else — including no other box.**
 That last clause is the one that was assumed and turned out to be false, so it
 is spelled out here with the mechanism, and `drill/` tests it on every run.
 
-- **Box → host, LAN, RFC1918, CGNAT, link-local:** the `box-isolate` ACL,
-  and the same ranges again in `host/box-firewall.sh`. After a restart of
-  nftables, which removes both, box's rules are applied again at once and the
-  ACL only when Incus restarts.
+- **Box → host, LAN, RFC1918, CGNAT, link-local; host → box:** table `inet box`
+  (`host/box-firewall.sh`). It was an Incus ACL as well until 0.12.0. Two layers that
+  one `nft flush ruleset` removes together are one layer with two things to repair
+  (#330). In place of the second, Incus does not start unless the first loads (#327).
+- **The rules name no address.** They say "the gateway" as "an address of the
+  interface the packet came in on" (`fib daddr . iif type local`), so one unit can load
+  them before Incus and before there is a bridge.
 - **Box → box: an nftables *bridge-family* rule** (`host/box-firewall.sh`).
-  It cannot be an ACL rule. Two boxes on one bridge share an L2 segment, so
+  It cannot be an L3 rule. Two boxes on one bridge share an L2 segment, so
   their frames are *switched* between bridge ports and never traverse the
-  netfilter path an L3 ACL lives on — the ACL looked airtight (it drops
+  netfilter path an L3 rule lives on — the ACL of the time looked airtight (it dropped
   `10.0.0.0/8`, which contains `boxnet`) while box→box was in fact wide open.
   A live probe found box A's SYN arriving at box B. The bridge family's forward
   hook fires exactly on port-to-port frames, which on this bridge means box→box
@@ -220,8 +222,8 @@ is spelled out here with the mechanism, and `drill/` tests it on every run.
 - **Box → box by NAME:** `dns.mode=none`. dnsmasq on the gateway held a record
   for every instance, so a box could enumerate its siblings even where it could
   not reach them. Blocked connections with open reconnaissance is not isolation.
-- **IPv6:** off (`ipv6.address=none`), and that is a *contract*, not a default —
-  every rule above is IPv4-only, so IPv6 would be an uncovered path.
+- **IPv6:** off (`ipv6.address=none`), and that is a *contract*, not a default.
+  `inet box` drops it from boxes as well.
 - **`security.ipv4_filtering`: deliberately NOT used.** It breaks the box's
   networking (in-box Docker cannot pull or run a container). Tested, vetoed.
 
@@ -245,7 +247,7 @@ own Task-0 rehearsal:
 
 - it pins each user's project to a private auto-created bridge
   (`incusbr-<uid>`) — a stock NAT bridge with **none** of the hardening: no
-  ACL, no `dns.mode=none`, no resolver pin, IPv6 on;
+  firewall, no `dns.mode=none`, no resolver pin, IPv6 on;
 - it blocks snapshots — box's entire reuse workflow;
 - the `box-profile` profile lives in the default project, invisible to theirs.
 
@@ -271,9 +273,9 @@ in their own project — or skip the profile entirely and attach `boxnet` raw
 (`--network boxnet`); the network must be usable for the profile to work, and
 Incus has no allow-via-profile-only lever. So the guarantee is scoped, and
 said plainly: **per-NIC port isolation is guaranteed for box-minted
-instances; a raw attachment keeps every network-owned control (the ACL,
-`dns.mode=none`, the resolver pin) and every host-owned one (the nft bridge
-drop) — losing only the redundant per-NIC L2 layer.** Scoped, and measured:
+instances; a raw attachment keeps every network-owned control
+(`dns.mode=none`, the resolver pin) and every host-owned one (box's nft
+tables) — losing only the redundant per-NIC L2 layer.** Scoped, and measured:
 `drill/multiuser.sh` criterion (m) launches exactly that raw instance and
 probes egress, RFC1918, both sibling directions and name enumeration from
 inside it. Defense in depth, every layer measured (criteria a–n).

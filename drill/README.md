@@ -8,8 +8,8 @@ everything down. It ends with a probe count graded against a declared floor,
 and — with `--emit-record` — the release record for
 [`drills/<version>.md`](../drills/README.md).
 
-> ⚠ **It rearranges the host it runs on.** Incus, a systemd unit, a network, an
-> ACL, a profile, rewritten firewall rules. **Run it on a machine you can format** — a spare
+> ⚠ **It rearranges the host it runs on.** Incus, a systemd unit, a network, a
+> profile, rewritten firewall rules. **Run it on a machine you can format** — a spare
 > server, a cloud VM you'll destroy, a VM on your laptop. Not your workstation.
 
 ```sh
@@ -74,7 +74,7 @@ The script prints **nine ledgered phases**, in this order, plus unkeyed
 sections (the install, the host setup, the summary, the audit answers) that
 emit no verdicts. Each phase declares how many verdicts a complete run of it
 emits; the table below is that declaration, and the summary grades the run
-against it as a floor. **97 probes** total.
+against it as a floor. **99 probes** total.
 
 **What a box drill proves is what box owns**: that a mint comes up, at the size
 it was asked for, on the shared placement contract and behind the real trust
@@ -87,12 +87,12 @@ else's contract.
 
 | | phase | probes |
 |---|---|---|
-| **I** | **The installer's contract.** `install.sh` runs the host setup itself (#64), so the drill asserts what it left — `boxnet`, the `box-isolate` ACL, the `box-profile` profile, the nft bridge drop — *before* anything else on the host mutates the stack. Skipped, declared, under `DRILL_OWNS_SETUP=1`. | 1 |
+| **I** | **The installer's contract.** `install.sh` runs the host setup itself (#64), so the drill asserts what it left — `boxnet`, the `box-profile` profile, the drops of box's nft tables — *before* anything else on the host mutates the stack. Skipped, declared, under `DRILL_OWNS_SETUP=1`. | 1 |
 | **A** | **Incus semantics.** The assumptions box is built on, probed directly: that the server is Incus 7.0 (#317); that `incus config get <inst> user.box` returns `1` (this is on the path of *every* box command — if it lies, everything fails closed); that the `user.box=1` list filter selects our instances and excludes an untagged one; that `--columns nstS` gives four clean CSV fields; that the state column reads `RUNNING`; that `incus rename` really does refuse a running instance; that snapshot-list's first CSV field is the label; that an **unset** config key reads as empty with exit 0 (#15 B4); and that `incus copy` **preserves `user.*` keys** (#15 B2 — the whole template-metadata design in #17 rests on it). | 9 |
 | **B** | **The box surface.** Version, the empty-host message, the seed's key allowlist that stops it naming a network, mint (root entry, no tenant, `--user` refusing — #291), list, info, snapshot, clone-from-a-snapshot-of-a-renamed-box, the `--from` clone honouring `--cpu`/`--memory`/`--disk` (#171), rename (running must refuse, stopped must work), the escape hatch and its isolation warning, the `rm` confirmation guard, and the CLI contract (typo'd command, typo'd flag, `list <box>`). **The boundary** gets its own treatment: the drill launches an instance box did *not* mint, aims `down`, `rm` and the escape hatch at it, and requires all three to refuse — and the instance to still be standing afterwards. Last, **boxes made at once** (#317): `drill/parallel-new.sh` mints five rounds of four VMs and requires all twenty to come up (a declared skip without `/dev/kvm`). | 44 |
 | **G** | **Guest interiors (#292).** What a fresh box holds, measured from inside it: `chronyc tracking` names a reference source and a ±3h `date -s` skew converges unattended to within 2s of the host clock inside 300s (VM only — a container shares the host clock and runs no chronyd, three declared skips); no regular user exists (#291); `box root` reaches uid 0 with `HOME=/root`; `box checkup` reports `seed/3` and the fixed 1.0 GiB `/tmp`, and a write past it gives ENOSPC; an unconverged VM has no swap (#290, a declared skip in a container); no converger on `PATH`; `--autostart` stamped on a real mint (#288); `box restart` brings the box back; a `firewall.d` drop-in port is reachable on the gateway and the next port stays dropped (#279); `box cp` round-trips a file and a directory through `/root` root-owned, and `--user` owns the file and the parents it made (#278). The clock probes run last, inside the guest, against its monotonic clock (#300). | 17 |
-| **C** | **Isolation baseline (#15 section A).** From inside a real box: public egress works; the box cannot reach a listener on the host's gateway; RFC1918 is dropped; a **sibling box is unreachable** (a listener runs on the peer so "refused" — the packet arrived — cannot masquerade as "dropped"); DNS does not enumerate the sibling; IPv6 is off; and the host cannot connect **into** a box. Before those, two clones of one snapshot are made with their source running: a clone boots at most twice (once, for a container), and source and clones differ in machine-id, hostname, MAC and address (#311), and `drill/clone-offline.sh` requires a clone to be ready about as fast while the host drops the boxes' name lookups (#320). | 12 |
-| **E** | **The doors: `box expose` (#324), and from a box to the host (#309).** `drill/door.sh` opens doors to a running box: a server on the box's own `127.0.0.1` answers through them, 20 MB there and back are unchanged, twenty connections at once and a silent one hold, the socket is the caller's alone, `^C` and `kill -9` leave no process in the box, and the ACL, the nft rules and the box's config are the same before, during and after. `drill/multiuser.sh` runs the same file as a restricted user and as a member of a shared tenant. Then `drill/host-reach.sh`: a container box, minted for it, reaches the one host socket that `box socket` gave it, also after a stop and a start, and its clone does not; and a VM box reaches a vsock listener on the host, which knows it by the CID in `box info --json` (a declared skip without `/dev/kvm`). | 11 |
+| **C** | **Isolation baseline (#15 section A).** From inside a real box: public egress works; the box cannot reach a listener on the host's gateway; RFC1918 is dropped; a **sibling box is unreachable** (a listener runs on the peer so "refused" — the packet arrived — cannot masquerade as "dropped"); DNS does not enumerate the sibling; IPv6 is off; and the host cannot connect **into** a box. `box doctor` names an nft table that was deleted (#330), and Incus does not start without box's rules until one restart of `box-firewall` (#327). Before those, two clones of one snapshot are made with their source running: a clone boots at most twice (once, for a container), and source and clones differ in machine-id, hostname, MAC and address (#311), and `drill/clone-offline.sh` requires a clone to be ready about as fast while the host drops the boxes' name lookups (#320). | 14 |
+| **E** | **The doors: `box expose` (#324), and from a box to the host (#309).** `drill/door.sh` opens doors to a running box: a server on the box's own `127.0.0.1` answers through them, 20 MB there and back are unchanged, twenty connections at once and a silent one hold, the socket is the caller's alone, `^C` and `kill -9` leave no process in the box, and the nft rules and the box's config are the same before, during and after. `drill/multiuser.sh` runs the same file as a restricted user and as a member of a shared tenant. Then `drill/host-reach.sh`: a container box, minted for it, reaches the one host socket that `box socket` gave it, also after a stop and a start, and its clone does not; and a VM box reaches a vsock listener on the host, which knows it by the CID in `box info --json` (a declared skip without `/dev/kvm`). | 11 |
 | **X** | **A used box out and back in (#334).** `box import` refuses every setting that box does not write and Incus does not stamp, so a stamp that its list misses would refuse an honest box. A box with a snapshot taken while it ran and a restart behind it is exported and imported, and the result makes the trip again: the drill's VM, and a container. The VM's is a declared skip without KVM. | 2 |
 | **D** | **The isolation contract, stated.** Not a rehearsal — see below. It judges only one thing: if phase C's baseline box could not reach the internet at all, it says out loud that every isolation result above is suspect rather than a pass. | 0 |
 | **T** | **Teardown.** Every box the drill minted is gone — and only those; a pre-existing operator box is left alone rather than counted as a failure. Skipped, declared, under `--keep-boxes`. | 1 |
@@ -104,10 +104,9 @@ nobody knew whether it would work. That question is settled and the answers
 ship in `setup-host.sh` and `box-firewall.sh`, so **phase C tests the real
 stack** and D only restates what the rehearsal established:
 
-- `@internal` is **rejected** as an ACL destination on a bridge network, so the
-  sibling drop is an nftables bridge-family rule rather than an ACL rule. It
-  has to be: an L3 ACL never sees frames switched between two ports of one
-  bridge, which is why box→box was wide open while the ACL looked airtight.
+- The sibling drop is an nftables bridge-family rule. It has to be: an L3 rule
+  never sees frames switched between two ports of one bridge, which is why
+  box→box was wide open while an ACL looked airtight.
 - `dns.mode=none` closes the enumeration leak and public egress survives it. It
   is **shipped**, so it is part of the stack rather than a mutation a run
   leaves behind.
@@ -241,7 +240,7 @@ box new --name boot --autostart
 echo 'tcp 9997' | sudo tee /etc/box/firewall.d/boot.conf
 sudo reboot
 # after it, before anything else:
-systemctl status box-firewall-early box-firewall   # both active (exited)
+systemctl status box-firewall                      # active (exited)
 box doctor                                         # fit, 9997 among the open ports
 box exec boot -- sh -c 'setsid python3 -m http.server 8000 >/dev/null 2>&1 </dev/null &'
 curl -sS -m 5 --retry 5 --retry-connrefused -o /dev/null http://127.0.0.1:8000 && echo "the door answers"
@@ -264,12 +263,12 @@ this project sells is ever actually measured.
 
 `bash drill/doctor.sh` — it reports whether the host is fit to mint boxes and
 to drill (the nested-box trap of #80, the network, `dns.mode`, the profile's
-NIC keys, the ACL, the firewall drop, the storage pool, the bridge ports as the
+NIC keys, the host firewall, the storage pool, the bridge ports as the
 *kernel* sees them, leftover boxes, the host resolver, and whether a box can
 still resolve DNS). `--fix` converges what an aborted run left behind:
 restoring `dns.mode=none` and `ipv6.address=none`, converging a drifted
 `ipv4.address` back to the address the bridge actually holds, unsetting the
-vetoed NIC filtering keys, removing the `@internal` ACL rule. It deletes no
+vetoed NIC filtering keys. It deletes no
 instance: one with a name of the drill's is named, with the command to remove it. Users reach the same script as `box doctor`.
 
 One key is conditional, and the verdict says so rather than passing silently:

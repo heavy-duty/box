@@ -981,8 +981,9 @@ EOF
 ;;
     setup-host) cat <<'EOF'
 Prepare this host to mint boxes — one time. Installs Incus and builds the
-isolation stack: the boxnet NAT bridge (resolver pinned), the box-isolate
-ACL, the box-profile profile, and the firewall rules, all re-applied at boot.
+isolation stack: the boxnet NAT bridge (resolver pinned), the box-profile
+profile, and the host firewall, which is loaded at every boot before Incus.
+Without it Incus starts no box: 'sudo systemctl restart box-firewall' repairs that.
 Idempotent — safe to re-run after a box upgrade to pick up stack changes;
 install.sh runs it for you, so this is for re-applying by hand.
 
@@ -997,8 +998,7 @@ setup-host running INSIDE a box — it auto-picks the first free /24 from
 guest's own uplink subnet would capture its gateway address and blackhole
 its egress, intermittently (issue #80); the auto-pick is why a drill or
 rehearsal inside a box now works with zero flags. BOX_SUBNET pins the
-subnet explicitly (the bridge, the gateway carve-out and the firewall all
-derive from it) — a pin is never overridden: setup-host REFUSES, before
+subnet explicitly — a pin is never overridden: setup-host REFUSES, before
 touching anything, when the pinned subnet is claimed by a foreigner or
 disagrees with an existing bridge.
 
@@ -1080,8 +1080,8 @@ EOF
     grant) cat <<'EOF'
 Give a host user the restricted tier. They get their own Incus project (via
 incus-user), and every box they mint lands on the SAME hardened boxnet as an
-admin's — the full isolation contract (ACL, DNS isolation, resolver pin,
-port isolation, the box-to-box drop), with no view of anyone else's boxes.
+admin's — the full isolation contract (host firewall, DNS isolation, resolver
+pin, port isolation, the box-to-box drop), with no view of anyone else's boxes.
 
 What it converges, idempotently (safe to re-run, and re-run after upgrades):
   · puts the user in the 'incus' group (not incus-admin — that is the point)
@@ -1188,8 +1188,8 @@ anything is deleted while anything outside the project uses the pool.
 EOF
 ;;
     teardown-host) cat <<'EOF'
-Remove the box host stack — all boxes, the boxnet network, its ACL, the
-profile, and the firewall rules. Asks first.
+Remove the box host stack — all boxes, the boxnet network, the profile, and
+the firewall rules. Asks first.
 
   box teardown-host                # the stack; leaves Incus installed
   box teardown-host --purge-incus  # ...and uninstall Incus too
@@ -3228,7 +3228,7 @@ short_type() {
 }
 
 list_all() {
-  local rows; rows="$(boxes_csv)"
+  local rows; rows="$(boxes_csv)" || die "the incus daemon is not answering — diagnose it: box doctor"
   if [ -z "$rows" ]; then
     echo "box: no boxes yet — create one with: box new --name work$at_remote" >&2
     return 0
@@ -4692,7 +4692,7 @@ cmd_incus() {
 #
 # For the one workflow that "no inbound path" is too absolute for: a dev server
 # in the box, and your browser. Whoever may run a command in the box may open it,
-# and it changes nothing: no ACL rule, no firewall, no device on the box.
+# and it changes nothing: no firewall rule, no device on the box.
 #
 # systemd-socket-activate listens and starts one 'incus exec' for each
 # connection. It ends with this command, and its children with it (it asks the

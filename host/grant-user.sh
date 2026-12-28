@@ -4,7 +4,7 @@
 # The tier rides incus-user: the user lands in an auto-created project
 # user-<uid> and can only ever see their own instances. What incus-user does
 # NOT do is put them on box's hardened network — it auto-creates a private
-# bridge incusbr-<uid> (a plain NAT bridge: no ACL, no DNS isolation, IPv6 on,
+# bridge incusbr-<uid> (a plain NAT bridge: no firewall, no DNS isolation, IPv6 on,
 # none of box's contract) and pins the project to it. Measured on Debian 13 /
 # Incus 6.0.4; the full write-up is in docs/plans/2026-07-18-restricted-tier.md.
 #

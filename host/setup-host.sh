@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One-time host setup: install Incus, create the isolated network + ACL and
-# the box-profile profile. Idempotent. Debian 13 only.
+# One-time host setup: load box's firewall, install Incus, create the isolated
+# network and the box-profile profile. Idempotent. Debian 13 only.
 set -euo pipefail
 
 # -P: run through the 'current' symlink, this still is the tree in versions/ (#313).
@@ -71,9 +71,8 @@ export INCUS_PROJECT=default INCUS_REMOTE=local
 # free /24 itself — a drill inside a box now just works, zero flags.
 
 # BOX_SUBNET must be a /24 with a zero host octet — a.b.c.0/24. Everything
-# the stack derives (the bridge address, the gateway carve-out, the firewall)
-# assumes that shape, and a garbage value must die HERE, never inside an
-# incus create or an nft rule.
+# the stack derives from it assumes that shape, and a garbage value must die HERE,
+# never inside Incus.
 valid_subnet() {
   local o a="" b="" c="" rest=""
   case "$1" in *.0/24) ;; *) return 1 ;; esac
@@ -126,9 +125,8 @@ subnet_claimant() {
 #      EVERY candidate is claimed. The scan only ever runs bridge-less —
 #      an existing bridge is case 2, which precedes it.
 # Prints the chosen subnet on stdout, explains itself on stderr, fails when
-# it refuses. Everything downstream (BOX_GW, the bridge, the ACL carve-out,
-# the firewall, the doctor's expectations) derives from the choice, which is
-# why it happens here, before any of them. Pure over `ip` (via
+# it refuses. BOX_GW and the bridge derive from the choice, which is why it
+# happens here, before them. Pure over `ip` (via
 # subnet_claimant and the bridge read), so test/cli.sh drives every case
 # against canned tables with a shim ip.
 choose_subnet() {
@@ -274,13 +272,43 @@ server_version() {
   $SUDO incus info local: </dev/null 2>/dev/null \
     | awk '$1 == "server_version:" { gsub(/"/, "", $2); v = $2 } END { print v }' || true
 }
+# box's firewall (#330), and the drop-in that keeps Incus down without it (#327), in
+# that order: it has to be loaded before Incus is told to wait for it.
+install_firewall() {
+  $SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
+  # The directory tools write their ports into (#279). Made here so it is
+  # discoverable; never removed by teardown — the files are the tools'.
+  $SUDO install -d -m 0755 /etc/box/firewall.d
+  $SUDO install -m 644 "$here/host/box-firewall.service" /etc/systemd/system/
+  # nftables calls for box's rules after each of its own loads (#312), and Docker for
+  # box's two. A drop-in for a service that is not there does nothing.
+  $SUDO install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
+  $SUDO install -D -m 644 "$here/host/docker-box.conf" /etc/systemd/system/docker.service.d/box.conf
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable box-firewall.service
+  # RESTART, not 'enable --now', which does nothing to a unit that is active: the
+  # rules of this release have to be loaded, and not only installed.
+  if ! $SUDO systemctl restart box-firewall.service; then
+    echo "ERROR: the host firewall could not be applied, and without it Incus starts no" >&2
+    echo "       box (#327). See why, then run this again: systemctl status box-firewall" >&2
+    exit 1
+  fi
+  $SUDO install -D -m 644 "$here/host/incus-box.conf" /etc/systemd/system/incus.service.d/box.conf
+  $SUDO systemctl daemon-reload
+}
+
 if command -v incus >/dev/null; then
-  have="$(server_version)"
+  have="$(server_version)"; changed="Nothing was changed."
+  # One that box itself keeps down (#327) can answer once the rules are there again.
+  if [ -z "$have" ] && [ -e "$box_etc/systemd/system/incus.service.d/box.conf" ]; then
+    install_firewall; changed="Only box's firewall was installed again."
+    have="$(server_version)"
+  fi
   case "$have" in
     7.0|7.0.*) ;;
     "") echo "ERROR: Incus is installed, but its server does not say which version it is." >&2
         echo "       box needs 7.0. See: sudo incus info ; sudo journalctl -u incus -n 50" >&2
-        echo "       Nothing was changed." >&2
+        echo "       $changed" >&2
         exit 1 ;;
     *)  echo "ERROR: this host runs Incus $have, and box needs Incus 7.0." >&2
         echo "       box does not migrate a host. Keep what you need ('box export', with" >&2
@@ -336,7 +364,7 @@ fi
 # Incus 7.0 LTS comes from Debian's backports, and the pin takes nothing else
 # from there (#317). The source is written only where the host has none: Debian's
 # cloud images bring it. apt names a source only after its first update.
-command -v incus >/dev/null || apt_get update
+{ command -v incus && command -v nft; } >/dev/null || apt_get update
 # shellcheck disable=SC2016  # apt fills it in
 suites="$(apt-get indextargets --format '$(RELEASE)' 'Created-By: Packages' 2>/dev/null || true)"
 if ! grep -qx trixie-backports <<<"$suites"; then
@@ -344,6 +372,8 @@ if ! grep -qx trixie-backports <<<"$suites"; then
   apt_get update
 fi
 $SUDO install -m 644 "$here/host/box-incus.pref" /etc/apt/preferences.d/box-incus.pref
+command -v nft >/dev/null || apt_install nftables   # Debian's cloud image has none
+install_firewall
 # With the version, so that apt stops here when backports has no 7.0 any more.
 command -v incus >/dev/null || apt_install 'incus=7.0.*'
 have="$(server_version)"
@@ -361,7 +391,7 @@ esac
 [ -x /usr/sbin/dnsmasq ] || apt_install dnsmasq-base
 if [ -e "$box_record" ] && ! grep -qx accounts-done "$box_record"; then
   # An apt that was cut short has not marked them as dependencies.
-  recorded package | grep -vxE 'incus|dnsmasq-base' | xargs -r $SUDO apt-mark auto >/dev/null || true
+  recorded package | grep -vxE 'incus|nftables|dnsmasq-base' | xargs -r $SUDO apt-mark auto >/dev/null || true
   { new_accounts; echo accounts-done; } | record
 fi
 
@@ -395,7 +425,7 @@ elif [[ " $(id -nG) " != *" incus-admin "* ]]; then
   echo "group $(id -nu) incus-admin" | record
   $SUDO usermod -aG incus-admin "$(id -nu)"
   # Then finish the job rather than adjourning it. Exiting 0 here was a
-  # success-shaped no-op: no boxnet, no ACL, no box-profile profile, no firewall —
+  # success-shaped no-op: no boxnet, no box-profile profile —
   # and the burden of knowing that on the reader of a NOTE (#63). 'sg' runs us
   # again with the new group in our credentials, no re-login, one invocation.
   # The guard makes that at most one hop: if sg somehow lands without the
@@ -777,172 +807,108 @@ PRESEED
   fi
 fi
 
-# Isolated NAT network. IPv6 off: one less egress path to reason about.
-# BOX_SUBNET holds whatever choose_subnet decided above (an
-# explicit pin, the existing bridge, the default, or an auto-picked free
-# /24); the gateway and every rule below derive from it.
-#
-# Create if missing, then CONVERGE — the same shape as the ACL below and the
-# box-profile profile at the end of this file, and for the same reason. The create
-# arguments used to be the ONLY place these keys were written, so they ran on a
-# fresh host and never again: a bridge that drifted, or that predates a key,
-# was detected by every tool in this repo and repaired by none. Measured on a
-# real host 2026-08-27 while preparing the 0.10.0 drill — ipv4.address EMPTY,
-# ipv6.address SET, a combination no current create produces — where probe C6
-# reads ipv6.address and would have written "ipv6: ENABLED and uncovered" into
-# the release record as a finding against the release (#227).
-if ! incus network show boxnet >/dev/null 2>&1; then
-  incus network create boxnet \
-    ipv4.address="$BOX_GW/24" ipv4.nat=true ipv6.address=none
-else
-  # ipv4.address is the ONE key converged conditionally, and this is why: it
-  # RENUMBERS the bridge. Every attached box holds a lease on the old subnet
-  # and the gateway moves out from under it — the shape of #80's blackouts,
-  # bought this time by the tool that repairs them. So converge it only where
-  # nothing is attached; where something is, name the drift and leave it. A
-  # tool that silently renumbers a running fleet is worse than one that will
-  # not. choose_subnet stays the authority: $BOX_GW is the address it already
-  # decided (the bridge's own, on a bare re-run), never a second decision.
-  #
-  # It goes FIRST so the unconditional keys below are never set against a
-  # bridge that is about to be re-addressed in the same run.
-  have_addr="$(incus network get boxnet ipv4.address 2>/dev/null || true)"
-  if [ "$have_addr" != "$BOX_GW/24" ]; then
-    BOXNET_IPV4_DRIFT="${have_addr:-<unset>}"
-    # An 'incus network show' that answers nothing is not an empty used_by
-    # list. The bridge described itself one line ago, so a silent answer here
-    # is the daemon, not the fleet — and the safe reply to "may I renumber?"
-    # under ignorance is no.
-    boxnet_show="$(incus network show boxnet 2>/dev/null || true)"
-    attached="$(used_by_instances "$boxnet_show")"
-    if [ -z "$boxnet_show" ]; then
-      echo "WARNING: boxnet's ipv4.address is $BOXNET_IPV4_DRIFT, and the contract for" >&2
-      echo "         this subnet is $BOX_GW/24 — but 'incus network show boxnet' answered" >&2
-      echo "         nothing, so what is attached to the bridge is unknown. Converging" >&2
-      echo "         RENUMBERS it, so nothing was changed. Check the daemon and re-run." >&2
-    elif [ -z "$attached" ]; then
-      network_set boxnet ipv4.address="$BOX_GW/24"
-      echo "boxnet: ipv4.address converged $BOXNET_IPV4_DRIFT -> $BOX_GW/24 (nothing attached)"
-      unset BOXNET_IPV4_DRIFT
-    else
-      echo "WARNING: boxnet's ipv4.address is $BOXNET_IPV4_DRIFT, and the contract for" >&2
-      echo "         this subnet is $BOX_GW/24. Converging it RENUMBERS the bridge, and" >&2
-      echo "         these instances are attached to it:" >&2
-      printf '%s\n' "$attached" | sed 's/^/           /' >&2
-      echo "         Nothing was changed. Stop them, then converge it — either by" >&2
-      echo "         re-running 'box setup-host' with nothing attached, or by hand:" >&2
-      echo "           incus network set boxnet ipv4.address=$BOX_GW/24" >&2
-    fi
-  fi
-
-  # The isolation contract's own keys, converged unconditionally. Neither
-  # depends on the operator's subnet choice, and both are safe to set with
-  # instances attached — which is the whole difference from the key above.
-  network_set boxnet ipv6.address=none ipv4.nat=true
-fi
-
-# ACL: default egress allow (internet), explicit drops for private space.
-# Gateway carve-out first so instance DNS (dnsmasq on the gateway) survives.
-# 'edit' the full shipped ruleset, not create-once: the carve-out derives
-# from BOX_SUBNET now, and a bridge moved off a colliding subnet (#80's
-# escape hatch) left the OLD /32 behind — box DNS to the new gateway then
-# died inside the 10.0.0.0/8 drop, looking like a dead resolver, not a stale
-# ACL. A conditional 'rule add' cannot converge that (the stale carve-out
-# would survive beside the new one); replacing the ruleset does, idempotently.
-# Incus renders EVERY drop ahead of every allow, whatever order the ACL lists
-# them in (#298, measured: 'acl.boxnet' puts the 10/8 drop above the gateway
-# accept). So the gateway cannot be carved out by an allow: the private block
-# holding it is written as two ranges AROUND it instead. Host-bound traffic to
-# the gateway then reaches box-firewall's nft table, which drops all but DNS,
-# DHCP and the drop-ins (#279) — the layering this ACL always assumed. The
-# /32 allow stays: it is harmless, and box doctor reads it as the carve-out.
-ip2int() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(( (a << 24) | (b << 16) | (c << 8) | d )); }
-int2ip() { echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"; }
-acl_drop_dest() {   # acl_drop_dest <cidr> <gw> → the cidr, or two ranges around gw
-  local net="${1%/*}" len="${1#*/}" lo hi g
-  lo="$(ip2int "$net")"; hi=$(( lo + (1 << (32 - len)) - 1 )); g="$(ip2int "$2")"
-  if [ "$g" -lt "$lo" ] || [ "$g" -gt "$hi" ]; then echo "$1"; return; fi
-  local parts=()
-  [ "$g" -gt "$lo" ] && parts+=("$(int2ip "$lo")-$(int2ip $((g - 1)))")
-  [ "$g" -lt "$hi" ] && parts+=("$(int2ip $((g + 1)))-$(int2ip "$hi")")
-  local IFS=,; echo "${parts[*]}"
-}
-incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create box-isolate
-# With boxnet on the ACL already, the edit below makes Incus flush the ACL's nft
-# chain, and that fails where something removed every rule on the host, as a
-# restart of nftables does (#312). Only a start of Incus builds them again: it
-# skips a 'network set' that changes nothing. A first run has no ACL on boxnet.
-acl_loaded() { $SUDO nft list chain inet incus acl.boxnet >/dev/null 2>&1; }
-if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] && ! acl_loaded; then
+# Incus loads its own rules, boxnet's NAT among them, when it starts and not again. So
+# after something removed every rule on the host, only a start of it brings them back:
+# it skips a change of the network that changes nothing (#312).
+if ip link show boxnet >/dev/null 2>&1 && ! $SUDO nft list chain inet incus pstrt.boxnet >/dev/null 2>&1; then
   echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; open sessions of granted users end)"
-  # box's own rules first: they went with Incus's, and this run can end just below.
-  $SUDO bash "$here/host/box-firewall.sh" || true
   $SUDO systemctl restart incus
   # boxnet can lose a race for its address at that start (#314).
-  if ! acl_loaded; then
+  if ! $SUDO nft list chain inet incus pstrt.boxnet >/dev/null 2>&1; then
     echo "ERROR: Incus did not bring boxnet up at this restart. It tries again by itself" >&2
     echo "       within about a minute. Wait for that, then run: box setup-host" >&2
     echo "       When it stays so, this says why: sudo journalctl -u incus -n 50" >&2
     exit 1
   fi
 fi
-private="$(bash "$here/host/box-firewall.sh" --list-private)"
-{
-  printf 'description: ""\negress:\n- action: allow\n  destination: %s/32\n  state: enabled\n' "$BOX_GW"
-  for blk in $private; do
-    printf -- '- action: drop\n  destination: %s\n  state: enabled\n' "$(acl_drop_dest "$blk" "$BOX_GW")"
-  done
-  printf 'ingress: []\n'   # nothing comes in: what enters a box does so over 'incus exec'
-} | incus network acl edit box-isolate
-network_set boxnet security.acls=box-isolate \
-  security.acls.default.egress.action=allow \
-  security.acls.default.ingress.action=drop
 
-# A box must not be able to ENUMERATE its siblings, either. dnsmasq on the
-# gateway serves DNS (that carve-out is what makes egress resolution work) and
-# it holds a record for every instance on the network — so 'getent hosts <box>'
-# from inside one box resolved another's name and address. Connection blocked,
-# reconnaissance wide open. dns.mode=none stops it registering instance records;
-# forwarding for public names is unaffected (verified live).
-network_set boxnet dns.mode=none
+# --- boxnet: the isolated NAT network -----------------------------------------
+# One preseed with every key, on every run: it creates the network, or sets what has
+# drifted, and does nothing to one that is right (#227). BOX_SUBNET holds what
+# choose_subnet decided above.
+#
+# The address is the one key with a condition, because a new one RENUMBERS the bridge:
+# every attached box holds a lease on the old subnet, and the gateway moves out from
+# under it, the shape of #80's blackouts. So with something attached it is left out,
+# which leaves it as it is, and the drift is named. An answer that Incus does not give
+# counts as something attached.
+address="ipv4.address: $BOX_GW/24"
+if incus network show boxnet >/dev/null 2>&1; then
+  have_addr="$(incus network get boxnet ipv4.address 2>/dev/null || true)"
+  if [ "$have_addr" != "$BOX_GW/24" ]; then
+    boxnet_show="$(incus network show boxnet 2>/dev/null || true)"
+    attached="$(used_by_instances "$boxnet_show")"
+    if [ -n "$boxnet_show" ] && [ -z "$attached" ]; then
+      echo "boxnet: ipv4.address converges ${have_addr:-<unset>} -> $BOX_GW/24 (nothing attached)"
+    else
+      address=""
+      BOXNET_IPV4_DRIFT="${have_addr:-<unset>}"
+      echo "WARNING: boxnet's ipv4.address is $BOXNET_IPV4_DRIFT, and the contract for" >&2
+      if [ -z "$boxnet_show" ]; then
+        echo "         this subnet is $BOX_GW/24 — but 'incus network show boxnet' answered" >&2
+        echo "         nothing, so what is attached to the bridge is unknown. Converging" >&2
+        echo "         RENUMBERS it, so the address was not changed. Check the daemon and re-run." >&2
+      else
+        echo "         this subnet is $BOX_GW/24. Converging it RENUMBERS the bridge, and" >&2
+        echo "         these instances are attached to it:" >&2
+        printf '%s\n' "$attached" | sed 's/^/           /' >&2
+        echo "         The address was not changed. Stop them, then converge it — either by" >&2
+        echo "         re-running 'box setup-host' with nothing attached, or by hand:" >&2
+        echo "           incus network set boxnet ipv4.address=$BOX_GW/24" >&2
+      fi
+    fi
+  fi
+fi
 
-# A box's resolver must not be a function of the host's VPN posture (#33).
+# ipv6.address=none: IPv6 is a path less to reason about. That is a contract, not a
+# default.
+#
+# dns.mode=none: a box must not be able to ENUMERATE its siblings, either. dnsmasq on
+# the gateway holds a record for every instance, so 'getent hosts <box>' from inside
+# one box resolved another's name and address. Public names are unaffected.
+#
+# raw.dnsmasq: a box's resolver must not be a function of the host's VPN posture (#33).
 # The bridge's dnsmasq forwards to whatever sits in the HOST's /etc/resolv.conf
 # at that moment. On a Tailscale/VPN host that is MagicDNS: box DNS flaps with
 # the tailnet (this is what killed cold mints), and tailnet peer names and
-# split-DNS zones RESOLVE from inside a box — name-level reconnaissance of a
-# private network, the same shape as the sibling enumeration closed above.
-# no-resolv detaches dnsmasq from the host's resolver entirely; server= pins a
-# stable public upstream (override: BOX_DNS="ip ip…"). raw.dnsmasq is the
-# lever — the bridge has no first-class upstream key. Verified live on the
-# drill host: pin applied, box resolves, cold mint survives.
-BOX_DNS="${BOX_DNS:-1.1.1.1 8.8.8.8}"
-network_set boxnet \
-  "raw.dnsmasq=$(printf 'no-resolv\n'; for s in $BOX_DNS; do printf 'server=%s\n' "$s"; done)"
+# split-DNS zones RESOLVE from inside a box. no-resolv detaches dnsmasq from the
+# host's resolver entirely; server= pins a stable public upstream (override:
+# BOX_DNS="ip ip…"). The bridge has no key of its own for that.
+network_input="networks:
+- name: boxnet
+  type: bridge
+  config:
+    ${address:-# ipv4.address: left as it is}
+    ipv4.nat: \"true\"
+    ipv6.address: none
+    dns.mode: none
+    raw.dnsmasq: |-
+      no-resolv
+$(# shellcheck disable=SC2086  # a word a server
+  printf '      server=%s\n' ${BOX_DNS:-1.1.1.1 8.8.8.8})"
+network_try boxnet incus admin init --preseed
 
-# Sibling isolation itself is NOT an ACL rule — an L3 ACL never sees frames
-# switched between two ports of one bridge. It lives in box-firewall.sh
-# as an nftables bridge-family rule. See the comment there; it is the reason
-# boxes cannot reach each other.
+# --- Beside other firewalls ---------------------------------------------------
+# UFW and Docker drop what they do not know, and with it all that boxes send. UFW gets
+# two rules, which it keeps itself, also while it is off: they apply once it is turned
+# on. They let everything through that box's own rules let through, and a packet has to
+# pass both. 'prepend', to stand above an operator's own denies, of port 53 for one.
+if command -v ufw >/dev/null; then
+  ufw_ok=1
+  $SUDO ufw prepend allow in on boxnet comment box || ufw_ok=""
+  $SUDO ufw route allow in on boxnet comment box || ufw_ok=""
+  if [ -z "$ufw_ok" ]; then
+    # Read into a variable, and not through a pipe (#102).
+    ufw_status="$($SUDO ufw status 2>/dev/null || true)"
+    echo "ERROR: UFW did not take box's two rules (see above). While it is active, boxes" >&2
+    echo "       have no DNS and no internet. Once it works, run this again." >&2
+    [[ "$ufw_status" != *"Status: active"* ]] || exit 1
+  fi
+fi
+# Docker's come back with each start of it. One that runs already is not restarted.
+$SUDO /usr/local/sbin/box-firewall --docker ||
+  { echo "ERROR: Docker's firewall did not take box's two rules (see above)." >&2; exit 1; }
 
-# IPv6 stays off (ipv6.address=none, above). Every rule in the ACL and every
-# rule in the firewall is IPv4-only, so IPv6 would be an uncovered path, not a
-# feature. That is a contract, not a default.
-
-# --- Firewall coexistence ---------------------------------------------------
-# Hosts running UFW (INPUT drop) and/or Docker (FORWARD drop) silently eat
-# boxnet traffic: box-firewall.sh opens what a box needs there. It also loads
-# box's own rules, which keep boxes off the host's own (public) IPs too; the
-# RFC1918-only ACL cannot express those. Two units run it at every boot, before
-# Incus starts and after.
-$SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
-# The drop-in directory tools write their ports into (#279). Made here so it
-# is discoverable; never removed by teardown — the files are the tools'.
-$SUDO install -d -m 0755 /etc/box/firewall.d
-$SUDO install -m 644 "$here/host/box-firewall.service" \
-  "$here/host/box-firewall-early.service" /etc/systemd/system/
-# nftables is on every host by now, on or off; this makes it call the two (#312).
-$SUDO install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
 # Incus updates itself, within 7.0 and nothing but Incus, and boxes keep running
 # through it (#317). It waits for open sessions (#323).
 $SUDO install -m 755 "$here/host/box-incus-update.sh" /usr/local/sbin/box-incus-update
@@ -958,23 +924,6 @@ if [ "$updates" = disabled ]; then
 else
   $SUDO systemctl enable --now box-incus-update.timer
 fi
-$SUDO systemctl enable box-firewall.service box-firewall-early.service
-# RESTART, not 'enable --now'. The unit is RemainAfterExit, so once it has run
-# it stays "active" forever — and 'enable --now' does nothing to an active unit.
-# Re-running setup-host after upgrading the tool therefore installed the new
-# rules to /usr/local/sbin and never applied them: the host kept the old
-# firewall, silently, and the box→box hole stayed open through a release that
-# claimed to close it. Restart re-runs the script, which is idempotent by design.
-# The early unit too (#312), though it does its work at boot: one that cannot
-# run is then found now, and not at the next boot.
-# A host without these rules is not ready, though everything on it would seem to
-# work (#313).
-if ! $SUDO systemctl restart box-firewall-early.service box-firewall.service; then
-  echo "ERROR: the host firewall could not be applied: boxes may reach each other and" >&2
-  echo "       this host. See why, then run this again:" >&2
-  echo "         systemctl status box-firewall-early box-firewall" >&2
-  exit 1
-fi
 
 # incus-user is what serves the restricted tier (box grant). The incus package
 # ships it; enabling it here makes the host tier-ready, and costs a host that
@@ -987,7 +936,7 @@ $SUDO systemctl enable --now incus-user.socket 2>/dev/null \
 # Profile — box-profile, the placement contract: the isolated NIC and the root
 # disk. Resources are stamped per-instance at mint time.
 if ! incus --project default profile show box-profile >/dev/null 2>&1; then
-  incus --project default profile create box-profile
+  incus --project default profile create box-profile </dev/null   # it reads one that is open
 fi
 profile_update default "$(cat "$here/profiles/box-profile.yaml")"
 

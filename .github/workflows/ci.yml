@@ -249,7 +249,7 @@ jobs:
   # disposable VM, which is exactly the substrate the rehearsal needs. It runs
   # in container mode: the tier's mechanics (grant, confinement, the network
   # contract, revoke) are identical for containers and VMs — the nft bridge
-  # drop, the ACL, dns.mode=none and port_isolation all bind to boxnet, not
+  # tables, dns.mode=none and port_isolation all bind to boxnet, not
   # to the instance type. What container mode canNOT validate is the VM trust
   # boundary itself; that stays a real-hardware ritual (drill/RUNS.md), same
   # as the full drill. So: every PR proves the tier's semantics, and a
@@ -373,7 +373,7 @@ jobs:
         # The full-removal order, end to end on the real daemon: revoke a
         # granted user (--purge asserts its own absence, incl. the incus-user
         # state dir), tear the stack down, uninstall the tree — then assert
-        # NOTHING survived: no networks, profiles, ACLs, nft tables, systemd
+        # NOTHING survived: no networks, profiles, nft tables, systemd
         # units, files or symlinks. The uninstall was flaky exactly because
         # nobody measured this.
         shell: bash test/debian-vm.sh run {0}
@@ -400,13 +400,11 @@ jobs:
           sudo incus project list >/dev/null   # an Incus that is down is not "gone"
           gone incus network show boxnet
           gone incus profile show box-profile
-          gone incus network acl show box-isolate
           # ...the firewall and its boot persistence...
           gone nft list table inet box
           gone nft list table bridge box
           sudo test ! -e /etc/systemd/system/box-firewall.service
-          sudo test ! -e /etc/systemd/system/box-firewall-early.service
-          sudo test ! -e /etc/systemd/system/nftables.service.d/box.conf
+          for u in nftables docker incus; do sudo test ! -e "/etc/systemd/system/$u.service.d/box.conf"; done
           sudo test ! -e /usr/local/sbin/box-firewall
           # ...what kept Incus on 7.0 and updated (#317)...
           sudo test ! -e /etc/apt/sources.list.d/box-backports.sources

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Reverse everything host/setup-host.sh created: all boxes, the boxnet network and
-# its ACL, the box-profile profile, the firewall units and nft tables.
+# Reverse everything host/setup-host.sh created: all boxes, the boxnet network,
+# the box-profile profile, the firewall unit, its drop-ins and nft tables.
 # Usage: ./host/teardown-host.sh [--purge-incus] [--yes]
 #   --purge-incus  also apt-purge Incus itself (skipped if instances,
 #                  volumes or buckets still exist on this host)
@@ -35,7 +35,7 @@ PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su
 . "$(dirname "$0")/interrupt.sh"
 
 echo "This removes ALL boxes (uncommitted work in them is lost), the"
-echo "boxnet network, its ACL, the box-profile profile, and the box firewall rules."
+echo "boxnet network, the box-profile profile, and the box firewall rules."
 $purge && echo "Incus itself will also be uninstalled, with all that it still has: images, networks, profiles, settings (--purge-incus)."
 if [ "$yes" -eq 1 ]; then
   echo "(confirmed non-interactively: --yes/BOX_YES)"
@@ -83,14 +83,13 @@ if [ -n "$has_incus" ]; then
   if grep -q '^boxnet,' <<<"$nets"; then
     used="$(incus network show boxnet)" || fail "$no_answer. Nothing was removed."
   fi
-  used+=$'\n'"$(incus network acl show box-isolate 2>/dev/null || true)"   # another network can use it
   used+=$'\n'"$(incus profile show box-profile 2>/dev/null || true)"
   # Incus writes "?project=" behind everything that is not in the default project.
   others="$(sed -n 's|^ *- /1\.0/||p' <<<"$used" | grep -v '?' | sort -u | grep -vxF \
     -e networks/boxnet -e profiles/box-profile -e "instances/${boxes//$'\n'/$'\n'instances/}")" || true
   granted="$(sed -n 's|^ *- /1\.0/.*[?&]project=||p' <<<"$used" | sort -u)"
   if [ -n "$granted$others" ]; then
-    echo "teardown-host: these still use boxnet, its ACL box-isolate or box-profile, so nothing was removed:" >&2
+    echo "teardown-host: these still use boxnet or box-profile, so nothing was removed:" >&2
     awk 'NF { print "  " $0 "   (not of box: take those off it, or delete it)" }' <<<"$others" >&2
     for p in $granted; do
       if ! [[ "$p" =~ ^user-[0-9]+$ ]]; then
@@ -120,13 +119,12 @@ if [ -n "$has_incus" ]; then
 
   incus profile delete box-profile 2>/dev/null || true
   incus network delete boxnet 2>/dev/null || true
-  incus network acl delete box-isolate 2>/dev/null || true
 
   # The verdict on those deletes. Whatever still holds boxnet may be running: its
   # firewall stays (#312).
-  now="$(incus profile list -f csv && incus network list -f csv && incus network acl list -f csv)" \
+  now="$(incus profile list -f csv && incus network list -f csv)" \
     || fail "$no_answer. box's firewall was left in place."
-  left="$(cut -d, -f1 <<<"$now" | grep -xE 'box-profile|boxnet|box-isolate' | paste -sd' ')" || true
+  left="$(cut -d, -f1 <<<"$now" | grep -xE 'box-profile|boxnet' | paste -sd' ')" || true
   [ -z "$left" ] || fail "Incus still has: $left. Something uses it, so its firewall was left in place.
        See what ('used_by'), remove that, then run this again: incus network show boxnet
        If that says 'managed: false', the bridge is left from an Incus that is gone: sudo ip link delete boxnet"
@@ -145,14 +143,17 @@ incus_files="/usr/local/sbin/box-incus-update /var/lib/box/incus-update
 # keeps Incus with its updates (#321).
 [ "${BOX_EVERYTHING:-}" != incus-kept ] || incus_files="${incus_files%%/etc/apt/*}"
 $SUDO systemctl disable --now box-incus-update.timer 2>/dev/null || true
-$SUDO systemctl disable --now box-firewall-early.service 2>/dev/null || true
+# First what keeps Incus down without box's rules (#327): an Incus that stays would
+# not start again with that alone left behind.
+$SUDO rm -f /etc/systemd/system/incus.service.d/box.conf
+$SUDO systemctl daemon-reload
 $SUDO systemctl disable --now box-firewall.service 2>/dev/null || true
 # shellcheck disable=SC2086  # a list of paths, none with a space
 $SUDO rm -f $incus_files \
            /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
-           /etc/systemd/system/box-firewall-early.service /run/box-firewall.lock \
-           /etc/systemd/system/nftables.service.d/box.conf
-$SUDO rmdir /etc/systemd/system/nftables.service.d /etc/systemd/system/incus-startup.service.d /var/lib/box 2>/dev/null || true   # not when it holds others' files
+           /etc/systemd/system/nftables.service.d/box.conf /etc/systemd/system/docker.service.d/box.conf
+$SUDO rm -rf /run/box
+$SUDO rmdir /etc/systemd/system/{nftables,docker,incus,incus-startup}.service.d /var/lib/box 2>/dev/null || true   # not when it holds others' files
 $SUDO systemctl daemon-reload
 
 # What 'box grant --share' wrote: with boxnet gone no tenant has a box left to

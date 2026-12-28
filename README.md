@@ -231,38 +231,35 @@ box does not touch the updates of any other package.
 
 Idempotent. Installs Incus and creates the isolation stack: the `boxnet` NAT
 bridge (sibling-name resolution off, resolver pinned to public upstreams —
-`BOX_DNS` overrides), the `box-isolate` ACL (drops all RFC1918/CGNAT/
-link-local egress), the `box-profile` profile (port-isolated NICs — boxes can't
-reach each other), and firewall rules blocking instance → host.
+`BOX_DNS` overrides), the `box-profile` profile (port-isolated NICs — boxes can't
+reach each other), and the host firewall: box's own nftables tables, which close
+the host, private networks and the other boxes to a box, and a box to the host.
 
-Two units apply those rules at every boot, with nothing for you to do:
-`box-firewall-early.service` before Incus starts any box, and
-`box-firewall.service` after it, for what needs the bridge's address (the
-`firewall.d` ports). The second one starts the
-Incus daemon at every boot; should the first one fail, Incus still starts its
-boxes, the second one tries again, and `box doctor` says so. A drop-in for
-`nftables.service` restarts both, and with them Incus if it is not running,
-whenever that service starts, stops, restarts or reloads, as each of those
-removes every rule on the host (Debian's `/etc/nftables.conf` begins with that).
-Where nftables is enabled, that holds for a boot into `rescue.target` too: Incus
-starts there, and the boxes that start with it.
+**No firewall, no boxes.** `box-firewall.service` loads those rules at every boot,
+before Incus starts. A drop-in for `incus.service` loads them once more, and where
+they do not load, Incus does not start, and so no box does. `box doctor` says so,
+and one command puts it right and brings the boxes back:
 
-| After | Run |
-|---|---|
-| UFW turned on or reset, or boxnet up late at a boot (`box doctor` reports these) | `sudo systemctl restart box-firewall` |
-| Docker installed, or restarted because a change of nftables took its rules (`box doctor` does not look at Docker) | `sudo systemctl restart box-firewall` |
-| nftables started, stopped, restarted or reloaded | `sudo systemctl restart incus` (or `box setup-host`). Open sessions of granted users end with it |
-| Every rule removed by hand (`nft flush ruleset`, `nft -f /etc/nftables.conf`) | `box setup-host` |
+```sh
+sudo systemctl restart box-firewall
+```
 
-The last one runs no unit, so box's own rules are gone too, and boxes can reach
-the host and the private networks it routes until `box setup-host` has run. After
-a change through the service, until Incus has its own rules back:
+It can be run at any time, also to have a change in `firewall.d` read: the rules are
+replaced in one step, and no connection is cut. A drop-in for `nftables.service` runs
+it whenever that service starts, stops, restarts or reloads, as each of those removes
+every rule on the host (Debian's `/etc/nftables.conf` begins with that). Another for
+`docker.service` puts box's two rules into Docker's `DOCKER-USER` chain each time
+Docker starts, and UFW gets its two rules once, from `setup-host`.
 
-- Boxes have no internet, as NAT is Incus's.
-- Private networks and the host stay closed to them, by box's own rules.
-- A connection that a box opened to the host while the rules were gone is cut.
+| After | What is missing | Run |
+|---|---|---|
+| nftables started, stopped, restarted or reloaded | Incus's NAT: boxes have no internet | `sudo systemctl restart incus` |
+| Every rule removed by hand (`nft flush ruleset`, `nft -f /etc/nftables.conf`) | box's rules too: **boxes can reach the host and its networks, and those can reach them** | `sudo systemctl restart incus` |
+| UFW installed or reset after `setup-host` | the boxes' DNS and internet | `box setup-host` |
 
-So keep nftables rules of your own in a file you load by itself.
+`box doctor` reports all three. A restart of Incus leaves the boxes running, but ends
+the open sessions in them, granted users' too. Keep nftables rules of your own in a
+file that you load by itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 
@@ -283,8 +280,8 @@ converged on as-is (the bridge is the pin — it is never re-addressed), and a
 claimed default triggers an auto-pick of the first free `/24` from
 `10.89.0.0/24` through `10.127.0.0/24`, announced loudly — so drills and
 rehearsals *inside a box* work with zero flags. `BOX_SUBNET=<a.b.c.0/24>`
-pins the subnet explicitly for scripted hosts (the bridge address, the ACL's
-gateway carve-out and the firewall all derive from it); a pin is honored or
+pins the subnet explicitly for scripted hosts (the bridge's address;
+the firewall needs none); a pin is honored or
 refused, never silently overridden. `box doctor` recognizes the poisoned
 state (a gateway held as a local address, duplicate uplink routes) on the
 machine it runs on and inside every box it probes.
@@ -433,7 +430,7 @@ One box per owner is the default. Two ways to share, and which to pick:
 Per-box co-ownership, with visibility, access and lifecycle as separate
 rights, is planned in `docs/plans/multi-owner-boxes.md` and not built.
 
-What a restricted user gets is the full contract: same ACL, same DNS
+What a restricted user gets is the full contract: same firewall, same DNS
 isolation, same pinned resolver, same port isolation, same box↔box drop —
 and their boxes cannot reach another user's box, which is the same
 box↔box drop doing its one job. `box expose` works for them too, and for the
@@ -738,7 +735,7 @@ Whoever may run commands in the box may open a door to it, with no admin: a
 member of a shared tenant with `box --as <tenant> expose …`, where the socket
 is the member's and not the group's. Each connection goes through one
 `incus exec` to `127.0.0.1` in the box, or `::1`, so the server needs to listen
-nowhere else. The ACL, the firewall and the box's config stay as they are, and
+nowhere else. The firewall and the box's config stay as they are, and
 when the command ends, by Ctrl-C or with your ssh session, nothing is left on
 the host or in the box.
 
@@ -984,12 +981,11 @@ The contract: **a box reaches the public internet and nothing else.** Not the
 host, not your LAN, not another box, not even another box's _name_. What
 enforces it, layer by layer:
 
-- **Dedicated NAT bridge** `boxnet`, IPv6 off. Every rule below is
-  IPv4-only, so IPv6 would be an uncovered path — off is part of the
-  contract, not a default.
-- **`box-isolate` ACL** — drops all egress to private space (RFC1918,
-  CGNAT, link-local), with a single carve-out to the gateway so DNS works.
-  The host firewall drops the same ranges, and every new connection into a box.
+- **Dedicated NAT bridge** `boxnet`, IPv6 off, and the host firewall drops
+  whatever IPv6 a box sends all the same.
+- **Host firewall: private space** — drops what boxes send to RFC1918, CGNAT and
+  link-local addresses, and every new connection into a box, from a network or from
+  the host itself.
 - **Sibling isolation, at L2** — two boxes on one bridge are _switched_,
   never routed, so no L3 rule can separate them (learned the hard way; see
   below). `security.port_isolation` on every box NIC plus an nft
@@ -998,12 +994,25 @@ enforces it, layer by layer:
   resolving sibling names, and the bridge's resolver is pinned to public
   upstreams (`no-resolv`), so tailnet names and split-DNS zones from a
   host-level VPN don't resolve inside a box either.
-- **Host firewall** — instance → host is dropped except DNS/DHCP, including
-  the host's public IPs. Entry is `incus exec` over the local socket only —
+- **Host firewall: the host** — instance → host is dropped except DNS/DHCP at the
+  gateway, including the host's public IPs. Entry is `incus exec` over the local socket only —
   **no inbound path exists**. `box expose` makes none: it goes in the same way,
   over `incus exec`, for whoever may run commands in the box anyway. What a box can reach
   on the host is the ports you list in `firewall.d`, vsock for a VM,
   and for a container the one unix socket you give it: both are described below.
+
+**What holds, and what does not.** The host firewall is one layer: nftables' tables
+`inet box` and `bridge box`, and nothing stands behind them but the port isolation
+between boxes.
+
+- Incus starts no box unless they load: at a boot, at an update, with a broken file.
+- They come back by themselves after `nftables.service`, UFW and Docker did theirs.
+- Root on the host can remove them, by `nft flush ruleset` or `nft delete table inet
+  box`. Nothing notices, and the boxes that run reach the host and its networks until
+  `sudo systemctl restart box-firewall`. `box doctor` compares the live rules with
+  what box would load, and names the difference.
+- Another program's rules can close more, never open more: a packet that box drops is
+  dropped, whatever UFW or Docker accept.
 
 The VM is the trust boundary: whatever runs inside — the coding agent, or
 anything a template ships — can run arbitrary code and touch nothing you care
@@ -1023,9 +1032,9 @@ tcp 9997
 Each non-comment line is `tcp PORT` or `udp PORT` (1–65535). Each port is
 accepted **from boxnet to the gateway address only**, before the final drop, so
 the host's other addresses on that port stay closed, and so does every other
-gateway port. On a UFW host the same ports are also UFW allows tagged
-`box-firewall.d`, converged on every run. A packet has to pass both, so a `ufw
-allow` of your own opens nothing to boxes without a drop-in. A malformed line
+gateway port. UFW lets everything from boxnet through to box's rules, so there is
+nothing to add there, and a `ufw allow` of your own opens nothing to boxes. A
+malformed line
 is reported as `file:line` and **its whole file is skipped** (fail closed). The
 other files still apply. To apply an edit: `sudo systemctl restart
 box-firewall`. The files are re-read at every boot and every `setup-host` too.
@@ -1058,8 +1067,8 @@ stop it.
   any program on the host does, with CID 1. That is no box's, and one more
   reason to refuse a CID you cannot look up.
 
-What box promises is the field in `box info --json`, and that `box-isolate`
-and the host firewall are the same whether or not anything listens on vsock.
+What box promises is the field in `box info --json`, and that the host
+firewall is the same whether or not anything listens on vsock.
 
 ### From a container to a program on the host: `box socket` (#309)
 
@@ -1082,7 +1091,7 @@ box socket work --remove
   the ones above that. It passes bytes; do not count on file descriptors.
 - **Nothing else opens.** The box reaches that one path of the host. What it does
   to the socket's path in the box, such as a symlink, changes only what its own
-  programs find there. `box-isolate` and the host firewall stay as they are.
+  programs find there. The host firewall stays as it is.
 - **End a request with its length or a newline**, not by closing the sending side
   of the connection: the relay then closes both sides, and the answer is lost.
 - **Your program may come and go.** The box starts without it, and while it is
@@ -1115,7 +1124,7 @@ meet — a hole found by probing, not by reading the rules. On a bare host the
 drill installs the whole stack, mints the seed cold (#288), snapshots and
 clones, probes every boundary from inside the boxes, opens and shuts a
 door of `box expose` (and checks that the contract does not change), and removes what it
-minted — currently **97 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, #309 two on the ways to a program on the host, #334 two on export and import, #324 two on `box expose`, #329 took out six on flags that are gone, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
+minted — currently **99 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, #309 two on the ways to a program on the host, #334 two on export and import, #324 two on `box expose`, #330 and #327 two on the host firewall, #329 took out six on flags that are gone, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
 history, including every trap that fooled a run into a wrong verdict.
 
 ### Run the drill yourself

@@ -58,7 +58,7 @@
 #   G. Guest interiors — what a fresh box holds, measured from inside (#292).
 #      chrony, skew, no tenant, root entry, /tmp, no swap, drop-ins, cp.    [17]
 #   C. Isolation baseline — does the trust boundary actually hold?
-#      (#15 section A)                                                     [12]
+#      (#15 section A)                                                     [14]
 #   E. The doors — box expose, a private door to a box's port (#324), and
 #      the ways from a box to a program on the host: a unix socket, vsock
 #      (#309).                                                            [11]
@@ -294,7 +294,7 @@ declare -A PHASE_EXPECT=(
   [G]=17    # guest interiors (#292): chrony 1 + skew 2 (all three skipped in
             # a container) + no tenant + box root + checkup seed + /tmp cap +
             # ENOSPC + no swap + no converger + --autostart + restart + drop-in 2 + box cp 3 (#278)
-  [C]=12    # C1–C7, plus archive-is-up, the peer clone, what a clone is: its
+  [C]=14    # C1–C9, plus archive-is-up, the peer clone, what a clone is: its
             # boots and its identity (#311), and one without name lookups (#320)
   [E]=11    # box expose: the nine lines of drill/door.sh (#324);
             # a container's host socket and a VM's vsock (#309)
@@ -1330,7 +1330,7 @@ if [ "${IN_GROUP:-0}" != 1 ]; then
     cat <<EOF
 This will, ON THIS HOST ($(hostname)):
   · install Incus and a systemd unit
-  · create a network (boxnet), an ACL, and a profile
+  · create a network (boxnet) and a profile
   · rewrite firewall rules (nft or UFW, and Docker's DOCKER-USER chain)
   · delete the box installation at $BOX_SHARE, every version of it, and $BOX_BINDIR/box
   · create and destroy instances named: ${DRILL_NAMES// /, }, cbpar-*
@@ -1522,7 +1522,7 @@ EOF
   inf "run ID: $RUN_ID   ← rig's and cast's records for this release use this exact string"
   [ -n "$RECORD" ] && inf "record will be written to: $RECORD"
 
-  phase - "Host setup (Incus, boxnet, ACL, profile, firewall)"
+  phase - "Host setup (Incus, boxnet, profile, firewall)"
   if [ "$fw_absent_pre" = 1 ]; then
     note "no nft pre-setup — it has to come with Incus"
   fi
@@ -1600,12 +1600,14 @@ if [ "${DRILL_OWNS_SETUP:-0}" != 1 ]; then
   phase I "Asserting the stack that install.sh built"
   missing=""
   incus network show boxnet        >/dev/null 2>&1 || missing="$missing boxnet"
-  incus network acl show box-isolate >/dev/null 2>&1 || missing="$missing box-isolate"
   incus profile show box-profile       >/dev/null 2>&1 || missing="$missing box-profile"
   # The rule itself, not only the table it belongs in (#312).
   sibling_drop="$(sudo nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
   grep -qF 'meta ibrname "boxnet" meta obrname "boxnet" drop' <<<"$sibling_drop" \
     || missing="$missing nft-box-to-box-drop"
+  private_drop="$(sudo nft list chain inet box forward 2>/dev/null)" || private_drop=""
+  grep -qE 'iifname "boxnet" ip daddr \{ 10\.0\.0\.0/8.* \} drop' <<<"$private_drop" \
+    || missing="$missing nft-private-networks-drop"
   if [ -n "$missing" ]; then
     echo "drill: FATAL — install.sh reported success but left an INCOMPLETE stack:$missing" >&2
     echo "  install.sh is supposed to run the host setup itself (#64), and setup-host" >&2
@@ -1615,12 +1617,12 @@ if [ "${DRILL_OWNS_SETUP:-0}" != 1 ]; then
     echo "  or hand setup back to the drill:  DRILL_OWNS_SETUP=1 $SELF" >&2
     exit 1
   fi
-  ok "install.sh left a complete host stack (boxnet, box-isolate, box-profile, nft bridge drop) — no second setup needed"
+  ok "install.sh left a complete host stack (boxnet, box-profile, box's nft rules) — no second setup needed"
 else
   skipped I 1 "DRILL_OWNS_SETUP=1 — the drill built the stack itself, so install.sh's own contract (#64) was NOT asserted this run"
 fi
 
-# CLEAN BEFORE SETUP, not after. setup-host.sh reconfigures the network's ACLs,
+# CLEAN BEFORE SETUP, not after. setup-host.sh reconfigures the network,
 # and a previous run's boxes are still ATTACHED to that network — 'incus network
 # set' then has to push the change onto every live NIC, which is how run 6
 # stalled. An aborted run also leaves the D-phase mutations (dns.mode=none, NIC
@@ -1665,7 +1667,7 @@ inf "running setup-host.sh (post-clean convergence: restores dns.mode and any re
 if ! timeout --foreground -k 10 300 "$BOX_SHARE/current/host/setup-host.sh"; then
   echo "drill: setup-host.sh failed or timed out (>5 min)." >&2
   echo "  it should take seconds on a host that already has incus. usual causes:" >&2
-  echo "    · instances still attached to boxnet while its ACLs are reconfigured" >&2
+  echo "    · instances still attached to boxnet while it is reconfigured" >&2
   echo "        incus list" >&2
   echo "    · the firewall unit not completing" >&2
   echo "        systemctl status box-firewall.service --no-pager" >&2
@@ -2244,10 +2246,10 @@ esac
 # C3 — RFC1918 (#15 A2)
 case "$(box_probe archive http://192.168.1.1)" in
   reachable|refused)
-    no "box REACHED a private-range address — the ACL is not dropping RFC1918"
+    no "box REACHED a private-range address — the host firewall is not dropping RFC1918"
     aud "A2 RFC1918: FAIL" ;;
   *)
-    ok "box → RFC1918 is dropped by the ACL"
+    ok "box → RFC1918 is dropped by the host firewall"
     aud "A2 RFC1918: dropped" ;;
 esac
 
@@ -2297,12 +2299,12 @@ else
   aud "A4 dns enumeration: blocked (dns.mode=none)"
 fi
 
-# C6 — IPv6 off (#15 A6): every ACL rule is IPv4-only; off is the only cover.
+# C6 — IPv6 off (#15 A6).
 [ "$(incus network get boxnet ipv6.address 2>/dev/null)" = none ] \
-  && { ok "boxnet ipv6.address = none (the IPv4-only ACLs have no uncovered path)"; aud "A6 ipv6: none, as contract requires"; } \
-  || { no "boxnet has IPv6 enabled — and not one ACL rule covers IPv6"; aud "A6 ipv6: ENABLED and uncovered"; }
+  && { ok "boxnet ipv6.address = none (the contract says off)"; aud "A6 ipv6: none, as contract requires"; } \
+  || { no "boxnet has IPv6 enabled"; aud "A6 ipv6: ENABLED"; }
 
-# C7 — inbound, host → box (#15 A7): the ACL's default ingress drop. Same
+# C7 — inbound, host → box (#15 A7): the output chain of box's firewall. Same
 # listener-free logic, run from the host this time.
 ARCH_IP="$(boxnet_ip archive)"
 if [ -n "$ARCH_IP" ]; then
@@ -2313,7 +2315,7 @@ if [ -n "$ARCH_IP" ]; then
   fi
   case "$hv" in
     reachable|refused)
-      no "the HOST's packets REACH the box ($ARCH_IP) — the default ingress drop is not holding [$hv]"
+      no "the HOST's packets REACH the box ($ARCH_IP) — the host firewall is not holding [$hv]"
       aud "A7 inbound host→box: FAIL — $hv (the packet arrived)" ;;
     dropped)
       ok "host → box is dropped (entry is 'incus exec' only, as designed)"
@@ -2324,11 +2326,34 @@ if [ -n "$ARCH_IP" ]; then
     *)
       note "inbound probe inconclusive ($hv)"
       aud "A7 inbound host→box: INCONCLUSIVE ($hv)"
-      skipped C 1 "C7 host→box was inconclusive ($hv) — no verdict on the ingress drop" ;;
+      skipped C 1 "C7 host→box was inconclusive ($hv) — no verdict on the firewall" ;;
   esac
 else
   no "could not read archive's boxnet address — the inbound probe never ran"
   aud "A7 inbound host→box: NOT PROBED"
+fi
+
+# C8 — doctor sees a table that somebody deleted (#330): nothing else on the host
+# would stop what it stopped, and nothing puts it back by itself.
+sudo nft delete table inet box
+seen="$(box doctor 2>&1)"
+sudo systemctl restart box-firewall.service; mended="$(box doctor 2>&1)"
+if grep -qF "box's nft tables are MISSING" <<<"$seen" && grep -qF "box's rules are loaded, all of them" <<<"$mended"; then
+  ok "box doctor names a deleted nft table, and a restart of box-firewall puts it back (#330)"
+else
+  no "a deleted nft table: doctor or the repair failed — $(grep -iE 'nft|rules' <<<"$seen"$'\n'"$mended" | paste -sd'|')"
+fi
+
+# C9 — no firewall, no boxes (#327): without box's rules to load Incus does not
+# start, and one command brings it back, with the boxes still there.
+sudo rm -f /run/box/firewall.nft
+if sudo systemctl restart incus.service 2>/dev/null; then held="Incus started"; else held=""; fi
+sudo systemctl restart box-firewall.service; back=""
+for _ in $(seq 30); do ! timeout 10 incus info >/dev/null 2>&1 || { back=1; break; }; sleep 1; done
+if [ -z "$held" ] && [ -n "$back" ] && wait_box archive; then
+  ok "Incus does not start without box's rules, and one restart of box-firewall brings it back (#327)"
+else
+  no "no firewall, no boxes (#327): ${held:-Incus was held}, ${back:+and is back}${back:-and did not come back}"
 fi
 
 # ===========================================================================
@@ -2342,7 +2367,7 @@ while IFS= read -r line; do
   case "$line" in "ok "*) ok "${line#ok }" ;; "no "*) no "${line#no }" ;; *) inf "$line" ;; esac
 done <"$elog"
 if grep -q '^ok ' "$elog" && ! grep -q '^no ' "$elog"; then
-  aud "A7 with a door open: the ACL, the firewall and the box's config are unchanged"
+  aud "A7 with a door open: the firewall and the box's config are unchanged"
 else
   aud "A7 with a door open: FAIL — see phase E"
 fi
@@ -2413,16 +2438,14 @@ phase D "D. The isolation contract, stated"
 # and there is nothing left to rehearse. What the rehearsal established, kept
 # here so it is not re-litigated:
 #
-#   · @internal is REJECTED as an ACL destination on a bridge network
-#     ("Unsupported nftables subject") — so the sibling drop is an nftables
-#     bridge-family rule, not an ACL rule. It has to be: an L3 ACL never sees
-#     frames switched between two ports of one bridge, which is why box→box was
-#     wide open while the ACL looked airtight.
+#   · the sibling drop is an nftables bridge-family rule. It has to be: an L3
+#     rule never sees frames switched between two ports of one bridge, which is
+#     why box→box was wide open while an ACL looked airtight.
 #   · dns.mode=none closes the enumeration leak and public egress survives it.
 #   · security.ipv4_filtering BREAKS the box's networking (dockerd comes up but
 #     cannot pull or run a container). VETOED — it is not in the shipped stack.
 #
-inf "@internal: unsupported on bridge ACLs ⇒ the sibling drop is an nft bridge rule"
+inf "box → box: switched, never routed ⇒ the drop is an nft bridge rule"
 inf "dns.mode=none: shipped (closes DNS enumeration, egress unaffected)"
 inf "security.ipv4_filtering: VETOED — it breaks the box. Not shipped."
 inf "the contract is now tested in phase C against the real stack, not rehearsed"
@@ -2521,7 +2544,7 @@ if [ -n "${RECORD:-}" ]; then
 fi
 
 echo
-inf "this host still has Incus, boxnet, the ACL, the profile and the firewall rules"
+inf "this host still has Incus, boxnet, the profile and the firewall rules"
 # It used to add "(plus, unless re-run: dns.mode=none and NIC filtering from the
 # D phase)" — residue from a rehearsal that no longer runs. dns.mode=none is the
 # shipped stack's, not the drill's, and the NIC filtering was vetoed (#154).

@@ -44,10 +44,10 @@ print "in\n"; print sysread($s, $b, 1) ? "more\n" : "cut\n";
 PERL
 chmod 644 "$d/server" "$d/client"
 
-state() {   # what must not change: the ACL, every nft rule, the box's config
+state() {   # what must not change: every nft rule, the box's config
   # Of a counter only the numbers go, which other traffic moves. A VM's clock offset
   # is written down by the VM itself, at any time.
-  incus network acl show box-isolate && "${root[@]}" nft list ruleset | sed -E 's/packets [0-9]+ bytes [0-9]+//' \
+  "${root[@]}" nft list ruleset | sed -E 's/packets [0-9]+ bytes [0-9]+//' \
     && incus "${project[@]}" config show --expanded "$box" | sed '/volatile\.vm\.rtc_offset:/d'
 }
 open_door() {   # sets 'pid' and 'sock'
@@ -90,7 +90,7 @@ trap clean EXIT
 if ! in_box sh -c 'cat > /tmp/box-door-server' < "$d/server" || ! in_box perl /tmp/box-door-server "$port" </dev/null; then
   echo "door.sh: could not start a server in $box" >&2; exit 2
 fi
-state > "$d/before" || { echo "door.sh: could not read the ACL, the nft rules or the config of $box" >&2; exit 2; }
+state > "$d/before" || { echo "door.sh: could not read the nft rules or the config of $box" >&2; exit 2; }
 
 if open_door; then yes "box expose ${as[*]} $box $port: open, with no admin and no sudo by the caller"
 else bad "box expose did not open: $(paste -sd' ' "$d/said")"; exit 1; fi
@@ -128,6 +128,6 @@ out="$(ends_by HUP)"
 
 state > "$d/after"
 if [ -z "$out" ] && cmp "$d/before" "$d/during" >&2 && cmp "$d/before" "$d/after" >&2
-then yes "the ACL, the host's nft rules and the box's config are the same before, during and after"
+then yes "the host's nft rules and the box's config are the same before, during and after"
 else bad "a door changed something (or did not end by HUP: ${out:-it did}): $(diff "$d/before" "$d/during" | head -5; diff "$d/before" "$d/after" | head -5)"; fi
 [ "$bad" -eq 0 ]
