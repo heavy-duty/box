@@ -54,9 +54,9 @@
 #      anything else here touches it (#64).                                 [1]
 #   A. Incus semantics — the assumptions box is built on, probed directly.
 #      These were only ever verified against a stub.                        [9]
-#   B. The box surface — the whole CLI, end to end, including the boundary. [48]
+#   B. The box surface — the whole CLI, end to end, including the boundary. [44]
 #   G. Guest interiors — what a fresh box holds, measured from inside (#292).
-#      chrony, skew, no tenant, root entry, /tmp, no swap, drop-ins, cp.    [19]
+#      chrony, skew, no tenant, root entry, /tmp, no swap, drop-ins, cp.    [17]
 #   C. Isolation baseline — does the trust boundary actually hold?
 #      (#15 section A)                                                     [12]
 #   E. The doors — box expose, opened and shut (#55), and the ways from a
@@ -287,27 +287,18 @@ PHASE_ORDER=(I A B G C E X D T)
 declare -A PHASE_EXPECT=(
   [I]=1     # install.sh left a complete host stack (#64)
   [A]=9     # A0–A6, A8, A9 — Incus semantics (A7 prints, it does not judge)
-  [B]=48    # the box surface: seed/version 5 + blank 12 + #171 clone 3
+  [B]=44    # the box surface: seed/version 3 + blank 10 + #171 clone 3
             # + the drill box, its clone and the CLI contract 27 + boxes made
-            # at once 1 (#317). It was 51 until
-            # #214 took the role axis out: the two per-role mints proved a payload
-            # box no longer installs (6 probes), and the drill box's own two agent
-            # probes became two seed-payload probes, which is a swap and not a cut.
-            # 0.11.0 (#291) added two to the blank mint: no tenant, and --user refusing.
-  [G]=19    # guest interiors (#292): chrony 1 + skew 2 (all three skipped in
+            # at once 1 (#317)
+  [G]=17    # guest interiors (#292): chrony 1 + skew 2 (all three skipped in
             # a container) + no tenant + box root + checkup seed + /tmp cap +
-            # ENOSPC + no swap + no converger + no stamp + role refused +
-            # --autostart + restart + drop-in 2 + box cp 3 (#278)
+            # ENOSPC + no swap + no converger + --autostart + restart + drop-in 2 + box cp 3 (#278)
   [C]=12    # C1–C7, plus archive-is-up, the peer clone, what a clone is: its
             # boots and its identity (#311), and one without name lookups (#320)
   [E]=9     # box expose: add, list, info, the door, per-port, remove, shut;
             # a container's host socket and a VM's vsock (#309)
   [X]=2     # export and import of a used box: the VM and a container (#334)
   [D]=0     # D states the settled contract; it judges only a failed baseline
-            # M was migration — 10 probes that built a pre-0.4.0 stack to prove
-            # a transition nobody is left to take. Phase and feature retired
-            # together, because a migration path with no drill behind it is a
-            # claim this repo does not make (#226).
   [T]=1     # teardown: every box the drill minted is gone
 )
 declare -A PHASE_RAN=() PHASE_WAIVED=()
@@ -1165,9 +1156,7 @@ record_check_path "$RECORD" || exit 2
 
 wait_box() {   # poll until exec answers (the VM agent can take a while), ~4 min
   # 2 min was too short: run 17's box came up AFTER the window closed — the
-  # drill called it dead, and then every check on it passed anyway. The phase
-  # that bought this window (M, migration) is gone (#226); the measurement it
-  # paid for is not, so the window stays generous.
+  # drill called it dead, and then every check on it passed anyway.
   local b="$1" _i
   for _i in $(seq 1 120); do
     box exec "$b" -- true >/dev/null 2>&1 && return 0
@@ -1310,13 +1299,9 @@ box_pings() {   # box_pings <box> <ip> → 0 if it answers ICMP
 # terminal: findings are what the emitted drills/<version>.md record keeps, and
 # a path printed only to a terminal is gone with the terminal.
 #
-# THE BUNDLE THIS MINT MADE, and no other (#266 round 1). This used to test
-# whether /tmp/box-forensics-<box> existed — a fixed name, so an earlier
-# attempt's leftovers were attributed to this failure, and a mint that died
-# BEFORE the forensics ran (a copy or start failure) got a bundle it never
-# produced. In drills/<version>.md, which is the release certification record.
-# box now mints the bundle with mktemp and prints where it went, so the path
-# comes out of this mint's own log or the finding names none.
+# THE BUNDLE THIS MINT MADE, and no other (#266 round 1): box mints it with mktemp and
+# prints where it went, so the path comes out of this mint's own log or the
+# finding names none.
 mint_evidence() {   # mint_evidence <log> → one line, for a finding
   local extra="" dir=""
   dir="$(sed -n 's/^box: forensics kept in \([^ ]*\) .*/\1/p' "$1" 2>/dev/null | tail -1)" || dir=""
@@ -1646,8 +1631,6 @@ fi
 # NOTE: dns.mode=none is now part of the SHIPPED stack (it closes the sibling
 # DNS-enumeration leak), so it is no longer "dirt" from a rehearsal — do not
 # revert it. Only the vetoed NIC filtering counts as leftover.
-# box-profile alone since #226 retired the migration path: the pre-rename ancestor
-# profile was swept beside it, and nothing on a drill host builds one now.
 dirty=""
 [ -n "$(incus profile device get box-profile eth0 security.ipv4_filtering 2>/dev/null)" ] && dirty="$dirty box-profile:ipv4_filtering"
 [ -n "$(incus profile device get box-profile eth0 security.mac_filtering 2>/dev/null)" ] && dirty="$dirty box-profile:mac_filtering"
@@ -1693,7 +1676,7 @@ inf "host setup complete"
 
 # A real server has room for the medium role resources (8GiB/4cpu), and
 # drilling the real numbers is worth more than drilling shrunken ones. Only
-# shrink if we must. Since 0.4.0 resources are per-box, stamped from the
+# shrink if we must. Resources are per-box, stamped from the
 # seed at mint — a profile edit no longer reaches them; the supported
 # override is the BOX_* environment, which every 'box new' below inherits.
 ram="$(awk '/MemTotal/{print int($2/1024/1024)}' /proc/meminfo)"
@@ -1810,12 +1793,6 @@ else
     && ok "empty host: 'no boxes yet', exit 0" || no "empty-host message wrong"
 fi
 
-# --- the template axis is gone (#288): its spellings refuse, teaching -------
-box templates 2>&1 | grep -q 'box has no templates since 0.11.0' \
-  && ok "box templates refuses, saying box has no templates (#288)" || no "'box templates' did not refuse with the removal"
-box new --name tpl --template staging-box 2>&1 | grep -q -- '--autostart --require-vm' \
-  && ok "--template staging-box refuses, teaching the --autostart --require-vm line (#288)" \
-  || no "--template staging-box did not teach its replacement"
 # The one rule that keeps the seed honest: no key can name a network. Plant a
 # bad key in the INSTALLED seed (the drill owns this host), expect the parser to
 # reject it BY NAME, restore the file.
@@ -1859,14 +1836,9 @@ printf '\n  minting a blank box (the generic seed, no role auto-run)…\n'
 t0=$SECONDS
 if mint_box /tmp/mint-tpl.log --name tpl --cpu 1 --memory 1GiB; then
   ok "box new --name tpl, the one seed  ($((SECONDS - t0))s)"
-  tt="$(incus config get tpl user.box.template 2>/dev/null)"
-  [ -z "$tt" ] && ok "a new mint stamps no template — there is none (#288)" \
-               || no "a new mint stamped user.box.template='$tt'"
   rc="$(incus config get tpl limits.cpu 2>/dev/null)/$(incus config get tpl limits.memory 2>/dev/null)"
   [ "$rc" = "1/1GiB" ] && ok "inline --cpu/--memory landed (limits = $rc, beating BOX_* env)" \
                        || no "inline resource flags did not land — limits are $rc, expected 1/1GiB"
-  [ -z "$(incus config get tpl user.box.user 2>/dev/null)" ] \
-    && ok "no user stamped — box creates none since 0.11.0 (#291)" || no "a 0.11.0 mint stamped user.box.user"
   incus config show tpl 2>/dev/null | grep -q '^ *- box-profile' \
     && ok "blank box launched with the box-profile profile — same placement contract" \
     || no "blank box is NOT on box-profile — a template picked its own placement?!"
@@ -2091,7 +2063,7 @@ timeout -k 5 300 incus exec archive -- sh -c 'dd if=/dev/zero of=/tmp/fill bs=1M
   && ok "a write past the /tmp cap gives ENOSPC (#178)" || no "a 1.1 GiB write into /tmp did not hit the cap"
 if [ "$gtyp" = VM ]; then
   if ! sw="$(in_box archive swapon --show 2>/dev/null)"; then no "could not run swapon in the guest — the no-swap probe proves nothing"
-  elif [ -z "$sw" ]; then ok "an unconverged VM has NO swap — box lays none since 0.11.0 (#290, D9's cost)"
+  elif [ -z "$sw" ]; then ok "an unconverged VM has NO swap — box lays none (#290, D9's cost)"
   else no "an unconverged VM has swap — the seed still lays a swapfile"; fi
 else
   skipped G 1 "the box is a container: swap is the host's, so 'no swapfile' has no guest verdict"
@@ -2101,19 +2073,6 @@ case "$(in_box archive sh -c 'command -v rig || echo ABSENT')" in
   "") no "could not ask the guest for a converger — the probe proves nothing" ;;
   *) no "a fresh mint has a converger on PATH — box installs none (#214)" ;;
 esac
-# The two probes below NAME what #214 retired in order to prove it ABSENT; the
-# strong-form guard in test/cli.sh skips lines marked "absence probe (#292)".
-if incus config show archive 2>/dev/null | grep -qE '^ *user\.box\.(role|rig\.)'; then  # absence probe (#292)
-  no "the instance carries a role or converger stamp (#214)"
-else
-  ok "no retired role or converger stamp on the instance (#214)"
-fi
-rout="$(box new --name cbrole --role claude-box </dev/null 2>&1)"; rrc=$?; rgone="$(printf '%s' "$rout" | grep -c -- '--role is gone')"  # absence probe (#292)
-if [ "$rrc" = 2 ] && [ "$rgone" -ge 1 ] && ! incus info cbrole >/dev/null 2>&1; then
-  ok "the retired role flag is refused on a real daemon, creating nothing (#214)"
-else
-  no "the retired role flag was not refused cleanly (rc=$rrc)"
-fi
 [ "$(incus config get archive boot.autostart 2>/dev/null)" = true ] \
   && ok "--autostart stamped boot.autostart on a real mint (#288)" || no "the drill box minted with --autostart carries no boot.autostart"
 box restart archive >/dev/null 2>&1 && wait_box archive \
@@ -2580,12 +2539,7 @@ if [ "${#findings[@]}" -gt 0 ]; then
   printf '  %s\n' "${findings[@]}"
 fi
 
-# This block was headed "paste this block into heavy-duty/claudebox#15" — an
-# issue that is complete, in a repo that has been renamed. The mechanism outlived
-# its addressee, and it is worth keeping: these are the closest thing the harness
-# has to structured output. So it is retargeted rather than deleted, at the one
-# reader it has left — the record, which --emit-record now carries them into, two
-# lines below (#154).
+# For the record, which --emit-record carries them into, two lines below (#154).
 if [ "${#audit[@]}" -gt 0 ]; then
   phase - "Isolation audit answers — the measurements, as the record carries them"
   printf '  %s\n' "${audit[@]}"

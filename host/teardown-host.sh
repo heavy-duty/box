@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
-# Reverse everything host/setup-host.sh created — and everything its pre-0.4.0
-# ancestor created, so one teardown cleans a host of any generation: all boxes
-# (both tags), the boxnet/claudenet networks + ACLs, the
-# box-profile/box-net/claude-dev profiles, and both generations of firewall
-# units and nft tables. The box-net line is there for one release (#229 D7):
-# a host torn down after an interrupted upgrade — the rename half-applied —
-# must be left with nothing, and it comes out in the release after this one.
+# Reverse everything host/setup-host.sh created: all boxes, the boxnet network and
+# its ACL, the box-profile profile, the firewall units and nft tables.
 # Usage: ./host/teardown-host.sh [--purge-incus] [--yes]
 #   --purge-incus  also apt-purge Incus itself (skipped if instances,
 #                  volumes or buckets still exist on this host)
@@ -40,8 +35,7 @@ PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su
 . "$(dirname "$0")/interrupt.sh"
 
 echo "This removes ALL boxes (uncommitted work in them is lost), the"
-echo "boxnet/claudenet networks, ACLs, profiles, and the box firewall rules"
-echo "(both current and pre-0.4.0 names)."
+echo "boxnet network, its ACL, the box-profile profile, and the box firewall rules."
 $purge && echo "Incus itself will also be uninstalled, with all that it still has: images, networks, profiles, settings (--purge-incus)."
 if [ "$yes" -eq 1 ]; then
   echo "(confirmed non-interactively: --yes/BOX_YES)"
@@ -77,11 +71,8 @@ if [ -n "$has_incus" ]; then
   projects="$(incus project list -f csv -c n 2>/dev/null)" || projects=""
   grep -qE '^default( |$)' <<<"$projects" || fail "$no_answer. Nothing was removed."
 
-  # Both tag generations, by the same filter as 'box list': a tag from a profile
-  # makes a box too (#284).
-  boxes="$(incus list user.box=1 -f csv -c n && incus list user.claudebox=1 -f csv -c n)" \
-    || fail "$no_answer. Nothing was removed."
-  boxes="$(sort -u <<<"$boxes")"
+  # By the same filter as 'box list': a tag from a profile makes a box too (#284).
+  boxes="$(incus list user.box=1 -f csv -c n)" || fail "$no_answer. Nothing was removed."
 
   # What else is on boxnet is not this script's to delete: a granted user's boxes
   # and profile, or an instance, profile or network of the admin's own. Nor is an
@@ -96,7 +87,7 @@ if [ -n "$has_incus" ]; then
   used+=$'\n'"$(incus profile show box-profile 2>/dev/null || true)"
   # Incus writes "?project=" behind everything that is not in the default project.
   others="$(sed -n 's|^ *- /1\.0/||p' <<<"$used" | grep -v '?' | sort -u | grep -vxF \
-    -e networks/boxnet -e profiles/box-profile -e profiles/box-net -e profiles/claude-dev -e "instances/${boxes//$'\n'/$'\n'instances/}")" || true
+    -e networks/boxnet -e profiles/box-profile -e "instances/${boxes//$'\n'/$'\n'instances/}")" || true
   granted="$(sed -n 's|^ *- /1\.0/.*[?&]project=||p' <<<"$used" | sort -u)"
   if [ -n "$granted$others" ]; then
     echo "teardown-host: these still use boxnet, its ACL box-isolate or box-profile, so nothing was removed:" >&2
@@ -128,18 +119,14 @@ if [ -n "$has_incus" ]; then
   done
 
   incus profile delete box-profile 2>/dev/null || true
-  incus profile delete box-net 2>/dev/null || true       # pre-0.10.0 name (#229)
-  incus profile delete claude-dev 2>/dev/null || true    # legacy, pre-0.4.0
   incus network delete boxnet 2>/dev/null || true
-  incus network delete claudenet 2>/dev/null || true     # legacy, pre-0.4.0
   incus network acl delete box-isolate 2>/dev/null || true
-  incus network acl delete claude-isolate 2>/dev/null || true   # legacy
 
   # The verdict on those deletes. Whatever still holds boxnet may be running: its
   # firewall stays (#312).
   now="$(incus profile list -f csv && incus network list -f csv && incus network acl list -f csv)" \
     || fail "$no_answer. box's firewall was left in place."
-  left="$(cut -d, -f1 <<<"$now" | grep -xE 'box-profile|box-net|claude-dev|boxnet|claudenet|box-isolate|claude-isolate' | paste -sd' ')" || true
+  left="$(cut -d, -f1 <<<"$now" | grep -xE 'box-profile|boxnet|box-isolate' | paste -sd' ')" || true
   [ -z "$left" ] || fail "Incus still has: $left. Something uses it, so its firewall was left in place.
        See what ('used_by'), remove that, then run this again: incus network show boxnet
        If that says 'managed: false', the bridge is left from an Incus that is gone: sudo ip link delete boxnet"
@@ -147,7 +134,7 @@ fi
 ! ip link show boxnet >/dev/null 2>&1 || fail "the bridge boxnet is still up, so its firewall was left in place.
        If Incus is gone, remove it, then run this again: sudo ip link delete boxnet"
 
-# Boot-persistence units — both generations — and what keeps Incus on 7.0 and
+# Boot-persistence units, and what keeps Incus on 7.0 and
 # updated: the timer with its service, script and state (#323), the drop-in, the
 # apt source and the pin (#317).
 incus_files="/usr/local/sbin/box-incus-update /var/lib/box/incus-update
@@ -160,13 +147,11 @@ incus_files="/usr/local/sbin/box-incus-update /var/lib/box/incus-update
 $SUDO systemctl disable --now box-incus-update.timer 2>/dev/null || true
 $SUDO systemctl disable --now box-firewall-early.service 2>/dev/null || true
 $SUDO systemctl disable --now box-firewall.service 2>/dev/null || true
-$SUDO systemctl disable --now claudebox-firewall.service 2>/dev/null || true
 # shellcheck disable=SC2086  # a list of paths, none with a space
 $SUDO rm -f $incus_files \
            /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
            /etc/systemd/system/box-firewall-early.service /run/box-firewall.lock \
-           /etc/systemd/system/nftables.service.d/box.conf \
-           /etc/systemd/system/claudebox-firewall.service /usr/local/sbin/claudebox-firewall
+           /etc/systemd/system/nftables.service.d/box.conf
 $SUDO rmdir /etc/systemd/system/nftables.service.d /etc/systemd/system/incus-startup.service.d /var/lib/box 2>/dev/null || true   # not when it holds others' files
 $SUDO systemctl daemon-reload
 
@@ -176,14 +161,14 @@ sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/b
 [ ! -d "$sudoers_d" ] || $SUDO find "$sudoers_d" -maxdepth 1 '(' -name 'box-share-*' -o -name '.box-share-*.tmp' ')' -delete
 [ ! -d "$share_dir" ] || $SUDO rm -rf -- "$share_dir"
 
-# UFW's rules on either bridge, as 'ufw show added' has them: it lists the rules
+# UFW's rules on boxnet, as 'ufw show added' has them: it lists the rules
 # of a UFW that is off too, and those come back when it is turned on. Each is
 # deleted by its own text, which UFW takes on or off. Captured, not piped (#102).
 ufw_rules() {
   local added
   command -v ufw >/dev/null || return 0
   added="$($SUDO ufw show added 2>/dev/null)" || return 1
-  sed -nE "/^ufw [^']* on (boxnet|claudenet)( |\$)/{s/^ufw /delete /;s/^delete route /route delete /;p}" <<<"$added"
+  sed -nE "/^ufw [^']* on boxnet( |\$)/{s/^ufw /delete /;s/^delete route /route delete /;p}" <<<"$added"
 }
 while IFS= read -r rule; do
   [ -n "$rule" ] || continue
@@ -194,20 +179,16 @@ while IFS= read -r rule; do
 done <<<"$(ufw_rules)"
 $SUDO nft delete table inet box 2>/dev/null || true
 $SUDO nft delete table bridge box 2>/dev/null || true
-$SUDO nft delete table inet claudebox 2>/dev/null || true      # legacy
-$SUDO nft delete table bridge claudebox 2>/dev/null || true    # legacy
 if command -v docker >/dev/null; then
-  for net in boxnet claudenet; do
-    $SUDO iptables -w -D DOCKER-USER -i "$net" -j ACCEPT 2>/dev/null || true
-    $SUDO iptables -w -D DOCKER-USER -o "$net" -j ACCEPT 2>/dev/null || true
-  done
+  $SUDO iptables -w -D DOCKER-USER -i boxnet -j ACCEPT 2>/dev/null || true
+  $SUDO iptables -w -D DOCKER-USER -o boxnet -j ACCEPT 2>/dev/null || true
 fi
 
 # "Complete" is said of what is seen to be gone.
 left=""
 if command -v nft >/dev/null; then
   tables="$($SUDO nft list tables)" || fail "cannot read the nft rules, so box's may still be there. Run this again."
-  left="$(grep -xE 'table (inet|bridge) (box|claudebox)' <<<"$tables" | paste -sd' ')" || true
+  left="$(grep -xE 'table (inet|bridge) box' <<<"$tables" | paste -sd' ')" || true
 fi
 rules="$(ufw_rules)" || fail "cannot read UFW's rules (ufw show added), so box's may still be there. Run this again."
 [ -z "$rules" ] || left="${left:+$left, }UFW rules on box's bridge"

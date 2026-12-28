@@ -14,10 +14,6 @@ A project makes itself easy to stand up inside a box by shipping an optional
 on by the coding agent you converged onto the box (the reasoning agent),
 running inside it. It is not shell that the host executes.
 
-> The folder was named `.claudebox/` before the 0.5.0 rename. Repos that still
-> ship `.claudebox/` keep working — the agent is told to read either — but new
-> projects should use `.box/`.
-
 ## What it is / what it is not
 
 - **Optional.** No `.box/` is a perfectly valid state.

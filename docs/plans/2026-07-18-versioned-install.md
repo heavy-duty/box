@@ -106,8 +106,7 @@ truth); `uninstall` joins the host-verb flag passthrough so `--all` /
     clean path); confirm (`--force` / `BOX_YES=1` — installer-family consent,
     deliberately *not* the lifecycle `confirm()`, which must never
     auto-accept from the environment); gather the removal set (root, every
-    PATH symlink pointing into it, claudebox crumbs of both name
-    generations); remove; then **the absence assert**: every path re-checked
+    PATH symlink pointing into it); remove; then **the absence assert**: every path re-checked
     for file/dir/symlink existence, any survivor → exit 1
     `uninstall INCOMPLETE` naming the leftovers. `rm`'s exit code is not the
     verdict — the re-check is (a half-removed tree is INCOMPLETE, not a

@@ -69,9 +69,8 @@ artifact's truth: disk, config, devices, snapshots. Everything box then
 re-stamps is the current host's:
 
 - **The boundary tag.** `user.*` keys ride inside the artifact, so a box
-  export brings `user.box.template` / `user.box.user` back on its own, and a
-  legacy `user.claudebox=1` stays honored as it is everywhere else. An
-  instance carrying neither tag is stamped `user.box=1` — importing is
+  export brings them back on its own. An
+  instance without the tag is stamped `user.box=1` — importing is
   minting, and a minted box is ours to manage.
 - **The placement.** The artifact carries its profile list, but the
   isolation contract is _this_ host's `box-profile` profile. A box export

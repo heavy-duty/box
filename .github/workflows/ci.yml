@@ -413,12 +413,10 @@ jobs:
           sudo test ! -e /etc/apt/preferences.d/box-incus.pref
           sudo test ! -e /etc/systemd/system/box-incus-update.timer
           sudo test ! -e /etc/systemd/system/incus-startup.service.d/box.conf
-          # ...and the install itself: files AND symlinks, both name generations
+          # ...and the install itself: files AND symlinks
           sudo test ! -e /opt/box
           sudo test ! -e /usr/local/bin/box
           sudo test ! -L /usr/local/bin/box
-          sudo test ! -e /usr/local/bin/claudebox
-          sudo test ! -L /usr/local/bin/claudebox
 
   # The main risk of an Incus 7.0 build: a new VM reboots once on its first boot,
   # and a build that loses that reboot loses every new box (#307, #317).
@@ -457,13 +455,13 @@ jobs:
         run: |
           uname -r; grep -m1 'model name' /proc/cpuinfo; ls -l /dev/kvm /dev/vhost-vsock || true
           dmesg | tail -n 60
-          grep -H '^accel' /tmp/box-forensics-*/qemu.conf || true
-          for f in /tmp/box-forensics-*/*; do
+          grep -H '^accel' /var/tmp/box-forensics-*/qemu.conf || true
+          for f in /var/tmp/box-forensics-*/*; do
             if [ -f "$f" ]; then echo "=== $f"; tail -n 80 "$f"; fi
           done
 
   # NOT run here: the full drill (drill/drill.sh). It rehearses the whole
-  # surface — cold template mints, expose, migration — and wants a real host
+  # surface — cold mints, expose — and wants a real host
   # and the better part of an hour. The rehearsal job above is the CI-shaped
   # slice of the same discipline: isolation claims are still tested on a real
   # daemon, never reasoned about (docs/box-design.md).

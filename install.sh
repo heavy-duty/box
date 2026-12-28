@@ -16,9 +16,7 @@ set -euo pipefail
 # no-op (BOX_REINSTALL=1 replaces that version's tree); a NEW version installs
 # beside the old one and becomes the default only when NO boxes exist — #66's
 # stance (never change versions under a user's boxes) now guards the FLIP, not
-# the whole install. A pre-0.7.0 flat tree is migrated in place, so upgrading
-# from 0.6.0 is seamless. (GitHub redirects the repo's pre-rename URLs, so an
-# old install script keeps working; BOX_REPO overrides.)
+# the whole install.
 #
 # BOX_INSTALL_SOURCE=<dir-or-tarball> installs from a local tree instead of
 # downloading — for CI and the drill, so what lands is the code under review.
@@ -72,8 +70,8 @@ confirm() {  # $1 = question
 }
 
 # A version is a DIRECTORY NAME under versions/ — nothing else. One strict
-# gate for every caller that builds a path from one (the installer's new_ver,
-# migration's flat_ver, and bin/box's 'use'/single-version uninstall): only
+# gate for every caller that builds a path from one (the installer's new_ver
+# and bin/box's 'use'/single-version uninstall): only
 # [A-Za-z0-9._+-], no leading '.' or '-'. That forbids '/', '..'-escapes,
 # spaces and option-lookalikes by construction — a crafted version dies HERE,
 # never in an rm -rf or an ln. bin/box carries a byte-identical copy;
@@ -87,17 +85,17 @@ valid_version() {
 }
 
 # Which boxes exist on this host, at THIS caller's tier? Prints their names
-# (both tag generations) and succeeds when at least one exists; fails when
-# none are visible — including when incus is absent or not answering, because
+# and succeeds when at least one exists; fails when none are visible —
+# including when incus is absent or not answering, because
 # #66's stance protects BOXES from a version change, and a daemon that cannot
 # answer has none to protect. bin/box carries a byte-identical copy (the CLI
 # needs the same gate for 'box use' / 'box uninstall'); test/cli.sh diffs the
 # two so they cannot drift.
 existing_boxes() {
   command -v incus >/dev/null 2>&1 || return 1
-  { timeout 10 incus list user.box=1 --format csv --columns n </dev/null
-    timeout 10 incus list user.claudebox=1 --format csv --columns n </dev/null
-  } 2>/dev/null | awk -F, 'NF && !seen[$1]++ { print $1 }' | grep .
+  local rows
+  rows="$(timeout 10 incus list user.box=1 --format csv --columns n </dev/null 2>/dev/null)" && [ -n "$rows" ] || return 1
+  printf '%s\n' "$rows"
 }
 
 # The latest release, resolved the no-API way (#83): GitHub answers
@@ -136,9 +134,9 @@ fi
 # newline would make that contract false and every reader would silently see
 # only its first line — a provenance file lying by truncation is worse than one
 # that was never written (#250). printf cannot be talked into interpreting the
-# value, so this is the whole of the bound. Checked HERE, before the flat-tree
-# migration moves anything and before the confirm asks: malformed input is
-# refused before the run touches the operator's disk, not halfway through it.
+# value, so this is the whole of the bound. Checked HERE, before the confirm
+# asks: malformed input is refused before the run touches the operator's disk,
+# not halfway through it.
 # Unconditional, though only the local-source branch consumes the value: a
 # variable that is malformed is malformed whichever channel ignores it, and
 # dying loudly beats installing while quietly discarding what the caller said.
@@ -169,57 +167,13 @@ flip_current() {
   mv -Tf "$DEST/current.new.$$" "$DEST/current"
 }
 
-# Whether ANY version was installed before this run — computed BEFORE the
-# migration below, which is the whole point. It gates the host-setup offer: a
+# Whether ANY version was installed before this run. It gates the host-setup offer: a
 # host that already ran box has made that decision (and may have live boxes the
 # stack must not be rebuilt under, #66); after an upgrade, 'box setup-host'
 # re-applies stack changes on purpose.
-#
-# Order is load-bearing (#115). The migration converts a pre-0.7.0 flat tree
-# into versions/<flat_ver>, so computing this AFTER it made the test true by
-# its own doing: a flat host looked "already installed", setup-host was
-# skipped, and every host-side artifact stayed at the old version while
-# 'box --version' reported the new one. A tree that needs migrating has by
-# definition never been converged by THIS version's setup-host, so it must
-# read as had_install=0. A genuinely versioned tree still reads 1 — the
-# directory it is testing predates this run.
 had_install=0
 if [ -d "$DEST/versions" ] && [ -n "$(ls -A "$DEST/versions" 2>/dev/null)" ]; then
   had_install=1
-fi
-
-# --- migrate a pre-0.7.0 flat install --------------------------------------
-# 0.6.0 and earlier installed the tree FLAT at $DEST (bin/box directly under
-# it). Move such a tree to versions/<its-VERSION> BEFORE anything else, so an
-# upgrade from 0.6.0 is seamless and the version comparison below sees the
-# truth. The move is two renames inside one parent directory — no copying, no
-# window with no install — and the operator's tree is preserved bit for bit.
-#
-# What the migration LEAVES is the operator's to decide (#117): the old tree
-# becomes a first-class 'box versions' entry — a rollback target if the new
-# version misbehaves, garbage otherwise. Deleting it here is the wrong default
-# (it is the only thing to roll back TO, at exactly the moment that matters),
-# so name it instead — and name it AGAIN in the closing summary, because a
-# line ~250 lines of output above 'done' is a line the operator scrolled past.
-migrated_from=""
-if [ -e "$DEST/bin/box" ] && [ ! -d "$DEST/versions" ]; then
-  flat_ver="$(cat "$DEST/VERSION" 2>/dev/null || echo 0.0.0-unknown)"
-  # The flat tree's VERSION is data from disk, not from this installer — the
-  # same trust boundary as the new_ver check, so the same gate: a corrupted
-  # (or hostile) VERSION must not steer the mv/ln below out of versions/.
-  valid_version "$flat_ver" || die "the flat install's VERSION is not a sane directory name: '$flat_ver' — fix $DEST/VERSION (one line, e.g. 0.6.0), then re-run"
-  log "found a pre-0.7.0 flat install at $DEST (version $flat_ver) — migrating it into the versioned layout"
-  staging="$DEST.migrating.$$"
-  mv "$DEST" "$staging"
-  mkdir -p "$DEST/versions"
-  mv "$staging" "$DEST/versions/$flat_ver"
-  flip_current "$flat_ver"
-  mkdir -p "$BINDIR"
-  ln -sfn "$DEST/current/bin/box" "$BINDIR/box"
-  log "migrated: it now lives at $DEST/versions/$flat_ver (still current; your boxes are untouched)"
-  log "  it is a normal version entry now — 'box versions' lists it. Keep it as a"
-  log "  rollback target ('box use $flat_ver'), or reap it: box uninstall $flat_ver"
-  migrated_from="$flat_ver"
 fi
 
 # --- temp workspace --------------------------------------------------------
@@ -284,9 +238,7 @@ else
     || die "failed to extract archive"
 
   # GitHub names the archive's top dir <repo>-<ref> (slashes in a ref become
-  # dashes) — deriving that name is guesswork, and it broke for real at the
-  # claudebox → box rename, when this glob kept looking for claudebox-* and the
-  # installer died on every host. The tarball has exactly ONE top-level
+  # dashes) — deriving that name is guesswork. The tarball has exactly ONE top-level
   # directory: take the directory, whatever it is called, and let the bin/box
   # check below judge whether it is the right tree.
   EXTRACTED="$(find "$TMPDIR" -mindepth 1 -maxdepth 1 -type d | head -n1)"
@@ -331,8 +283,8 @@ else
   mv "$EXTRACTED" "$VDIR"
   newly_installed=1
   # Record WHAT was installed, so a caller can assert it got what it asked for.
-  # Without this, an installer invoked with stale env vars (the CLAUDEBOX_* names
-  # retired in 0.5.0) silently falls back to the defaults and installs main —
+  # Without this, an installer invoked with a mistyped env var silently falls
+  # back to the defaults and installs main —
   # and the caller drills the wrong tree, believing it drilled its branch.
   printf '%s\n' "$INSTALLED_FROM" > "$VDIR/INSTALLED_FROM"
 fi
@@ -395,7 +347,7 @@ fi
 # PATH order alone, which is easy to be surprised by — say so out loud rather
 # than let two versions silently shadow each other (#71's layout, both sides).
 if [ "$(id -u)" -ne 0 ]; then
-  if [ -e /opt/box/current/bin/box ] || [ -e /opt/box/bin/box ]; then
+  if [ -e /opt/box/current/bin/box ]; then
     warn "a GLOBAL install also exists at /opt/box — PATH order decides which 'box' you run (check: command -v box)"
   fi
 else
@@ -403,7 +355,7 @@ else
   if [ -n "${SUDO_USER:-}" ]; then
     sudo_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)" || sudo_home=""
   fi
-  if [ -n "$sudo_home" ] && { [ -e "$sudo_home/.local/share/box/current/bin/box" ] || [ -e "$sudo_home/.local/share/box/bin/box" ]; }; then
+  if [ -n "$sudo_home" ] && [ -e "$sudo_home/.local/share/box/current/bin/box" ]; then
     warn "a PER-USER install also exists at $sudo_home/.local/share/box — PATH order decides which 'box' $SUDO_USER runs"
   fi
 fi
@@ -479,15 +431,6 @@ elif [ -n "$setup_declined" ]; then
   log "done ($SRCDESC, version $new_ver) — when you want this machine to host boxes: box setup-host"
 else
   log "done ($SRCDESC, version $new_ver) — finish with 'box setup-host', then: box new --name test"
-fi
-
-# Re-state the migration where the operator is actually looking (#117). The
-# line at the migration itself is true but ~250 lines of output ago; this is
-# the last thing printed, and it is where an unexplained 'box versions' entry
-# stops being a surprise.
-if [ -n "$migrated_from" ]; then
-  log "note: your pre-0.7.0 install was migrated to versions/$migrated_from and 'box versions' now lists it."
-  log "  keep it to roll back ('box use $migrated_from'), or remove it: box uninstall $migrated_from"
 fi
 
 # Host setup was asked for and did not finish: say it in the one place an

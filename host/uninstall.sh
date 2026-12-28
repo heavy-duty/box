@@ -86,7 +86,7 @@ bridge_of() { local b="incusbr-$1"; [ "${#b}" -le 15 ] || b="user-$1"; echo "$b"
 # Everything on an Incus that goes with box; on one that stays, what box made there
 # and what of others hangs on that.
 read_incus() {
-  local projects rows p n tag other pool kind owner uid list used url at bytes
+  local projects rows p n tag pool kind owner uid list used url at bytes
   local -A pools=()
   has_incus=""; broken=""; granted=" "
   type -P incus >/dev/null || return 0   # not 'command -v': incus is a function here
@@ -134,8 +134,8 @@ read_incus() {
     fi
   done
 
-  rows="$(incus list --all-projects -f csv -c en,user.box,user.claudebox)" || no_answer
-  while IFS=, read -r p n tag other; do
+  rows="$(incus list --all-projects -f csv -c en,user.box)" || no_answer
+  while IFS=, read -r p n tag; do
     [ -n "$n" ] || continue
     bytes=""
     for pool in "${!pools[@]}"; do
@@ -145,7 +145,7 @@ read_incus() {
       done
     done
     case "$granted" in *" $p "*) entry items instance "$n" "$p" "$bytes"; continue ;; esac
-    if [ "$p" = default ] && [ "$tag$other" != "" ]; then entry items instance "$n" "$p" "$bytes"
+    if [ "$p" = default ] && [ -n "$tag" ]; then entry items instance "$n" "$p" "$bytes"
     elif [ -z "$stays" ]; then entry others instance "$n" "$p" "$bytes"
     fi
   done <<<"$rows"

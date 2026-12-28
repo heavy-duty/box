@@ -81,8 +81,8 @@ instead of pretending to sanitize it.
 
 Every ordinary mint uses one **thin, creds-free seed** — base image,
 no user at all (#291: box creates none; a role does), curl, ca-certificates,
-chrony and a fixed 1GiB `/tmp`. The toolchain (`python3-venv`, `shellcheck`) and the
-swapfile left in 0.11.0 (#290): they are convergence. There is no role axis and no
+chrony and a fixed 1GiB `/tmp`. The toolchain (`python3-venv`, `shellcheck`) and a
+swapfile are convergence (#290). There is no role axis and no
 second shape; the seed collapsed to the agent-class hygiene because that is the
 one the fleet measured.
 

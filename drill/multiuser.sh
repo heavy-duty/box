@@ -296,7 +296,7 @@ rm -f "$mintlog"
 as_u "$U1" box list 2>/dev/null | grep -q '^mine ' && ok "(b) box list shows mine" || no "(b) box list does not show mine"
 as_u "$U1" box exec mine -- true >/dev/null 2>&1 && ok "(b) box exec mine -- true" || no "(b) box exec failed"
 
-# box creates no users since 0.11.0 (#291): a fresh box holds root alone, so
+# box creates no users (#291): a fresh box holds root alone, so
 # the default entry is root. Make a tenant the way convergence would — as root,
 # inside the box, with no sudo — then measure both entry contracts through the
 # restricted user's CLI and certificate.

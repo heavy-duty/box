@@ -69,46 +69,10 @@ check "restore without arg2 needs a box first" 2 "usage: box restore" "$BOX" res
 check "unknown flag on list exits 2"           2 "unknown option"   "$BOX" list --nope
 # A flag that needs a value and gets none.
 check "--name with no value exits 2"           2 "--name needs a value" "$BOX" new --name
-# #159's hard cut is resolved before the Incus preflight, so every retired
-# spelling teaches its replacement even on a machine with no daemon.
-# The template axis is gone (#288): EVERY --template spelling refuses with
-# the replacement, never "no such template".
-for retired in blank tenant claude-box codex-box grok-box kimi-box anything; do
-  check "new: --template $retired is refused — box has no templates (#288)" 2 \
-    "box has no templates since 0.11.0" "$BOX" new --name work --template "$retired"
-done
-check "new: ...and the refusal says to omit it and converge a role" 2 \
-  "omit --template" "$BOX" new --name work --template claude-box
-check "new: --template staging-box teaches the flags that replace it (#288)" 2 \
-  "box new --name staging-box --size medium --autostart --require-vm" \
-  "$BOX" new --name work --template staging-box
-check "box tmux is refused, carrying the replacement (#289)" 2 \
-  "box exec --user <user> <box> -- tmux new-session -A -s main" "$BOX" tmux work
-check "box tmux: ...and the reason the verb existed (SIGHUP)" 2 "SIGHUP" "$BOX" tmux work
-# shellcheck disable=SC2016  # $1 expands in the child shell, by design
-check "box templates is refused, naming where roles live (#288)" 2 \
-  "box has no templates since 0.11.0" "$BOX" templates
 check "new: --from refuses --autostart (the source's boot demands ride along)" 2 \
   "drop --autostart/--require-vm" "$BOX" new --name copy --from work --autostart
-# --role is a HARD CUT and refuses LOUDLY (#214): unrecognized would be an
-# "unknown option", which teaches nothing to the operator who typed the flag
-# this release removed. Every arm of the message is asserted, because the
-# message IS the replacement path — the issue's criterion names 'box root' and
-# the bootstrap step, and a message missing either sends the operator nowhere.
-check "new: --role is refused, not unrecognized (#214)" 2 \
-  "--role is gone" "$BOX" new --name work --role claude-box
-check "new: --role's refusal names 'box root' (#214)" 2 \
-  "box root work" "$BOX" new --name work --role claude-box
-check "new: --role's refusal names the bootstrap step (#214)" 2 \
-  "rig bootstrap claude-box --user dev" "$BOX" new --name work --role anything-at-all
-check "new: --role's refusal keeps --size in the taught line (#214)" 2 \
-  "box new --name work --size medium" "$BOX" new --name work --role claude-box
-check "new: --role refuses with no value too (#214)" 2 \
-  "--role is gone" "$BOX" new --name work --role
 check "new: --user is refused — box creates no users (#291)" 2 \
-  "box new creates no users since 0.11.0" "$BOX" new --name work --user claude
-check "new: ...and the refusal says how to enter as one later" 2 \
-  "box shell --user claude <box>" "$BOX" new --name work --user claude
+  "--user is for 'box shell', 'box exec' and 'box cp' (got it on 'new')" "$BOX" new --name work --user claude
 check "new: --from keeps named sizes on the fresh-mint side (#159)" 2 \
   "explicit --cpu/--memory/--disk overrides, not --size" \
   "$BOX" new --name copy --from work --size medium
@@ -130,7 +94,7 @@ checkup_row() {
 check "checkup: is a separate command from doctor" 0 "checkup" checkup_row
 check "checkup: current mints carry a seed generation" 0 "user.box.seed" \
   grep -F 'user.box.seed=' "$BOX"
-check "checkup: 0.11.0 mints are the seed/3 generation (#290, #291)" 0 "seed/3" \
+check "checkup: mints are the seed/3 generation (#290, #291)" 0 "seed/3" \
   grep -F 'seed_generation=seed/3' "$BOX"
 
 CHECKUP="$ROOT/guest/checkup.sh"
@@ -177,7 +141,7 @@ case "$1" in
   config)
     case "${*: -1}" in
       user.box) printf '1\n' ;;
-      user.box.seed) printf 'tenant/2\n' ;;
+      user.box.seed) printf 'seed/3\n' ;;
       limits.memory.swap) printf 'allowed\n' ;;
     esac ;;
   list) printf 'virtual-machine\n' ;;
@@ -222,9 +186,7 @@ run_checkup_command() {
 check "checkup: full CLI resolves the box and streams the guest probe" 0 \
   "8.0 GiB available of 40.0 GiB" run_checkup_command
 
-check "checkup: legacy VM names missing swap and #178's seed as the fix" 1 "tenant seed of #178" \
-  run_checkup vm unknown
-check "checkup: legacy VM names the 50%-of-RAM /tmp finding" 1 "50% of VM memory" \
+check "checkup: a VM of an unknown seed is told to remint" 1 "" \
   run_checkup vm unknown
 check "checkup: reports disk headroom as numbers" 1 "8.0 GiB available of 40.0 GiB" \
   run_checkup vm unknown
@@ -244,39 +206,19 @@ checkup_unknown_seed_finds_only_seed() {
 check "checkup: an otherwise-clean unknown seed is a finding" 0 "" \
   checkup_unknown_seed_finds_only_seed
 
-checkup_current_vm() {
-  FAKE_TMP_SIZE=1073741824 FAKE_SWAP_TOTAL=4294967296 run_checkup vm tenant/2
+checkup_with_swap() {
+  local out; out="$(FAKE_TMP_SIZE=1073741824 FAKE_SWAP_TOTAL=4294967296 run_checkup vm seed/3)" || return 1
+  ! grep -q '^NOTE' <<<"$out" && grep -q "4.0 GiB" <<<"$out" && grep -q "1.0 GiB" <<<"$out"
 }
-checkup_current_vm_quiet() {
-  local out; out="$(checkup_current_vm)"
-  ! grep -q "FIX" <<<"$out" && grep -q "4.0 GiB" <<<"$out" && grep -q "1.0 GiB" <<<"$out"
-}
-check "checkup: a tenant/2 VM with its swapfile is quiet on swap and /tmp" 0 "" checkup_current_vm_quiet
-# seed/3 (#290): box lays no swap, so a VM with none is a NOTE, never a FIX.
+check "checkup: a VM with swap gets no note" 0 "" checkup_with_swap
+# box lays no swap (#290), so a VM with none is a NOTE, never a FIX.
 checkup_seed3_no_swap() {
   local out rc=0
   out="$(FAKE_TMP_SIZE=1073741824 FAKE_SWAP_TOTAL=0 run_checkup vm seed/3)" || rc=$?
-  [ "$rc" -eq 0 ] && grep -q '^NOTE.*lays no swap since 0.11.0' <<<"$out" && ! grep -q '^FIX' <<<"$out"
+  [ "$rc" -eq 0 ] && grep -q '^NOTE.*lays no swap' <<<"$out" && ! grep -q '^FIX' <<<"$out"
 }
 check "checkup: a seed/3 VM with no swap is a note, not a fault (#290)" 0 "" checkup_seed3_no_swap
-checkup_tenant2_no_swap() { FAKE_TMP_SIZE=1073741824 FAKE_SWAP_TOTAL=0 run_checkup vm tenant/2; }
-check "checkup: a tenant/2 VM with no swap is still a fault" 1 "missing swap" checkup_tenant2_no_swap
-checkup_current_small_vm_quiet() {
-  local out
-  out="$(FAKE_MEM_TOTAL=2147483648 FAKE_MEM_AVAILABLE=1073741824 \
-    checkup_current_vm)"
-  ! grep -q '^FIX' <<<"$out" && grep -q '^TMP.*1.0 GiB' <<<"$out"
-}
-check "checkup: current 2 GiB VM keeps the fixed 1 GiB /tmp quiet" 0 "" \
-  checkup_current_small_vm_quiet
-
-checkup_larger_legacy_tmp() {
-  FAKE_TMP_SIZE=2576980378 FAKE_SWAP_TOTAL=4294967296 run_checkup vm unknown
-}
-check "checkup: a larger legacy /tmp cannot escape the finding window" 1 \
-  "50% of VM memory" checkup_larger_legacy_tmp
-
-checkup_container() { FAKE_TMP_SIZE=1073741824 run_checkup container tenant/2 allowed; }
+checkup_container() { FAKE_TMP_SIZE=1073741824 run_checkup container seed/3 allowed; }
 check "checkup: container swap is host-managed, never a missing-swap fault" 0 "host-managed" \
   checkup_container
 checkup_container_no_vm_fault() {
@@ -285,13 +227,10 @@ checkup_container_no_vm_fault() {
 }
 check "checkup: container with no swap has no VM swap finding" 0 "" \
   checkup_container_no_vm_fault
-check "checkup: legacy container branches the /tmp finding at its own mode" 1 \
-  "50% of the container's reported memory" run_checkup container unknown allowed
-
 checkup_unmounted_tmp_continues() {
   local out rc=0
   out="$(FAKE_FINDMNT_RC=1 FAKE_TMP_SIZE=1073741824 FAKE_SWAP_TOTAL=4294967296 \
-    run_checkup vm tenant/2)" || rc=$?
+    run_checkup vm seed/3)" || rc=$?
   [ "$rc" -eq 1 ] \
     && grep -q "TMP.*could not determine /tmp's mount" <<<"$out" \
     && grep -q '^SWAP.*4.0 GiB total' <<<"$out" \
@@ -303,7 +242,7 @@ check "checkup: an unmounted /tmp is explicit and later checks still run" 0 "" \
 checkup_unreadable_metrics_continue() {
   local out rc=0
   out="$(FAKE_DF_RC=1 FAKE_FREE_RC=1 FAKE_TMP_SIZE=1073741824 \
-    run_checkup container tenant/2 allowed)" || rc=$?
+    run_checkup container seed/3 allowed)" || rc=$?
   [ "$rc" -eq 1 ] \
     && grep -q '^DISK.*could not determine disk headroom' <<<"$out" \
     && grep -q '^MEMORY.*could not determine memory headroom' <<<"$out" \
@@ -315,7 +254,7 @@ check "checkup: unreadable headroom is explicit and later checks still run" 0 ""
 
 checkup_unreadable_journal() {
   FAKE_TMP_SIZE=1073741824 FAKE_SWAP_TOTAL=4294967296 \
-    FAKE_JOURNAL_RC=1 FAKE_JOURNAL_ERROR="permission denied" run_checkup vm tenant/2
+    FAKE_JOURNAL_RC=1 FAKE_JOURNAL_ERROR="permission denied" run_checkup vm seed/3
 }
 check "checkup: unreadable OOM history is not reported clean" 1 "could not read kernel journal" \
   checkup_unreadable_journal
@@ -328,7 +267,7 @@ check "checkup: unreadable OOM history does not claim none" 0 "" \
 
 checkup_permission_words_are_data() {
   FAKE_TMP_SIZE=1073741824 FAKE_SWAP_TOTAL=4294967296 \
-    FAKE_JOURNAL_OUTPUT="kernel audit: permission denied to pid 7" run_checkup vm tenant/2
+    FAKE_JOURNAL_OUTPUT="kernel audit: permission denied to pid 7" run_checkup vm seed/3
 }
 check "checkup: readable journal content does not impersonate a read failure" 0 \
   "no OOM kill logged" checkup_permission_words_are_data
@@ -585,11 +524,9 @@ check "self-installer: repository artifact passes --check (#249)" 0 \
 rm -rf "$ARTWORK"
 
 # ---------------------------------------------------------------------------
-# Templates — DYNAMIC over templates/*/ (#68): the loop discovers every
-# template directory, so a new template cannot ship without passing these (the
-# old hardcoded blank/claude/codex/grok list let exactly that happen). The
-# box.env parse is proven against the REAL allowlist: load_template is
-# extracted from bin/box and DRIVEN against each template — the same
+# The seed. The
+# box.env parse is proven against the REAL allowlist: load_seed is
+# extracted from bin/box and DRIVEN — the same
 # source-the-pure-function trick install.sh's DEST block and box_tier get
 # below — so an unknown key, a missing BOX_IMAGE/BOX_USER, or a line that is
 # not KEY="value" fails HERE, not at mint time on a host.
@@ -626,8 +563,7 @@ printf 'BOX_IMAGE="images:debian/13/cloud"\nBOX_USER="dev"\n' > "$EVILROOT/seed/
 check "load_seed: BOX_USER is refused by name — box creates no users (#291)" 1 "unknown key 'BOX_USER'" tpl "$EVILROOT"
 rm -rf "$EVILROOT/seed"; check "load_seed: a missing seed says to re-run install.sh" 1 "re-run install.sh" tpl "$EVILROOT"
 mkdir -p "$EVILROOT/seed"
-# The boot demands as FLAGS (#288): --autostart and --require-vm set what the
-# staging template's keys used to, through the same T_* the mint reads.
+# The boot demands as FLAGS (#288): --autostart and --require-vm.
 printf 'BOX_IMAGE="images:debian/13/cloud"\nBOX_NO_CONTAINER_FALLBACK="1"\n' \
   > "$EVILROOT/seed/box.env"
 check "load_seed: --autostart and --require-vm surface as the boot demands (#288)" \
@@ -647,41 +583,15 @@ rm -rf "$EVILROOT"
 
 # ---------------------------------------------------------------------------
 # THE STRONG FORM (#214). box provisions and manages VMs, and it does not
-# converge them — so after this release bin/box and templates/ name the
-# converger nowhere they ACT, and the four pin helpers do not exist.
-#
-# This guard owns the comment-stripping rule, so it cannot be argued with
-# later. A line is a comment when its first non-blank character is '#'; every
-# other line is checked whole, trailing comments included, because a rule that
-# tried to strip an inline '#' from shell or YAML would have to know which ones
-# are inside a string. Prose may name the converger — that is what the issue
-# blesses — so comments are stripped, and so is exactly ONE region of bin/box:
-# --role's refusal message, which the issue's own criteria require to name
-# 'box root' AND the bootstrap step. That region is delimited by the sentinel
-# pair below and the guard asserts there is exactly one of it, so widening the
-# exception means adding a visible sentinel pair and turning this red.
-#
-# The word boundary is not decoration: 'origin' and 'right' both contain the
-# three letters, and a substring match would red the whole file for saying
-# 'origin=mint'.
-strongform() {   # <file> — the non-comment, non-prose body
-  awk '
-    /^# box-strong-form-prose-begin$/ { prose = 1; next }
-    /^# box-strong-form-prose-end$/   { prose = 0; next }
-    prose { next }
-    $0 ~ /^[[:space:]]*#/ { next }
-    { print }
-  ' "$1"
-}
+# converge them, so bin/box and seed/ name the converger nowhere they ACT.
+# A line is a comment when its first non-blank character is '#'; every other
+# line is checked whole. By word: 'origin' and 'right' hold the three letters.
+strongform() { grep -vE '^[[:space:]]*#' "$1"; }   # <file> — without its comments
 # Called from THIS shell, never through 'bash -c': a helper that is not
 # exported comes back 127 from a child, and 127 is a non-zero exit — which is
 # what an absence assertion wants, so the guard would pass by not existing.
 sf_names_converger() { strongform "$1" | grep -qwE 'rig'; }
 sf_names_pin()       { strongform "$1" | grep -qE 'RIG_REPO|RIG_REF'; }
-check "strong form: bin/box carries exactly one prose exception (#214)" 0 "1" \
-  grep -c "^# box-strong-form-prose-begin$" "$ROOT/bin/box"
-check "strong form: ...and it is closed" 0 "1" \
-  grep -c "^# box-strong-form-prose-end$" "$ROOT/bin/box"
 check "strong form: no acting line in bin/box names the converger (#214)" 1 "" \
   sf_names_converger "$ROOT/bin/box"
 check "strong form: bin/box names no pin variable where it acts (#214)" 1 "" \
@@ -690,15 +600,6 @@ for f in "$ROOT"/seed/box.env "$ROOT"/seed/user-data.yaml; do
   rel="seed/$(basename "$f")"
   check "strong form: $rel names the converger nowhere at all (#214)" 1 "" \
     grep -qwE 'rig|RIG_REPO|RIG_REF' "$f"
-  check "strong form: $rel has no prose exception of its own (#214)" 1 "" \
-    grep -q 'box-strong-form-prose' "$f"
-done
-# The four pin helpers are UNDEFINED, by name. The seed no longer carries a pin
-# to resolve, so nothing reads them — and a resolver left behind is a mint that
-# can still make a HEAD request nobody asked for.
-for h in rig_repo rig_ref rig_latest_release rig_pin_resolve; do
-  check "strong form: $h is undefined in bin/box (#214)" 1 "" \
-    grep -qE "^$h\\(\\)" "$ROOT/bin/box"
 done
 # The guard must FAIL where it is supposed to. Drive it against a fixture that
 # names the converger on an acting line: a guard nobody has watched go red is
@@ -706,9 +607,6 @@ done
 SFPROBE="$(mktemp)"
 printf '# a comment naming rig is fine\necho "rig bootstrap claude-box"\n' > "$SFPROBE"
 check "strong form: the guard reds on an acting line (the guard's own test)" 0 "" \
-  sf_names_converger "$SFPROBE"
-printf '# box-strong-form-prose-begin\necho "rig bootstrap claude-box"\n# box-strong-form-prose-end\n' > "$SFPROBE"
-check "strong form: ...and passes the same line inside the prose region" 1 "" \
   sf_names_converger "$SFPROBE"
 # A word boundary, not a substring: 'origin=mint' and 'the right side' both
 # carry the three letters, and a substring guard would red the whole file for
@@ -734,7 +632,7 @@ sf_precut_ancestor() {
   local c out="$1"
   while read -r c; do
     git -C "$ROOT" show "$c:bin/box" > "$out" 2>/dev/null || continue
-    if sf_names_converger "$out"; then printf '%s' "$c"; return 0; fi
+    if grep -q '^rig_ref()' "$out"; then printf '%s' "$c"; return 0; fi
   done < <(git -C "$ROOT" rev-list --max-count=500 HEAD 2>/dev/null)
   return 1
 }
@@ -755,33 +653,6 @@ else
     "" false
 fi
 rm -f "$SFPRE"
-
-# The extent of the exception, not just its count. The guard asserts there is
-# exactly ONE prose region, so a SECOND one cannot appear quietly — but it said
-# nothing about the first one GROWING, and an acting line added between the
-# existing sentinels passed silently. Bound it by the property the exception
-# was granted for: box may name the converger where it TEACHES, never where it
-# ACTS, so everything inside the region is a comment, the refusal function's
-# own frame, or a line that only prints or exits. A line count would red on a
-# reformat and pass on a curl; this reds on the curl.
-# Widened once, visibly (#288): the template axis's refusals name the same
-# registry, so their echo-only frames (refuse_template_*) sit in the region too.
-sf_region_only_prints() {
-  local stray
-  stray="$(awk '/^# box-strong-form-prose-begin$/,/^# box-strong-form-prose-end$/' "$1" \
-    | grep -vE '^#|^[[:space:]]*$|^refuse_(role|template_staging|template_any|template_verb)\(\)[[:space:]]*\{$|^\}$|^[[:space:]]+echo([[:space:]]|$)|^[[:space:]]+exit[[:space:]]+[0-9]+$')"
-  [ -z "$stray" ] || { printf 'acting line inside the prose region:\n%s\n' "$stray"; return 1; }
-  # An echo is prose only if it runs nothing: no command substitution inside.
-  stray="$(awk '/^# box-strong-form-prose-begin$/,/^# box-strong-form-prose-end$/' "$1" | grep -E '\$\(|`' || true)"
-  [ -z "$stray" ] || { printf 'a command substitution inside the prose region:\n%s\n' "$stray"; return 1; }
-}
-check "strong form: the prose region only prints and exits (#214)" 0 "" \
-  sf_region_only_prints "$ROOT/bin/box"
-SFPROBE="$(mktemp)"
-printf '# box-strong-form-prose-begin\nrefuse_role() {\n  echo "box: teaching is fine" >&2\n  curl -fsSL https://example.invalid/install.sh | bash\n}\n# box-strong-form-prose-end\n' > "$SFPROBE"
-check "strong form: ...and an acting line added INSIDE it reds (the guard's own test)" 1 "" \
-  sf_region_only_prints "$SFPROBE"
-rm -f "$SFPROBE"
 
 # ---------------------------------------------------------------------------
 # THE CORPUS, not one fragment (#214 §5, amended by triage 2026-08-22).
@@ -921,17 +792,10 @@ fi
 # text guard over bin/box would be asserting the source of the output instead
 # of the output; this runs the real thing and greps what an operator sees.
 #
-# The rule is word-bounded 'claude|codex|grok', case-insensitively, and the
-# boundary is the whole design. box's legacy surface is full of honest ones —
-# 'user.claudebox=1', the 'claudenet' network, the pre-0.4.0 'claudebox' stack,
-# 'legacy claudebox crumbs' — and every one is an IDENTIFIER of something that
-# exists on a disk somewhere, not a claim about what a mint lands. None is a
-# word 'claude'. What -w catches is the bare product name, and in this surface
-# a bare product name is only ever the claim.
+# The rule is word-bounded 'claude|codex|grok', case-insensitively: in this
+# surface a bare product name is only ever the claim.
 #
-# Two live places this guard does NOT reach, both deliberate: the mint's ready
-# hint, which fires off a LEGACY template stamp and nothing else (its own
-# comment argues that at the call site), and 'box export's warning that the
+# One live place this guard does NOT reach, deliberately: 'box export's warning that the
 # tarball holds 'agent logins (Claude, Codex, Grok)' — which describes what an
 # operator's own converge may have left on the disk, and stays true precisely
 # because box no longer decides what is there.
@@ -969,15 +833,6 @@ if [ -n "$SFPRECOMMIT" ]; then
     header_sells_an_agent "$SFPREBOX"
   rm -f "$SFPREBOX"
 fi
-# ...and it does not red the legacy identifiers, which is the boundary doing
-# the work rather than the pattern being lucky. These four are live in the
-# help at HEAD; a substring guard would red every one of them.
-SFPROBE="$(mktemp)"
-printf 'the boxnet/claudenet networks\nuser.claudebox=1 stays honored\nany legacy claudebox crumbs\nthe pre-0.4.0 %s stack\n' "'claudebox'" > "$SFPROBE"
-check "help surface: ...and the legacy claudebox/claudenet names pass (the boundary)" 1 "" \
-  grep -qwiE 'claude|codex|grok' "$SFPROBE"
-rm -f "$SFPROBE"
-
 # ---------------------------------------------------------------------------
 # THE PAGES AN OPERATOR IS SENT TO (#214). Three rounds of this PR have ended
 # the same way: the mechanism cut complete, and one more prose surface still
@@ -1256,22 +1111,19 @@ if [ -n "$SFPRECOMMIT" ]; then
     doc_calls_the_agent_the_box_s "$DOCPRE"
   rm -f "$DOCPRE"
 fi
-# ...and the boundary, which is where a pattern this broad earns its keep. All
-# seven of these are live at HEAD or in the corpus verbatim, and every one of
-# them is honest: a rig role in the documented converge, two agent-context
-# paths, a legacy stamp key, the one template that still exists, the 'gets'
+# ...and the boundary, which is where a pattern this broad earns its keep. Every
+# one of these is honest: a rig role in the documented converge, two agent-context
+# paths, the 'gets'
 # sentence rule 1 must not touch, the 'has converged with' sentence the
 # ownership arm must not touch, and the creds-free line, which is a DENIAL that
 # names both a mint verb and the noun.
 DOCPROBE="$(mktemp)"
 { printf 'rig bootstrap claude-box --user dev\n'
   printf 'the file at ~/.claude/CLAUDE.md, or ~/.codex/AGENTS.md\n'
-  printf 'user.claudebox=1 stays honored forever\n'
-  printf 'box new --template staging-box mints the server seed\n'
   printf 'A box with a coding agent on it gets a global agent-context file.\n'
   printf 'A box the operator has converged with a coding agent gets a context file.\n'
   printf 'A box ships with a thin seed and no credentials — no agent token, nothing.\n'; } > "$DOCPROBE"
-check "docs: ...and the rig role, the agent-context paths and staging-box pass (the boundary)" 1 "" \
+check "docs: ...and the rig role and the agent-context paths pass (the boundary)" 1 "" \
   doc_sells_a_minted_agent "$DOCPROBE"
 # The guard's own test on the claim it exists for, in every shape it has been
 # made in, so a green sweep above is a sweep that would have gone red. The four
@@ -1465,8 +1317,7 @@ doc_unpin_the_converge() {  # <file> -> the same page with rig's pin abbreviated
     /rig\/[^ ]*install\.sh/ && /\\[ \t]*$/ {      # a page wrap: join it first
       hold = $0; sub(/[ \t]*\\[ \t]*$/, "", hold); next
     }
-    /rig\/[^ ]*install\.sh/ { pend = NR + 1 }     # bin/box wraps inside an echo
-    NR <= pend { sub(/RIG_REPO=[^ ]+[ \t]+RIG_REF=[^ ]+[ \t]+/, "") }
+    /rig\/[^ ]*install\.sh/ { sub(/RIG_REPO=[^ ]+[ \t]+RIG_REF=[^ ]+[ \t]+/, "") }
     { print }
     END { if (hold != "") print hold }
   ' "$1"
@@ -1474,10 +1325,10 @@ doc_unpin_the_converge() {  # <file> -> the same page with rig's pin abbreviated
 # The mutation corpus is NAMED, not discovered, and every member is asserted to
 # carry a converge before it is mutated -- rule 0's lesson: a page that silently
 # drops out of a data-driven list takes its own control with it. These are the
-# three PIN_PAGES entries that curl rig's installer at HEAD; the other five make
+# two PIN_PAGES entries that curl rig's installer at HEAD; the others make
 # no converge claim, which the loop above already proves by reading them.
 DOCMUT="$(mktemp)"
-for rel in README.md docs/box-recipe.md bin/box; do
+for rel in README.md docs/box-recipe.md; do
   check "docs: $rel carries a rig converge for the control to mutate (#214)" 0 "" \
     grep -qE 'rig/[^ ]*install\.sh' "$ROOT/$rel"
   doc_unpin_the_converge "$ROOT/$rel" > "$DOCMUT"
@@ -1492,9 +1343,7 @@ done
 # ...and the assertion that earns the word REAL: on the two prose pages the
 # mutation does not merely produce something the guard dislikes, it reproduces
 # docs/box-recipe.md:45 at 8dcf19c byte for byte -- the exact line round 5
-# blocked on, derived mechanically from the live page. bin/box is excluded here
-# and only here: its copy is wrapped inside an echo, so the abbreviation lands
-# as 'echo "    | bash" >&2' and there is no single line to compare.
+# blocked on, derived mechanically from the live page.
 for rel in README.md docs/box-recipe.md; do
   doc_unpin_the_converge "$ROOT/$rel" > "$DOCMUT"
   check "docs: ...and $rel's abbreviation is the round-5 line byte for byte" 0 "" \
@@ -1667,27 +1516,9 @@ for d in "$ROOT"/seed/; do
   # tenant — but it forecloses every in-guest control one might later add and
   # lets a box rewrite the evidence of its own contents; the operator path is
   # 'box root', which authorizes host-side and needs no sudoers entry (#176).
-  # The two exceptions are NAMED here rather than inferred, so a new template
-  # that ships a sudo line goes red in this loop until someone puts it on the
-  # list deliberately — the same fail-closed shape as the absence block below.
-  case "$t" in
-    staging-box)
-      # Self-converging fleet guests keep root: that guest's own first act,
-      # run by its operator from inside, needs it. Tenants lose root,
-      # self-converging guests keep it — two traits, two answers, and #175's
-      # BOX_REQUIRE_VM is the one meant to be inherited.
-      check "template '$t': keeps NOPASSWD sudo — a self-converging seed (#177)" 0 "" \
-        grep -qE '^[[:space:]]*sudo: "ALL=\(ALL\) NOPASSWD:ALL"$' "$d/user-data.yaml" ;;
-    tenant)
-      # One shape since #214, so the SOURCE is the effective shape: there is no
-      # conditional arm left for a sudo line to hide in.
-      check "template 'tenant': has NO sudoers entry (#177, #214)" 1 "" \
-        grep -qE '^[[:space:]]*sudo:' "$d/user-data.yaml" ;;
-    *)
-      # shellcheck disable=SC2016  # $1 expands in the child shell, by design
-      check "template '$t': the tenant has NO sudoers entry (#177)" 1 "" \
-        bash -c 'grep -v "^[[:space:]]*#" "$1" | grep -qE "^[[:space:]]*sudo:"' _ "$d/user-data.yaml" ;;
-  esac
+  # shellcheck disable=SC2016  # $1 expands in the child shell, by design
+  check "template '$t': the tenant has NO sudoers entry (#177)" 1 "" \
+    bash -c 'grep -v "^[[:space:]]*#" "$1" | grep -qE "^[[:space:]]*sudo:"' _ "$d/user-data.yaml"
   # #177 decision 6: where a seed keeps sudo it is ALL or nothing. A partial
   # allowlist ('NOPASSWD: /usr/bin/apt-get') reintroduces most of the risk —
   # apt alone installs a package that owns the box — while feeling safer,
@@ -1727,84 +1558,58 @@ for d in "$ROOT"/seed/; do
   # has to be a fixed figure and not a smaller share. Measured live: a
   # claude-box at 8GiB carried a 3.9GB /tmp, and heavy-duty/incubator#214 lost
   # a test suite to ENOSPC on it against scratch left by earlier sessions.
-  # Scoped to the AGENT seeds by the issue's own deliverables, and named
-  # fail-closed in the same shape as the sudo block above: the exceptions are
-  # listed, so a fifth agent seed inherits the requirement without an edit and
-  # a fleet guest that grows a cap goes red until someone lists it deliberately.
-  case "$t" in
-    staging-box)
-      # A self-converging fleet guest. A workload server's /tmp at 1GiB is a
-      # decision #178 did not make, and swap on a guest that is not running
-      # untrusted agent code is a different question; assert the ABSENCE so
-      # the scoping is pinned rather than merely true today.
-      # shellcheck disable=SC2016  # $1 expands in the child shell, by design
-      check "template '$t': no /tmp cap and no swapfile — a fleet guest, outside #178" 1 "" \
-        bash -c 'grep -v "^[[:space:]]*#" "$1" | grep -qE "tmp\.mount|swapfile"' _ "$d/user-data.yaml"
-      # #208 D7: the shortened eviction age goes where the cap goes, and this
-      # seed has no cap. The scoping is not the cap's own reasoning repeated —
-      # an unneeded cap costs disk, where a shortened age DELETES FILES, and
-      # on a long-lived fleet guest with no ceiling squeezing anything there
-      # is nothing reclaimed in exchange. Opposite sign, so it stops here.
-      # Asserted as an absence, like the cap's, so the scoping is pinned
-      # rather than merely true today.
-      # shellcheck disable=SC2016  # $1 expands in the child shell, by design
-      check "template '$t': no tmpfiles age drop-in — a fleet guest, outside #208" 1 "" \
-        bash -c 'grep -v "^[[:space:]]*#" "$1" |
-                 grep -qE "tmpfiles\.d|^[[:space:]]+q[[:space:]]+/(var/)?tmp[[:space:]]"' _ "$d/user-data.yaml" ;;
-    *)
-      check "template '$t': writes the /tmp size drop-in (#178)" 0 "" \
-        grep -qE '^[[:space:]]*-[[:space:]]+path:[[:space:]]+/etc/systemd/system/tmp\.mount\.d/box-size\.conf$' "$d/user-data.yaml"
-      check "template '$t': caps /tmp at a fixed 1GiB (#178)" 0 "" \
-        grep -qE '^[[:space:]]+Options=.*,size=1G,' "$d/user-data.yaml"
-      # The cap is DECOUPLED from BOX_MEMORY, which is the whole of #178: a
-      # percentage here would restore the coupling while looking like a fix.
-      # shellcheck disable=SC2016  # $1 expands in the child shell, by design
-      check "template '$t': the /tmp cap is a figure, not a share of BOX_MEMORY (#178)" 1 "" \
-        bash -c 'grep -E "^[[:space:]]+Options=" "$1" | grep -q "size=[0-9]*%"' _ "$d/user-data.yaml"
-      # A systemd drop-in REPLACES Options= rather than merging into it, so a
-      # rewrite that forgets a flag silently unhardens /tmp — mode=1777 is what
-      # makes it a shared scratch directory at all, and nosuid/nodev are the
-      # reason a world-writable one is safe. Asserted per flag, so a later size
-      # change touches only the check above.
-      for o in mode=1777 strictatime nosuid nodev nr_inodes=1m; do
-        check "template '$t': the /tmp drop-in keeps stock '$o' (Options= is replaced, #178)" 0 "" \
-          grep -qE "^[[:space:]]+Options=(.*,)?$o(,|\$)" "$d/user-data.yaml"
-      done
-      # The drop-in is read at the next boot; the remount is what makes the cap
-      # true on the mint boot, and it resizes a live tmpfs in place rather than
-      # unmounting /tmp out from under cloud-init.
-      check "template '$t': applies the /tmp cap on the mint boot too (#178)" 0 "" \
-        grep -qE '^[[:space:]]*-[[:space:]]+test "\$\(findmnt -no FSTYPE /tmp\)" != tmpfs \|\| mount -o remount,size=1G /tmp$' "$d/user-data.yaml"
-      # #208: the cap above is a SIZE decision and nothing reclaims what it
-      # bounds. Debian's stock age is TEN DAYS and its daily cleaner was
-      # measured evicting nothing while 2.8GB of earlier sessions' scratch sat
-      # inside the window, so the seed states its own age. Three greps, because
-      # the three halves fail independently: the file, the /tmp age, and the
-      # /var/tmp restatement. There is deliberately no mint-boot counterpart to
-      # the remount above — the age is read by the next timer firing, and a box
-      # minted an hour ago has nothing to clean.
-      check "template '$t': writes the tmpfiles age drop-in (#208)" 0 "" \
-        grep -qE '^[[:space:]]*-[[:space:]]+path:[[:space:]]+/etc/tmpfiles\.d/tmp\.conf$' "$d/user-data.yaml"
-      # Pinned to 1d exactly: it is derived from the 1GiB cap against a 672MB
-      # observed peak and a daily cleaner, so a revert to Debian's 10d — or any
-      # other figure — reds here rather than silently restoring the defect.
-      check "template '$t': evicts /tmp scratch at 1d, not Debian's 10d (#208)" 0 "" \
-        grep -qE '^[[:space:]]+q[[:space:]]+/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+1d$' "$d/user-data.yaml"
-      # systemd-tmpfiles reads the FIRST file of a name across its search path
-      # and /etc/tmpfiles.d outranks /usr/lib/tmpfiles.d, so the drop-in MASKS
-      # Debian's file rather than merging with it. A drop-in naming only /tmp
-      # therefore removes /var/tmp's cleanup on every box, with no error
-      # message anywhere — the silent regression this check exists for (#208).
-      check "template '$t': restates /var/tmp at its stock 30d — the file MASKS Debian's (#208)" 0 "" \
-        grep -qE '^[[:space:]]+q[[:space:]]+/var/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+30d$' "$d/user-data.yaml"
-      # #290: the swapfile left the seed (#253 D9) — convergence lays it.
-      check "template '$t': provisions no swapfile (#290)" 1 "" \
-        grep -qF "/swapfile" "$d/user-data.yaml"
-      # The /tmp fact still belongs next to the line that causes it (#178 D3).
-      # shellcheck disable=SC2016
-      check "template '$t': box.env states the /tmp shape it causes (#178)" 0 "" \
-        bash -c 'grep -qE "^#.*/tmp" "$1" && grep -qF "#178" "$1"' _ "$d/box.env" ;;
-  esac
+  check "template '$t': writes the /tmp size drop-in (#178)" 0 "" \
+    grep -qE '^[[:space:]]*-[[:space:]]+path:[[:space:]]+/etc/systemd/system/tmp\.mount\.d/box-size\.conf$' "$d/user-data.yaml"
+  check "template '$t': caps /tmp at a fixed 1GiB (#178)" 0 "" \
+    grep -qE '^[[:space:]]+Options=.*,size=1G,' "$d/user-data.yaml"
+  # The cap is DECOUPLED from BOX_MEMORY, which is the whole of #178: a
+  # percentage here would restore the coupling while looking like a fix.
+  # shellcheck disable=SC2016  # $1 expands in the child shell, by design
+  check "template '$t': the /tmp cap is a figure, not a share of BOX_MEMORY (#178)" 1 "" \
+    bash -c 'grep -E "^[[:space:]]+Options=" "$1" | grep -q "size=[0-9]*%"' _ "$d/user-data.yaml"
+  # A systemd drop-in REPLACES Options= rather than merging into it, so a
+  # rewrite that forgets a flag silently unhardens /tmp — mode=1777 is what
+  # makes it a shared scratch directory at all, and nosuid/nodev are the
+  # reason a world-writable one is safe. Asserted per flag, so a later size
+  # change touches only the check above.
+  for o in mode=1777 strictatime nosuid nodev nr_inodes=1m; do
+    check "template '$t': the /tmp drop-in keeps stock '$o' (Options= is replaced, #178)" 0 "" \
+      grep -qE "^[[:space:]]+Options=(.*,)?$o(,|\$)" "$d/user-data.yaml"
+  done
+  # The drop-in is read at the next boot; the remount is what makes the cap
+  # true on the mint boot, and it resizes a live tmpfs in place rather than
+  # unmounting /tmp out from under cloud-init.
+  check "template '$t': applies the /tmp cap on the mint boot too (#178)" 0 "" \
+    grep -qE '^[[:space:]]*-[[:space:]]+test "\$\(findmnt -no FSTYPE /tmp\)" != tmpfs \|\| mount -o remount,size=1G /tmp$' "$d/user-data.yaml"
+  # #208: the cap above is a SIZE decision and nothing reclaims what it
+  # bounds. Debian's stock age is TEN DAYS and its daily cleaner was
+  # measured evicting nothing while 2.8GB of earlier sessions' scratch sat
+  # inside the window, so the seed states its own age. Three greps, because
+  # the three halves fail independently: the file, the /tmp age, and the
+  # /var/tmp restatement. There is deliberately no mint-boot counterpart to
+  # the remount above — the age is read by the next timer firing, and a box
+  # minted an hour ago has nothing to clean.
+  check "template '$t': writes the tmpfiles age drop-in (#208)" 0 "" \
+    grep -qE '^[[:space:]]*-[[:space:]]+path:[[:space:]]+/etc/tmpfiles\.d/tmp\.conf$' "$d/user-data.yaml"
+  # Pinned to 1d exactly: it is derived from the 1GiB cap against a 672MB
+  # observed peak and a daily cleaner, so a revert to Debian's 10d — or any
+  # other figure — reds here rather than silently restoring the defect.
+  check "template '$t': evicts /tmp scratch at 1d, not Debian's 10d (#208)" 0 "" \
+    grep -qE '^[[:space:]]+q[[:space:]]+/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+1d$' "$d/user-data.yaml"
+  # systemd-tmpfiles reads the FIRST file of a name across its search path
+  # and /etc/tmpfiles.d outranks /usr/lib/tmpfiles.d, so the drop-in MASKS
+  # Debian's file rather than merging with it. A drop-in naming only /tmp
+  # therefore removes /var/tmp's cleanup on every box, with no error
+  # message anywhere — the silent regression this check exists for (#208).
+  check "template '$t': restates /var/tmp at its stock 30d — the file MASKS Debian's (#208)" 0 "" \
+    grep -qE '^[[:space:]]+q[[:space:]]+/var/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+30d$' "$d/user-data.yaml"
+  # #290: the swapfile left the seed (#253 D9) — convergence lays it.
+  check "template '$t': provisions no swapfile (#290)" 1 "" \
+    grep -qF "/swapfile" "$d/user-data.yaml"
+  # The /tmp fact still belongs next to the line that causes it (#178 D3).
+  # shellcheck disable=SC2016
+  check "template '$t': box.env states the /tmp shape it causes (#178)" 0 "" \
+    bash -c 'grep -qE "^#.*/tmp" "$1" && grep -qF "#178" "$1"' _ "$d/box.env"
   # A dedicated seed duplicates BOX_USER into cloud-init. box's own tenant seed
   # instead carries exactly the token render_userdata replaces at mint.
   if [ "$t" = seed ]; then
@@ -1862,16 +1667,6 @@ for d in "$ROOT"/seed/; do
     bash -c 'grep -v "^[[:space:]]*#" "$1" | grep -qiE "CLAUDE\.md|AGENTS\.md"' _ "$d/user-data.yaml"
 done
 
-# The staging seed's boot demands are part of its contract (#68/#69): the VM
-# is its trust boundary (its guest runs docker, once converged) and a server
-# returns from a host reboot without an operator. Pinned to the FILE so neither
-# can quietly vanish in a rewrite.
-check "staging-box: the template directory is gone (#288)" 1 "" \
-  test -e "$ROOT/templates/staging-box"
-check "templates/: nothing remains under it (#288)" 1 "" test -e "$ROOT/templates"
-# #175's five softer declarations are pinned separately from the discovery
-# guard above: the loop catches a future unpinned seed, while this catches one
-# of today's seeds accidentally inheriting staging-box's stronger policy.
 check "tenant: permits only an explicit container override (BOX_NO_CONTAINER_FALLBACK=1)" \
   0 "" grep -qx 'BOX_NO_CONTAINER_FALLBACK="1"' "$ROOT/seed/box.env"
 # box's one tenant seed carries the unprivileged tool floor unconditionally
@@ -1880,13 +1675,6 @@ for p in python3-venv shellcheck; do
   check "seed: '$p' is not in it — a role installs it (#290)" 1 "" \
     grep -qE "^[[:space:]]*-[[:space:]]+$p\$" "$ROOT/seed/user-data.yaml"
 done
-for retired in claude-box codex-box grok-box kimi-box; do
-  check "templates: retired '$retired' seed is deleted (#159)" 1 "" \
-    test -e "$ROOT/templates/$retired"
-done
-check "templates: retired 'blank' seed is deleted (#159)" 1 "" \
-  test -e "$ROOT/templates/blank"
-
 rm -f "$TPLFN" "$SEEDLOG"
 
 # The keys' cmd_new half, grepped the way the expose guard is (line order —
@@ -1913,7 +1701,7 @@ check "new: the soft KVM-less refusal names KVM and the explicit weaker override
   printf "%s\n" "$line" | grep -q -- "--container" &&
     printf "%s\n" "$line" | grep -q "weaker isolation"'
 # #68 is byte-for-byte behavior, not merely an equivalent refusal. Pin both
-# messages so #175 cannot advertise an override staging-box does not permit.
+# messages.
 check "new: --require-vm refuses --container, saying so (#68, #288)" 0 "" \
   grep -Fq 'usage_error "--require-vm refuses container mode (drop --container)"' "$ROOT/bin/box"
 check "new: --require-vm keeps a KVM-less refusal (#68, #288)" 0 "" \
@@ -1975,7 +1763,7 @@ check "template mode: an unpinned template keeps the ordinary fallback" \
 rm -f "$POLICYFN"
 
 # Compose the real selector and policy for the host/request matrix. The two
-# explicit staging cases look redundant only after the host fact is discarded;
+# explicit --require-vm cases look redundant only after the host fact is discarded;
 # keeping both pins criterion 8 to KVM-present and KVM-less hosts separately.
 MATRIXFN="$(mktemp)"
 sed -n '/^pick_mode() {/,/^}/p' "$ROOT/bin/box" > "$MATRIXFN"
@@ -1993,11 +1781,11 @@ template_request_case() { # require no-fallback requested remote has-kvm
     template_mode_allowed "$require_vm" "$no_fallback" "$effective" "$mode"
   ' "$MATRIXFN" "$@"
 }
-check "staging policy: --container is refused on a KVM-capable host (#68, #175)" \
+check "--require-vm policy: --container is refused on a KVM-capable host (#68, #175)" \
   1 "" template_request_case 1 "" container "" yes
-check "staging policy: --container is refused on a KVM-less host (#68, #175)" \
+check "--require-vm policy: --container is refused on a KVM-less host (#68, #175)" \
   1 "" template_request_case 1 "" container "" no
-check "staging policy: an automatic KVM-less mint is refused (#68, #175)" \
+check "--require-vm policy: an automatic KVM-less mint is refused (#68, #175)" \
   1 "" template_request_case 1 "" auto "" no
 check "agent policy: an automatic KVM-less mint is refused (#175)" \
   1 "" template_request_case "" 1 auto "" no
@@ -2008,26 +1796,12 @@ check "agent policy: an automatic mint uses a VM when KVM exists (#175)" \
 rm -f "$MATRIXFN"
 
 # The seed still reaches Incus through render_userdata and not through a raw
-# cat — that is the one thing the substitution half of #81 leaves behind. The
-# auto-run half is GONE (#214): what used to sit here asserted that the
-# convergence exec ordered after the cloud-init wait, sat under the
-# T_BOOTSTRAP_ROLE guard, and named 'box root' in its failure hint. There is no
-# exec, no guard and no failure hint, so the assertions invert — a mint emits
-# no convergence exec at all, at any position, under any guard.
+# cat, and a mint emits no convergence exec at all (#214).
 check "new: cloud-init user-data goes through render_userdata" 0 "" bash -c '
   awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
     | grep -F "cloud-init.user-data" | grep -q "render_userdata"'
 check "new: no mint path execs a converger in the guest (#214)" 1 "" bash -c '
   grep -E "^[[:space:]]*[^#]" "'"$ROOT"'/bin/box" | grep "incus exec" | grep -qw "rig"'
-# On ACTING lines, the same rule the strong form uses: the comment that says
-# what BOX_BOOTSTRAP_ROLE was and why it went is exactly the prose a reader
-# arriving at the allowlist needs, and deleting it would delete the record.
-sf_names() { strongform "$1" | grep -q -- "$2"; }
-check "new: T_BOOTSTRAP_ROLE is gone from bin/box's code (#214)" 1 "" \
-  sf_names "$ROOT/bin/box" 'T_BOOTSTRAP_ROLE'
-check "new: BOX_BOOTSTRAP_ROLE is gone from bin/box's code (#214)" 1 "" \
-  sf_names "$ROOT/bin/box" 'BOX_BOOTSTRAP_ROLE'
-
 # The launch phase, narrated and time-boxed (#93) — grepped the way the other
 # mint-path guards are (a daemon-free run cannot mint). Twice in the
 # 2026-07-19 release drill the child 'incus launch' wedged silently before
@@ -2056,18 +1830,6 @@ check "new: the launch pins stdin (RUNS.md trap 13)" 0 "" bash -c '
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "new: BOX_LAUNCH_TIMEOUT is documented in box help new" 0 "" bash -c '
   "'"$ROOT"'/bin/box" help new | grep "BOX_LAUNCH_TIMEOUT" | grep -q 600'
-# staging-box's creds-holding join stayed OPERATOR-run from #69 onwards, and
-# since #214 so does everything beside it. box neither runs nor prints a
-# convergence command now, so the assertion is the strongest form of the one
-# that was here: no template names a convergence role at all.
-# shellcheck disable=SC2016  # the path expands in the child shell, by design
-check "seed: names no convergence role at all (#214)" 1 "" bash -c '
-  grep -h "^BOX_BOOTSTRAP_ROLE=" "'"$ROOT"'"/seed/box.env | grep -q .'
-# shellcheck disable=SC2016  # the $-string is a literal in the target file
-check "new: the ready hint offers 'box root' for a server-class box (#176, #214)" 0 "" bash -c '
-  awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
-    | grep -A10 "eff. = staging-box" | grep -q "box root \$name"'
-
 # ---------------------------------------------------------------------------
 # The 'pristine' mark (#104). The whole feature is a MOMENT: the guest after
 # cloud-init and before anything converges it. Get the position wrong by one
@@ -2248,11 +2010,6 @@ check "pristine: 'box help restore' documents the mark and its off-box blind spo
   bash -c '"'"$ROOT"'/bin/box" help restore'
 check "pristine: 'box help new' documents the mark and the opt-out" 0 "BOX_SNAPSHOT_PRISTINE" \
   bash -c '"'"$ROOT"'/bin/box" help new'
-
-# The retired convergence mark must stay gone from implementation and help.
-# This fails on the parent commit, where both spellings are live (#213).
-check "snapshots: the retired convergence mark cannot reappear in bin/box (#213)" 1 "" \
-  grep -qE 'bootstrapped|BOX_SNAPSHOT_BOOTSTRAPPED' "$ROOT/bin/box"
 
 # One auto-mark policy and the explicit snapshot verb are the only two create
 # sites. A second automatic mark would make this count three.
@@ -3192,17 +2949,8 @@ check "revoke --purge: ...and refuses to call an admin member 'out'" 0 "is NOT o
   runrevoke "$GRANTED" "$W99/p2" --purge
 check "revoke --purge: ...the project really was deleted (the log, not the summary)" 0 "" \
   grep -qF 'project delete user-1000' "$P/incus.log"
-# #229 D7 — both names, for one release, and read off the call log rather than
-# the file's text: a comment naming the old name satisfies the corpus guard,
-# and only the call satisfies this. install.sh skips host setup on an upgrade,
-# so an upgraded host still carries box-net in every granted project until an
-# admin runs setup-host by hand; a project holding one is not empty, so the
-# project delete above fails and names three probes that are all empty,
-# because the blocker is a profile none of them shows.
-check "revoke --purge: ...deleting the contract by its current name" 0 "" \
+check "revoke --purge: ...deleting the contract" 0 "" \
   grep -qF 'profile delete box-profile' "$P/incus.log"
-check "revoke --purge: ...and by the pre-0.10.0 name an upgraded host still has (#229)" 0 "" \
-  grep -qF 'profile delete box-net' "$P/incus.log"
 rm -rf "$GSHIM" "$W99"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "setup-host: the restricted gate precedes the sudo resolution" 0 "" bash -c '
@@ -3267,7 +3015,6 @@ case "$*" in
   "exec work -- getent passwd "*)
     [ -z "${FAKE_EXEC_DOWN:-}" ] || { echo "Error: Instance is not running" >&2; exit 1; }
     want="${*: -1}"; for u in ${FAKE_GUEST_USERS:-}; do [ "$u" = "$want" ] && { echo "$u:x:1000:1000::/home/$u:/bin/bash"; exit 0; }; done; exit 2 ;;
-  "config get work user.box.user") echo "${FAKE_LEGACY_STAMP:-}" ;;
   "config get "*)             exit 1 ;;
 esac
 exit 0
@@ -3329,12 +3076,6 @@ check "exec runs as root by default (#291)" 0 "" exec_root
 check "exec: ...with no sudo in the way" 0 "" grep -qF 'incus exec work -- bash -lc cd ~ && exec "$@" _ id -u' "$SHLOG"
 shell_zero_users_no_hint() { ! runbox "$SHLOG" shell work | grep -q "entering as root"; }
 check "shell: a root-only box prints no hint" 0 "" shell_zero_users_no_hint
-legacy_box() { FAKE_LEGACY_STAMP=claude FAKE_GUEST_USERS=claude runbox "$SHLOG" shell work; }
-check "shell: a pre-0.11 box stamped user.box.user=claude enters as ROOT by default (#291)" 0 "" legacy_box
-check "shell: ...the stamp was not even read to choose" 1 "" grep -q 'config get work user.box.user' "$SHLOG"
-legacy_box_as_claude() { FAKE_LEGACY_STAMP=claude FAKE_GUEST_USERS=claude runbox "$SHLOG" shell --user claude work; }
-check "shell: ...and --user claude enters as claude" 0 "" legacy_box_as_claude
-check "shell: ...via runuser -l claude" 0 "" grep -qFx 'incus exec work -- runuser -l claude' "$SHLOG"
 user_down() { FAKE_EXEC_DOWN=1 runbox "$SHLOG" shell --user claude work; }
 # The real require_guest_user's passwd parse: shell field, empty field, nologin.
 RGFN="$(mktemp)"; awk '/^require_guest_user\(\) \{/,/^\}/; /^box_regular_users\(\) \{/,/^\}/' "$BOX" > "$RGFN"
@@ -3764,11 +3505,6 @@ check "--user with an empty value is refused, never a root entry (#291 review)" 
 check "box root --user is refused, pointing at box shell --user" 2 "box shell --user claude <box>" "$BOX" root --user claude work
 check "--user on another verb is refused, not ignored" 2 "--user is for 'box shell', 'box exec' and 'box cp'" "$BOX" info --user claude work
 check "--autostart on a verb other than new is refused" 2 "are 'box new' flags" "$BOX" import --autostart x.tar.gz
-# shellcheck disable=SC2016  # $-strings expand in the child shell, by design
-check "box help lists no removed verb (tmux, templates) (#289, #288)" 1 "" bash -c '"$1" help | grep -qE "^  (tmux|templates) "' _ "$BOX"
-check "box help tmux still explains the removal" 0 "Removed in 0.11.0" "$BOX" help tmux
-check "box_user() is gone — nothing reads user.box.user to pick an entry (#291)" 1 "" \
-  grep -qE '^box_user\(\)' "$BOX"
 check "root: live rehearsal proves the tenant holds no sudoers entry" 0 "" \
   grep -qF 'box root precondition:' "$ROOT/drill/multiuser.sh"
 check "root: live rehearsal measures the root default, --user and root entries (#291)" 0 "" \
@@ -3808,13 +3544,6 @@ check "restore --force: skips the prompt and restores (#105)" 0 "restored work t
   runbox "$FLOG" restore work authed --force
 check "restore --force: ...and incus was really asked for the rollback (#105)" 0 "" \
   grep -qF 'incus snapshot restore work authed' "$FLOG"
-# Removing an automatic label does not reserve it: restore remains a generic
-# snapshot-name passthrough so existing boxes keep their old restore point.
-LEGACY_RESTORE_LOG="$CWORK/legacy-restore.log"
-check "restore: a retired automatic label remains a generic passthrough (#213)" 0 "" \
-  runbox "$LEGACY_RESTORE_LOG" restore work bootstrapped --force
-check "restore: the legacy name reaches Incus unchanged (#213)" 0 "" \
-  grep -qF 'incus snapshot restore work bootstrapped' "$LEGACY_RESTORE_LOG"
 
 # --- rm: its wording is unchanged, and its gate still holds -----------------
 # #105 moved the prompt out of the dispatch line and into the rows. rm's text
@@ -4610,9 +4339,8 @@ check "grant: allows backups (the export workflow)" 0 "" \
 # answers just enough for cmd_new and cmd_info to run to completion with no
 # daemon anywhere — the same trick the confirm-gate drive uses above.
 #
-# The read half matters as much as the write half, and legacy boxes most of
-# all: every box minted before this stamp existed carries none of these keys,
-# and a box outlives the release that minted it. 'incus config get' on an
+# The read half matters as much as the write half: a tool can make a box with
+# none of these keys (#284). 'incus config get' on an
 # unset key prints EMPTY and exits 0 (audit B4), so "no stamp" and "daemon
 # said no" arrive identically — 'box info' must render both as a box with
 # blanks, never as an error.
@@ -4791,13 +4519,6 @@ BOX_SNAPSHOT_PRISTINE=0 \
 check "mint: BOX_SNAPSHOT_PRISTINE=0 still suppresses the sole mark (#213)" 1 "" \
   grep -q '^incus snapshot create ' "$PRISTINE_OFF_LOG"
 
-RETIRED_KNOB_LOG="$MWORK/retired-knob.log"
-BOX_SNAPSHOT_BOOTSTRAPPED=0 \
-  mintbox "$RETIRED_KNOB_LOG" new --name retired-knob --container >/dev/null 2>&1
-# shellcheck disable=SC2016  # $1 expands in the child shell, by design.
-check "mint: the retired knob cannot change the one-pristine result (#213)" 0 "1" \
-  bash -c 'grep -c "^incus snapshot create .* pristine *$" "$1"' _ "$RETIRED_KNOB_LOG"
-
 PRISTINE_FAIL_LOG="$MWORK/pristine-fail.log"
 pristine_failure_mint() {
   FAKE_PRISTINE_FAIL=1 \
@@ -4811,22 +4532,7 @@ check "mint: the refused pristine snapshot remains a loud warning (#104, #213)" 
 # on a partial stamp, and "which fact was dropped" is the useful failure.
 check "mint: stamps the schema — the stamp's SHAPE, not the box version (#103)" \
   0 "user.box.schema=1" launchline "$MLOG"
-# Still 1 AFTER #214 removed three stamped keys, and that is a decision rather
-# than an oversight — so it is pinned here with its reasoning, or the next
-# remover re-argues it from the constant's comment alone. 'user.box.role',
-# 'user.box.rig.repo' and 'user.box.rig.ref' are gone, and what survives is a
-# strict SUBSET every older reader can still read: a 0.9.x 'box info' on a
-# 0.10.0 box prints no RIG row, exactly as it would for a key that was never
-# set. Bumping to 2 would have fired "stamp schema '2' is newer than this box
-# reads" on every newly minted box, warning every operator about nothing. The
-# rule that DOES bump is repurposing a key, or a removal that leaves a survivor
-# unreadable; bin/box's comment now states all three cases.
-# The three retired keys are asserted absent by their own block below; what is
-# asserted HERE is that their removal did not move the schema.
-check "mint: ...and #214's key REMOVAL did not bump it — a subset is not a new shape" \
-  1 "" launch_has "$MLOG" 'user\.box\.schema=[^1]'
-check "stamp schema: bin/box's rule names the removal case its first wording got wrong (#214)" \
-  0 "" grep -qE '^# .*strict SUBSET of the old shape' "$ROOT/bin/box"
+check "mint: ...and no other" 1 "" launch_has "$MLOG" 'user\.box\.schema=[^1]'
 check "mint: stamps the box version that minted it (#103)" \
   0 "user.box.version=$(cat "$ROOT/VERSION")" launchline "$MLOG"
 check "mint: stamps the base image ALIAS asked for (#103)" \
@@ -4837,16 +4543,6 @@ check "mint: stamps the mode it minted as (#103)" \
 # the mint knew whether a container was ASKED for or fallen back into.
 check "mint: stamps the mode that was ASKED, not only the outcome (#103)" \
   0 "user.box.mode.asked=container" launchline "$MLOG"
-# The three RETIRED keys, asserted by their absence (#214). They are the whole
-# of what the cut removed from the stamp, and an absence assertion is the only
-# shape that catches one creeping back: a positive test for the six survivors
-# would stay green beside a fourth key nobody wanted.
-check "mint: stamps NO tenant role (#214)" 1 "" \
-  launch_has "$MLOG" 'user\.box\.role='
-check "mint: stamps NO converger repo (#214)" 1 "" \
-  launch_has "$MLOG" 'user\.box\.rig\.repo='
-check "mint: stamps NO converger ref (#214)" 1 "" \
-  launch_has "$MLOG" 'user\.box\.rig\.ref='
 check "mint: execs no converger in the guest (#214)" 1 "" \
   grep -q '^incus exec .* bootstrap' "$MLOG"
 check "mint: the default path takes the small cpu row (#159)" 0 "" \
@@ -4855,43 +4551,26 @@ check "mint: the default path takes the small memory row (#159)" 0 "" \
   launch_has "$MLOG" 'limits\.memory=2GiB'
 check "mint: cloud-init creates no user (#291)" 1 "" \
   launch_has "$MLOG" 'name: "'
-check "mint: no user is stamped (#291)" 1 "" \
-  launch_has "$MLOG" 'user\.box\.user='
-# THE OFFLINE PROOF, at the mint rather than at the renderer (#214). A mint of
-# a pin-bearing seed used to make a HEAD request and DIE if it failed; the shim
-# curl fails every call, so a surviving probe would both log a line and take
-# the mint down with it.
+# The shim curl fails every call, so a probe would both log a line and take the
+# mint down with it.
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
 check "mint: makes NO network request of its own (#214)" 0 "0" \
   bash -c 'grep -c . "$1" || true' _ "$MLOG.curl"
 check "mint: stamps the origin (#103)" 0 "user.box.origin=mint" launchline "$MLOG"
-# THE PLACEMENT CONTRACT, DRIVEN AT THE MINT (#229). Everything else that holds
-# 'box new' to 'box-profile' is a text search: the corpus guard reds on a stray
-# old name anywhere, and the drill catches it on metal once a release. Neither
-# watches the flag this call actually launches with, which is the one line the
-# whole rename exists to move — so a mint launching onto a profile the host no
-# longer has would ship green. The negative is its pair: the flag must not name
-# the old profile, and an assertion that only looked for the new name would stay
-# green beside a second --profile that re-introduced it.
 check "mint: launches ON the box-profile profile — the placement contract (#229)" 0 "" \
   launch_has "$MLOG" ' --profile box-profile( |$)'
-check "mint: ...and the launch names the old profile nowhere (#229)" 1 "" \
-  launch_has "$MLOG" 'box-net'
-# The six keys that SURVIVED, named together: the absence block above says what
-# went, and this says what must not have gone with it.
 for k in schema version image mode created origin; do
-  check "mint: still stamps user.box.$k (#103, #214)" 0 "" \
+  check "mint: stamps user.box.$k (#103, #214)" 0 "" \
     launch_has "$MLOG" "user\.box\.$k="
 done
 
-# The staging box WITHOUT its template (#288): the flags reproduce what
-# staging-box's box.env carried — VM only, autostart, medium — through the
-# same mint path every box takes.
+# A server box (#288): VM only, autostart, medium — through the same mint path
+# every box takes.
 RVLOG="$MWORK/require-vm-container.log"
 check "mint: --require-vm --container is refused when driven (#68, #288)" 2 "--require-vm refuses container mode" \
   mintbox "$RVLOG" new --name rv --require-vm --container
 check "mint: ...and nothing was launched" 1 "" grep -q 'incus launch' "$RVLOG"
-STAGINGLOG="$MWORK/staging-template.log"
+STAGINGLOG="$MWORK/staging.log"
 mintbox "$STAGINGLOG" new --name staging --size medium --autostart --require-vm >/dev/null 2>&1
 check "mint staging: --autostart stamps the server autostart demand (#68, #288)" 0 "" \
   launch_has "$STAGINGLOG" 'boot\.autostart=true'
@@ -4907,11 +4586,6 @@ check "mint staging: execs no converger of its own (#214)" 1 "" \
   grep -qE '^incus exec staging .* bootstrap' "$STAGINGLOG"
 check "mint staging: renders no installer line into its seed (#214)" 1 "" \
   launch_has "$STAGINGLOG" 'install\.sh'
-# The retired keys are absent HERE too: staging-box was the one seed that
-# actually declared BOX_BOOTSTRAP_ROLE, so it is the one whose stamp would
-# still carry a role if the cut had been made only on the tenant path.
-check "mint staging: stamps no tenant role either (#214)" 1 "" \
-  launch_has "$STAGINGLOG" 'user\.box\.role='
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
 check "mint staging: makes no network request either (#214)" 0 "0" \
   bash -c 'grep -c . "$1" || true' _ "$STAGINGLOG.curl"
@@ -5058,29 +4732,7 @@ check "mint: ...and it stamped no empty fingerprint key either (#103)" 1 "" \
   grep -q 'image.fingerprint' "$NOFP"
 FAKE_BASE_IMAGE=deadbeefcafe0123456789
 
-# --- one seed, one shape, no pin --------------------------------------------
-# The #159 ruling kept a pin in both of the seed's shapes and made only the
-# auto-run conditional. #214 removed both the pin and the second shape, so what
-# used to be asserted here — the stamped repo, the stamped resolved ref, the
-# one-probe-per-mint count — has no subject. The argumentless mint is now the
-# ONLY mint, and its stamp carries none of the three retired keys.
-check "mint: an argumentless mint stamps no converger repo (#214)" 1 "" \
-  launch_has "$NOFP" 'user\.box\.rig\.repo'
-check "mint: an argumentless mint stamps no converger ref (#214)" 1 "" \
-  launch_has "$NOFP" 'user\.box\.rig\.ref'
-check "mint: ...and no role either (#103, #214)" 1 "" \
-  launch_has "$NOFP" 'user\.box\.role'
-# shellcheck disable=SC2016  # $1 expands in the child shell, by design
-check "mint: an argumentless mint probes nothing at all (#214)" 0 "0" \
-  bash -c 'grep -c . "$1" || true' _ "$NOFP.curl"
-# The seed it shipped carries no installer line either — the stamp and the
-# payload are two different surfaces, and the cut had to reach both.
-check "mint: ...and the seed it shipped installs nothing (#214)" 1 "" \
-  launch_has "$NOFP" 'install\.sh'
-# THE MINT WITH NO NETWORK, end to end (#214). This is the single clearest
-# proof the pin is gone: with the shim curl failing every call, a mint that
-# still resolved a pin would die where this one succeeds. It deserves its own
-# case rather than riding an assertion about a stamp.
+# THE MINT WITH NO NETWORK, end to end (#214): the shim curl fails every call.
 OFFLINE="$MWORK/offline.log"
 check "mint: a mint with the network down still succeeds (#214)" 0 "ready" \
   mintbox "$OFFLINE" new --name offline --container
@@ -5092,7 +4744,7 @@ check "mint: ...and having asked the network nothing (#214)" 0 "0" \
 
 # --- the clone: the sharpest edge of the whole stamp ------------------------
 # 'incus copy' carries every user.* key forward (audit B2) — which is what
-# makes a clone know its template for free, and is exactly why the stamp
+# makes a clone know its image for free, and is exactly why the stamp
 # cannot ride along untouched. An inherited stamp does not go stale, it goes
 # FALSE: the clone would claim a mint time it was not present for, by a box
 # version that never saw it.
@@ -5109,11 +4761,6 @@ check "clone: gets its machine-id template before its first start (#311)" 0 "" \
 IDCLONE="$MWORK/id-clone.log"
 idclone() { FAKE_IDSTATE="$MWORK/id" mintbox "$IDCLONE" new --name w2 --from work/authed; }
 idclone_old() { FAKE_OLD_ID=1 idclone; }
-# The stamp of an older box, out of a stranger's file.
-clone_user() { printf 'user.box.template %s\nuser.box.user %b\n' "$1" "$2" > "$MWORK/user.cfg"; FAKE_CFG="$MWORK/user.cfg" idclone; }
-check "clone: a plain user name is in the command to copy" 0 "'box shell --user dev w2'" clone_user staging dev
-check "clone: ...one with shell text is not" 0 "'box shell w2'" clone_user staging 'x;reboot'
-check "clone: ...nor one with escape codes" 0 "'box shell --user claude w2'" clone_user claude 'x\033[2J'
 check "clone: a guest that has its new machine-id is handed over (#311)" 0 "taken at its first boot" idclone
 check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
 check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
@@ -5301,21 +4948,10 @@ check "clone: re-stamps the box version that made THIS instance (#103)" 0 "" \
 check "clone: re-stamps a fresh created time (#103)" 0 "" \
   grep -qE 'user\.box\.created=[0-9]{4}-[0-9]{2}-[0-9]{2}T' "$CLONELOG"
 # The other half of the decision, and the reason it is a decision at all: the
-# LINEAGE keys are left alone on purpose. The clone's disk genuinely came from
-# that image, that template and that user — re-stamping them from the
-# cloning process's own template lookup would be the actual lie, and would
-# break the login hint that reads user.box.template off the instance.
-check "clone: does NOT re-stamp the template — it is inherited lineage (#103)" 1 "" \
-  restamp_has "$CLONELOG" 'user\.box\.template'
-check "clone: does NOT re-stamp the user — box_user() reads the source's (#103)" 1 "" \
-  restamp_has "$CLONELOG" 'user\.box\.user'
+# LINEAGE key, the image, is left alone on purpose: the clone's disk genuinely
+# came from it.
 check "clone: does NOT re-stamp the image — the disk really came from it (#103)" 1 "" \
   restamp_has "$CLONELOG" 'user\.box\.image'
-# A pre-#214 source still carries user.box.role and user.box.rig.*; the clone
-# neither re-stamps nor strips them. They are not box's keys any more, and an
-# artifact of a mint that happened is not a thing to bring up to date.
-check "clone: does NOT re-stamp a retired role key (#103, #214)" 1 "" \
-  restamp_has "$CLONELOG" 'user\.box\.role'
 # The third column, and the one review found: 'mode.asked' is neither lineage
 # nor re-stampable. It is a mint-event fact whose asker was the SOURCE's
 # operator, and a clone refuses --vm/--container, so nobody was asked anything
@@ -5835,7 +5471,7 @@ chmod +x "$FSHIM/incus"
 FTMP="$(mktemp -d)"
 forensics() {   # forensics <instance> [bundle-root] — agent_forensics, out of bin/box
   # shellcheck disable=SC2016  # $1/$2 expand in the child shell, by design
-  env PATH="$FSHIM:$PATH" TMPDIR="${2:-$FTMP}" bash -c '
+  env PATH="$FSHIM:$PATH" TMPDIR="${2-$FTMP}" bash -c '
     set -euo pipefail
     at_remote=""
     die() { echo "box: $*" >&2; exit 1; }
@@ -5931,11 +5567,8 @@ console_is_clean() {
 check "forensics: the kept console carries no escape bytes at all (#266)" 0 "" \
   console_is_clean "$F2"
 # ---------------------------------------------------------------------------
-# The bundle's OWNERSHIP (#266 round 1). It used to be /tmp/box-forensics-<box>
-# taken with 'mkdir -p', and box's restricted tier puts each tenant in their own
-# user-<uid> project — so two tenants legitimately hold a box called 'work' and
-# share one sticky /tmp. Everything below is that fixed name's three failures,
-# and none of them could red while the fixtures started from 'rm -rf'.
+# The bundle's OWNERSHIP (#266 round 1): two tenants of the restricted tier may
+# each hold a box called 'work', and they share one sticky /var/tmp.
 # ---------------------------------------------------------------------------
 export FAKE_CONSOLE='' FAKE_CONSOLE_RC=0 FAKE_CONSOLE_ERR='' FAKE_INSTLOG='' FAKE_CONFIG=''
 # Fresh per attempt, and never at a name anyone could have prepared. Two drives
@@ -5943,30 +5576,20 @@ export FAKE_CONSOLE='' FAKE_CONSOLE_RC=0 FAKE_CONSOLE_ERR='' FAKE_INSTLOG='' FAK
 # attempts is how an EARLIER failure's evidence gets read as this one's.
 bundle_is_fresh() {
   local a b; a="$(bundle_of "$1")"; b="$(bundle_of "$1")"
-  [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ] &&
-  [ "$a" != "$FTMP/box-forensics-$1" ] && [ "$b" != "$FTMP/box-forensics-$1" ]
+  [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]
 }
 check "forensics: every attempt gets its own bundle, at no guessable name (#266)" \
   0 "" bundle_is_fresh "$F1"
-# ADOPTION, which is what 'mkdir -p' did. A directory already sitting at the old
-# fixed name is not taken over, not written into, and not reported: a squatter
-# on a multi-tenant /tmp cannot make box quote their file as this box's evidence.
-squat_survives() {
-  local d
-  rm -rf "$FTMP/box-forensics-$1"
-  mkdir -p "$FTMP/box-forensics-$1"
-  printf 'SOMEONE ELSE RAN HERE\n' > "$FTMP/box-forensics-$1/console.err"
-  d="$(bundle_of "$1")"
-  [ -n "$d" ] && [ "$d" != "$FTMP/box-forensics-$1" ] &&
-  [ "$(cat "$FTMP/box-forensics-$1/console.err")" = "SOMEONE ELSE RAN HERE" ] &&
-  [ ! -e "$FTMP/box-forensics-$1/state.txt" ]
+# A reboot empties /tmp, so the default is /var/tmp (#329).
+default_bundle() {
+  local d; d="$(forensics "$1" '' | sed -n 's/^box: forensics kept in \([^ ]*\) .*/\1/p' | tail -1)"
+  # shellcheck disable=SC2012  # as below
+  [[ "$d" == /var/tmp/box-forensics-"$1".?????? ]] && [ "$(ls -ld "$d" | cut -c1-10)" = "drwx------" ] && rm -r "$d"
 }
-check "forensics: a directory at the old fixed name is never adopted (#266)" \
-  0 "" squat_survives "$F1"
-rm -rf "$FTMP/box-forensics-$F1"
-# PRIVATE TO ITS OWNER. The expanded config carries the tenant's user.box.user
-# and their rendered cloud-init.user-data; under the ordinary umask 0002 the old
-# bundle was 0775/0664, readable across exactly the boundary the restricted tier
+check "forensics: kept in /var/tmp, private, where a reboot leaves them (#329)" 0 "" default_bundle "$F1"
+# PRIVATE TO ITS OWNER. The expanded config carries the tenant's
+# rendered cloud-init.user-data; under the ordinary umask 0002 a plain directory
+# is 0775, readable across exactly the boundary the restricted tier
 # exists to enforce. Read with ls -ld, not stat: 'stat -c' is a GNU flag and
 # this suite's header promises it runs anywhere.
 bundle_is_private() {   # under the umask that measured 0775/0664 on the old one
@@ -6233,7 +5856,6 @@ drill_evidence() {   # drill_evidence <log-body> — mint_evidence, out of drill
 }
 drill_evidence_says() { drill_evidence "$1" | grep -qF -e "$2"; }
 DBUNDLE="$MWORK/box-forensics-d266.aBcDeF"
-rm -rf "$DBUNDLE" /tmp/box-forensics-d266
 check "drill: a failed-clone finding still tails the log it always did (#266)" \
   0 "log-line-two" drill_evidence ""
 check "drill: ...and invents no bundle when the mint left none (#266)" 1 "" \
@@ -6242,15 +5864,6 @@ mkdir -p "$DBUNDLE"
 check "drill: ...but NAMES the bundle in the finding when there is one (#266)" \
   0 "forensics kept: $DBUNDLE" \
   drill_evidence "box: forensics kept in $DBUNDLE — they stay when the box is gone:"
-# A mint that died BEFORE the forensics ran — a copy or start failure — names
-# none, and a directory sitting at the old fixed name does not change that. This
-# is the stale-attribution case: the finding is what drills/<version>.md keeps,
-# so a bundle nobody in this run produced would land in the release record as
-# evidence of a failure it never saw.
-mkdir -p /tmp/box-forensics-d266
-check "drill: a mint that died before the forensics names no bundle (#266)" 1 "" \
-  drill_evidence_says "" "forensics kept:"
-rmdir /tmp/box-forensics-d266
 # And a path that has since been cleaned away is not offered either: the log
 # said it, the disk disagrees, and the disk wins.
 check "drill: a bundle named by the log but gone from disk is not offered (#266)" 1 "" \
@@ -6278,11 +5891,6 @@ user.box.image images:debian/13/cloud
 user.box.image.fingerprint 8a2f1c9d4e5b6a7c8d9e
 user.box.mode vm
 user.box.mode.asked auto
-user.box.template claude
-user.box.user claude
-user.box.role claude
-user.box.rig.repo heavy-duty/rig
-user.box.rig.ref main
 user.box.origin mint
 CFG
 infobox() {  # infobox <cfg-file> — 'box info work' against a canned config
@@ -6303,25 +5911,7 @@ check "info: surfaces the mint time and the box that minted it (#103)" \
   0 "MINTED     2026-07-19T14:22:07Z by box 0.8.0" infobox "$STAMPED"
 check "info: surfaces the image alias AND what it resolved to (#103)" \
   0 "IMAGE      images:debian/13/cloud @ 8a2f1c9d4e5b" infobox "$STAMPED"
-check "info: surfaces the template with its user (#103)" \
-  0 "TEMPLATE   claude (user claude)" infobox "$STAMPED"
 check "info: surfaces the origin (#103)" 0 "ORIGIN     mint" infobox "$STAMPED"
-# THE LEGACY STAMP (#214). $STAMPED deliberately still carries user.box.role,
-# user.box.rig.repo and user.box.rig.ref: that is exactly what every box minted
-# before this release has on it, and no migration rewrites them. box must read
-# such a box without error and print none of the three — the keys are simply
-# not box's any more, so they are not box's to report.
-info_shows() { infobox "$1" | grep -qE "$2"; }   # (info_has, defined once, early)
-check "info: a legacy stamp reads without error (#214)" 0 "NAME       work" \
-  infobox "$STAMPED"
-check "info: ...printing its provenance block as usual (#214)" 0 "MINTED     " \
-  infobox "$STAMPED"
-check "info: ...and no RIG row for the retired keys (#214)" 1 "" \
-  info_shows "$STAMPED" '^RIG '
-check "info: ...nor the role in the TEMPLATE parenthesis (#214)" 1 "" \
-  info_shows "$STAMPED" 'role claude'
-check "info: ...and it exits 0 rather than choking (#214)" 0 "" \
-  infobox "$STAMPED"
 
 # The identity reads back in the HEADER, not in the provenance block (#181).
 # The block below answers how this box came to BE; the id answers which box it
@@ -6370,24 +5960,23 @@ check "info: ...while TYPE still reports what it actually is (#103)" \
 check "info: a MINT still surfaces what was asked for (#103)" \
   0 "MODE       vm (asked: auto)" infobox "$STAMPED"
 
-# --- legacy boxes: the promise that they keep working under every verb ------
-# A box carrying the boundary tag and NOTHING else — every box minted before
-# this stamp existed. It must still render, exit 0, and say plainly that the
+# --- a box without a stamp ---------------------------------------------------
+# A tool made it (#284). It must still render, exit 0, and say plainly that the
 # mint was not recorded rather than inventing one or erroring out.
-LEGACY="$MWORK/legacy.cfg"; printf 'user.box 1\n' > "$LEGACY"
+UNSTAMPED="$MWORK/unstamped.cfg"; printf 'user.box 1\n' > "$UNSTAMPED"
 check "info: a box with NO stamp at all still renders, exit 0 (#103)" \
-  0 "NAME       work" infobox "$LEGACY"
+  0 "NAME       work" infobox "$UNSTAMPED"
 check "info: ...and says the mint was not recorded, rather than inventing one" \
-  0 "predates the mint stamp" infobox "$LEGACY"
+  0 "minted outside box new" infobox "$UNSTAMPED"
 info_has() { infobox "$1" | grep -qE "$2"; }
 check "info: ...and prints no half-empty IMAGE/ORIGIN lines for keys it lacks" 1 "" \
-  info_has "$LEGACY" '^(IMAGE|ORIGIN|RIG|MODE) '
-# Every box minted before #181 has no id, and nothing synthesises one at read
+  info_has "$UNSTAMPED" '^(IMAGE|ORIGIN|MODE) '
+# Nothing synthesises an id at read
 # time: an id a reader invents is not stable, which is the whole point of
 # having one. Absence renders as silence, the same rule the block above keeps.
-check "info: a box minted before the id prints no ID line (#181)" 1 "" \
-  info_has "$LEGACY" '^ID '
-check "info: ...and neither does a stamped box that predates the key (#181)" 1 "" \
+check "info: a box without an id prints no ID line (#181)" 1 "" \
+  info_has "$UNSTAMPED" '^ID '
+check "info: ...and neither does a stamped one (#181)" 1 "" \
   info_has "$STAMPED" '^ID '
 check "info: ...while the box itself still renders, exit 0 (#181)" \
   0 "NAME       work" infobox "$STAMPED"
@@ -6414,11 +6003,6 @@ check "snapshot: leaves the id alone — a snapshot is the same box (#181)" 0 ""
 # function to inspect: what proves it is that the row has no re-stamp in it.
 check "restore: is a passthrough row, so it cannot rewrite the id (#181)" 0 "" \
   bash -c 'grep -F "\"restore^" "'"$ROOT"'/bin/box" | grep -qv "user.box.id"'
-# A pre-rename box carries user.claudebox=1 and no metadata at all, and is
-# always a Claude box — the same mapping box_user() makes, honored forever.
-PRERENAME="$MWORK/prerename.cfg"; printf 'user.claudebox 1\n' > "$PRERENAME"
-check "info: a pre-rename box still reads as the claude template (#103)" \
-  0 "TEMPLATE   claude" infobox "$PRERENAME"
 
 # --- a schema from the future is not a broken box --------------------------
 # A box outlives the release that minted it, so an OLDER box will one day read
@@ -6525,13 +6109,6 @@ case "$*" in
   # variable holds a bare profile name, the way an artifact names one.
   *"--columns P") printf '"%s"\n' "${FAKE_ART_PROFILES:-box-profile}" ;;
 esac
-# A serialized stand-in for the destination project. Successful mutating
-# calls change it; pre-flight refusals must leave it byte-for-byte untouched.
-case "$*" in
-  "import "*|"profile assign "*|"profile create "*|"profile delete "*|\
-  "profile rename "*|"config set "*|"config unset "*|"start "*)
-    [ -z "${FAKE_PROJECT_STATE:-}" ] || printf '%s\n' "$*" >> "$FAKE_PROJECT_STATE" ;;
-esac
 exit 0
 SHIM
 chmod +x "$ISHIM/incus"
@@ -6580,7 +6157,7 @@ PY
 export PLAIN_INSTANCE="$IWORK/plain.json"
 instance_json container "" > "$PLAIN_INSTANCE"
 
-# One realistic index writer drives both the #241 profile boundary and the
+# One realistic index writer drives the
 # #160 restricted-tier reader. Incus marshals the instance beneath config;
 # profile definitions are a sibling of the instance-use list and deliberately
 # carry the same names so indentation-blind parsing fails visibly.
@@ -6636,7 +6213,7 @@ mkdir -p "$IWORK/profile-art/backup"
 # what SC2030/SC2031 are for, and CI's shellcheck is not advisory here.
 importbox() {  # the real box, shimmed
   local log="$1" cfg="$2" art="${3:-box-profile}" host="${4:-box-profile}"
-  local stack="${5:-1}" project_state="${FAKE_PROJECT_STATE:-}"
+  local stack="${5:-1}"
   local flags=()
   if [ "$#" -gt 5 ]; then shift 5; flags=("$@"); fi
   : > "$log"
@@ -6645,7 +6222,7 @@ importbox() {  # the real box, shimmed
   tar -czf "$PROFILE_ARTIFACT" -C "$IWORK/profile-art" backup/index.yaml
   env FAKE_INCUS_LOG="$log" FAKE_CFG="$cfg" \
     FAKE_ART_PROFILES="$art" FAKE_HOST_PROFILES="$host" \
-    FAKE_STACK_PRESENT="$stack" FAKE_PROJECT_STATE="$project_state" \
+    FAKE_STACK_PRESENT="$stack" \
     PATH="${SHIM_PREFIX:+$SHIM_PREFIX:}$ISHIM:$PATH" \
     "$BOX" import "$PROFILE_ARTIFACT" "${flags[@]}" </dev/null >"$log.out" 2>&1
   local rc=$?
@@ -6668,8 +6245,6 @@ user.box 1
 user.box.schema 1
 user.box.created 2026-06-01T10:00:00Z
 user.box.version 0.7.0
-user.box.template claude
-user.box.user claude
 user.box.origin mint
 user.box.id 11111111-1111-4111-8111-111111111111
 CFG
@@ -6767,15 +6342,11 @@ check "import: does NOT restamp the mint time — it is the origin host's (#131)
   import_set "$ILOG" 'user\.box\.created='
 check "import: does NOT restamp the box version that MINTED it (#131)" 1 "" \
   import_set "$ILOG" 'user\.box\.version='
-check "import: does NOT restamp the template — lineage rides in the artifact (#131)" 1 "" \
-  import_set "$ILOG" 'user\.box\.template='
 check "import: does NOT restamp the image the artifact was built on (#131)" 1 "" \
   import_set "$ILOG" 'user\.box\.image'
-check "import: does NOT restamp the rig that converged it (#131)" 1 "" \
-  import_set "$ILOG" 'user\.box\.rig\.'
 # Adding a key is not a breaking change (#103's schema contract), so the schema
 # does not move — and is not written here at all: stamping schema=1 onto a
-# legacy artifact would claim a mint stamp shape it does not have.
+# stampless artifact would claim a mint stamp shape it does not have.
 check "import: does NOT touch user.box.schema — adding a key is not breaking (#131)" 1 "" \
   import_set "$ILOG" 'user\.box\.schema'
 # Before the start, like the clone re-stamp: an imported box is never
@@ -6857,12 +6428,12 @@ check "re-import: a zero-padded count does not fail the import (#131)" 0 "import
 check "re-import: ...and counts it as decimal, so 08 advances to 9 (#131)" 0 "" \
   import_set "$ZLOG" 'user\.box\.imported\.count=9'
 
-# --- a legacy artifact with no stamp at all ---------------------------------
-# A pre-stamp box export, or a hand-rolled 'incus export' of an unmanaged VM.
+# --- an artifact with no stamp at all ----------------------------------------
+# A hand-rolled 'incus export' of an unmanaged VM.
 # It must import cleanly, get the boundary tag, get the import record — and NOT
 # acquire a fabricated mint, which is what 'not recorded' exists to say.
-LLOG="$IWORK/legacy-import.log"
-check "import: a legacy artifact with NO stamp imports cleanly (#131)" 0 "imported work" \
+LLOG="$IWORK/stampless-import.log"
+check "import: an artifact with NO stamp imports cleanly (#131)" 0 "imported work" \
   importbox "$LLOG" /dev/null
 check "import: ...it still gets the boundary tag (importing is minting) (#131)" 0 "" \
   grep -qF 'config set work user.box=1' "$LLOG"
@@ -7190,11 +6761,11 @@ check "info: ...and still says it was imported (#131)" 0 "IMPORTED" infobox "$IM
 # the same rule every other key in the block follows.
 check "info: a never-imported box prints no IMPORTED line (#131)" 1 "" \
   info_has "$STAMPED" '^IMPORTED'
-# And a legacy box with no stamp whatsoever still reads as 'not recorded'.
+# And a box with no stamp whatsoever still reads as 'not recorded'.
 check "info: a stampless box still says the mint was not recorded (#131)" \
-  0 "predates the mint stamp" infobox "$LEGACY"
+  0 "minted outside box new" infobox "$UNSTAMPED"
 check "info: ...and prints no IMPORTED line for a key it does not have (#131)" 1 "" \
-  info_has "$LEGACY" '^IMPORTED'
+  info_has "$UNSTAMPED" '^IMPORTED'
 
 check "help import: names the import record it writes (#131)" 0 "import EVENT" \
   "$BOX" help import
@@ -7209,80 +6780,16 @@ check "help info: says the id outlives a rename (#181)" 0 "outlives a rename" \
 check "help import: names the fresh id it draws (#181)" 0 "fresh box id" \
   "$BOX" help import
 
-# --- #241: refuse the known pre-0.10.0 placement boundary ourselves ---------
-# The known former name is read from container.profiles in the artifact, and
-# it is refused before require_stack or incus import can offer the wrong fix.
-CONVLOG="$IWORK/converged.log"
-check "import: box refuses a pre-rename artifact itself (#241)" 1 \
-  "artifact was exported by a box release that used 'box-net'" \
-  importbox "$CONVLOG" "$MINTED_ART" box-net box-profile
-
-# The measured #160 fixture used config.instance while current Incus marshals
-# config.container. Both are instance-record spellings at the same nesting;
-# keep the compatibility explicit rather than letting only one fixture shape
-# exercise the parser.
-INSTANCE_OLD_ART="$IWORK/instance-old-profile.tar.gz"
-mkdir -p "$IWORK/instance-old/backup"
-write_import_index "$IWORK/instance-old/backup/index.yaml" instance box-net
-tar -czf "$INSTANCE_OLD_ART" -C "$IWORK/instance-old" backup/index.yaml
-check "import: ...also reads the measured config.instance shape (#241)" 1 \
-  "artifact was exported by a box release that used 'box-net'" \
-  importfile "$IWORK/instance-old.log" "$INSTANCE_OLD_ART"
-
-# Embedded profile definitions are config.profiles, a sibling of the
-# instance-use list. A stale definition alone says nothing about what the
-# artifact uses and must not trigger the release-boundary refusal.
-DEFINITION_OLD_ART="$IWORK/definition-only-old-profile.tar.gz"
-mkdir -p "$IWORK/definition-old/backup"
-write_import_index "$IWORK/definition-old/backup/index.yaml" \
-  container box-profile "box-profile box-net"
-tar -czf "$DEFINITION_OLD_ART" -C "$IWORK/definition-old" backup/index.yaml
-check "import: an embedded box-net definition alone does not trigger (#241)" 0 \
-  "imported work" importfile "$IWORK/definition-old.log" "$DEFINITION_OLD_ART"
-check "import: ...because only the instance-use list is the boundary" 1 "" \
-  grep -qF "used 'box-net'" "$IWORK/definition-old.log.out"
-check "import: ...names the 0.10.0 boundary and unsupported migration" 1 \
-  "0.10.0 renamed that profile to 'box-profile'" \
-  importbox "$CONVLOG" "$MINTED_ART" box-net box-profile
-check "import: ...says to re-create the box" 1 \
-  "Re-create the box on this host" \
-  importbox "$CONVLOG" "$MINTED_ART" box-net box-profile
-check "import: ...names the unsupported manual recovery route" 1 \
-  "create 'box-net' transiently" \
-  importbox "$CONVLOG" "$MINTED_ART" box-net box-profile
-check "import: ...fires before require_stack can offer setup-host" 1 \
-  "artifact was exported by a box release" \
-  importbox "$CONVLOG" "$MINTED_ART" box-net box-profile 0
-check "import: ...does not offer setup-host as the fix" 1 "" \
-  grep -qF 'the host stack is missing. Build it: box setup-host' "$CONVLOG.out"
-check "import: ...never hands the artifact to incus" 1 "" \
-  grep -qF 'incus import' "$CONVLOG"
-
-PROJECT_STATE="$IWORK/project.state"
-printf 'profile=box-profile\ninstance-count=0\n' > "$PROJECT_STATE"
-cp "$PROJECT_STATE" "$PROJECT_STATE.before"
-FAKE_PROJECT_STATE="$PROJECT_STATE" \
-  importbox "$CONVLOG" "$MINTED_ART" box-net box-profile >/dev/null 2>&1 || true
-check "import: ...leaves the destination project byte-identical (#241 D4)" 0 "" \
-  cmp "$PROJECT_STATE.before" "$PROJECT_STATE"
-
-# --force is the manual route: if an admin has created the former name, incus
-# can admit the artifact and box's existing placement branch re-homes it.
-OLDLOG="$IWORK/oldname.log"
-check "import: --force admits the manual old-profile recovery route (#241)" 0 \
-  "re-homed onto the box-profile profile" \
-  importbox "$OLDLOG" "$MINTED_ART" box-net "box-profile box-net" 1 --force
-check "import: ...uses the existing profile assignment" 0 "" \
-  grep -qF 'profile assign work box-profile' "$OLDLOG"
-
-# A profile box has never used is not this version-boundary diagnosis. It
-# reaches incus, whose own missing-profile error remains the right answer.
+# A profile this host does not have: Incus's own error is the right answer.
 UNKNOWNLOG="$IWORK/unknown-profile.log"
 check "import: an unknown profile still gets incus's own error (#241 D5)" 1 \
   "Failed loading profiles (other-profile) for instance" \
   importbox "$UNKNOWNLOG" "$MINTED_ART" other-profile box-profile
-check "import: ...is not mislabeled as the box-net boundary" 1 "" \
-  grep -qF "used 'box-net'" "$UNKNOWNLOG.out"
+REHOME="$IWORK/rehome.log"
+check "import: an artifact on another profile is re-homed" 0 \
+  "re-homed onto the box-profile profile" \
+  importbox "$REHOME" "$MINTED_ART" other-profile "box-profile other-profile"
+check "import: ...really" 0 "" grep -qF 'profile assign work box-profile' "$REHOME"
 # The other side of the same branch: an artifact already on the contract is
 # left alone, so 're-home' is a response to a mismatch and not something every
 # import does.
@@ -7622,63 +7129,8 @@ case "$*" in
   *"admin init --preseed"*|*"acl edit"*|*"profile edit"*)
     if [ -n "${FAKE_INCUS_LOG:-}" ]; then sed 's/^/  | /' >> "$FAKE_INCUS_LOG"; else cat >/dev/null; fi ;;
 esac
-# The #229 convergence is the first thing setup-host says in project scope, so
-# the shim learns the '--project <name>' prefix here and every pattern below
-# stays written in the bare form the rest of the script uses. Logged above
-# first, so the assertions still read the exact command line that was sent.
 proj=default
 if [ "${1:-}" = --project ]; then proj="$2"; shift 2; fi
-# 'project list' is answered ABOVE the stateful profile store, because the
-# question it has to be able to pose belongs to both halves: FAKE_PROJECT_LIST_FAIL
-# is a daemon that refuses to answer — non-zero, nothing on stdout — which is
-# not the same host as one with no grants. Unset, it answers what a working
-# daemon on a grant-less host says: 'default (current)', never an empty stream.
-# A test that wants the empty one asks for it with FAKE_PROJECTS= (#229 round 2).
-# FAKE_PROJECT_LIST_PARTIAL is the third answer, and the one neither of the
-# other two can stand in for: a row on stdout and a non-zero exit after it. A
-# condition that reads emptiness alone passes it, so it is what keeps the
-# status check in this file's 'if' from being deleted as redundant (#229 round 3).
-case "$*" in
-  "project list --format csv")
-    [ -z "${FAKE_PROJECT_LIST_FAIL:-}" ] || { echo "Error: not authorized" >&2; exit 1; }
-    [ -z "${FAKE_PROJECT_LIST_PARTIAL:-}" ] || {
-      printf 'default (current)\n'; echo "Error: connection reset" >&2; exit 1; }
-    printf '%s\n' "${FAKE_PROJECTS-default (current)}" ; exit 0 ;;
-esac
-# The profile store is STATEFUL, and only when FAKE_PROFILE_STATE says so —
-# every case that predates #229 leaves it unset and keeps answering from
-# FAKE_HAVE_*. It has to be stateful because the claims under test are "the
-# old name is gone after", "the second run is a no-op" and "every project,
-# not just default", and none of those can be read off a log of calls made
-# against a store that never changes. Incus's own two refusals are modelled:
-# a rename onto an existing name fails (cmd/incusd/profiles.go), and an
-# in-use profile cannot be deleted.
-if [ -n "${FAKE_PROFILE_STATE:-}" ]; then
-  pf() { printf '%s/%s.%s' "$FAKE_PROFILE_STATE" "$proj" "$1"; }
-  case "$*" in
-    "profile show "*)   [ -f "$(pf "$3")" ] || exit 1 ; exit 0 ;;
-    "profile create "*) : > "$(pf "$3")" ; exit 0 ;;
-    "profile rename "*)
-      # The daemon that simply errors. Incus's own two refusals are below and
-      # are modelled from its source; this one models neither, and exists for
-      # the one window they cannot reach — a rename failing after the delete
-      # that freed its target name (#229 round 2).
-      [ -z "${FAKE_RENAME_FAIL:-}" ] || { echo "Error: rename failed" >&2; exit 1; }
-      [ -f "$(pf "$3")" ] || exit 1
-      if [ -f "$(pf "$4")" ]; then
-        echo "Error: Profile \"$4\" already exists" >&2; exit 1
-      fi
-      mv "$(pf "$3")" "$(pf "$4")" ; exit 0 ;;
-    "profile delete "*)
-      # In-use is PER PROFILE, not per store: the convergence's whole question
-      # is which of the two names something is placed on, and a shim that
-      # refuses every delete alike cannot pose it (#229, round 1).
-      case " ${FAKE_PROFILES_IN_USE:-} " in
-        *" $3 "*) echo "Error: Profile \"$3\" is currently in use" >&2; exit 1 ;;
-      esac
-      rm -f "$(pf "$3")" ; exit 0 ;;
-  esac
-fi
 case "$*" in
   "info local:")                  [ "${FAKE_INCUS_VERSION:-7.0.2}" != none ] || exit 1
                                   printf 'environment:\n  server: incus\n  server_version: %s\n' "${FAKE_INCUS_VERSION:-7.0.2}" ;;
@@ -8855,305 +8307,6 @@ rm -f "$POOLFN" "$PLACEDFN"
 rm -rf "$W180"
 
 # ---------------------------------------------------------------------------
-# #229 — the placement contract's rename, converged. Driven end to end against
-# the stateful profile store rather than grepped, because every claim here is
-# about what the host HOLDS afterwards: the old name gone, the new one there,
-# in every project, and a second run silent. A log of calls cannot say that.
-#
-# What these cases deliberately do NOT assert is that attached boxes keep their
-# placement across the rename. That is Incus's behaviour, not this script's,
-# and it was answered where it lives (#229 D6): instances_profiles stores the
-# association by profile id and the rename is an UPDATE of the name column
-# alone, on main and on the stable-6.0 line, which setup-host installed then. What IS
-# asserted here is the consequence for this script — that it makes no
-# reassignment pass, because none is owed.
-# ---------------------------------------------------------------------------
-# The sweep's own guard, first. A mechanical rename's correctness is exactly
-# what a grep can assert, and what goes wrong if one occurrence survives is a
-# box that will not mint — 'incus launch --profile box-net' against a host that
-# has no such profile, found at the far end of a release. So a survivor reds
-# HERE, which is the must-fail this change was specified with.
-#
-# The exceptions are the record classes and the scripts that handle the old
-# name ON PURPOSE, and each is asserted to still contain it rather than merely
-# permitted to — an exception nobody checks is how a list like this rots into a
-# hole. The teardown and wipe halves come out one release after this one (D7),
-# and these lines are what makes that removal a stated act instead of a drift.
-# changelog.d/ is exempt for the reason CHANGELOG.md is: a fragment IS the next
-# CHANGELOG.md section, staged, and an entry announcing a rename that may not
-# name what was renamed announces nothing. drills/ is exempt for the reason
-# drill/RUNS.md is: a release record says what that release actually carried,
-# and rewriting one would have 0.9.1 shipping a profile it never had.
-OLDNAME_KEEP='^(CHANGELOG\.md|changelog\.d/.*\.md|drill/RUNS\.md|drills/.*\.md|host/setup-host\.sh|host/teardown-host\.sh|host/revoke-user\.sh|drill/doctor\.sh|drill/wipe\.sh|test/cli\.sh)$'
-OLDSWEEP="$(mktemp)"
-git -C "$ROOT" ls-files | grep -vE "$OLDNAME_KEEP" > "$OLDSWEEP"
-oldname_survivors() { # oldname_survivors [root] — prints offenders; 0 if any
-  local root="${1:-$ROOT}" f rc=1
-  while IFS= read -r f; do
-    [ -e "$root/$f" ] || continue
-    # #241 deliberately diagnoses the retired name inside cmd_import. Keep the
-    # rest of bin/box under this corpus guard: an acting occurrence outside
-    # that bounded refusal block is still the half-rename this sweep catches.
-    if [ "$f" = bin/box ]; then
-      if awk '/^  # 0\.10\.0 renamed box/{skip=1} skip && /^  fi$/{skip=0; next} !skip' \
-        "$root/$f" | grep -qw -- 'box-net'; then
-        printf '%s\n' "$f"; rc=0
-      fi
-    elif grep -qw -- 'box-net' "$root/$f" 2>/dev/null; then
-      printf '%s\n' "$f"; rc=0
-    fi
-  done < "$OLDSWEEP"
-  return $rc
-}
-oldname_boundary_present() {
-  awk '/^  # 0\.10\.0 renamed box/{keep=1} keep{print} keep && /^  fi$/{exit}' \
-    "$ROOT/bin/box" | grep -qw -- box-net
-}
-check "rename: the sweep reaches bin/box — an empty walk sweeps nothing (#229)" 0 "" \
-  grep -qx 'bin/box' "$OLDSWEEP"
-check "rename: ...and profiles/, which is where the renamed file landed" 0 "" \
-  grep -qx 'profiles/box-profile.yaml' "$OLDSWEEP"
-check "rename: no tracked file outside the exceptions still says the old name" 1 "" \
-  oldname_survivors
-check "rename: bin/box's bounded #241 refusal is the deliberate exception" 0 "" \
-  oldname_boundary_present
-# The guard's own test: one occurrence left in bin/box, the way the sweep
-# would fail, and the guard has to red on it.
-OLDFIX="$(mktemp -d)"; mkdir -p "$OLDFIX/bin"
-printf 'incus launch the-image the-box --profile box-net\n' > "$OLDFIX/bin/box"
-check "rename: ...and the guard reds on one left in bin/box (the guard's own test)" 0 \
-  "bin/box" oldname_survivors "$OLDFIX"
-# ...and does not red on the word it is one hyphen from, which is the whole
-# reason this rename happened.
-printf 'incus network create boxnet ipv4.address=10.88.0.1/24\n' > "$OLDFIX/bin/box"
-check "rename: ...while 'boxnet' itself is untouched by it (the boundary)" 1 "" \
-  oldname_survivors "$OLDFIX"
-rm -rf "$OLDFIX"
-for f in host/setup-host.sh host/teardown-host.sh host/revoke-user.sh drill/doctor.sh drill/wipe.sh; do
-  check "rename: $f handles the old name on purpose, and still does" 0 "" \
-    grep -qw -- 'box-net' "$ROOT/$f"
-done
-rm -f "$OLDSWEEP"
-
-W229="$(mktemp -d)"
-s229() { # s229 <name> <profile-file...> — a fresh store; 'project.profile' each
-  local d="$W229/$1"; shift
-  rm -rf "$d"; mkdir -p "$d"
-  local p; for p; do : > "$d/$p"; done
-  printf '%s' "$d"
-}
-run229() { # run229 <store> <log> [VAR=val ...] — the real setup-host over it
-  local store="$1" log="$2"; shift 2
-  rm -f "$log"
-  runsetup "FAKE_PROFILE_STATE=$store" "FAKE_INCUS_LOG=$log" \
-           FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_HAVE_ACL=1 \
-           BOX_SUBNET=10.89.0.0/24 "FAKE_IP4_DEFAULT=$D_INBOX" "FAKE_IP4_ADDRS=$A_GUEST" \
-           "$@"
-}
-# The listing a granted host answers with: Incus marks the session's own
-# project by appending " (current)" to the name.
-P229="$(printf 'default (current)\nuser-1000')"
-
-# The upgrade: a 0.9.x host, one granted user, both projects on the old name.
-S229="$(s229 up default.box-net user-1000.box-net)"
-run229 "$S229" "$W229/up.log" "FAKE_PROJECTS=$P229" > "$W229/up.out" 2>&1
-check "setup-host: an upgrading host renames the contract in 'default' (#229)" 0 \
-  "renamed box-net -> box-profile in the default project" cat "$W229/up.out"
-check "setup-host: ...and in the granted user's project too, not just 'default'" 0 \
-  "renamed box-net -> box-profile in project user-1000" cat "$W229/up.out"
-check "setup-host: ...leaving box-profile in 'default'" 0 "" test -f "$S229/default.box-profile"
-check "setup-host: ...and no box-net anywhere" 1 "" \
-  bash -c 'ls "'"$S229"'" | grep -q "\.box-net$"'
-check "setup-host: ...the user project's copy converged as well" 0 "" \
-  test -f "$S229/user-1000.box-profile"
-check "setup-host: ...and the run still finished" 0 "Host ready" cat "$W229/up.out"
-# No reassignment pass is owed, and none is made — the rename carries every
-# attached box with it (D6). A 'profile assign' here would be the second
-# mechanism D3 refuses, arrived at from the other direction.
-check "setup-host: ...making no reassignment pass, because none is owed (D6)" 1 "" \
-  grep -q 'profile assign' "$W229/up.log"
-# Order is load-bearing: the convergence runs BEFORE the create-if-missing and
-# the edit, or the edit lands on a profile the rename is about to collide with.
-rename_before_edit() { # rename_before_edit <log> — the convergence ran first
-  local log="$1" r e
-  r="$(grep -n 'profile rename box-net box-profile' "$log" | head -1 | cut -d: -f1)"
-  e="$(grep -n 'profile edit box-profile' "$log" | head -1 | cut -d: -f1)"
-  [ -n "$r" ] && [ -n "$e" ] && [ "$r" -lt "$e" ]
-}
-check "setup-host: the rename precedes the profile edit it feeds" 0 "" \
-  rename_before_edit "$W229/up.log"
-# The second run is the acceptance criterion in one line.
-run229 "$S229" "$W229/again.log" "FAKE_PROJECTS=$P229" > "$W229/again.out" 2>&1
-check "setup-host: a second consecutive run says nothing about the rename" 1 "" \
-  grep -q "box-net" "$W229/again.out"
-check "setup-host: ...and makes no rename or delete call at all" 1 "" \
-  grep -q -e "profile rename" -e "profile delete" "$W229/again.log"
-
-# The " (current)" strip. The listing below marks a user project current, which
-# a real admin run never produces — what it drives is the strip itself, and
-# unstripped the name reaches no project at all, so BOTH renames vanish
-# silently. That silence is the failure this case exists to make loud.
-S229C="$(s229 cur user-1000.box-net user-1001.box-net)"
-run229 "$S229C" "$W229/cur.log" \
-  "FAKE_PROJECTS=$(printf 'user-1000 (current)\nuser-1001')" > "$W229/cur.out" 2>&1
-check "setup-host: the ' (current)' marker is stripped before the name is used" 0 "" \
-  test -f "$S229C/user-1000.box-profile"
-check "setup-host: ...and the unmarked project beside it converges too" 0 "" \
-  test -f "$S229C/user-1001.box-profile"
-
-# The interrupted upgrade: both names present. The new one wins, and the case
-# is decided before any rename is attempted — Incus refuses a rename onto an
-# existing name, so the other order would die here under 'set -e'.
-S229B="$(s229 both default.box-net default.box-profile)"
-run229 "$S229B" "$W229/both.log" "FAKE_PROJECTS=default (current)" > "$W229/both.out" 2>&1
-check "setup-host: both names present — the stale box-net is removed (#229 D4)" 0 \
-  "removed the stale box-net in the default project" cat "$W229/both.out"
-check "setup-host: ...and the run does not die on the rename incus would refuse" 0 \
-  "Host ready" cat "$W229/both.out"
-check "setup-host: ...having attempted no rename at all in that case" 1 "" \
-  grep -q 'profile rename' "$W229/both.log"
-check "setup-host: ...leaving only box-profile" 1 "" test -f "$S229B/default.box-net"
-
-# ...and when the stale one cannot be deleted, something is still placed on it.
-# This is not the rare case: 'box grant' installs a fresh box-profile beside
-# the in-use box-net on every upgraded host, so it is where an ordinary grant
-# lands. The convergence runs the other way round — the unused copy goes and
-# the in-use one is RENAMED onto the name, carrying its boxes with it (D6) —
-# and the postcondition is D4's either way: one name afterwards.
-S229U="$(s229 inuse default.box-net default.box-profile)"
-run229 "$S229U" "$W229/inuse.log" "FAKE_PROJECTS=default (current)" \
-  FAKE_PROFILES_IN_USE=box-net > "$W229/inuse.out" 2>&1
-check "setup-host: an in-use box-net converges by the reverse order (#229 D4)" 0 \
-  "renamed it onto box-profile" cat "$W229/inuse.out"
-check "setup-host: ...deleting the unused copy, never the one boxes are on" 0 "" \
-  grep -q 'profile delete box-profile' "$W229/inuse.log"
-check "setup-host: ...leaving only box-profile, which is the postcondition" 1 "" \
-  test -f "$S229U/default.box-net"
-check "setup-host: ...and box-profile is what survives, not nothing" 0 "" \
-  test -f "$S229U/default.box-profile"
-check "setup-host: ...making no reassignment pass to do it (D4 is not migration)" 1 "" \
-  grep -q 'profile assign' "$W229/inuse.log"
-check "setup-host: ...and the run converged, so it may say so" 0 "Host ready" \
-  cat "$W229/inuse.out"
-
-# Both names in use: boxes placed on each, and no ordering of delete and
-# rename converges that — only moving instances between profiles would, which
-# is the reassignment pass D4 rules out. So the run reports the residue and
-# does NOT report ready: a host still carrying two names has not converged the
-# rename, however well the rest of the stack went.
-S229M="$(s229 mixed default.box-net default.box-profile)"
-check "setup-host: both names in use — the run REFUSES to report ready (#229)" 1 \
-  "NOT converged" run229 "$S229M" "$W229/mixed.log" "FAKE_PROJECTS=default (current)" \
-  FAKE_PROFILES_IN_USE="box-net box-profile"
-run229 "$S229M" "$W229/mixed.log" "FAKE_PROJECTS=default (current)" \
-  FAKE_PROFILES_IN_USE="box-net box-profile" > "$W229/mixed.out" 2>&1 || true
-check "setup-host: ...naming both names and the project that carries them" 0 \
-  "carries BOTH box-profile and box-net" cat "$W229/mixed.out"
-check "setup-host: ...and the command that says which box is on which" 0 \
-  "profile assign" cat "$W229/mixed.out"
-check "setup-host: ...never printing Host ready over an unconverged rename" 1 "" \
-  grep -q "Host ready" "$W229/mixed.out"
-check "setup-host: ...leaving the old name where it is, reported not removed" 0 "" \
-  test -f "$S229M/default.box-net"
-check "setup-host: ...having converged the rest of the stack first" 0 "" \
-  grep -q 'profile edit box-profile' "$W229/mixed.log"
-
-# ...and the same state in TWO projects. The comment at PROFILE_UNCONVERGED
-# says one project that cannot converge must not stop the next from trying and
-# must not be forgotten by the time the run reports; that is behaviour, so it
-# is asserted rather than claimed (#229 round 2).
-S229M2="$(s229 mixed2 default.box-net default.box-profile \
-                      user-1000.box-net user-1000.box-profile)"
-run229 "$S229M2" "$W229/mixed2.log" "FAKE_PROJECTS=$P229" \
-  FAKE_PROFILES_IN_USE="box-net box-profile" > "$W229/mixed2.out" 2>&1 || true
-check "setup-host: two unconvergeable projects are both named, not just the first" 0 \
-  "in: default user-1000" cat "$W229/mixed2.out"
-check "setup-host: ...the second still probed after the first failed" 0 "" \
-  grep -qF -- '--project user-1000 profile show box-net' "$W229/mixed2.log"
-check "setup-host: ...and neither one lets the run report ready" 1 "" \
-  grep -q "Host ready" "$W229/mixed2.out"
-
-# The half-done window: the unused box-profile is deleted to make room and the
-# rename onto it then fails. Not a state Incus's own refusals produce — the
-# target is free by then — so it is a transient daemon error, and what makes it
-# worth driving is that the project is left carrying box-net ALONE, with no
-# profile for 'box new'. The report must say that, not "boxes are placed on
-# each", which is the message this path used to fall through to (#229 round 2).
-#
-# Driven in a user-<uid> project, where the consequence is real: the
-# create-if-missing below the loop is 'default'-only, so nothing puts a
-# box-profile back there. 'default' is already converged in this store, so the
-# one rename this run attempts is the one under test.
-S229H="$(s229 half default.box-profile user-1000.box-net user-1000.box-profile)"
-run229 "$S229H" "$W229/half.log" "FAKE_PROJECTS=$P229" \
-  FAKE_PROFILES_IN_USE=box-net FAKE_RENAME_FAIL=1 > "$W229/half.out" 2>&1 || true
-check "setup-host: a rename that fails after the delete says what it actually left" 0 \
-  "the rename onto it then failed" cat "$W229/half.out"
-check "setup-host: ...and does not claim boxes are placed on each name" 1 "" \
-  grep -q "placed on each" "$W229/half.out"
-check "setup-host: ...naming the project in the end-of-run report" 0 \
-  "rename then failed, in: user-1000" cat "$W229/half.out"
-check "setup-host: ...withholding Host ready, because that is not converged" 1 "" \
-  grep -q "Host ready" "$W229/half.out"
-check "setup-host: ...and the state it describes is the state it left" 0 "" \
-  bash -c 'test -f "'"$S229H"'/user-1000.box-net" && ! test -f "'"$S229H"'/user-1000.box-profile"'
-
-# A 'project list' that FAILS is not a host with no grants. Piped straight into
-# the loop the two are the same empty stream, and the run converges no
-# user-<uid> project and says Host ready anyway — a claim about every granted
-# user made by a run that looked at none of them. Same rule as the bridge's
-# unreadable 'network show' (#227), one file over (#229 round 2).
-S229N="$(s229 nolist default.box-net user-1000.box-net)"
-check "setup-host: an unreadable project list is not an empty one — the run refuses" 1 \
-  "NOT converged" run229 "$S229N" "$W229/nolist.log" "FAKE_PROJECTS=$P229" \
-  FAKE_PROJECT_LIST_FAIL=1
-run229 "$S229N" "$W229/nolist.log" "FAKE_PROJECTS=$P229" FAKE_PROJECT_LIST_FAIL=1 \
-  > "$W229/nolist.out" 2>&1 || true
-check "setup-host: ...saying the granted projects could not be listed" 0 \
-  "could not be listed" cat "$W229/nolist.out"
-check "setup-host: ...and never printing Host ready over projects it did not check" 1 "" \
-  grep -q "Host ready" "$W229/nolist.out"
-check "setup-host: ...having converged the default project it COULD read" 0 "" \
-  test -f "$S229N/default.box-profile"
-check "setup-host: ...and left the user project it could not name alone" 0 "" \
-  test -f "$S229N/user-1000.box-net"
-# The other shape of the same ignorance: the daemon exits 0 and answers
-# nothing. A daemon that can list projects at all lists 'default', so an empty
-# listing is a broken read, never a host without grants.
-S229E="$(s229 emptylist default.box-net user-1000.box-net)"
-check "setup-host: an EMPTY project list is the same ignorance, not a grant-less host" 1 \
-  "could not be listed" run229 "$S229E" "$W229/empty.log" "FAKE_PROJECTS="
-check "setup-host: ...and the user project's old name is still there, unexamined" 0 "" \
-  test -f "$S229E/user-1000.box-net"
-# And the third: a listing that emits a row and THEN fails. Neither case above
-# reaches it — one is non-zero with nothing on stdout, the other is zero with
-# nothing — so a condition that tests emptiness alone passes both and lets this
-# one through, converging 'default' off a partial answer and reporting on the
-# granted users as though they had been enumerated. The doctor carried exactly
-# that gap into round 3; the same case is driven on both tools now, because the
-# two loops are a pair and the shape has to be held in both (#229 round 3).
-S229P="$(s229 partlist default.box-net user-1000.box-net)"
-check "setup-host: a project list that fails AFTER a row is unread too, not partial truth" 1 \
-  "could not be listed" run229 "$S229P" "$W229/part.log" "FAKE_PROJECTS=$P229" \
-  FAKE_PROJECT_LIST_PARTIAL=1
-run229 "$S229P" "$W229/part.log" "FAKE_PROJECTS=$P229" FAKE_PROJECT_LIST_PARTIAL=1 \
-  > "$W229/part.out" 2>&1 || true
-check "setup-host: ...never printing Host ready over the row it did not get" 1 "" \
-  grep -q "Host ready" "$W229/part.out"
-check "setup-host: ...and the granted project the listing never reached is untouched" 0 "" \
-  test -f "$S229P/user-1000.box-net"
-
-# The fresh host never sees the rename branch at all.
-S229F="$(s229 fresh)"
-run229 "$S229F" "$W229/fresh.log" "FAKE_PROJECTS=default (current)" > "$W229/fresh.out" 2>&1
-check "setup-host: a fresh host creates box-profile and never renames" 1 "" \
-  grep -q 'profile rename' "$W229/fresh.log"
-check "setup-host: ...saying nothing about an old name it never had" 1 "" \
-  grep -q 'box-net' "$W229/fresh.out"
-check "setup-host: ...and the contract is there afterwards" 0 "" \
-  test -f "$S229F/default.box-profile"
-rm -rf "$W229"
-
 rm -rf "$W80" "$SETUPSHIM"; unset BOX_OS_RELEASE
 
 # The decision must be the FIRST effective act — before the incus install, the
@@ -9176,7 +8329,7 @@ check "setup-host: the placement gate precedes the first mutation too (#180)" 0 
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
 check "box-firewall: the gateway is read off the live bridge, not hardcoded" 0 "" \
   grep -qF 'addr show dev "$NET"' "$ROOT/host/box-firewall.sh"
-# The drill and migrate probes derive the prefix from the network — a
+# The drill's probes derive the prefix from the network — a
 # BOX_SUBNET host must not fail its own rehearsals.
 check "drill: derives the boxnet prefix from the network" 0 "" \
   grep -qF 'network get boxnet ipv4.address' "$ROOT/drill/drill.sh"
@@ -9608,33 +8761,10 @@ case "$*" in
     if [ -n "${FAKE_ACL_WHOLE8:-}" ]; then d8=10.0.0.0/8; else d8=10.0.0.0-10.88.0.0,10.88.0.2-10.255.255.255; fi
     printf 'egress:\n- action: allow\n  destination: %s/32\n- action: drop\n  destination: %s\n' \
       "${FAKE_ACL_GW:-10.88.0.1}" "$d8" ;;
-  # FAKE_DOC_NO_PROFILE is the restricted tier's project WITHOUT the contract in
-  # it — either never granted, or granted under the old name. Unset (every case
-  # above and the whole admin path) the profile is there, which is what those
-  # cases mean by a healthy host (#229 round 5).
+  # FAKE_DOC_NO_PROFILE is the restricted tier's project WITHOUT the contract.
   "profile show box-profile") [ -z "${FAKE_DOC_NO_PROFILE:-}" ] || exit 1 ;;
   "profile device get box-profile eth0 security.port_isolation") printf 'true\n' ;;
   "profile device get box-profile root pool")                    printf 'default\n' ;;
-  # #229's drift probe, per project. FAKE_DOC_STALE names the projects that
-  # still carry the old profile; unset, no project does and the doctor says so
-  # — which is the answer every case above this one wants. FAKE_DOC_PROJECTS_FAIL
-  # is the daemon that will not answer at all, which is a different host from
-  # one with nothing to report (#229 round 2).
-  #
-  # FAKE_DOC_PROJECTS_PARTIAL is the OTHER way the read fails, and the one an
-  # emptiness test cannot see: a row on stdout and a non-zero exit after it.
-  # It answers 'default (current)' — the row a listing that dies mid-write is
-  # likeliest to have already emitted, and the one that walks the doctor into
-  # its success arm with the user-<uid> projects never enumerated (#229 round 3).
-  "project list --format csv")
-    [ -z "${FAKE_DOC_PROJECTS_FAIL:-}" ] || { echo "Error: not authorized" >&2; exit 1; }
-    [ -z "${FAKE_DOC_PROJECTS_PARTIAL:-}" ] || {
-      printf 'default (current)\n'; echo "Error: connection reset" >&2; exit 1; }
-    printf '%s\n' "${FAKE_DOC_PROJECTS:-default (current)}" ;;
-  *"profile show box-net")
-    p=default; [ "$1" = --project ] && p="$2"
-    case " ${FAKE_DOC_STALE:-} " in *" $p "*) exit 0 ;; esac
-    exit 1 ;;
   "storage show default") printf 'config: {}\ndriver: dir\nname: default\n' ;;
   "config show "*)        [[ " ${FAKE_DOC_LEFT:-} " == *" $3 "* ]] || exit 1 ;;   # instances with a name of the drill's
   "config get archive user.box") echo 1 ;;
@@ -9921,97 +9051,7 @@ check "doctor: config and kernel disagreeing about the gateway is a finding" 1 \
 check "doctor: ...and --fix converges the config to the kernel" 0 "" \
   dockey "$D4" ipv4.address 10.88.0.1/24
 
-# #229 — a surviving box-net is drift, and the doctor's job is to name it AND
-# name the lever. The distinction being asserted is the one the code makes:
-# claude-dev goes unreported because the tool that could fix it is retired
-# (#226), box-net is reported because setup-host converges it, so the report
-# points at something the operator can actually run.
-D229="$DOCSTATE/oldname"; drifted "$D229"
-check "doctor: a clean host says the contract has one name (#229)" 1 \
-  "no stale box-net" rundoctor "$D229"
-docstale() { ( FAKE_DOC_PROJECTS="$1"; FAKE_DOC_STALE="$2"; export FAKE_DOC_PROJECTS FAKE_DOC_STALE
-               rundoctor "$D229" ) }
-check "doctor: a surviving box-net is DIRTY, not a shrug" 1 \
-  "DIRTY box-net still exists" docstale "default (current)" "default"
-check "doctor: ...and it names the lever that removes it" 1 \
-  "fix:  box setup-host" docstale "default (current)" "default"
-check "doctor: ...saying the boxes on it are still isolated (the fault is the name)" 1 \
-  "still isolated" docstale "default (current)" "default"
-# Every project, or the check repeats the residue it exists to catch: the stale
-# copy that matters most is the one in a granted user's project, which is the
-# one nobody re-runs a grant for.
-check "doctor: ...reaching a granted user's project, not just 'default'" 1 \
-  "user-1000" docstale "$(printf 'default (current)\nuser-1000')" "user-1000"
-check "doctor: ...and naming both when both carry it" 1 \
-  "in: default user-1000" docstale "$(printf 'default (current)\nuser-1000')" "default user-1000"
-# ...and no wider than setup-host converges, because the two loops are a pair.
-# A box-net in a project outside 'default' and 'user-*' is a state box does not
-# create, and reporting it would offer 'box setup-host' as the fix for
-# something that run never touches — a lever that cannot clear what it is
-# named for is worse than silence (#229, round 1).
-docsays() { docstale "$1" "$2" | grep -q "$3"; }
-check "doctor: ...and no wider than the convergence reaches (the loops are a pair)" 1 "" \
-  docsays "$(printf 'default (current)\nscratch')" "scratch" "scratch"
-check "doctor: ...the same listing still catching the project that IS in scope" 0 "" \
-  docsays "$(printf 'default (current)\nuser-1000')" "user-1000" "user-1000"
-# ...and 'default' is the literal project, anchored at both ends: an operator's
-# own 'default-archive' is no more in setup-host's reach than 'scratch' is, so
-# reporting one would name the same lever that cannot clear it (#229, round 2).
-check "doctor: ...'default' is the project of that name, not a prefix" 1 "" \
-  docsays "$(printf 'default (current)\ndefault-archive')" "default-archive" "default-archive"
-# --fix cannot reach it, and says so rather than passing silently: converging
-# the rename is setup-host's, and a second mechanism for one convergence is
-# exactly what this change refused to add.
-check "doctor: ...registering a STATED refusal, since --fix cannot reach it" 1 \
-  "--fix cannot reach this: the rename" docstale "default (current)" "default"
-
-# A 'project list' the daemon will not answer is not a host with nothing to
-# report. Piped into the loop the two are the same empty stream, and the OK
-# below it — "the placement contract has one name on this host" — would be a
-# clean bill of health for a question nobody asked. The doctor's own rule from
-# #227, one check over: an unreadable read is not an empty result.
-docblind()    { ( FAKE_DOC_PROJECTS_FAIL=1; export FAKE_DOC_PROJECTS_FAIL; rundoctor "$D229" ) }
-docblindfix() { ( FAKE_DOC_PROJECTS_FAIL=1; export FAKE_DOC_PROJECTS_FAIL; rundoctor "$D229" --fix ) }
-check "doctor: an unreadable project list is DIRTY, not 'no stale box-net' (#229)" 1 \
-  "the project list could not be read" docblind
-docblindsays() { docblind | grep -q "$1"; }
-check "doctor: ...and it does NOT claim the contract has one name" 1 "" \
-  docblindsays "no stale box-net"
-check "doctor: ...naming the daemon, not the host, as what to check" 1 \
-  "incus project list" docblind
-check "doctor: ...and --fix holds rather than reporting on projects it cannot name" 1 \
-  "--fix cannot reach this: the box-net check" docblindfix
-
-# The second shape of the same ignorance, and the one an emptiness test cannot
-# see: a listing that writes a row and THEN fails. The fake above exits
-# non-zero with nothing on stdout, so a condition that reads emptiness alone
-# still catches it — this one exits non-zero having already printed
-# 'default (current)', which is a NONEMPTY answer from a daemon that never
-# finished enumerating. Read by emptiness, the doctor sweeps that one project,
-# finds no box-net in it, and certifies a host whose user-<uid> projects were
-# never listed. So the status is checked as well as the output, and this is the
-# case that holds it (#229 round 3).
-docpart()    { ( FAKE_DOC_PROJECTS_PARTIAL=1; export FAKE_DOC_PROJECTS_PARTIAL; rundoctor "$D229" ) }
-docpartfix() { ( FAKE_DOC_PROJECTS_PARTIAL=1; export FAKE_DOC_PROJECTS_PARTIAL; rundoctor "$D229" --fix ) }
-check "doctor: a project list that fails AFTER a row is unread too, not clean (#229)" 1 \
-  "the project list could not be read" docpart
-docpartsays() { docpart | grep -q "$1"; }
-check "doctor: ...and the nonempty partial answer earns no 'no stale box-net'" 1 "" \
-  docpartsays "no stale box-net"
-check "doctor: ...saying a partial listing is not the host's inventory" 1 \
-  "not the host's inventory" docpart
-check "doctor: ...and --fix holds on it exactly as on the silent refusal" 1 \
-  "--fix cannot reach this: the box-net check" docpartfix
-
-# THE RESTRICTED TIER, DRIVEN (#229 round 5, @claude-bot-andresmgsl's N2). Its
-# three arms were read and not run: the tier exits at its own verdict long
-# before the admin sweep above, so not one of the cases above enters it. The
-# middle arm is the one that matters and the one nothing was holding — a
-# granted user whose project did not converge carries the tier under the OLD
-# name, and the obvious reading ("no profile, so not granted") sends them at a
-# re-grant, which installs box-profile BESIDE the stale copy instead of
-# converging it. That is a wrong fix offered to the person least able to see it
-# is wrong.
+D229="$DOCSTATE/versions"; drifted "$D229"; rundoctor "$D229" --fix >/dev/null 2>&1
 docver() { ( export FAKE_INCUS_VERSION="$1"; shift; "$@" "$D229" ) }
 check "doctor: names the version of the Incus server (#317)" 0 "the Incus server is 7.0.2, the 7.0 LTS" docver 7.0.2 rundoctor
 for v in 6.0.4 7.1.0 70.0; do
@@ -10035,37 +9075,14 @@ check "doctor: ...and so is an update that failed (#317)" 1 "the last Incus upda
   docunit "show box-incus-update.service exit-code"
 docres()    { ( BOX_TIER=restricted; export BOX_TIER; rundoctor "$D229" ) }
 docresfix() { ( BOX_TIER=restricted; export BOX_TIER; rundoctor "$D229" --fix ) }
-docresold() { ( BOX_TIER=restricted FAKE_DOC_NO_PROFILE=1 FAKE_DOC_STALE=default
-                export BOX_TIER FAKE_DOC_NO_PROFILE FAKE_DOC_STALE
-                rundoctor "$D229" ) }
 docresnone() { ( BOX_TIER=restricted FAKE_DOC_NO_PROFILE=1
                  export BOX_TIER FAKE_DOC_NO_PROFILE
                  rundoctor "$D229" ) }
-# -e, because one of the strings asserted absent begins with a dash.
-docresoldsays() { docresold | grep -q -e "$1"; }
-# Arm 1 — the tier is granted under the new name, and this is the clean run.
-check "doctor restricted: a granted project reports the contract by its new name (#229)" 0 \
+check "doctor restricted: a granted project reports the contract (#229)" 0 \
   "the box-profile profile is in your project" docres
 check "doctor restricted: ...and that host is clean on this tier" 0 "clean" docres
 check "doctor restricted: ...with the admin levers named as admin's, not run" 0 \
   "admin levers — ignored on this tier" docresfix
-# Arm 2 — granted, unconverged: the tier IS granted, wearing the pre-0.10.0 name.
-check "doctor restricted: a project still on box-net is DIRTY, not ungranted (#229)" 1 \
-  "the pre-0.10.0 name for the placement contract" docresold
-check "doctor restricted: ...saying the tier IS granted, this project did not converge" 1 \
-  "the tier is granted, but this project did not converge" docresold
-check "doctor restricted: ...naming setup-host, the lever that converges every project" 1 \
-  "box setup-host" docresold
-# The wrong fix, asserted absent. 'box grant' here would install box-profile
-# beside the survivor and tell the user nothing about what was left behind.
-check "doctor restricted: ...and NOT the re-grant, which would leave the old copy" 1 "" \
-  docresoldsays "the restricted tier is granted per user"
-# 'inf' and not 'hold', deliberately: HELD is rendered by the admin verdict this
-# tier exits before reaching, so a hold line here would be written and never
-# printed — and the banner has already said --fix is ignored on this tier.
-check "doctor restricted: ...registering no hold, which this tier could never print" 1 "" \
-  docresoldsays "--fix cannot reach"
-# Arm 3 — neither name: genuinely not granted, and here the re-grant IS the fix.
 check "doctor restricted: no profile at all is the ungranted case (#229)" 1 \
   "no box-profile profile in your project" docresnone
 check "doctor restricted: ...and THAT one is fixed by a re-grant" 1 \
@@ -10509,14 +9526,14 @@ check "probe ledger: the extracted block is valid bash" 0 "" bash -n "$LEDGERFN"
 # script around it, so the harness supplies it, exactly as the drill does.
 led() { bash -c "set -u; findings=(); . '$LEDGERFN'; $1"; }
 # A complete run: every phase emits what it declared.
-FULL='PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=9 [X]=2 [D]=0 [T]=1)'
+FULL='PHASE_RAN=([I]=1 [A]=9 [B]=44 [G]=17 [C]=12 [E]=9 [X]=2 [D]=0 [T]=1)'
 
 # shellcheck disable=SC2016  # the snippet is evaluated by led(), not here
-check "probe ledger: the declared total is 101" 0 "[101]" led 'printf "[%s]" "$(ledger_declared)"'
+check "probe ledger: the declared total is 95" 0 "[95]" led 'printf "[%s]" "$(ledger_declared)"'
 # The number CONTRIBUTING and drills/README.md have quoted all along with
 # nothing checking it. If a phase gains probes, both move together or this reds.
 check "probe ledger: ...which is the contract CONTRIBUTING states" 0 "" \
-  grep -qF '101-probe' "$ROOT/CONTRIBUTING.md"
+  grep -qF '95-probe' "$ROOT/CONTRIBUTING.md"
 # The README quotes the total too, and it was the ONE copy nothing checked —
 # so it sat at "84 checks, 84 passing" through a cut that moved every other
 # copy to 81. Driven off ledger_declared() like the rest, rather than a
@@ -10563,33 +9580,33 @@ check "probe ledger: ...and the total the README advertises (#214)" 0 "" \
 # The guard's own test, on the axis the round moved it: the denominator is
 # pinned and the numerator is free, so a run that HAD a failure is reportable.
 RQPROBE="$(mktemp)"
-printf 'currently **101 checks, 100 passing**\n' > "$RQPROBE"
-check "probe ledger: ...and a run with a failure is still quotable, 100/101" 0 "" \
+printf 'currently **95 checks, 94 passing**\n' > "$RQPROBE"
+check "probe ledger: ...and a run with a failure is still quotable, 94/95" 0 "" \
   readme_quotes_the_total "$RQPROBE"
 printf 'currently **84 checks, 84 passing**\n' > "$RQPROBE"
 check "probe ledger: ...while the drift that started this, 84/84, reds" 1 "advertises 84" \
   readme_quotes_the_total "$RQPROBE"
-printf 'currently **101 checks, 103 passing**\n' > "$RQPROBE"
+printf 'currently **95 checks, 97 passing**\n' > "$RQPROBE"
 check "probe ledger: ...and so does passing more probes than exist" 1 "more probes than exist" \
   readme_quotes_the_total "$RQPROBE"
 # The second copy, which 'head -1' would have read straight past: the first
 # total is correct here and the guard must still red.
-printf 'currently **101 checks, 100 passing**\nand elsewhere **84 checks, 84 passing**\n' > "$RQPROBE"
+printf 'currently **95 checks, 94 passing**\nand elsewhere **84 checks, 84 passing**\n' > "$RQPROBE"
 check "probe ledger: ...and a second total nothing would have read reds too" 1 "quotes 2 totals" \
   readme_quotes_the_total "$RQPROBE"
 rm -f "$RQPROBE"
 
 check "probe ledger: a complete run is short in nothing" 0 "[]" \
   led "$FULL; printf '[%s]' \"\$(ledger_short)\""
-check "probe ledger: a complete run's floor is the declared total" 0 "[101]" \
+check "probe ledger: a complete run's floor is the declared total" 0 "[95]" \
   led "$FULL; printf '[%s]' \"\$(ledger_expected)\""
 
 # THE regression. A phase that never executed used to be invisible: the pass
 # count simply ended lower and exit 0 vouched for it.
 check "probe ledger: a phase that never ran is named, not silently dropped" 0 "C(0/12)" \
   led "$FULL; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
-check "probe ledger: ...and one missing probe inside a phase is named too" 0 "B(47/48)" \
-  led "$FULL; PHASE_RAN[B]=47; printf '[%s]' \"\$(ledger_short)\""
+check "probe ledger: ...and one missing probe inside a phase is named too" 0 "B(43/44)" \
+  led "$FULL; PHASE_RAN[B]=43; printf '[%s]' \"\$(ledger_short)\""
 
 # A floor, not an equality: adding a probe must not red the commit that adds it.
 check "probe ledger: overshooting a phase is not a shortfall" 0 "[]" \
@@ -10597,7 +9614,7 @@ check "probe ledger: overshooting a phase is not a shortfall" 0 "[]" \
 
 # A declared skip is honest — it lowers the expectation by exactly its probes
 # and says so. The whole point is that the floor is never tuned down silently.
-check "probe ledger: a declared skip lowers the floor by its probes" 0 "[89]" \
+check "probe ledger: a declared skip lowers the floor by its probes" 0 "[83]" \
   led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_expected)\""
 check "probe ledger: ...so a declared skip is not a shortfall" 0 "[]" \
   led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
@@ -10619,7 +9636,7 @@ check "probe ledger: tally returns 0 so ok/no still do" 0 "[0][0]" \
 # A verdict emitted outside any ledgered phase means the table has drifted.
 check "probe ledger: an unattributed verdict is surfaced, not swallowed" 0 "unattributed" \
   led "PHASE=-; tally; ledger_line"
-check "probe ledger: the per-phase line is what a single total cannot say" 0 "B 48/48" \
+check "probe ledger: the per-phase line is what a single total cannot say" 0 "B 44/44" \
   led "$FULL; ledger_line"
 
 # The wiring, so the ledger cannot be left correct-but-unused.
@@ -10725,39 +9742,39 @@ summary_lacks() {   # 0 when the composed run does NOT say $1
   local needle="$1"; shift
   ! run_summary "$1" 2>&1 | grep -qF -e "$needle"
 }
-COMPLETE="$FULL; pass=101; fail=0"
+COMPLETE="$FULL; pass=95; fail=0"
 
-check "drill summary: a complete run reports 101/101 and EXITS 0" 0 "101/101 passed, 0 failed" \
+check "drill summary: a complete run reports 95/95 and EXITS 0" 0 "95/95 passed, 0 failed" \
   run_summary "$COMPLETE"
 
 # THE regression, end to end. Phase C never executed: 62 verdicts, none of them
 # failing, and the drill used to leave here 0 with "62 passed, 0 failed" on the
 # line an operator transcribes into drills/<version>.md as proof.
 check "drill summary: a phase that never ran EXITS NON-ZERO" 1 "the drill ran SHORT:" \
-  run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=89"
+  run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
 check "drill summary: ...naming the short phase, against the full denominator" 1 \
-  "short in: C(0/12)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=89"
-check "drill summary: ...and the record carries 89/101, not a clean 87" 1 \
-  "89/101 passed, 1 failed" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=89"
+  "short in: C(0/12)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
+check "drill summary: ...and the record carries 83/95, not a clean 83" 1 \
+  "83/95 passed, 1 failed" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
 # The verdict names both roads to a short phase, not just the commoner one.
 check "drill summary: ...and does not diagnose 'never ran' as the only cause" 1 \
-  "or failed before emitting the rest" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=89"
+  "or failed before emitting the rest" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
 
 # A DECLARED skip is the line between honest and tuned-down: same 62 verdicts,
 # but the run said which nine it was not going to emit, and why.
 check "drill summary: a declared skip lowers the floor and EXITS 0" 0 \
-  "89/89 passed, 0 failed" \
-  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=89"
+  "83/83 passed, 0 failed" \
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=83"
 check "drill summary: ...and the SKIP survives into the findings block" 0 \
   "SKIP: no isolation stack" \
-  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=89"
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=83"
 
 # The other road to non-zero: nothing short, one thing genuinely failed. Both
 # roads have to work, and the second must not be reported as the first.
 check "drill summary: a complete run with one real FAIL EXITS NON-ZERO" 1 \
-  "100/101 passed, 1 failed" run_summary "$COMPLETE; pass=100; fail=1"
+  "94/95 passed, 1 failed" run_summary "$COMPLETE; pass=94; fail=1"
 check "drill summary: ...and is not mislabelled as a short run" 0 "" \
-  summary_lacks "the drill ran SHORT:" "$COMPLETE; pass=100; fail=1"
+  summary_lacks "the drill ran SHORT:" "$COMPLETE; pass=94; fail=1"
 
 # ---------------------------------------------------------------------------
 # The record emitter (#152). drills/README.md asks a record for six things and
@@ -11044,22 +10061,6 @@ check "drill record: collects no converger ref (#214)" 0 "[]" \
 # shellcheck disable=SC2016  # the snippet is evaluated by the child shell, not here
 check "drill record: a set pin in the environment is not collected (#214)" 0 "[]" \
   rec "export RIG_REPO=you/rig RIG_REF=topic; record_collect '$RECGIT' '$RECINST' 0 0; printf '[%s%s]' \"\${REC_RIG_REPO:-}\" \"\${REC_RIG_REF:-}\""
-# drill_stamp() went with its only caller (#214): a reader with nothing to read
-# is a place for the question to come back.
-# On ACTING lines again: drill.sh's comments record what drill_stamp() was and
-# why the per-role mints left, which is the history the next reader needs.
-check "drill record: drill_stamp is gone from drill.sh's code (#214)" 1 "" \
-  sf_names "$ROOT/drill/drill.sh" 'drill_stamp'
-# Phase G (#292) names the retired stamp and --role on exactly two lines, to
-# prove them ABSENT on a real daemon (#253 C1's #215 row); those lines carry the
-# marker "absence probe (#292)" and are the only ones the two checks skip.
-sf_names_unmarked() { strongform "$1" | grep -v 'absence probe (#292)' | grep -q -- "$2"; }
-check "drill record: drill.sh reads no retired stamp at all (#214)" 1 "" \
-  sf_names_unmarked "$ROOT/drill/drill.sh" 'user\.box\.\(role\|rig\)'
-check "drill record: drill.sh passes no --role (#214)" 1 "" \
-  sf_names_unmarked "$ROOT/drill/drill.sh" '--role'
-check "drill record: ...and exactly two lines carry the absence-probe marker" 0 "2" \
-  grep -c 'absence probe (#292)$' "$ROOT/drill/drill.sh"
 # The invocation still has to reproduce the run, so the flags and DRILL_EXPECT
 # stay; what leaves is the pin, because a prefix naming a variable box does not
 # read would claim a dependency box does not have.
@@ -11159,7 +10160,7 @@ check "drill record: a tree dirtied AFTER the install records the clean ref" 0 \
 # --- the record itself ------------------------------------------------------
 # A finished drill, pinned so every field is assertable. record_collect fills
 # only what is not already set, which is what lets a test pin the world away.
-RECSTATE="PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=9 [X]=2 [D]=0 [M]=10 [T]=1)
+RECSTATE="PHASE_RAN=([I]=1 [A]=9 [B]=44 [G]=17 [C]=12 [E]=9 [X]=2 [D]=0 [M]=10 [T]=1)
 REC_VERSION=9.9.9; REC_DATE=2026-07-21; REC_HOST='bare Debian 13, Incus 6.0.2'
 REC_RUN_ID=drill-9.9.9-20260721-01; REC_TREE_SHA=abc1234
 REC_TREE_REF=release/9.9.9; REC_TREE_REPO=heavy-duty/box
@@ -11169,7 +10170,7 @@ emit() {   # emit <state> → the record that state produces, on stdout
   rec "$RECSTATE; $1; record_write '$RECOUT'" >/dev/null 2>&1
   cat "$RECOUT" 2>/dev/null
 }
-CLEAN='pass=101; fail=0'
+CLEAN='pass=95; fail=0'
 
 # drills/README.md:34-42 asks for six things. One check each, because a record
 # missing one of them is the hand-transcription this replaces, reintroduced.
@@ -11205,16 +10206,16 @@ record_invocation_names_a_tree() { emit "$1" | grep -qE '^`.*--(repo|ref) '; }
 check "drill record: ...and names no repo or ref in it, there being none to get wrong" \
   1 "" record_invocation_names_a_tree "$CLEAN"
 check "drill record: gives the numbers and the wall clock" 0 \
-  "**101/101 passed, 0 failed.** 41 minutes wall clock." emit "$CLEAN"
+  "**95/95 passed, 0 failed.** 41 minutes wall clock." emit "$CLEAN"
 check "drill record: carries the per-phase ledger a single total cannot say" 0 \
-  "B 48/48" emit "$CLEAN"
+  "B 44/44" emit "$CLEAN"
 check "drill record: states the floor and the table's total as two facts" 0 \
-  "Probe floor: 101 expected this run; the table declares 101." emit "$CLEAN"
+  "Probe floor: 95 expected this run; the table declares 95." emit "$CLEAN"
 # DRILL_EXPECT can raise the floor above the table, and the record must not read
 # that as an error — the operator is deliberately demanding more than the table.
 check "drill record: ...which stays readable when DRILL_EXPECT raises the floor" 0 \
-  "Probe floor: 102 expected this run; the table declares 101." \
-  emit "DRILL_EXPECT=102; $CLEAN"
+  "Probe floor: 96 expected this run; the table declares 95." \
+  emit "DRILL_EXPECT=96; $CLEAN"
 # The record is pasted into a file and read months later. Escape codes in it are
 # the peculiar thing this issue found: every script emitted ANSI unconditionally.
 # Emitted here rather than read from the check above, so the assertion owns the
@@ -11236,19 +10237,19 @@ check "drill record: ...and says the judgement is the operator's to write" 0 \
 # 62 of 71 and failed none is not "62/62 passed" — and the record is precisely
 # where that fraction used to get written down as proof a release was drilled.
 check "drill record: a short run's denominator is the FLOOR, not what ran" 0 \
-  "**89/101 passed" emit "pass=89; fail=0; PHASE_RAN[C]=0"
+  "**83/95 passed" emit "pass=83; fail=0; PHASE_RAN[C]=0"
 check "drill record: ...and the short phase is named in it" 0 "C 0/12" \
-  emit "pass=89; fail=0; PHASE_RAN[C]=0"
+  emit "pass=83; fail=0; PHASE_RAN[C]=0"
 # A DECLARED skip is the honest half: the floor moves, and the record says which
 # probes were not expected and why — recorded as skipped, never as passing.
 check "drill record: a declared skip lowers the record's denominator" 0 \
-  "**89/89 passed" emit "pass=89; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  "**83/83 passed" emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the skip is recorded AS a skip, beside the failures" 0 \
   "- SKIP: no isolation stack" \
-  emit "pass=89; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the waived probes are visible in the ledger line" 0 \
   "12 waived by declared skips" \
-  emit "pass=89; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: failures land in it verbatim, uncoloured" 0 "- FAIL: the boundary held open" \
   emit "pass=86; fail=1; no 'the boundary held open' >/dev/null"
 check "drill record: a clean run says so rather than leaving a bare heading" 0 \
@@ -11289,15 +10290,14 @@ run_emit() {   # run_emit <state> — EXIT STATUS is the drill's own
 }
 check "drill emit: a clean run writes the record and still EXITS 0" 0 \
   "record written:" run_emit "$CLEAN"
-check "drill emit: ...and the file on disk is the record" 0 "**101/101 passed, 0 failed.**" \
+check "drill emit: ...and the file on disk is the record" 0 "**95/95 passed, 0 failed.**" \
   cat "$RECOUT"
 check "drill emit: ...pinned to the run ID the drill announced at install time" 0 \
   "drill-9.9.9-20260721-01" cat "$RECOUT"
 check "drill emit: ...and the operator is told it is a skeleton to edit" 0 \
   "it is a SKELETON" run_emit "$CLEAN"
-# The terminal block is retargeted at the same reader, so the two agree about
-# where an audit answer goes. What it must never do again is send an operator to
-# heavy-duty/claudebox#15: complete, and in a repo that has been renamed (#154).
+# The terminal block has the same reader, so the two agree about where an audit
+# answer goes (#154).
 check "drill emit: the terminal audit block is headed for the record" 0 \
   "Isolation audit answers" run_emit "$CLEAN; aud 'A6 ipv6: none, as contract requires'"
 check "drill: ...and no phase header sends the operator to the closed audit" 1 "" \
@@ -11307,15 +10307,15 @@ check "drill: ...and no phase header sends the operator to the closed audit" 1 "
 # before that `no` fires would put a clean sweep in the record on a short run,
 # which is the defect #153 closed.
 check "drill emit: a short run EXITS NON-ZERO with a record written" 1 \
-  "record written:" run_emit "pass=89; fail=0; PHASE_RAN[C]=0"
+  "record written:" run_emit "pass=83; fail=0; PHASE_RAN[C]=0"
 check "drill emit: ...and the record it wrote carries the shortfall, not a sweep" 0 \
   "FAIL: the drill ran SHORT:" cat "$RECOUT"
-check "drill emit: ...against the full denominator, 80/89" 0 "**89/101 passed" cat "$RECOUT"
+check "drill emit: ...against the full denominator, 83/95" 0 "**83/95 passed" cat "$RECOUT"
 check "drill emit: a short run has no unattributed summary probe" 1 "" \
   grep -q 'unattributed' "$RECOUT"
 short_ledgers_agree() {
   local out terminal emitted
-  out="$(run_emit 'pass=89; fail=0; PHASE_RAN[C]=0')"
+  out="$(run_emit 'pass=83; fail=0; PHASE_RAN[C]=0')"
   terminal="$(printf '%s\n' "$out" | grep '^  probes')"
   # shellcheck disable=SC2016
   emitted="$(sed -n '/^```$/,/^```$/p' "$RECOUT" | grep '^  probes')"
@@ -12469,8 +11469,7 @@ check "drill help: the docs quote the window range the script actually runs" 0 "
 
 # The drill's own README is documentation of a MEASURED thing, so it is checked
 # against the measurement rather than read. It described four phases while the
-# script printed eight for two releases, and E and M — some 200 lines of expose
-# and migration probes — went undocumented the whole time, because nothing here
+# script printed eight for two releases, and two of them went undocumented the whole time, because nothing here
 # compared the file to the ledger (#154).
 readme_names_every_phase() {
   ( set -u
@@ -12493,9 +11492,6 @@ readme_names_every_phase() {
 }
 check "drill/README: documents every ledgered phase, with its probe count" 0 "" \
   readme_names_every_phase
-# The repo was renamed; the clone line and the issue links were not.
-check "drill/README: no longer points at the pre-rename repo" 1 "" \
-  grep -q 'heavy-duty/claudebox' "$ROOT/drill/README.md"
 # The warning that cost the most to leave standing: on a script whose header
 # says run it on a machine you can format, it spent an operator's caution on
 # mutations phase D stopped making when the hardening shipped. Both halves are
@@ -12695,78 +11691,12 @@ check "upgrade under boxes: the blocking boxes are NAMED" 0 "· work" \
 check "upgrade under boxes: the refusal names the deliberate flip" 0 "" \
   bash -c 'grep -q "then flip the default:  box use" "'"$ROOT"'/install.sh"'
 
-# --- migration: a 0.6.0 flat tree becomes a versioned one -------------------
-H3="$WORK/h3"; B3="$WORK/b3"; mkdir -p "$H3/bin" "$B3"
-cp "$ROOT/bin/box" "$H3/bin/box"; chmod +x "$H3/bin/box"
-cp "$ROOT/VERSION" "$H3/VERSION"
-echo "test@flat" > "$H3/INSTALLED_FROM"
-ln -s "$H3/bin/box" "$B3/box"
-check "migrate: a pre-0.7.0 flat tree is moved into versions/" 0 "migrating" inst "$H3" "$B3"
-check "migrate: the OPERATOR'S tree moved (not a fresh copy)" 0 "test@flat" \
-  cat "$H3/versions/$VER/INSTALLED_FROM"
-check "migrate: nothing flat remains at the root" 1 "" test -e "$H3/bin"
-check "migrate: current points at the migrated version" 0 "versions/$VER" readlink "$H3/current"
-check "migrate: the PATH symlink was re-pointed through current" 0 "$H3/current/bin/box" readlink "$B3/box"
-check "migrate: the migrated install answers --version" 0 "box $VER" ibox "$B3/box" --version
-
-# #117: the migration is not silent about the entry it manufactured. The old
-# tree is now a first-class 'box versions' row the operator never installed —
-# so the output has to name the way back out (uninstall) and the reason to
-# keep it (rollback), at the migration AND again in the closing summary, which
-# is the half an operator scrolling ~250 lines of install output actually sees.
-H3B="$WORK/h3b"; B3B="$WORK/b3b"; mkdir -p "$H3B/bin" "$B3B"
-cp "$ROOT/bin/box" "$H3B/bin/box"; chmod +x "$H3B/bin/box"
-cp "$ROOT/VERSION" "$H3B/VERSION"
-ln -s "$H3B/bin/box" "$B3B/box"
-mig_out="$WORK/mig-out.txt"
-inst "$H3B" "$B3B" BOX_INSTALL_SOURCE="$SRC9" >"$mig_out" 2>&1 || true
-check "migrate: the output points at the reap command (#117)" 0 "box uninstall $VER" \
-  cat "$mig_out"
-check "migrate: ...and names keeping it as a rollback target (#117)" 0 "keep it to roll back" \
-  cat "$mig_out"
-check "migrate: ...and the closing summary re-states it (#117)" 0 "was migrated to versions/$VER" \
-  cat "$mig_out"
-# ...and the note is conditional: an install with nothing to migrate must not
-# mention a migration at all. grep exits 1 when the string is absent, which is
-# the pass here.
-nomig_out="$WORK/nomig-out.txt"
-H3C="$WORK/h3c"; B3C="$WORK/b3c"
-inst "$H3C" "$B3C" >"$nomig_out" 2>&1 || true
-check "migrate: a NON-migrating install stays silent about migration (#117)" 1 "" \
-  grep -qF "was migrated to versions/" "$nomig_out"
-
-# ...and the seamless 0.6.0 → 0.7.0 upgrade: flat tree in, new version beside it.
-H4="$WORK/h4"; B4="$WORK/b4"; mkdir -p "$H4/bin" "$B4"
-cp "$ROOT/bin/box" "$H4/bin/box"; chmod +x "$H4/bin/box"
-cp "$ROOT/VERSION" "$H4/VERSION"
-ln -s "$H4/bin/box" "$B4/box"
-check "migrate+upgrade: flat 0.6.0 in, new version installed beside it" 0 "" \
-  inst "$H4" "$B4" BOX_INSTALL_SOURCE="$SRC9"
-check "migrate+upgrade: both versions present" 0 "" \
-  bash -c "[ -d '$H4/versions/$VER' ] && [ -d '$H4/versions/9.9.9-drill' ]"
-check "migrate+upgrade: no boxes → the new version is the default" 0 "box 9.9.9-drill" \
-  ibox "$B4/box" --version
-
-# #115, end to end and fully offline: a flat pre-0.7.0 tree must still count as
-# "no install yet" and RUN host setup. The migration converts the flat tree into
-# versions/<v>, which is precisely what used to make had_install read 1 — the
-# host then skipped setup-host while 'box --version' reported the new release,
-# leaving every host-side artifact (box-firewall, #102) at the old one. The stub
-# setup-host echoes a marker, so the marker IS the proof it ran.
-H4B="$WORK/h4b"; B4B="$WORK/b4b"; mkdir -p "$H4B/bin" "$B4B"
-cp "$ROOT/bin/box" "$H4B/bin/box"; chmod +x "$H4B/bin/box"
-cp "$ROOT/VERSION" "$H4B/VERSION"
-ln -s "$H4B/bin/box" "$B4B/box"
-check "flat upgrade: host setup RUNS over a migrated flat tree (#115)" 0 "SETUP-HOST-RAN-FROM 9.9.9-drill" \
-  inst_setup "$H4B" "$B4B" BOX_INSTALL_SOURCE="$SRC9"
-
-# The converse, so the gate is proven to still GATE: H4B is now a genuinely
-# versioned tree, which HAS already made the host-setup decision — a re-run must
-# not redo it. Without this, "fix" and "run setup-host unconditionally" would be
-# indistinguishable.
+H4="$WORK/h4"; B4="$WORK/b4"
+check "install: host setup runs on a first install" 0 "SETUP-HOST-RAN-FROM 9.9.9-drill" \
+  inst_setup "$H4" "$B4" BOX_INSTALL_SOURCE="$SRC9"
 vers_out="$WORK/versioned-upgrade-out.txt"
-inst_setup "$H4B" "$B4B" BOX_INSTALL_SOURCE="$SRC8" >"$vers_out" 2>&1 || true
-check "versioned upgrade: an existing versioned install still SKIPS host setup" 0 "already had a box install" \
+inst_setup "$H4" "$B4" >"$vers_out" 2>&1 || true
+check "versioned upgrade: an existing install SKIPS host setup" 0 "already had a box install" \
   cat "$vers_out"
 check "versioned upgrade: ...and the stub did NOT run" 1 "" \
   grep -qF "SETUP-HOST-RAN-FROM" "$vers_out"
@@ -12790,20 +11720,6 @@ check "install: a user without sudo, whose host setup refuses, gets exit 3 too (
 check "install: ...and is offered it again (#313)" 0 "SETUP-HOST-RAN" inst_nosudo
 check "install: declining host setup stays exit 0 (#313)" 0 "skipping host setup" \
   inst "$WORK/hf2" "$WORK/bf2" BOX_INSTALL_SOURCE="$SRCF" FAKE_SETUP_FAIL=1
-# 'current' does not always flip: the #66 guard holds the default under existing
-# boxes. Host setup must still come from the version just installed, or the
-# upgrade converges the host with the OLD release's host scripts — reinstating
-# the very staleness #115 is about. The flat fixture carries no host/ dir at all,
-# so going through 'current' could not even find a script to run.
-H10="$WORK/h10"; B10="$WORK/b10"; mkdir -p "$H10/bin" "$B10"
-cp "$ROOT/bin/box" "$H10/bin/box"; chmod +x "$H10/bin/box"
-cp "$ROOT/VERSION" "$H10/VERSION"
-ln -s "$H10/bin/box" "$B10/box"
-check "flat upgrade under boxes: setup-host runs the NEW version's script" 0 "SETUP-HOST-RAN-FROM 9.9.9-drill" \
-  inst_setup "$H10" "$B10" BOX_INSTALL_SOURCE="$SRC9" FAKE_BOXES=work
-check "flat upgrade under boxes: ...while the default correctly stayed put (#66)" 0 "box $VER" \
-  ibox "$B10/box" --version
-
 # A broken current must halt the single-version path BEFORE any decision: the
 # CURRENT guard keys off what current resolves to, and a dangling link makes
 # that answer a lie. Drive the version tree's own binary — the current chain
@@ -12814,15 +11730,6 @@ check "uninstall: refuses while current is dangling (heal before delete)" 1 "dan
 check "uninstall: ...and both version trees survived the refusal" 0 "" \
   bash -c "[ -d '$H4/versions/$VER' ] && [ -d '$H4/versions/9.9.9-drill' ]"
 ln -sfn "versions/9.9.9-drill" "$H4/current"
-
-# The migration reads VERSION off the old tree — disk data, not installer
-# data. A hostile value must refuse BEFORE the tree moves anywhere.
-H9="$WORK/h9"; B9="$WORK/b9"; mkdir -p "$H9/bin" "$B9"
-cp "$ROOT/bin/box" "$H9/bin/box"; chmod +x "$H9/bin/box"
-printf '%s\n' '../pwn' > "$H9/VERSION"
-check "migrate: a hostile flat VERSION refuses to migrate" 1 "not a sane directory name" \
-  inst "$H9" "$B9"
-check "migrate: ...with the flat tree untouched where it was" 0 "" test -x "$H9/bin/box"
 
 # --- healing: a wedged \$BINDIR/box must never block an install -------------
 H5="$WORK/h5"; B5="$WORK/b5"; mkdir -p "$B5"
@@ -12849,13 +11756,12 @@ check "uninstall: that version dir is gone" 1 "" test -e "$H1/versions/9.9.9-dri
 check "uninstall: the current version still answers" 0 "box $VER" ibox "$B1/box" --version
 
 # --- what is not box's stays (#312) ---
-mkdir -p "$WORK/hx" "$WORK/bx" "$FAKEHOME/.local/share/claudebox"; echo other >"$WORK/bx/box"; ln -s /elsewhere "$WORK/bx/claudebox"
+mkdir -p "$WORK/hx" "$WORK/bx"; echo other >"$WORK/bx/box"
 check "install: does not replace another program named box (#312)" 1 "may be another program" inst "$WORK/hx" "$WORK/bx"
 check "install: ...which is still there (#312)" 0 "other" cat "$WORK/bx/box"
 rm "$WORK/bx/box"
 check "install: goes through once it is moved (#312)" 0 "installing" inst "$WORK/hx" "$WORK/bx"
 check "install: ...and again over its own link (#312)" 0 "already installed" inst "$WORK/hx" "$WORK/bx"
-check "install: ...and leaves what is named claudebox (#312)" 0 "" test -L "$WORK/bx/claudebox" -a -d "$FAKEHOME/.local/share/claudebox"
 
 # --- box uninstall: everything, in the safe order ---------------------------
 check "uninstall: refuses while boxes exist, naming them" 1 "wedged" \
@@ -12864,16 +11770,11 @@ check "uninstall: the refusal offers --purge-host" 1 "purge-host" \
   ibox FAKE_BOXES=wedged "$B1/box" uninstall --all --force
 check "uninstall: refuses without --force when no terminal" 2 "refusing" \
   ibox bash -c "'$B1/box' uninstall --all </dev/null"
-# Plant legacy crumbs: a real uninstall leaves neither name generation behind.
-mkdir -p "$FAKEHOME/.local/share/claudebox"
-ln -s "$WORK/gone" "$B1/claudebox"
 check "uninstall --all: removes the whole install" 0 "uninstalled" \
   ibox "$B1/box" uninstall --all --force
-check "uninstall --all: ZERO residue — root, symlinks, legacy names" 0 "" bash -c "
+check "uninstall --all: ZERO residue — root and symlinks" 0 "" bash -c "
   [ ! -e '$H1' ] && [ ! -L '$H1' ] &&
-  [ ! -e '$B1/box' ] && [ ! -L '$B1/box' ] &&
-  [ ! -e '$B1/claudebox' ] && [ ! -L '$B1/claudebox' ] &&
-  [ ! -e '$FAKEHOME/.local/share/claudebox' ]"
+  [ ! -e '$B1/box' ] && [ ! -L '$B1/box' ]"
 # The last word is a re-check: a survivor must turn into a loud INCOMPLETE,
 # never a cheerful "uninstalled". (Root ignores file modes, so this drill is
 # meaningful — and runnable — for a non-root runner only.)
@@ -13037,11 +11938,11 @@ ufw allow 22/tcp comment 'not on boxnet at all'
 ufw allow in on boxnet9 to any port 9
 RULES
 { cat "$UFWDEL/kept"; printf '%s\n' "ufw allow in on boxnet to 10.88.0.1 port 9997 proto tcp comment 'box-firewall.d'" \
-    'ufw deny in on boxnet' 'ufw route allow in on boxnet' 'ufw deny in on claudenet'; } > "$UFWDEL/rules"
+    'ufw deny in on boxnet' 'ufw route allow in on boxnet' 'ufw deny in on boxnet from 10.0.0.0/8'; } > "$UFWDEL/rules"
 sed -n '/^ufw_rules() {/,/^done/p' "$ROOT/host/teardown-host.sh" > "$UFWDEL/part"
 # shellcheck disable=SC2016,SC2120  # expands in the child shell; one caller passes a variable
 ufwdel() { env PATH="$UFWDEL:$PATH" UFW_RULES="$UFWDEL/rules" "$@" bash -c 'set -euo pipefail; SUDO=sudo; . "$1"' _ "$UFWDEL/part" 2>&1; }
-check "teardown-host: names each UFW rule that it deletes (#312)" 0 "UFW: ufw delete deny in on claudenet" ufwdel UFW_REFUSES=1
+check "teardown-host: names each UFW rule that it deletes (#312)" 0 "UFW: ufw delete deny in on boxnet from 10.0.0.0/8" ufwdel UFW_REFUSES=1
 check "teardown-host: a rule that UFW keeps is reported (#312)" 0 "sudo ufw route delete allow in on boxnet" ufwdel UFW_REFUSES=1
 # shellcheck disable=SC2119
 ufwdel >/dev/null
@@ -13083,7 +11984,6 @@ case "$*" in
   "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || [ "$p" != "${TD_PROFILE_IN:-default}" ] || echo 'box-profile,,1' ;;
   "project show "*) [ -n "${TD_NONAME:-}" ] || echo 'description: User restricted project for "gig" (4000000001)' ;;
   "list user.box=1 "*) [ -z "${TD_NOLIST:-}" ] || exit 1; [ "$p" != default ] || grep -q '^incus.* delete -f mine' "$TD_LOG" || echo mine ;;
-  "list user.claudebox=1 "*) [ -z "${TD_OLD:-}" ] || printf 'mine\nold\n' ;;
   "info twin") [ "$p" = "${TD_TWIN:-}" ] && ! grep -q '^incus.* delete -f twin' "$TD_LOG" ;;
   "info "*) exit 1 ;;
   "delete -f twin") [ -z "${TD_TWINSTAYS:-}" ] ;;
@@ -13119,9 +12019,9 @@ done
 refused() { grep -c "^  " "$TDW/refused"; }
 teardown TD_USES=instances/web TD_GRANT=1 > "$TDW/refused"
 check "teardown-host: ...beside a granted user's project, and nothing of box's own (#312)" 0 "2" refused
-check "teardown-host: a box is one by either tag, and deleted once (#312)" 0 "Teardown complete" teardown TD_OLD=1 TD_USES=instances/old
+check "teardown-host: deletes box's boxes (#312)" 0 "Teardown complete" teardown A=1
 td_deleted() { sed -n 's/^incus delete -f //p' "$TDW/log" | paste -sd' '; }
-check "teardown-host: ...really (#312)" 0 "" test "$(td_deleted)" = "mine old"
+check "teardown-host: ...really (#312)" 0 "" test "$(td_deleted)" = mine
 for k in TD_KEEP TD_LINK; do
   check "teardown-host: a boxnet that stays ends it (#312): $k" 1 "its firewall was left in place" teardown $k=1
   check "teardown-host: ...with the firewall still there (#312): $k" 1 "" grep 'sudo [^t]' "$TDW/log"
@@ -13215,20 +12115,17 @@ wipe() { nosudo 0 drill/wipe.sh TD_PROJECT="$P3" "$@"; }
 wiped() { grep -qxF "$1" "$TDW/log"; }
 check "wipe: names a granted user's project, which stays (#312)" 0 "box revoke <user with uid 1001> --purge" wipe
 check "wipe: a three-project daemon finishes clean" 0 "clean — no instance" wipe TD_TWIN=user-1001
-# A profile in ANY project holds the shared network: the 0.10.0 release run found
-# user-1001/box-net after a loop over the current project alone (#263).
+# A profile in ANY project holds the shared network (#263).
 for project in default user-1000 user-1001; do
-  for profile in box-profile box-net claude-dev; do
-    check "wipe: deletes $profile from $project" 0 "" wiped "incus --project $project profile delete $profile"
-  done
+  check "wipe: deletes box-profile from $project" 0 "" wiped "incus --project $project profile delete box-profile"
 done
 check "wipe: never deletes an unrelated profile" 1 "" grep -q 'profile delete default' "$TDW/log"
 check "wipe: deletes an untagged box of the drill in another project" 0 "" wiped "incus --project user-1001 delete -f twin"
 # shellcheck disable=SC2016
 check "wipe: deletes profiles before the shared network" 0 "" bash -c '
-  p="$(grep -n -- "--project user-1001 profile delete box-net" "$1" | cut -d: -f1)"; n="$(grep -n "^incus network delete boxnet" "$1" | cut -d: -f1)"
+  p="$(grep -n -- "--project user-1001 profile delete box-profile" "$1" | cut -d: -f1)"; n="$(grep -n "^incus network delete boxnet" "$1" | cut -d: -f1)"
   [ -n "$p" ] && [ -n "$n" ] && [ "$p" -lt "$n" ]' _ "$TDW/log"
-for k in 'incus network delete claudenet' 'incus network acl delete claude-isolate' 'nft delete table inet box' 'nft delete table bridge claudebox'; do
+for k in 'incus network delete boxnet' 'incus network acl delete box-isolate' 'nft delete table inet box' 'nft delete table bridge box'; do
   check "wipe: ...and has teardown-host do the rest: $k" 0 "" wiped "$k"
 done
 wipe_unclean() { local o rc; o="$(wipe "$@")"; rc=$?; echo "$o"; [ "$rc" = 1 ] && ! grep -q "clean — " <<<"${o//NOT clean — }"; }
@@ -13307,7 +12204,7 @@ check "drill: a host with UFW and no nft has none (#313)" 0 "absent=1" drill_non
 check "drill: ...and one whose nft is in sbin has it (#313)" 0 "absent=0" drill_nonft sbin
 int_td() {   # int_td <the call> <script>
   : > "$TDW/log"
-  int_at "$1" "$TDW" env TD_LOG="$TDW/log" TD_OLD=1 TD_PROJECT="$P3" FAKE_UID=1000 PATH="$INTSHIM:$TDW:$SHIMDIR:$PATH" bash "$ROOT/$2" --yes
+  int_at "$1" "$TDW" env TD_LOG="$TDW/log" TD_PROJECT="$P3" FAKE_UID=1000 PATH="$INTSHIM:$TDW:$SHIMDIR:$PATH" bash "$ROOT/$2" --yes
 }
 check "teardown-host: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" int_td "delete -f" host/teardown-host.sh
 check "teardown-host: ...at one whose failure it would shrug off (#312)" 0 "exit 130, calls: 1" int_td "delete box-profile" host/teardown-host.sh
@@ -13362,7 +12259,7 @@ case "$*" in
   "storage volume list "*) ;;
   "storage volume delete "*) gone "^$p,custom,$5,$4\$" volumes "volume $4/$5" ;;
   "storage bucket list "*) ;;
-  "list --all-projects -f csv -c en,user.box,user.claudebox") cat "$h/instances" ;;
+  "list --all-projects -f csv -c en,user.box") cat "$h/instances" ;;
   "delete -f "*) gone "^$p,$3," instances "instance $3" ;;
   "network list --all-projects -f csv") cat "$h/networks" ;;
   "network show boxnet") [ ! -e "$h/boxnet-used" ] || printf 'used_by:\n%s\n' "$(cat "$h/boxnet-used")" ;;
@@ -13693,9 +12590,6 @@ case "${1:-}" in
       echo "Error: The incus daemon doesn't appear to be started" >&2
       exit 1
     fi
-    # boxes_csv() asks twice — user.box=1 then the legacy user.claudebox=1 —
-    # and dedupes. Only the modern tag answers here, so a fleet that acted
-    # twice per box would show up as duplicate lifecycle calls in the log.
     case "$*" in
       *--columns\ s*)
         # exact_state()'s read, which the 'stopped' precondition goes through.

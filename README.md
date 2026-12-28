@@ -27,21 +27,6 @@ runbook that the coding agent you converged onto the box reads and acts on —
 there is no `install` step and no host-run setup. See
 [docs/box-design.md](docs/box-design.md) for the design rationale.
 
-> **0.6.0**: multi-user support.
-
-> **0.5.0**: two new templates (`codex`, `grok`), `box expose` — a
-> loopback-only door to a box port, for seeing a dev server — and the host
-> lifecycle as first-class verbs: `box setup-host` and `box teardown-host`.
-> It also added a host-migration verb for pre-0.4.0 hosts; that one was
-> **retired**, with the drill phase that proved it, once every user had moved
-> (#226). To migrate a host that is still on the old stack, install `0.9.1` or
-> earlier first.
->
-> **0.4.0's clean cut stands**: the CLI is `box` (no legacy shim), the
-> host stack is `boxnet`/`box-isolate`/`box-firewall` on 10.88.0.0/24, and
-> the default template is `blank`. Boxes minted by any earlier version keep
-> working under every verb — their legacy tag is honored forever.
-
 ## Install
 
 ### Release artifact (recommended)
@@ -90,7 +75,7 @@ then as a branch — [#83](https://github.com/heavy-duty/box/issues/83)):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | bash
-curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | BOX_REF=0.6.0 bash
+curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | BOX_REF=0.12.0 bash
 curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | BOX_REF=main bash
 ```
 
@@ -159,38 +144,11 @@ box versions        # what is installed, which is current, which is running
 box use <version>   # flip the default (same refusal while boxes exist)
 ```
 
-While box is `0.x`, compatibility is decided **release by release**. When
-carrying existing hosts or artifacts forward is cheap, the release includes
-that path; when it is unusually expensive, the release may skip it and says so
-in both the changelog and the failure. Read the target release's changelog
-before switching. This is not a blanket promise that any `0.x` release may
-break anything. At `1.0.0` this per-release policy ends and box must publish
-the compatibility promise it will support; this paragraph does not choose that
-promise in advance.
+While box is `0.x`, nothing is migrated: recreate the hosts and boxes of an
+older version, and do not count on importing its exports
+([#329](https://github.com/heavy-duty/box/issues/329)).
 
-`0.10.0` is one skipped boundary. It renames the placement profile from
-its former name to `box-profile`, while an artifact exported by `0.9.x` still
-names the former profile. On a converged `0.10.0` host, Incus refuses that
-missing profile before box can reassign it; on an unconverged host, box may
-instead report that the `box-profile` host stack is missing and suggest
-`box setup-host`, which does not make the old artifact importable.
-[#241](https://github.com/heavy-duty/box/issues/241) tracks the loud
-version-boundary refusal. The supported path across this boundary is to
-uninstall the old box installation, install `0.10.0`, and re-create the boxes.
-
-If the old artifact's data must be recovered anyway, an administrator can use
-the unsupported manual route recorded in the `0.10.0` changelog: create the old
-placement profile under the name recorded in the artifact, import so box can
-re-home the instance onto `box-profile`, then let `box doctor` report the
-old-name residue before `box setup-host` clears it.
-
-A pre-0.7.0 flat install is migrated into `versions/` automatically on the
-next installer run — the tree is moved, not re-downloaded, and your boxes are
-untouched. After switching versions, import an exported box only when the
-target release declares that artifact compatible; across a skipped boundary,
-re-create it instead. A version-aware upgrade that migrates boxes instead of
-asking you to is [#67](https://github.com/heavy-duty/box/issues/67). For
-unattended installs (CI, images), `BOX_YES=1` answers every prompt yes,
+For unattended installs (CI, images), `BOX_YES=1` answers every prompt yes,
 `BOX_SKIP_SETUP_HOST=1` declines the host-setup step, and
 `BOX_INSTALL_SOURCE=<dir-or-tarball>` installs from a local tree instead of
 downloading (how CI proves the installer under review, and how the drill can
@@ -376,11 +334,6 @@ keeps those verbatim, so the path itself is the current fact.
 differ, the path it was built from, with the same caveat about device names —
 which is what answers "what is filling my root disk" without an Incus lesson.
 
-A host still carrying the pre-0.4.0 stack has no migration path in this
-release: install box `0.9.1` or earlier, migrate with it, then upgrade. The
-verb and the drill phase that proved it were retired together once every user
-had moved off the old stack (#226).
-
 ## Multi-user hosts: the restricted tier
 
 One host, several people, and not everyone should hold the daemon. Incus's
@@ -532,9 +485,7 @@ gh auth login                    # or drop a PAT in — your git credentials, yo
 git clone https://github.com/you/project && cd project
 ```
 
-**Read the cold-start promise honestly.** Box used to sell a creds-free
-coding-agent box as one command, ~10 minutes cold. It does not any more: this
-is a four-step path whose convergence you wait through interactively, in a
+**Read the cold-start promise honestly.** This is a four-step path whose convergence you wait through interactively, in a
 shell you opened. What you get for it is a tool with one job — box provisions
 and manages the VM, and the thing that converges it is yours to choose,
 version and run.
@@ -542,7 +493,7 @@ version and run.
 Three details in that block are load-bearing:
 
 - **`--size medium` is not decoration.** A role never implied a size, and
-  omitting it gives you 2/2/20 where an agent box used to get 4/8/60.
+  omitting it gives you 2/2/20.
 - **Root by default, `--user` by choice** (#291). `box shell`/`box exec`
   enter as root unless `--user NAME` names someone who exists in the box; a
   missing NAME is refused, listing who does exist, and never falls back to
@@ -555,12 +506,12 @@ Three details in that block are load-bearing:
 
 ## Sizes and seeds
 
-There is no role axis and no `--role` flag. The public mint shapes are:
+The public mint shapes are:
 
 | Mint shape | Meaning |
 |---|---|
 | `box new --name <box>` | The seed: root only, a fixed `/tmp`, chrony, curl — nobody home |
-| `--size medium --autostart --require-vm` | The old `staging-box` template as flags (#288): VM-only, back after a host reboot |
+| `--size medium --autostart --require-vm` | A server (#288): VM-only, back after a host reboot |
 
 **The seed is thin and it is the whole of what box installs.** It carries
 `curl`, `ca-certificates` and `chrony`, and caps `/tmp` at a fixed 1GiB — and nothing that joins a tailnet or admits a credential. **An
@@ -590,9 +541,7 @@ installs still work unprivileged — `python3 -m venv`, `cargo`, `uv`, and
 it somewhere the tenant owns once: `npm config set prefix ~/.local`) — and
 anything genuinely needing `apt` is one `box root` away. A staging box's
 `ops` gets its passwordless sudo from rig-templates' `staging-box` role
-(`USER_SUDO`), not from box: box has no templates since 0.11.0 (#288).
-This is **mint-time only** — the seed is fixed at the mint, so boxes minted before this
-change still have their sudoers entry.
+(`USER_SUDO`), not from box.
 
 **Anything that joins or admits stays yours, and now so does everything
 else.** The `staging-box` tenant's tailnet workload join holds a pre-auth key
@@ -639,12 +588,10 @@ form). Resolution is `--cpu/--memory/--disk` > `BOX_*` environment >
 
 The default mint path defaults to `small`. Named sizes apply to fresh mints; `--from` clones keep the explicit
 `--cpu`/`--memory`/`--disk` override surface.
-The seed's generation (`seed/3` since 0.11.0) is stamped onto the instance,
-and a clone still knows it, because `incus copy` carries the metadata. No user
-is stamped any more (#291): `shell` and `exec` enter as root unless `--user`
-says otherwise, and an older box's `user.box.user` stamp is no longer read. `box checkup <box>`
-reports that generation; an older box with no marker says it is unknown rather
-than guessing from the guest's current contents.
+The seed's generation (`seed/3`) is stamped onto the instance,
+and a clone still knows it, because `incus copy` carries the metadata.
+`box checkup <box>` reports it; a box with no marker, which `box new` did not
+mint, says it is unknown rather than guessing from the guest's current contents.
 
 ## Log in once, reuse via snapshots
 
@@ -825,7 +772,7 @@ box checkup <box>            # is this guest fit for work? read-only fitness rep
 box doctor [--fix|--pin-dns] # is this host fit to mint boxes? diagnose from ground truth
 box setup-host               # one-time host setup: Incus, the boxnet stack, the firewall
 box updates [on|off|now]     # this host's nightly updates of Incus: look, switch, install at once
-box teardown-host [--purge-incus]   # remove the host stack (both name generations), and Incus's updates
+box teardown-host [--purge-incus]   # remove the host stack, and Incus's updates
 sudo box uninstall --everything     # the host as it was before box, Incus included (see Uninstall)
 box status                   # deprecated alias for `list`
 box help [<command>]         # full help, or one command's page
@@ -876,11 +823,9 @@ dev/test only.
 
 ## What minted this box: `box info`
 
-A box outlives the release that minted it, the template that shaped it and the
-image build it came from — and until
-[#103](https://github.com/heavy-duty/box/issues/103) it recorded none of them.
-There is no host-side per-box store; the Incus instance config _is_ the
-database, so a fact not written at mint time is simply gone. `box new` now
+A box outlives the image build it came from, and nothing else would record it
+([#103](https://github.com/heavy-duty/box/issues/103)). There is no host-side
+per-box store; the Incus instance config _is_ the database, so a fact not written at mint time is simply gone. `box new` now
 stamps what it knew, and `box info` reads it back:
 
 ```
@@ -890,13 +835,13 @@ STATE      RUNNING
 TYPE       VM
 IPV4       10.x.x.x
 
-MINTED     2026-07-19T14:22:07Z by box 0.8.1
+MINTED     2026-07-19T14:22:07Z by box 0.12.0
 IMAGE      images:debian/13/cloud @ 8a2f1c9d4e5b…
 MODE       vm (asked: auto)
 ORIGIN     mint
 ```
 
-The image line carries both halves on purpose: the template names an
+The image line carries both halves on purpose: the seed names an
 _unpinned alias on a moving remote_, so what it resolved to at that mint is the
 only reproducible fact. `box info --json` carries every key verbatim — they
 ride `incus list --format json` in `config`.
@@ -930,12 +875,12 @@ table is for humans; the id is for machines), and the id **authorises
 nothing**: `user.box=1` stays the ownership boundary.
 
 **A clone re-stamps.** `incus copy` preserves `user.*` keys, so a clone inherits
-its source's template and user for free — but inheriting the mint stamp would
+its source's image and seed for free — but inheriting the mint stamp would
 not make it stale, it would make it **false**: the clone was not present at that
 mint. `box new --from` therefore re-stamps the four keys that describe _this_
 instance's coming into being (`ORIGIN clone of work/authed`, a fresh time, the
 box version that cloned it) and leaves the lineage keys alone, because the
-clone's disk genuinely did come from that image, template and user. `origin.from`
+clone's disk genuinely did come from that image and seed. `origin.from`
 records one hop: a clone of a clone names its parent, not its grandparent.
 
 **An import records the trip, and rewrites nothing but the id**
@@ -946,8 +891,8 @@ belong to the originating host and survive the trip on purpose. What `box
 import` adds is the one fact the artifact cannot carry: that the trip happened.
 
 ```
-MINTED     2026-06-01T10:00:00Z by box 0.7.0
-IMPORTED   2026-07-20T09:14:03Z by box 0.8.1 (the mint above predates it)
+MINTED     2026-06-01T10:00:00Z by box 0.12.0
+IMPORTED   2026-07-20T09:14:03Z by box 0.12.0 (the mint above predates it)
 ORIGIN     clone of work/authed
 ```
 
@@ -979,16 +924,14 @@ which is the same mistake `origin=import` makes one level up. (The shape
 follows [heavy-duty/rig#61](https://github.com/heavy-duty/rig/issues/61)'s
 manifest: a birth pair plus a latest pair.)
 
-**Boxes minted before this stamp existed keep working**, under this verb and
-every other — they render as a box with blanks and say `MINTED (not recorded)`
-rather than erroring. `user.box.schema` names the stamp's _shape_ (an integer,
-not the box version) so a box minted by a later release reads back on an older
+**A box that `box new` did not mint has no stamp** — a tool made it through the
+API, inside its grant (#284) — and `box info` says so. `user.box.schema` names
+the stamp's _shape_ (an integer, not the box version) so a box minted by a later release reads back on an older
 box as "here is what I understand, and there is more I don't".
 
 ## Boxes are just Incus instances
 
-A box is an ordinary Incus instance tagged `user.box=1` (pre-0.4.0 boxes
-carry `user.claudebox=1`, honored forever). box wraps the box lifecycle and
+A box is an ordinary Incus instance tagged `user.box=1`. box wraps the box lifecycle and
 the isolation model — not all of Incus. It owns a command
 when it must enforce something Incus can't see: that tag (it will not stop,
 rename or delete an instance it didn't mint), the isolation stack, or the
@@ -1141,11 +1084,10 @@ Every clause above is probed live by an end-to-end drill, because the one time
 this contract was reasoned about instead of measured, the reasoning was wrong:
 box→box traffic was "covered" by an L3 drop that L2-switched frames never
 meet — a hole found by probing, not by reading the rules. On a bare host the
-drill installs the whole stack, mints the seed cold (box has one since
-0.11.0, #288), snapshots and
+drill installs the whole stack, mints the seed cold (#288), snapshots and
 clones, probes every boundary from inside the boxes, opens and shuts the
 `expose` door (and checks the contract survives it), and removes what it
-minted — currently **101 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, #309 two on the ways to a program on the host, #334 two on export and import, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
+minted — currently **95 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, #309 two on the ways to a program on the host, #334 two on export and import, #329 took out six on flags that are gone, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
 history, including every trap that fooled a run into a wrong verdict.
 
 ### Run the drill yourself
@@ -1163,7 +1105,7 @@ git log --oneline -1                                    #   checkout — this co
                                                         #   the drill that will judge
 bash drill/doctor.sh    # read-only: is this host healthy and the stack live?
 bash drill/drill.sh     # FULL end-to-end — mutates the host; use a machine you own
-bash drill/wipe.sh      # scorched earth: strip BOTH name generations and
+bash drill/wipe.sh      # scorched earth: strip box's whole stack and
                         #   (--purge-storage) the pool and its images, so a run
                         #   starts from bare
 ```
@@ -1197,11 +1139,8 @@ swap or a container's host-managed swap policy, and kernel OOM history. It
 never remounts, provisions, deletes, writes a file or changes configuration.
 
 An empty readable kernel journal is reported explicitly as “no OOM kill
-logged”; an unreadable journal is reported as unknown, never clean. A legacy
-ordinary VM with no swap or a 50%-of-memory `/tmp` points to the #178 seed and
-reminting, not to a `--fix`; a `seed/3` VM (0.11.0) with no swap gets a note,
-not a finding, because box lays none since #290: those findings can have different owners,
-and `checkup` does not guess which state it may change.
+logged”; an unreadable journal is reported as unknown, never clean. A VM with
+no swap gets a note, not a finding, because box lays none (#290).
 
 `checkup` exits `0` when every check is clean and `1` when it reports a
 finding or could not run a check, so scripts can distinguish a clean guest.
@@ -1226,7 +1165,7 @@ discipline as `box revoke --purge`).
 box uninstall <version>            # one non-current version (side-by-side cleanup)
 box uninstall --all --purge-host   # with the stack: teardown-host (all boxes, the
                                    #   boxnet stack, the firewall), then every
-                                   #   version, the symlinks, legacy claudebox crumbs
+                                   #   version and the symlinks
 box uninstall                      # just the install — refuses while boxes exist
                                    #   (and names them); run teardown-host first,
                                    #   or use --purge-host
@@ -1250,9 +1189,9 @@ This leaves the server as it was before box: granted users with all they have,
 boxes, images, box's network and firewall, Incus with its data, the packages
 that host setup brought, their accounts, the kernel settings that Incus
 changed, and box itself (#321). It goes by `/etc/box/host-record`, where
-`box setup-host` writes each change down before it makes it. A host that an
-older box set up has no such record: the command refuses there and changes
-nothing.
+`box setup-host` writes each change down before it makes it. A host without
+that record, set up before 0.12.0, is one to recreate: the command refuses there
+and changes nothing.
 
 - **It goes on when your connection is lost**, as the systemd unit
   `box-uninstall`. The same command again follows it. After a power cut or an

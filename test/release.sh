@@ -120,7 +120,7 @@ check "unknown ref names both attempted channels" 1 "neither a tag nor a branch"
   ninst "$H4" "$B4" BOX_REF=no-such-ref
 
 check "README documents the latest-release channel" 0 "" grep -qF 'latest release' "$ROOT/README.md"
-check "README documents the pinned channel" 0 "" grep -qF 'BOX_REF=0.6.0' "$ROOT/README.md"
+check "README documents the pinned channel" 0 "" grep -qF 'BOX_REF=0.12.0' "$ROOT/README.md"
 check "README documents the dev channel" 0 "" grep -qF 'BOX_REF=main' "$ROOT/README.md"
 
 echo "---"

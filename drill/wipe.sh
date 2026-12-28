@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# wipe.sh — scorched earth for drill hosts. Remove EVERY trace of box and of
-# pre-0.4.0 claudebox, so the next drill run starts from a truly bare host and
-# its verdict means something.
+# wipe.sh — scorched earth for drill hosts. Remove EVERY trace of box,
+# so the next drill run starts from a truly bare host and its verdict means
+# something.
 #
 #   bash drill/wipe.sh                   # asks first; KEEPS cached images (an
 #                                        # image is upstream's artifact — wiping
@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
 done
 
 NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut cbhost cbreach tpl codex grok"   # every one the drill has ever used
-PROFILES="box-profile box-net claude-dev"
+PROFILES="box-profile"
 
 say()  { printf 'wipe: %s\n' "$*"; }
 
@@ -62,10 +62,9 @@ found=""   # "<project> <instance> <why>" a line
 if [ -n "$has_incus" ]; then
   read_projects || exit 1
   for project in $projects; do
-    tagged="$(incus --project "$project" list user.box=1 -f csv -c n && incus --project "$project" list user.claudebox=1 -f csv -c n)" \
+    tagged="$(incus --project "$project" list user.box=1 -f csv -c n)" \
       && all="$(incus --project "$project" list -f csv -c n)" \
       || { say "cannot list the instances of project $project. Nothing was removed."; exit 1; }
-    tagged="$(sort -u <<<"$tagged")"
     for i in $tagged; do found+="$project $i (a box)"$'\n'; done
     for n in $NAMES; do
       if grep -qxF "$n" <<<"$all" && ! grep -qxF "$n" <<<"$tagged"; then
@@ -76,12 +75,12 @@ if [ -n "$has_incus" ]; then
 fi
 
 cat <<EOF
-This wipes EVERY trace of box/claudebox from this host ($(hostname)), in every project:
+This wipes EVERY trace of box from this host ($(hostname)), in every project:
   · these instances, by project and name:
 $(sed '/./!d; s/^/      /' <<<"${found:-none}")
-  · networks boxnet + claudenet, ACLs box-isolate + claude-isolate
-  · profiles $PROFILES
-  · firewall units, scripts and nft tables of BOTH name generations
+  · network boxnet, ACL box-isolate
+  · profile $PROFILES
+  · firewall units, scripts and nft tables
 $( [ "$PURGE_STORAGE" = 1 ] && echo "  · the 'default' storage pool AND every image of the default project, your own ones too (--purge-storage)" \
                             || echo "  · (cached images are KEPT — the next mint stays fast; --purge-storage removes them with the pool)" )
 Uncommitted work inside any of them is LOST. Only do this on a drill host.
@@ -142,7 +141,7 @@ fi
 read_projects || exit 1
 for project in $projects; do
   [[ "$project" != user-* ]] || say "granted project $project stays: box revoke <user with uid ${project#user-}> --purge"
-  tagged="$(incus --project "$project" list user.box=1 -f csv -c n && incus --project "$project" list user.claudebox=1 -f csv -c n)" \
+  tagged="$(incus --project "$project" list user.box=1 -f csv -c n)" \
     && names="$(incus --project "$project" list -f csv -c n && incus --project "$project" profile list -f csv | cut -d, -f1)" \
     || { left="$left $project(cannot be read)"; continue; }
   for n in $tagged; do left="$left $n@$project"; done
@@ -154,4 +153,4 @@ if [ -n "$left" ]; then
   say "NOT clean — still present:$left"
   exit 1
 fi
-say "clean — no instance, profile, network, ACL, nftables table or UFW rule of box or claudebox is left. The drill will rebuild them."
+say "clean — no instance, profile, network, ACL, nftables table or UFW rule of box is left. The drill will rebuild them."

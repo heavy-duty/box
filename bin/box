@@ -9,7 +9,7 @@ root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 # ^C ends box, also where the call under way takes the signal for itself and
 # box would go on after it (#307).
 trap 'exit 130' INT
-remote=""; at_remote=""; mode="auto"; name=""; from=""; template=""; size=""; user=""
+remote=""; at_remote=""; mode="auto"; name=""; from=""; size=""; user=""
 force=0; json=0; want_help=0; cp_stream=""
 cpu=""; memory=""; disk=""; instance_only=0
 autostart=0; require_vm=0   # boot demands as flags (#288)
@@ -29,79 +29,12 @@ usage_error() { echo "box: $*" >&2; echo "try 'box help'." >&2; exit 2; }  # 2 =
 box_version() { cat "$root/VERSION" 2>/dev/null || echo unknown; }
 version() { echo "box $(box_version) ($root)"; }
 
-# --role is a HARD CUT (#214, the same shape #76 and #159 gave the retired
-# --template spellings), not an unrecognized flag. box provisions and manages
-# VMs and does not converge them, so the mint hook, the pin, the stamp and the
-# seed's installer are gone — and an operator who typed --role wanted a
-# converged box, which is still available, just not from box. So the refusal
-# hands over the whole replacement path instead of saying "unknown flag".
-#
-# box-strong-form-prose-begin
-# The ONE region of bin/box that names the converger, and it names it as
-# DOCUMENTATION, never as an act: nothing between these sentinels is run by
-# box — it is printed for an operator to run inside their own box. test/cli.sh's
-# strong-form guard strips exactly this region and asserts there is exactly one
-# of it, so widening the exception cannot happen quietly (#214).
-refuse_role() {
-  echo "box: --role is gone (#214). box provisions and manages VMs; it does not" >&2
-  echo "box: converge them. A tenant role is installed and run BY YOU, inside the box:" >&2
-  echo >&2
-  echo "  box new --name work --size medium" >&2
-  echo "  box root work" >&2
-  echo "  # then, inside the box, as root:" >&2
-  echo "  curl -fsSL https://raw.githubusercontent.com/heavy-duty/rig/<ref>/install.sh \\" >&2
-  echo "    | RIG_REPO=heavy-duty/rig RIG_REF=<ref> bash" >&2
-  echo "  rig bootstrap claude-box --user dev" >&2
-  echo >&2
-  echo "box: --size is not optional in that first line: a role never implied a size," >&2
-  echo "box: so omitting it gives 2/2/20 where an agent box used to get 4/8/60." >&2
-  echo "try 'box help new'." >&2
-  exit 2
-}
-# The template axis's removal (#288, #253 D5(a)) points at the same registry,
-# so its refusals live here too — prose an operator reads, never an act. Each
-# only prints and exits; refuse_template (outside) picks which.
-refuse_template_staging() {
-  echo "box: box has no templates since 0.11.0 (#253) — the staging box is:" >&2
-  echo "  box new --name staging-box --size medium --autostart --require-vm" >&2
-  echo "box: then converge it with heavy-duty/rig-templates' staging-box role inside 'box root staging-box'." >&2
-  echo "try 'box help new'." >&2
-  exit 2
-}
-refuse_template_any() {
-  echo "box: box has no templates since 0.11.0 (#253) — omit --template; a box becomes" >&2
-  echo "box: something by converging a heavy-duty/rig-templates role inside 'box root <box>'." >&2
-  echo "try 'box help new'." >&2
-  exit 2
-}
-refuse_template_verb() {
-  echo "box: box has no templates since 0.11.0 (#253) — it mints one blank seed;" >&2
-  echo "box: roles (what a box becomes) live in heavy-duty/rig-templates." >&2
-  exit 2
-}
-# box-strong-form-prose-end
-refuse_template() {   # $1 = the --template value, or "" for 'box templates'
-  case "$1" in
-    staging-box|staging) refuse_template_staging ;;
-    "") refuse_template_verb ;;
-    *) refuse_template_any ;;
-  esac
-}
-
 # The SHAPE of the mint stamp, not the box version — an integer that changes
 # when a key is REPURPOSED, or when a removal leaves an older reader unable to
 # read what survives. It never changes when a key is ADDED (a reader that does
-# not know a key simply does not print it), and #214 settled the third case,
-# which is the one this constant's first wording got wrong: a REMOVAL whose
-# survivors are every one still readable is a strict SUBSET of the old shape,
-# not a new shape, so it does not bump either. #214 dropped 'user.box.role',
-# 'user.box.rig.repo' and 'user.box.rig.ref' and left this at 1 on exactly that
-# ground — a 0.9.x 'box info' on a 0.10.0 box prints no RIG row, which is what
-# it would have done for an unset key anyway. Bumping would instead have fired
-# "stamp schema '2' is newer than this box reads" on every newly minted box,
-# warning every operator about nothing. Absent means pre-stamp:
-# every box minted before #103 has no schema key at all, and must keep working
-# under every verb, which is the same promise 'user.claudebox' carries.
+# not know a key simply does not print it), nor when one is REMOVED and all that
+# is left is still readable (#214). A box without it was not minted by box new
+# (#284).
 BOX_STAMP_SCHEMA=1
 
 # Which tier is THIS PROCESS? Decided from live credentials (argless 'id -nG':
@@ -179,7 +112,7 @@ box_tier() {
 #
 # preconditions (comma-separated):
 #   box      first positional is a box: resolve it, and REFUSE if the instance
-#            isn't tagged user.box=1 (or the legacy user.claudebox=1) — the boundary, enforced, not assumed
+#            isn't tagged user.box=1 — the boundary, enforced, not assumed
 #   arg2     a second positional is required
 #   newname  the second positional is a name the box will CARRY afterwards, so
 #            it goes through the reserved-word guard — 'rename' is a mint door
@@ -233,7 +166,6 @@ box_tier() {
 # what `box incus` is for.
 CMDS=(
   "new^--name <box> [--size small|medium|large] [--autostart] [--require-vm] [--from <src>[/<snap>]] [--cpu <n>] [--memory <size>] [--disk <size>] [--vm|--container]^^Mint a blank box, or --from an existing box/snapshot^fn:cmd_new^"
-  "templates^^^Removed in 0.11.0 — box mints one seed; see 'box help templates'^fn:cmd_templates^"
   "list^[--json]^^List your boxes^fn:cmd_list^"
   "info^<box> [--json]^box^One box: state, type, IP, what minted it, snapshot labels^fn:cmd_info^"
   "checkup^<box>^box^Is this guest fit for work? Report seed, storage, memory, swap, and OOM history^fn:cmd_checkup^"
@@ -241,7 +173,6 @@ CMDS=(
   "root^<box>^box^Open a root shell in a box (the same as 'box shell') — authorized by the host's Incus socket^fn:cmd_root^"
   "exec^[--user <user>] <box> -- <cmd...>^box^Run a command inside a box — as root unless --user names one^fn:cmd_exec^"
   "cp^[--user <user>] <src> <dst>^^Copy files between the host and a box (<box>:<path>) — no SSH^fn:cmd_cp^"
-  "tmux^^^Removed in 0.11.0 — see 'box help tmux' for the replacement^fn:cmd_tmux^"
   "snapshot^<box> [<label>] | rm <box> <label> [--force]^box^Checkpoint a box (label defaults to manual-<epoch>), or delete one checkpoint^fn:cmd_snapshot^"
   "restore^<box> <snapshot> [--force]^box,arg2,confirm^Roll a box back to one of its snapshots — irreversible, and it asks first^incus:snapshot restore^restored {} to {1}^roll {} back to snapshot '{1}' and discard everything in the box since it was taken"
   "export^<box> [<file>] [--instance-only]^box^Export a stopped box to one portable file — it survives 'box rm' and this host^fn:cmd_export^"
@@ -260,11 +191,10 @@ CMDS=(
   "updates^[show | on | off | now [--force]]^^Admin: this host's nightly updates of Incus, which wait for open sessions^fn:cmd_updates^"
   "grant^[--service [--share GROUP|--unshare]] [--pool NAME --pool-size SIZE] [--memory SIZE] [--cpu N] [--instances N] <user>^^Admin: give a host user (or a service, --service) the restricted tier — their own boxes, on the hardened boxnet^fn:cmd_grant^"
   "revoke^<user> [--purge [--purge-pool]] [--force]^^Admin: take the restricted tier back (--purge also deletes their boxes)^fn:cmd_revoke^"
-  "teardown-host^[--purge-incus]^^Remove the box host stack (both name generations)^fn:cmd_teardown_host^"
+  "teardown-host^[--purge-incus]^^Remove the box host stack^fn:cmd_teardown_host^"
   "versions^^^List the installed box versions — the current default and the running one^fn:cmd_versions^"
   "use^<version>^^Switch the default box version (refuses while boxes exist)^fn:cmd_use^"
   "uninstall^[<version>] [--all] [--purge-host] | --everything [--dry-run [--json]] [--delete-others] [--keep-incus] [--yes]^^Remove one installed version, or the whole install — asks first, asserts the absence^fn:cmd_uninstall^"
-  "status^^^Deprecated alias for 'list'^fn:cmd_status^"
   "help^[<command>]^^This help, or 'box help <command>' for one command^fn:cmd_help^"
 )
 
@@ -331,9 +261,6 @@ EOF
   local r v sum
   for r in "${CMDS[@]}"; do
     IFS='^' read -r v _ _ sum _ _ _ <<<"$r"
-    # A verb kept only as a one-release refusal (#288, #289) is not listed:
-    # 'box help' shows what box does, and 'box help <verb>' still explains.
-    case "$sum" in "Removed in "*) continue ;; esac
     printf '  %-13s %s\n' "$v" "$sum"
   done
   cat <<'EOF'
@@ -429,7 +356,7 @@ help_cmd() {
   case "$1" in
     new) cat <<'EOF'
 Mint a box. Without --from, launches a fresh small BLANK box: root only (box
-creates no users since 0.11.0), a thin seed, and nobody home. Box provisions and manages the
+creates no users), a thin seed, and nobody home. Box provisions and manages the
 VM; it does not converge it, so what the box becomes is installed inside it, by
 you, after it is up. With --from, clones an existing box or
 one of its snapshots — login state, git creds and clones carry over,
@@ -444,17 +371,12 @@ entry in the guest and no analogue of a HOME workaround. The README carries
 the four-step path verbatim.
 
   --name <box>           Required. The box's name.
-  (--user is gone from 'new' since 0.11.0, #291: box creates no users. A role
-   creates them when you converge; enter as one with 'box shell --user'.)
   --size <size>          small, medium, or large. Default: small.
   --autostart            Stamp boot.autostart: the box comes back after a
                          host reboot with no operator (#288).
   --require-vm           The HARD VM demand: refuses --container and any
                          fallback to one. --vm below is the soft form. Two
                          traits, two flags (#288).
-  (--template is gone since 0.11.0, #253: box has one seed, and a box
-   becomes something by converging a role inside it — the README has the
-   path. The old staging template is: --size medium --autostart --require-vm.)
   --from <src>[/<snap>]  Clone src's live state, or its snapshot <snap>.
   --cpu <n>              CPUs for this mint (limits.cpu, verbatim to Incus).
   --memory <size>        RAM for this mint, e.g. 3GiB (limits.memory).
@@ -478,9 +400,6 @@ a network or a security key, on purpose.
   small       2     2GiB   20GiB
   medium      4     8GiB   60GiB
   large       8    16GiB  120GiB
-
-The default mint path defaults to small. The dedicated
-staging-box seed keeps its existing medium resources when --size is omitted.
 
 Named sizes select fresh-mint bundles. A --from clone instead accepts the
 explicit --cpu/--memory/--disk flags (#171). They ride the copy itself — incus
@@ -545,16 +464,6 @@ BOX_SNAPSHOT_PRISTINE=0 skips it anywhere.
   box new --name lean --cpu 2 --memory 3GiB
   box new --name staging --size medium --autostart --require-vm
   box new --name feature --from work/authed
-EOF
-;;
-    templates) cat <<'EOF'
-Removed in 0.11.0 (#253, #288): box has no templates. Every mint renders
-box's one seed (seed/ in the install tree), and what a box becomes is a role
-converged inside it (the README has the path). The verb stays one release as
-a refusal that says so.
-
-The old staging-box template is now flags:
-  box new --name staging-box --size medium --autostart --require-vm
 EOF
 ;;
     list) cat <<'EOF'
@@ -677,8 +586,7 @@ VM swap or a container's host-managed swap policy, and whether the guest's
 kernel journal contains an OOM kill. A journal that is empty is reported as
 clean; one that cannot be read is reported as unknown, never as clean.
 
-Legacy ordinary VMs with no swap or a 50%-of-memory /tmp name seed #178 as the
-fix: remint from a current seed. checkup never provisions, deletes, remounts,
+checkup never provisions, deletes, remounts,
 or changes configuration; each finding can have a different owner. It exits 0
 when every check is clean and 1 when it reports a finding or an unknown check.
 EOF
@@ -759,17 +667,6 @@ will read your command's flags as its own.
 
 A blank box carries the seed and nothing else, so anything else — git, gh, an
 agent CLI — runs here only once you have converged it onto the box.
-EOF
-;;
-    tmux) cat <<'EOF'
-Removed in 0.11.0 (#253 D7, #289), with the tmux package. A session manager
-is operator convenience, not machine posture, so box neither installs nor
-drives one. The reason the verb existed still holds: a shell is a child of the
-exec connection, so when your terminal drops everything in it is SIGHUP'd and
-a long agent run dies with it. Run long work in a session manager your
-converger installed (an APT_EXTRAS entry in your role):
-
-  box exec --user <user> work -- tmux new-session -A -s main
 EOF
 ;;
     snapshot) cat <<'EOF'
@@ -874,7 +771,7 @@ not occupy a name ANY existing instance holds, box or not.
 Everything 'incus import' restores is the artifact's truth (disk, config,
 snapshots). What box then re-stamps is THIS host's truth:
 
-  · the user.box=1 boundary tag (a legacy user.claudebox=1 stays honored)
+  · the user.box=1 boundary tag
   · the box-profile placement — re-assigned if the artifact's profile list
     differs — the placement contract is this host's, not the artifact's
   · the doors of 'box expose' and the host socket of 'box socket' — left behind
@@ -887,7 +784,7 @@ snapshots). What box then re-stamps is THIS host's truth:
 
 The mint stamp is NOT rewritten — save for the id above, which is not a fact
 about the artifact but about a box on a host. The artifact's mint time, box
-version, image, template and origin (mint or clone) are the originating host's
+version, image and origin (mint or clone) are the originating host's
 truth and survive the trip intact — 'box info' shows them unchanged, with an
 IMPORTED line under them saying the mint predates the arrival. In particular it
 does not overwrite 'origin': a clone that was exported and imported still
@@ -952,8 +849,7 @@ referring to the old name by hand (a --from line, a script) does not.
 The box's id does follow it (#181). A name is an alias — mutable, and not even
 unique across tiers — so 'box info' also shows a 'user.box.id' stamped at mint
 and never rewritten: a record that names the id can still find this box after a
-rename, which is the one thing a record naming the name cannot do. Boxes minted
-before that key existed have no id and read as blank.
+rename, which is the one thing a record naming the name cannot do.
 
 'all' is not available as a new name: it is the fleet word 'box start|down|
 restart' take instead of a box name, so a box called 'all' could not be
@@ -1023,7 +919,7 @@ EOF
 The door out. box wraps the box lifecycle and the isolation model, not
 all of Incus — so when you need something it doesn't wrap, run Incus through
 here and keep the safety rail that matters: the box name is resolved and
-checked against the user.box=1 tag (or its legacy spelling), so you cannot aim it at an instance
+checked against the user.box=1 tag, so you cannot aim it at an instance
 box didn't mint.
 
 Everything after -- is passed to incus verbatim. A literal {} is replaced with
@@ -1271,9 +1167,8 @@ anything is deleted while anything outside the project uses the pool.
 EOF
 ;;
     teardown-host) cat <<'EOF'
-Remove the box host stack — all boxes, the boxnet/claudenet networks, the
-ACLs, the profiles, and the firewall rules of BOTH name generations (current
-and pre-0.4.0). Asks first.
+Remove the box host stack — all boxes, the boxnet network, its ACL, the
+profile, and the firewall rules. Asks first.
 
   box teardown-host                # the stack; leaves Incus installed
   box teardown-host --purge-incus  # ...and uninstall Incus too
@@ -1301,17 +1196,16 @@ current must resolve to the version you asked for, and the chain's
 'box --version' must answer it.
 
   box versions             # what is installed
-  box use 0.6.0
+  box use 0.12.0
 EOF
 ;;
     uninstall) cat <<'EOF'
-Remove one installed version, or the whole install — the real uninstall,
-replacing the old "rm -rf two paths by hand" instructions.
+Remove one installed version, or the whole install.
 
   box uninstall <version>     one NON-current version ('box use' another
                               first if you are on it)
   box uninstall               everything: every version, the current and
-  box uninstall --all         PATH symlinks, and any legacy claudebox crumbs
+  box uninstall --all         PATH symlinks
   box uninstall --purge-host  run teardown-host first (all boxes, the boxnet
                               stack, the firewall — its own confirmation),
                               then remove the install
@@ -1341,15 +1235,9 @@ left, and 3 when Incus has something that box did not make.
   --keep-incus      Incus stays, set up as it is, with its packages. apt keeps
                     updating it, within 7.0, when you or the host run apt
 
-  box uninstall 0.5.0
+  box uninstall 0.12.0
   box uninstall --all --purge-host
   box uninstall --everything --dry-run
-EOF
-;;
-    status) cat <<'EOF'
-Deprecated alias for 'box list'. It ignored the <box> argument it
-advertised, so it was split into 'list' (all boxes) and 'info <box>' (one). It
-still works, and forwards to 'list'.
 EOF
 ;;
     help) cat <<'EOF'
@@ -1616,12 +1504,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --name) [ $# -ge 2 ] || usage_error "--name needs a value"; name="$2"; shift 2 ;;
     --from) [ $# -ge 2 ] || usage_error "--from needs a value"; from="$2"; shift 2 ;;
-    --template) [ $# -ge 2 ] || usage_error "--template needs a value"; template="$2"; shift 2 ;;
     --autostart) autostart=1; shift ;;
     --require-vm) require_vm=1; shift ;;
     --booted) booted=1; shift ;;
     --timeout) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--timeout needs a value"; fi; wait_timeout="$2"; shift 2 ;;
-    --role) refuse_role ;;
     --size) [ $# -ge 2 ] || usage_error "--size needs a value"; size="$2"; shift 2 ;;
     --user) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--user needs a value"; fi; user="$2"; shift 2 ;;
     --cpu) [ $# -ge 2 ] || usage_error "--cpu needs a value"; cpu="$2"; shift 2 ;;
@@ -1665,7 +1551,7 @@ if [ "$want_help" -eq 1 ]; then show_help "$cmd"; exit 0; fi
 # with exit 0 is exactly the quiet surprise the entry model exists to remove.
 if [ -n "$user" ]; then
   case "$cmd" in
-    shell|exec|cp|new) ;;
+    shell|exec|cp) ;;
     root) usage_error "'box root' is always root — to enter as a user: box shell --user $user <box>" ;;
     *) usage_error "--user is for 'box shell', 'box exec' and 'box cp' (got it on '$cmd')" ;;
   esac
@@ -1713,10 +1599,6 @@ has_box_tag() {   # $1 = instance
   # expanded_config — so every other verb reads the same view, or 'box rm'
   # would refuse an instance 'box list' just showed.
   tag="$(bounded 15 incus config get --expanded "$1" user.box 2>/dev/null </dev/null || true)"
-  # A pre-rename box carries user.claudebox=1 and nothing else. Snapshots of
-  # old boxes outlive the release that minted them — the legacy tag is honored
-  # forever, or an old box stops being a box at all.
-  [ "$tag" = 1 ] || tag="$(bounded 15 incus config get "$1" user.claudebox 2>/dev/null </dev/null || true)"
   [ "$tag" = 1 ]
 }
 
@@ -2030,10 +1912,10 @@ client_project() {
 #   state     'incus info' — what the instance was doing when box gave up
 #
 # The bundle is a fresh 0700 directory per attempt, and both halves of that are
-# load-bearing (#266 round 1). It used to be /tmp/box-forensics-<instance>,
-# taken with 'mkdir -p' — but the restricted tier gives each tenant their own
+# load-bearing (#266 round 1). A fixed name, taken with 'mkdir -p', would not
+# do: the restricted tier gives each tenant their own
 # user-<uid> project, so two tenants legitimately hold a box called 'work' and
-# share one sticky /tmp. 'mkdir -p' ADOPTS whatever sits at that name, and each
+# share one sticky /var/tmp. 'mkdir -p' ADOPTS whatever sits at that name, and each
 # of the three ways that goes wrong defeats the bundle's whole purpose: the
 # expanded config (the tenant's user, their rendered cloud-init) becomes
 # readable to the other tenant at the umask's 0775/0664, a squatted unwritable
@@ -2044,6 +1926,9 @@ client_project() {
 # The path is therefore not predictable, and nothing may go looking for it by
 # name: box PRINTS it, and drill's finding reads it back out of that mint's own
 # log (drill/drill.sh, mint_evidence).
+#
+# In /var/tmp, as a reboot empties /tmp (#329). Debian's systemd-tmpfiles deletes
+# there what nobody touched for 30 days, so no bundle stays for good.
 #
 # QEMU'S OWN FILES (#307) come too: a start moves qemu.log aside, and a delete
 # takes the lot. The API serves the three logs and refuses qemu.conf, so that one
@@ -2069,10 +1954,10 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
   # Never fatal, any of it. This runs on the way to 'die' and its whole job is
   # to leave evidence; a diagnostic that can itself kill the run replaces the
   # failure under investigation with one of its own.
-  dir="$(mktemp -d "${TMPDIR:-/tmp}/box-forensics-$n.XXXXXX" 2>/dev/null)" || dir=""
+  dir="$(mktemp -d "${TMPDIR:-/var/tmp}/box-forensics-$n.XXXXXX" 2>/dev/null)" || dir=""
   if [ -z "$dir" ]; then
     echo "box: NO FORENSICS COULD BE KEPT — box could not create a private" >&2
-    echo "box: directory under ${TMPDIR:-/tmp}. Read the guest by hand, while" >&2
+    echo "box: directory under ${TMPDIR:-/var/tmp}. Read the guest by hand, while" >&2
     echo "box: it is there:" >&2
     echo "box:   incus console $n --show-log" >&2
     echo "box:   incus info $n --show-log" >&2
@@ -2114,8 +1999,7 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
   # The console is always named: empty or not, the analysis below says which
   # empty it is, and that IS the finding. The other three are named only when
   # they hold something, because a line pointing at an empty file is the same
-  # false record — "here is your evidence", and there is none — that the
-  # adopted-directory bundle used to print (#266 round 1).
+  # false record: "here is your evidence", and there is none (#266 round 1).
   echo "box:   $clog   the guest's serial console, sanitized" >&2
   forensic_line "$dir/instance.log" "'incus info --show-log' — the host side" "$dir/instance.err"
   forensic_line "$dir/config.yaml"  "the expanded config, volatile keys and all" "$dir/config.err"
@@ -2161,8 +2045,8 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
     echo "box:   incus image delete <fingerprint> # the next mint re-downloads" >&2
   elif grep -qiE 'bad shim signature|prohibited by secure boot' "$clog" 2>/dev/null; then
     echo "box: SECURE BOOT rejected the kernel — but box mints VMs with" >&2
-    echo "box: security.secureboot=false, so this box predates that fix or was" >&2
-    echo "box: created by hand. Re-mint it with a current box." >&2
+    echo "box: security.secureboot=false, so this one was created by hand. Re-mint" >&2
+    echo "box: it with 'box new'." >&2
   elif grep -qiE 'GNU GRUB|Press enter to boot|UEFI Firmware Settings' "$clog" 2>/dev/null; then
     echo "box: the VM is stuck at the GRUB/firmware menu — it never booted." >&2
     echo "box: this is the IMAGE, not box. Re-pull it (incus image delete …)," >&2
@@ -2421,9 +2305,7 @@ identity_took() {   # $1 = the clone, its agent answering
 # automatic fallback while preserving an explicit weaker-isolation override
 # (#175); and BOX_AUTOSTART=1 stamps boot.autostart so the box survives a host
 # reboot without an operator.
-# There is no convergence key. BOX_BOOTSTRAP_ROLE (#81) named a role box
-# auto-ran after mint; #214 cut the hook it fed, so a box.env carrying that
-# key now fails the allowlist by name — loudly, which is the point.
+# There is no convergence key (#214), and none for a user (#291).
 load_seed() {
   local dir line key val size_cpu="" size_memory="" size_disk=""
   dir="$root/seed"
@@ -2437,12 +2319,9 @@ load_seed() {
       *) die "the seed: not a KEY=\"value\" line: $line" ;;
     esac
     val="${val#\"}"; val="${val%\"}"
-    # T_DESC is parsed for symmetry with the other BOX_* keys, but cmd_templates
-    # re-reads BOX_DESCRIPTION straight from the file (a box is listed without
-    # ever loading its template), so the parsed value here is never read. Keep the
-    # row — deleting it would turn box.env's own key into an "unknown key" error at
-    # mint time. (SC2034 disabled for the branch below; the directive must sit on
-    # the whole case, not an individual arm.)
+    # T_DESC is never read. Keep the row: without it box.env's own key would be an
+    # "unknown key" error at mint time. (SC2034 disabled for the branch below; the
+    # directive must sit on the whole case, not an individual arm.)
     # shellcheck disable=SC2034
     case "$key" in
       BOX_DESCRIPTION) T_DESC="$val" ;;
@@ -2456,16 +2335,11 @@ load_seed() {
       *) die "the seed: unknown key '$key' — it sets image, resources and boot demands, nothing else (there is no key for a network, and none for convergence, on purpose)" ;;
     esac
   done <"$dir/box.env"
-  # BOX_USER left the allowlist with #291: box creates no users, so a seed
-  # naming one now dies as an unknown key — loudly, which is the point.
   if [ -z "$T_IMAGE" ]; then
     die "the seed: BOX_IMAGE is required"
   fi
-  # One public size table (#159). --size takes the old template-resource rung:
-  # explicit resource flag > BOX_* environment > named size > template value
-  # > the small built-in default. A dedicated seed with no --size therefore
-  # keeps its measured resources (staging-box is medium), while the generic
-  # seed and every missing resource fall back to small. Values still pass to
+  # One public size table (#159): explicit resource flag > BOX_* environment >
+  # named size > the seed's value > the small built-in default. Values pass to
   # Incus verbatim; box adds no parser for ad-hoc resource values.
   case "$size" in
     "") ;;
@@ -2477,46 +2351,27 @@ load_seed() {
   T_CPU="${cpu:-${BOX_CPU:-${size_cpu:-${T_CPU:-2}}}}"
   T_MEMORY="${memory:-${BOX_MEMORY:-${size_memory:-${T_MEMORY:-2GiB}}}}"
   T_DISK="${disk:-${BOX_DISK:-${size_disk:-${T_DISK:-20GiB}}}}"
-  # Boot demands as flags (#288): what box's staging-box template carried, and
-  # no other flag could express. --require-vm is the HARD form (refuses
+  # Boot demands as flags (#288). --require-vm is the HARD form (refuses
   # --container and any fallback); --vm stays the soft one.
   [ "${autostart:-0}" != 1 ] || T_AUTOSTART=1
   [ "${require_vm:-0}" != 1 ] || T_REQUIRE_VM=1
 }
 
-# The ONE substitution a template gets — user-data.yaml is otherwise passed to
-# Incus verbatim. @BOX_USER@ is the whole of it since #214: the seed carried
-# @RIG_REPO@/@RIG_REF@ pin tokens while box installed the converger for you
-# (#81, #150), and with that installer out of the seed there is nothing left to
-# pin. Box does not read RIG_REPO or RIG_REF from the environment at all now —
-# no substitution, no validation, no warning: they are somebody else's names,
-# and box has no standing to comment on them. That also makes a mint OFFLINE
-# again, which the pin probe's HEAD request had quietly taken away.
+# user-data.yaml as Incus gets it. Nothing is substituted, and RIG_REPO and
+# RIG_REF are not read: a mint needs no network of box's own (#214).
 render_userdata() {
   local f="$1" data
   # Source commentary is stripped, except for the content-type header: Incus
-  # stores user.user-data in its global database, and #209's role-only
-  # explanation made the payload over twice its old size. Ubuntu's Incus 6.0.0
-  # then hit cowsql's obsolete SQLITE_DIRECT_OVERFLOW_READ assertion while
-  # stopping the third mint on PR #209. Comments belong in this source; dead
-  # bytes do not belong in every instance's database row. Seed files therefore
+  # stores user.user-data in its global database, where dead bytes do not belong
+  # in every instance's row (#209). Seed files therefore
   # may not carry a #-leading content line inside a YAML block scalar: awk
   # cannot distinguish that payload from source commentary. Teach this renderer
   # YAML context before adding one.
-  #
-  # The role/blank sentinel arms went with the role axis (#214): the seed
-  # collapses to ONE shape — the agent-class one — so there is no conditional
-  # left to evaluate and nothing selects between two payloads.
   data="$(awk '
     NR == 1 || $0 !~ /^[[:space:]]*#/ { print }
   ' "$f")"
   printf '%s\n' "$data"
 }
-
-# Removed with the template axis (#288). The verb stays one release as a
-# refusal, so a script that lists templates learns where roles live instead
-# of meeting "unknown command".
-cmd_templates() { refuse_template ""; }
 
 # When this instance came into being. A timestamp in a CONVERGENT file would be
 # churn — the same run writing a different byte every time — but a mint is not
@@ -2550,7 +2405,7 @@ mint_time() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 # The shape is VERIFIED rather than trusted, and a host that cannot answer gets
 # an empty string, not a lie: /proc unreadable, a truncated read, a kernel
 # without the file. Callers degrade — absence is already how the whole stamp
-# renders what it does not know, and a box minted before #181 has no id either.
+# renders what it does not know.
 box_id() {
   local id
   id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || true)"
@@ -2856,30 +2711,18 @@ narrate_resources() {   # narrate_resources <instance> <box-name>
 }
 
 # Resolve the public fresh-mint arguments to one internal seed. Kept before the
-# stack preflight so retired spellings and malformed user input are usage
-# errors on every machine, including one with no Incus client (#159).
+# stack preflight so malformed user input is a usage
+# error on every machine, including one with no Incus client (#159).
 resolve_fresh_intent() {
   case "$size" in ""|small|medium|large) ;; *) usage_error "--size must be small, medium, or large: $size" ;; esac
-  # The template axis is gone (#288, #253 D5(a)): box keeps one seed, and what a
-  # box BECOMES is a rig-templates role. Every --template spelling is refused
-  # with what to do instead — never "no such template", which would read as a
-  # typo rather than a removal.
-  [ -z "$template" ] || refuse_template "$template"
-  # box creates no users since 0.11.0 (#291, #253 D8(ii)): a fresh box holds
-  # only root, and users arrive with convergence. --user on 'new' therefore
-  # refuses, naming where a user comes from now; on shell/exec it chooses whom
-  # to enter as.
-  [ -z "$user" ] || usage_error "box new creates no users since 0.11.0 (#253) — a role creates them when you converge (its USER=); enter as one afterwards with 'box shell --user $user <box>' or 'box exec --user $user <box> -- …'"
 }
 
 cmd_new() {
   [ -n "$name" ] || usage_error "usage: $(synopsis_of new)"
   refuse_fleet_word "$name"
   if [ -n "$from" ]; then
-    [ -z "$template" ] || usage_error "box has no templates since 0.11.0 (#253) — and --from clones an existing box anyway (drop --template)"
     [ "$autostart$require_vm" = 00 ] || usage_error "--from clones an existing box; its boot demands ride along (drop --autostart/--require-vm)"
     [ -z "$size" ] || usage_error "--from takes explicit --cpu/--memory/--disk overrides, not --size"
-    [ -z "$user" ] || usage_error "box new creates no users since 0.11.0 (#253) — and --from clones a box with whatever users it has (drop --user)"
   else
     resolve_fresh_intent
   fi
@@ -2955,7 +2798,7 @@ cmd_new() {
     copyargs+=(-c $'cloud-init.user-data=#cloud-config\nusers: []')
     incus copy "$srcref" "$instance" "${copyargs[@]}"
     # 'incus copy' carries every user.* key forward (audit B2) — which is what
-    # makes a clone know its template and user for free, and is also why the
+    # keeps a clone's lineage for free, and is also why the
     # mint stamp (#103) cannot simply ride along. A clone that inherited the
     # stamp verbatim would claim to have been minted at the source's mint time,
     # by the box version that minted the SOURCE, in a mint that never touched
@@ -2972,8 +2815,7 @@ cmd_new() {
     #     drawn the inherited one is UNSET rather than kept, the same call
     #     mode.asked makes below — a false identity is worse than none.
     # Deliberately NOT re-stamped, because they are lineage and stay true: the
-    # clone's disk really did come from that image, that template and that user
-    # — reading them off the source is the whole point of a clone.
+    # clone's disk really did come from that image and that seed.
     # ('incus copy' preserves the instance type too, so mode stays true as well.)
     #
     # 'mode.asked' is the one key that sits in NEITHER column, and so it is
@@ -3003,7 +2845,7 @@ cmd_new() {
     made_id="$bid"
     # Cleared, not set-to-empty: an empty value is still a key, and a reader
     # that greps the config would find it. Tolerated failure because the source
-    # may predate the stamp and never have carried the key at all — a clone
+    # may not be from box new and never have carried the key (#284) — a clone
     # must not die over a key that was already absent.
     bounded 60 incus config unset "$instance" user.box.mode.asked >/dev/null 2>&1 || true
     # The degraded clone: no id could be drawn, so the source's rides in on the
@@ -3100,12 +2942,7 @@ cmd_new() {
     # Root size is a VM launch concern; a container's root rides the pool. Say
     # so instead of silently dropping an explicit --disk.
     [ "$m" = vm ] || [ -z "$disk" ] || [ -n "$(box_grant_pool)" ] || disk_is_vm_only_note
-    # The template's identity is stamped ONTO the instance: which template,
-    # which user. 'incus copy' preserves user.* keys (audit B2), so a clone
-    # knows what it is without ever consulting the template again.
-    #
-    # And the rest of what this line knows and used to drop on the floor (#103).
-    # There is no host-side per-box store — the Incus instance config IS the
+    # What this line knows is stamped ONTO the instance (#103). There is no host-side per-box store — the Incus instance config IS the
     # database — so a fact not written here is simply gone the moment the mint
     # returns. The stamp describes the MINT, not the outcome: it lands before
     # cloud-init, and nothing later edits it.
@@ -3117,7 +2954,7 @@ cmd_new() {
     #            binary in front of you, never about the box you are looking at
     #   image    the alias asked for. It is an UNPINNED alias on a moving
     #            remote: two boxes minted a month apart from "the same
-    #            template" are not the same box, and the alias alone cannot
+    #            image" are not the same box, and the alias alone cannot
     #            say so. What it resolved to is pinned after the launch below.
     #   mode     what it minted as, and what was ASKED — a container that fell
     #            back for want of /dev/kvm and one the operator asked for read
@@ -3130,13 +2967,7 @@ cmd_new() {
     # (a VM's is the root device size, and a container's does not exist — its
     # root rides the pool, so a stamped value would be fiction); and tier,
     # which box_tier() derives from whoever is ASKING, not from the box.
-    # tenant/2 is the generation that introduced #178's bounded /tmp and VM
-    # swapfile; older boxes have no marker and checkup reports that honestly.
-    # seed/3 (0.11.0): the seed lost the toolchain and the swapfile (#290) and
-    # its users (#291). tenant/2 is the generation that introduced #178's
-    # bounded /tmp and VM swapfile; older boxes have no marker and checkup
-    # reports that honestly — and reads the generation to know whether a VM
-    # with no swap is a defect (tenant/2) or the design (seed/3).
+    # The seed's generation, for checkup to report.
     local seed_generation=seed/3
     local stamp=(
       --config user.box.schema="$BOX_STAMP_SCHEMA"
@@ -3150,8 +2981,7 @@ cmd_new() {
     )
     # The identity, drawn before the launch so the box is never observable
     # without one. A host that cannot answer gets no key at all rather than a
-    # mint that dies over a metadata field: absence is exactly how every
-    # pre-#181 box already reads, and 'box info' renders it as silence. Said
+    # mint that dies over a metadata field: 'box info' shows no ID then. Said
     # out loud, because a box with no id is a box no inventory can follow
     # across a rename, and that is worth knowing at the moment it happens.
     local bid; bid="$(box_id || true)"
@@ -3307,52 +3137,17 @@ cmd_new() {
   # it knows the profile it WANTED and not what the source carries — only box,
   # here, knows that).
   narrate_resources "$instance" "$name"
-  # The Claude login hint follows a LEGACY template stamp and nothing else
-  # (#159, #214). It is read off the INSTANCE, not off this invocation's
-  # arguments: no mint box performs now lands a box with claude in it, so the
-  # only boxes this fires for are clones of ones minted before #159, whose
-  # user.box.template says so forever. Both spellings match because every box
-  # minted before rig#76's rename carries the bare name and a clone carries it
-  # forward — the same reason user.claudebox is honored everywhere else.
-  #
-  # The user.box.role arm went with the key (#214): box no longer stamps it,
-  # and it is not box's key to read.
-  local eff
-  eff="$(bounded 60 incus config get "$instance" user.box.template 2>/dev/null || true)"
-  [ -z "$eff" ] && [ "$(bounded 60 incus config get "$instance" user.claudebox 2>/dev/null || true)" = 1 ] && eff=claude-box
-  # A legacy clone still carries its tenant's name; since #291 a bare 'box
-  # shell' is root, so the hint names the user to enter as.
-  local lu; lu="$(bounded 60 incus config get "$instance" user.box.user 2>/dev/null || true)"
-  # It may come from a stranger's file, and is printed in a command to copy.
-  [[ "$lu" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || lu=""
-  if [ -z "$lu" ] && { [ "$eff" = claude-box ] || [ "$eff" = claude ]; }; then lu=claude; fi
-  if [ "$eff" = claude-box ] || [ "$eff" = claude ]; then
-    echo "box: ready — 'box shell --user $lu $name$at_remote'. Log into Claude inside: run 'claude' then /login."
-  elif [ "$eff" = staging-box ] || [ "$eff" = staging ]; then
-    # Server-CLASS and creds-free: the posture and the tailnet join are both
-    # operator-run now, and the join always was — it holds a key box must
-    # never see. 'box root' is the door (#176); what to run behind it is the
-    # README's, not box's.
-    echo "box: ready — 'box shell${lu:+ --user $lu} $name$at_remote'. The server posture is yours to converge, from"
-    echo "box: inside the box ('box root $name$at_remote') — the tailnet join included."
-  else
-    echo "box: ready — 'box shell $name$at_remote'."
-  fi
+  echo "box: ready — 'box shell $name$at_remote'."
 }
 
 # Boxes are ordinary Incus instances tagged user.box=1 — that tag is the only
 # thing that makes them ours, so every read below is filtered by it and we
-# never report on (or touch) an instance box didn't mint. Pre-rename boxes
-# carry user.claudebox=1 instead and are ours forever; a box can't hold both
-# tags via any path we mint, but the dedupe costs nothing.
+# never report on (or touch) an instance box didn't mint.
 # Emits: name,state,type,snapshot-count — none of which can contain a comma or a
 # newline, so a plain -F, split is safe. (IPv4 can: a box running docker has
 # several addresses and Incus quotes them across lines. It's fetched separately.)
 boxes_csv() {
-  {
-    incus list ${remote:+"$remote"} "user.box=1" --format csv --columns nstS
-    incus list ${remote:+"$remote"} "user.claudebox=1" --format csv --columns nstS
-  } 2>/dev/null | awk -F, '!seen[$1]++'
+  incus list ${remote:+"$remote"} "user.box=1" --format csv --columns nstS 2>/dev/null
 }
 
 box_ipv4() {   # first address only; strips Incus's " (iface)" suffix. "-" if none.
@@ -3426,24 +3221,16 @@ cmd_list() {
 box_cfg() { { incus config get "$1" "$2" 2>/dev/null || true; } | strip_ansi; }
 
 # The mint stamp (#103), read back for 'box info'. Every key is optional and so
-# is the whole block: a box minted before the stamp existed carries none of it
-# and must render as a box with blanks — never as an error, and never as a box
-# wearing a mint time it does not have. Legacy boxes are not a transitional
-# case: a box outlives the release that minted it, which is exactly what the
-# legacy 'user.claudebox' tag already says out loud at resolve_box.
+# is the whole block: a box that a tool made through the API (#284) carries none
+# of it and must render as a box with blanks — never as an error, and never as a
+# box wearing a mint time it does not have.
 box_provenance() {
-  local i="$1" schema created ver img fp m asked tpl u origin from
+  local i="$1" schema created ver img fp m asked origin from
   local imp impby impl implby impn
   schema="$(box_cfg "$i" user.box.schema)"
   created="$(box_cfg "$i" user.box.created)"; ver="$(box_cfg "$i" user.box.version)"
   img="$(box_cfg "$i" user.box.image)";       fp="$(box_cfg "$i" user.box.image.fingerprint)"
   m="$(box_cfg "$i" user.box.mode)";          asked="$(box_cfg "$i" user.box.mode.asked)"
-  tpl="$(box_cfg "$i" user.box.template)";    u="$(box_cfg "$i" user.box.user)"
-  # user.box.role and user.box.rig.* are NOT read (#214). A box minted before
-  # the cut still carries all three, and box neither rewrites nor migrates
-  # them: they are simply no longer box's keys, so they are no longer box's to
-  # report. The block is optional key by key, so a legacy stamp renders as the
-  # rows box still owns and never as an error.
   origin="$(box_cfg "$i" user.box.origin)";   from="$(box_cfg "$i" user.box.origin.from)"
   # The import event (#131) — a THIRD fact, read from its own keys. 'origin'
   # above still says mint or clone, which is what it has always meant.
@@ -3451,19 +3238,13 @@ box_provenance() {
   impl="$(box_cfg "$i" user.box.imported.last)"
   implby="$(box_cfg "$i" user.box.imported.last.by)"
   impn="$(box_cfg "$i" user.box.imported.count)"
-  # A pre-rename box has no metadata at all but is always a Claude box — the
-  # same mapping the retired box_user() made, kept here for display only.
-  [ -n "$tpl" ] || [ "$(box_cfg "$i" user.claudebox)" != 1 ] || { tpl=claude; u="${u:-claude}"; }
 
   echo
   if [ -n "$created" ] || [ -n "$ver" ]; then
     printf '%-11s%s\n' MINTED "${created:-(time not recorded)} by box ${ver:-unknown}"
-  elif [ "$(box_cfg "$i" user.box)" != 1 ] && [ "$(box_cfg "$i" user.claudebox)" != 1 ]; then
-    # Tagged by a profile and never stamped (#284): a tool minted it through
-    # the API, inside its grant. Say so rather than calling it old.
-    printf '%-11s%s\n' MINTED "minted outside box new (a profile marks it a box; no box stamps)"
   else
-    printf '%-11s%s\n' MINTED "(not recorded — this box predates the mint stamp)"
+    # Never stamped (#284): a tool minted it through the API, inside its grant.
+    printf '%-11s%s\n' MINTED "minted outside box new (tagged as a box; no box stamps)"
   fi
   # Directly under MINTED, because adjacency is what defeats the misreading:
   # the mint time above is the ARTIFACT's, carried across the trip on purpose,
@@ -3483,9 +3264,6 @@ box_provenance() {
     if [ -n "$imp" ] && [ "$imp" != "${impl:-$imp}" ]; then
       printf '%-11s%s\n' '' "import ${impn:-?} — the first was $imp by box ${impby:-unknown}"
     fi
-  fi
-  if [ -n "$tpl" ]; then
-    printf '%-11s%s\n' TEMPLATE "$tpl${u:+ (user $u)}"
   fi
   [ -z "$img" ] || printf '%-11s%s\n' IMAGE "$img${fp:+ @ ${fp:0:12}…}"
   # The mode is only worth a line alongside what was ASKED: TYPE above already
@@ -3516,7 +3294,7 @@ cmd_info() {
   # below (#181): that block answers how this box came to BE, while the id
   # answers which box it IS — the fact the NAME line above only appears to
   # carry, since a rename moves the name and leaves the id where it was.
-  # Absent for every box minted before #181, and absence renders as silence
+  # Absent where the host had no UUID source, and absence renders as silence
   # here as everywhere else: nothing is synthesised at read time, because an
   # id a reader invents is not stable, which is the whole point of having one.
   local hdr=(NAME "$box") bid
@@ -3654,10 +3432,10 @@ cmd_checkup() {
 }
 
 # The entry model (#291, amended by danmt 2026-11-22): root is the DEFAULT,
-# always — a fresh box holds no one else (box creates no users since 0.11.0),
+# always — a fresh box holds no one else (box creates no users),
 # so root is never a fallback and never a guess. --user NAME is opt-in, and a
 # NAME the guest does not have refuses, listing who it does have; it never
-# drops to root. The user.box.user stamp of older boxes is no longer read.
+# drops to root.
 #
 # box_regular_users <inst> — the guest's own people: uid 1000..59999, read from
 # its passwd database (the same range Debian's adduser hands out).
@@ -3974,16 +3752,6 @@ cp_stream_mode() {
   ' sh "$abs" "$uid" "$gid" >/dev/null || exit 1
 }
 
-# Removed with the tmux package (#289, #253 D7(a)): the verb goes with it, and
-# stays one release as a refusal carrying the replacement and the reason.
-cmd_tmux() {
-  echo "box: 'box tmux' is gone since 0.11.0 (#253) — box no longer installs tmux." >&2
-  echo "box: a shell dies with its exec connection (SIGHUP), so run long work in a" >&2
-  echo "box: session manager your converger installed:" >&2
-  echo "  box exec --user <user> <box> -- tmux new-session -A -s main" >&2
-  exit 2
-}
-
 # One snapshot, deleted (#308). The list is read first because Incus's own "not
 # found" would have to be told from every other failure by its words, and an
 # unreadable list must never pass for "already gone" under --force.
@@ -4056,11 +3824,6 @@ cmd_rm() {
     fi
   done
   echo "box: removed ${args[0]}"
-}
-
-cmd_status() {
-  echo "box: 'status' is deprecated — use 'box list'." >&2
-  list_all
 }
 
 # --- export / import (#70): state that survives the box and the host --------
@@ -4159,33 +3922,6 @@ cmd_export() {
 artifact_lowlevel_keys() {
   awk '{ k = $1 }
        sub(/:$/, "", k) && k ~ /^(volatile|raw)\./ { print k }' | sort -u
-}
-
-# The instance profile names carried in backup/index.yaml. Incus nests the
-# instance record under top-level "config", using the historical "container"
-# key even for a VM. Older measured fixtures use "instance", so accept that
-# spelling at the same location too. The backup also embeds full profile
-# definitions as the sibling config.profiles list; matching every "name:" or
-# "profiles:" would confuse what the instance USES with what the artifact
-# happens to describe (#241).
-artifact_profile_names() {
-  awk '
-    /^config:[[:space:]]*$/ { in_config = 1; next }
-    in_config && /^[^[:space:]]/ { exit }
-    in_config && /^  (container|instance):[[:space:]]*$/ {
-      in_instance = 1
-      next
-    }
-    in_instance && /^  [^[:space:]]/ { exit }
-    in_instance && /^    profiles:[[:space:]]*$/ { in_profiles = 1; next }
-    in_profiles && /^     *- / {
-      sub(/^ *- /, "")
-      gsub(/^['\''"]|['\''"]$/, "")
-      print
-      next
-    }
-    in_profiles { exit }
-  '
 }
 
 # What an instance carries that box did not write and Incus did not stamp: one
@@ -4320,35 +4056,6 @@ cmd_import() {
   if incus config show "$target" >/dev/null 2>&1 </dev/null; then
     die "an instance named '$target' already exists — import under another name: box import $file --name <new>"
   fi
-  # 0.10.0 renamed box's placement profile from box-net to box-profile. Incus
-  # resolves an artifact's profile list before creating the instance, so a
-  # 0.9.x artifact otherwise dies later with a raw "profile not found" error;
-  # worse, require_stack tells an unconverged host to run setup-host even
-  # though convergence cannot make that import work. Name the release boundary
-  # from the artifact itself before either misleading path (#241).
-  #
-  # --force preserves the deliberately unsupported recovery route recorded by
-  # #229: an admin may create the former profile transiently, force the import,
-  # let the post-import placement branch re-home the box, and let doctor name
-  # the old profile as residue. The default path creates and changes nothing.
-  local artifact_profiles
-  artifact_profiles="$(artifact_profile_names <<<"$index")"
-  if [ "$force" -ne 1 ] && grep -qxF box-net <<<"$artifact_profiles"; then
-    {
-      echo "box: this artifact was exported by a box release that used 'box-net'"
-      echo "box: as its placement profile. 0.10.0 renamed that profile to 'box-profile',"
-      echo "box: and box does not migrate artifacts across that rename."
-      echo "box:"
-      echo "box: Re-create the box on this host instead of importing this artifact."
-      echo "box:"
-      echo "box: If the data must be recovered, an admin can create 'box-net' transiently"
-      echo "box: and retry this import with --force. box will then re-home the instance"
-      echo "box: onto 'box-profile', and 'box doctor' will report the old profile as"
-      echo "box: residue until setup-host removes it. That is a manual recovery route,"
-      echo "box: not a supported artifact migration."
-    } >&2
-    die "cannot import a pre-0.10.0 placement artifact — refused before changing this host (#241)"
-  fi
   # The stack this lands on must exist first (a fresh host runs setup-host
   # before it re-imports) — same pre-flight as a mint, same tier-aware fix.
   require_stack
@@ -4437,14 +4144,10 @@ cmd_import() {
     exit 1
   fi
   refuse_foreign_config "$target" "$(awk '$1 == "volatile.uuid:" { print $2; exit }' <<<"$index")"
-  # Re-stamp the boundary tag. user.* keys ride inside the artifact, so a box
-  # export brings its template/user stamps back on its own, and a legacy
-  # user.claudebox=1 stays honored as it is everywhere else. Only an instance
-  # carrying NEITHER tag is stamped user.box=1 now — importing is minting,
-  # and a minted box is ours to manage.
+  # Re-stamp the boundary tag. user.* keys ride inside the artifact; one without
+  # the tag gets it now — importing is minting, and a minted box is ours to manage.
   local tag
   tag="$(bounded 60 incus config get "$target" user.box 2>/dev/null || true)"
-  [ "$tag" = 1 ] || tag="$(bounded 60 incus config get "$target" user.claudebox 2>/dev/null || true)"
   [ "$tag" = 1 ] || bounded 60 incus config set "$target" user.box=1 || exit 1
   # The import EVENT (#131). Everything above either restores the ARTIFACT's
   # truth or re-establishes THIS host's boundary; none of it records that the
@@ -4459,10 +4162,9 @@ cmd_import() {
   # import, with nothing left saying it was ever a clone and an 'origin.from'
   # naming a lineage no key explains any more. The import is a THIRD fact,
   # orthogonal to the first two, so it takes its OWN keys, and every key the
-  # artifact carried — origin, origin.from, created, version, template, user,
-  # image, and any key a pre-#214 box was stamped with — is left exactly as it
-  # arrived. Import rewrites nothing, retired keys included: an artifact is a
-  # record of a mint that happened, not a thing to bring up to date.
+  # artifact carried — origin, origin.from, created, version, image — is left
+  # exactly as it arrived: an artifact is a record of a mint that happened, not a
+  # thing to bring up to date.
   #
   # Birth pair + latest pair, the shape heavy-duty/rig#61 settled on for the
   # same repeated-event question. It transfers: a box can make the trip more
@@ -4518,9 +4220,8 @@ cmd_import() {
   # missing one at the start, but only after it was needed for the vsock CID.
   local uuid; uuid="$(box_id || true)"
   [ -z "$uuid" ] || istamp+=(volatile.uuid="$uuid" volatile.uuid.generation="$uuid")
-  # No 'user.box.schema' is written here, on either path. "Absent schema means
-  # pre-stamp" is load-bearing for the MINTED line, and stamping schema=1 onto
-  # a legacy artifact that carries no mint stamp would claim a shape it does
+  # No 'user.box.schema' is written here, on either path: stamping schema=1 onto
+  # an artifact that carries no mint stamp (#284) would claim a shape it does
   # not have. These keys need no schema to be read — every reader tolerates
   # absence by construction. Nor does the schema BUMP: #103's contract is that
   # it moves on removal or repurposing, never on addition, and this only adds.
@@ -4539,32 +4240,9 @@ cmd_import() {
     echo "box: it was exported from is on this host too, the two may share a network identity (#311)" >&2
   fi
   # Placement: the artifact carries its profile list, but the isolation
-  # contract is THIS host's box-profile profile. An export from this release
-  # already says box-profile; anything else gets re-assigned to it, whatever
-  # the artifact asked for, the message naming what it asked for — read off the
-  # artifact, so it needs no name written here. That is why the rename adds no
-  # compatibility code anywhere: this comparison is the only place in the tree
-  # where the profile name is compared rather than used, and a second
-  # mechanism for a case the first already covers would be a second mechanism
-  # to keep correct (#229 D3).
-  #
-  # WHAT THIS BRANCH DOES NOT REACH, measured rather than assumed (#229 round 4,
-  # @codex-bot-andresmgsl). It absorbs an artifact naming a profile that EXISTS
-  # on this host under a name that is not ours. It does NOT absorb an artifact
-  # naming a profile this host does not have, because 'incus import' above
-  # refuses that outright and this line is never reached: incus resolves every
-  # name in the artifact's profile list before creating the instance —
-  # createFromBackup -> internalImportFromBackup (cmd/incusd/instances_post.go:859)
-  # -> tx.GetProfiles (cmd/incusd/api_internal.go:840-847) -> GetProfilesIfEnabled,
-  # which returns on the first name GetProfile cannot find — and the run dies
-  # under set -e with incus's own error naming the profile it could not load.
-  # So a 0.9.x artifact re-homes only in the upgrade window where this host
-  # still carries the pre-0.10.0 name; once setup-host has converged, and on
-  # any host that never had it, the import is refused. A pre-0.4.0 artifact's
-  # profile has been in that state since before this change — nothing creates
-  # it, host/setup-host.sh only leaves a legacy one alone — which is why the
-  # boundary went unnoticed. #229's criterion is under a ruling ask on the
-  # issue; nothing here works around it, by that ask's default.
+  # contract is THIS host's box-profile profile: anything else is re-assigned to
+  # it, and the message names what the artifact asked for. A profile that this
+  # host does not have never gets here: 'incus import' above refuses it by name.
   # Two traps in reading the list: a bare name filter PREFIX-matches (asking
   # for 'work' also returns 'work2'), so anchor it; and the P column joins
   # multiple profiles with newlines, so join the whole (quoted, multi-line)
@@ -4631,7 +4309,7 @@ cmd_teardown_host() { host_script teardown-host.sh; }
 cmd_grant()         { host_script grant-user.sh; }
 cmd_revoke()        { host_script revoke-user.sh; }
 
-# --- the versioned install (#66's stance, made livable in 0.7.0) ------------
+# --- the versioned install (#66's stance) -----------------------------------
 # install.sh lands each version at <install-root>/versions/<v>, with a
 # 'current' symlink naming the default and $BINDIR/box pointing through it.
 # $root (readlink -f, line 8) already resolved the whole chain, so a versioned
@@ -4645,8 +4323,8 @@ install_root() {
 }
 
 # A version is a DIRECTORY NAME under versions/ — nothing else. One strict
-# gate for every caller that builds a path from one (the installer's new_ver,
-# migration's flat_ver, and bin/box's 'use'/single-version uninstall): only
+# gate for every caller that builds a path from one (the installer's new_ver
+# and bin/box's 'use'/single-version uninstall): only
 # [A-Za-z0-9._+-], no leading '.' or '-'. That forbids '/', '..'-escapes,
 # spaces and option-lookalikes by construction — a crafted version dies HERE,
 # never in an rm -rf or an ln. install.sh carries a byte-identical copy;
@@ -4660,17 +4338,17 @@ valid_version() {
 }
 
 # Which boxes exist on this host, at THIS caller's tier? Prints their names
-# (both tag generations) and succeeds when at least one exists; fails when
-# none are visible — including when incus is absent or not answering, because
+# and succeeds when at least one exists; fails when none are visible —
+# including when incus is absent or not answering, because
 # #66's stance protects BOXES from a version change, and a daemon that cannot
 # answer has none to protect. install.sh carries a byte-identical copy (it
 # runs before any install tree exists); test/cli.sh diffs the two so they
 # cannot drift.
 existing_boxes() {
   command -v incus >/dev/null 2>&1 || return 1
-  { timeout 10 incus list user.box=1 --format csv --columns n </dev/null
-    timeout 10 incus list user.claudebox=1 --format csv --columns n </dev/null
-  } 2>/dev/null | awk -F, 'NF && !seen[$1]++ { print $1 }' | grep .
+  local rows
+  rows="$(timeout 10 incus list user.box=1 --format csv --columns n </dev/null 2>/dev/null)" && [ -n "$rows" ] || return 1
+  printf '%s\n' "$rows"
 }
 
 # #66, kept at flip time: never change (or remove) the version under existing
@@ -4775,9 +4453,8 @@ uninstall_confirm() {   # $1 = question. --force, or BOX_YES=1, or a TTY.
   case "$reply" in y|Y|yes|YES|Yes) return 0 ;; *) die "aborted." ;; esac
 }
 
-# The paths of an install, one a line: its tree, the PATH symlinks that resolve into
-# (or dangle at) it, and legacy crumbs: the pre-0.4.0 command name and the
-# pre-0.5.0 tree. A real uninstall leaves neither generation behind.
+# The paths of an install, one a line: its tree, and the PATH symlinks that resolve
+# into (or dangle at) it.
 install_paths() {   # $1 = install root
   local p t
   {
@@ -4788,16 +4465,12 @@ install_paths() {   # $1 = install root
         [ -n "$t" ] || t="$(readlink "$p" 2>/dev/null || true)"
         case "$t" in "$1"/*) echo "$p" ;; esac
       fi
-      p="$(dirname "$p")/claudebox"
-      [ ! -L "$p" ] || echo "$p"
     done < <(bin_links)
-    [ ! -d "$HOME/.local/share/claudebox" ] || echo "$HOME/.local/share/claudebox"
   } | awk '!seen[$0]++'
 }
 
-# 'box uninstall' — the real uninstall #66 left as two rm -rf lines of prose.
-# The full removal runs in the documented order: boxes first (refuse while
-# they exist, or --purge-host tears the stack down with them), then trees and
+# 'box uninstall'. The full removal runs in the documented order: boxes first
+# (refuse while they exist, or --purge-host tears the stack down with them), then trees and
 # symlinks, and it ENDS by PROVING the absence — like revoke --purge, the
 # last word is a re-check, not a hope.
 cmd_uninstall() {
