@@ -1513,8 +1513,12 @@ check "tenant seed: lays no swapfile — swap is convergence (#290, #253 D9)" 1 
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
 check "tenant seed: chrony and its makestep drop-in ship (#174)" 0 "" \
   bash -c 'grep -q "box-makestep.conf" "$1" && grep -qE "^[[:space:]]*-[[:space:]]+chrony$" "$1"' _ "$SEEDLOG"
-check "tenant seed: the container-aware chrony start survives (#174)" 0 "" \
-  grep -q 'systemd-detect-virt --quiet --container || systemctl start chrony' "$SEEDLOG"
+# An unprivileged container may not set the clock, and Debian's own condition lets chrony
+# try. Written before the package comes, which starts it (#343).
+# shellcheck disable=SC2016  # expands in the child shell or stub
+check "tenant seed: chrony does not start in a container (#343)" 0 "" \
+  bash -c 'grep -A 4 -F "path: /etc/systemd/system/chrony.service.d/box.conf" "$1" | tr -s " \n" " " | grep -qF "[Unit] ConditionVirtualization=!container"' _ "$SEEDLOG"
+check "tenant seed: ...and the package starts it elsewhere, not the seed (#174, #343)" 1 "" grep -qE 'systemctl (enable|start) chrony' "$SEEDLOG"
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
 check "tenant seed: curl and ca-certificates ship (#214)" 0 "" \
   bash -c 'for pkg in curl ca-certificates; do
@@ -1601,17 +1605,15 @@ for d in "$ROOT"/seed/; do
     grep -qE '^[[:space:]]*-[[:space:]]+tmux$' "$d/user-data.yaml"
   # #174: host suspend can leave a guest hours adrift. Every discovered
   # template therefore installs chrony, gives it an unlimited post-start
-  # step window, and explicitly leaves the service enabled and running.
+  # step window. Debian's package enables and starts it.
   check "template '$t': installs chrony (#174)" 0 "" \
     grep -qE '^[[:space:]]*-[[:space:]]+chrony$' "$d/user-data.yaml"
   check "template '$t': writes the chrony step drop-in (#174)" 0 "" \
     grep -qE '^[[:space:]]*-[[:space:]]+path:[[:space:]]+/etc/chrony/conf\.d/box-makestep\.conf$' "$d/user-data.yaml"
   check "template '$t': permits steps after every update (#174)" 0 "" \
     grep -qE '^[[:space:]]+makestep[[:space:]]+1\.0[[:space:]]+-1$' "$d/user-data.yaml"
-  check "template '$t': enables chrony (#174)" 0 "" \
-    grep -qE '^[[:space:]]*-[[:space:]]+systemctl enable chrony$' "$d/user-data.yaml"
-  check "template '$t': starts chrony on clock-owning VM guests (#174)" 0 "" \
-    grep -qE '^[[:space:]]*-[[:space:]]+systemd-detect-virt --quiet --container \|\| systemctl start chrony$' "$d/user-data.yaml"
+  check "template '$t': chrony is not for a container (#343)" 0 "" \
+    grep -qE '^[[:space:]]+ConditionVirtualization=!container$' "$d/user-data.yaml"
   # #178: /tmp is RAM and systemd's stock tmp.mount sizes it at 50% of it, so
   # scratch and the agent's working set compete for the same BOX_MEMORY — and
   # raising that line raises the scratch ceiling with it, which is why the cap
