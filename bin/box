@@ -967,7 +967,7 @@ EOF
 ;;
     socket) cat <<'EOF'
 Let a container box connect to one unix socket of the host, at a fixed path in
-the box. The box still reaches no other path of the host and no other address.
+the box. It opens no other path of the host and no address.
 
   box socket work /run/crew/work.sock:/srv/crew.sock
   box socket work --remove
@@ -2046,11 +2046,13 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
     echo "box: or pin a known-good build in the seed's BOX_IMAGE (seed/box.env)." >&2
   fi
   # A guest that is still booting looks just like this (#266): its kernel is quiet,
-  # so nothing follows that line until the login prompt.
-  if grep -v '^[[:space:]]*$' "$clog" 2>/dev/null | tail -1 | grep -q 'Loading initial ramdisk'; then
+  # so nothing follows that line until the login prompt. One that stopped does too.
+  if [ "${3:-}" = running ] && grep -v '^[[:space:]]*$' "$clog" 2>/dev/null | tail -1 | grep -q 'Loading initial ramdisk'; then
     echo "box: that last line is no sign of a hang: a guest prints nothing more until its" >&2
-    echo "box: login prompt. It may still be booting; to go on waiting:" >&2
+    echo "box: login prompt. It may still be booting; to see whether it comes up:" >&2
     echo "box:   box wait-ready ${n##*:}${remote:+ --remote ${remote%:}}" >&2
+    echo "box: Use it only to look around: box had not finished with it, and it may still have" >&2
+    echo "box: the identity of the box it came from. Then remove it, and make it again." >&2
   fi
 }
 
@@ -2153,7 +2155,7 @@ wait_agent() {
     fi
     sleep 2
   done
-  agent_forensics "$n" "the instance agent did not answer within 10 minutes."
+  agent_forensics "$n" "the instance agent did not answer within 10 minutes." running
   die "agent unreachable (inspect live: incus console $n)"
 }
 
@@ -4833,11 +4835,11 @@ refuse_old_socket() {   # $1 = the box, $2 = the snapshot
   [ -n "$was" ] || return 0
   now="$(socket_of "$inst")" || die "could not read $1's config, incus said why above"
   [ "$was" = "$now" ] \
-    || die "snapshot '$2' has the host socket $was, which $1 does not have now. If $1 may use it: box socket $1 ${was/ → /:}, and restore again"
+    || die "snapshot '$2' has the host socket $was, which $1 does not have now. If $1 may use it: box socket $1 ${was/ → /:}, and restore again. Or make a new box of it, without the socket: box new --name <new> --from $1/$2"
 }
 
 cmd_socket() {
-  local box="${args[0]}" spec="${args[1]:-}" devices host inbox owner
+  local box="${args[0]}" spec="${args[1]:-}" devices host inbox owner others other
   if [ "${#args[@]}" -ne 2 ] || [ -z "$spec" ]; then usage_error "usage: $(synopsis_of socket)"; fi
   if [ "$(box_tier)" = restricted ]; then
     die "box socket opens a path of the host, which the restricted tier may not — ask an incus-admin (#309)"
@@ -4873,6 +4875,12 @@ cmd_socket() {
   [ -S "$host" ] || die "$host is no socket, or you may not look at it — the program on the host has to listen first"
   # Incus resolves a symlink once, at the box's start, and not if the target is missing.
   [ "$(realpath -e -- "$host")" = "$host" ] || die "$host goes through a symlink — name $(realpath -e -- "$host")"
+  # The host path is the box's name to the program, so no second box gets it, not
+  # even after a rename. Stopped boxes and other projects count too.
+  others="$(bounded 30 incus list --all-projects --format csv --columns "ne,devices:$SOCKET_DEV.connect" </dev/null)" \
+    || die "could not read which boxes have a host socket, incus said why above"
+  other="$(awk -F, -v at="unix:$host" '$3 == at { print $1 " (project " $2 ")"; exit }' <<<"$others")"
+  [ -z "$other" ] || die "$host is the socket of $other already, and a program knows a box by it. Take it from that box first with box socket --remove, or use another"
   # Running, so that a path that does not work is an error now and not at the next start.
   [ "$(exact_state "$inst")" = RUNNING ] || die "$box is not running — first: box start $box"
   # The relay deletes what is at its path.

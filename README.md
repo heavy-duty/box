@@ -994,7 +994,8 @@ enforces it, layer by layer:
   the host's public IPs. Entry is `incus exec` over the local socket only —
   **no inbound path exists** — unless you punch one with `box expose`, and
   that door only ever opens onto the host's own loopback (`127.0.0.1`), never
-  the network. What a box can reach on the host beside that is vsock for a VM,
+  the network. What a box can reach on the host beside that is the ports you list in
+  `firewall.d`, vsock for a VM,
   and for a container the one unix socket you give it: both are described below.
 
 The VM is the trust boundary: whatever runs inside — the coding agent, or
@@ -1064,7 +1065,8 @@ box socket work --remove
 ```
 
 - **The host path says which box it is.** Let your program make one socket for
-  each box, and give it to that box only. Every connection from it is that box,
+  each box, and give it to that box only:
+  a path that another box has is refused. Every connection from it is that box,
   and any program in it: they can all connect. Do not go by the peer's user or
   process ID: those are of Incus's relay, which runs as the owner of the socket.
 - **What the box sends is untrusted input.** Limit its size, the time you wait
@@ -1074,6 +1076,8 @@ box socket work --remove
 - **Nothing else opens.** The box reaches that one path of the host. What it does
   to the socket's path in the box, such as a symlink, changes only what its own
   programs find there. `box-isolate` and the host firewall stay as they are.
+- **End a request with its length or a newline**, not by closing the sending side
+  of the connection: the relay then closes both sides, and the answer is lost.
 - **Your program may come and go.** The box starts without it, and while it is
   away a connection is closed at once, so the box has to try again. The same
   happens when more connections wait than your program's `listen` backlog holds.

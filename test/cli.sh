@@ -4061,6 +4061,7 @@ case "$*" in
   "config show "*/*) echo devices:; dev "${FAKE_SNAP:-}"; echo 'name: s' ;;
   "config show "*) printf 'config:\n  connect: no\ndevices:\n  other:\n    connect: tcp:x\n'; dev "${FAKE_HAS:-}"; echo 'name: work' ;;
   "exec work -- sh -c "*) exit "${FAKE_TAKEN:-0}" ;;
+  "list --all-projects "*) [ -z "${FAKE_LIST_FAILS:-}" ] || exit 1; printf 'idle,default,\n%s\n' "${FAKE_OTHERS:-}" ;;
   "list "*"columns t") echo "${FAKE_TYPE-CONTAINER}" ;;
   "list "*"columns s") echo "${FAKE_STATE-RUNNING}" ;;
   "list user."*) [[ "$*" != *user.box=1* ]] || echo work,RUNNING,CONTAINER,0 ;;
@@ -4081,6 +4082,10 @@ check "socket: a VM is sent to vsock (#309)" 1 "over vsock" sk_with FAKE_TYPE=VI
 check "socket: a type that cannot be read is no container (#309)" 1 "could not read the type" sk_with FAKE_TYPE= socket work "$SKDIR/s:/srv/c.sock"
 check "socket: a stopped box is refused (#309)" 1 "box start work" sk_with FAKE_STATE=STOPPED socket work "$SKDIR/s:/srv/c.sock"
 check "socket: ...and nothing was added (#309)" 1 "" sk_asked
+check "socket: another box's is refused, by name (#309)" 1 "is the socket of old (project p2) already" sk_with FAKE_OTHERS="old,p2,unix:$SKDIR/s" socket work "$SKDIR/s:/srv/c.sock"
+check "socket: ...and nothing was added (#309)" 1 "" sk_asked
+check "socket: ...one with a longer path is not that one (#309)" 0 "in work" sk_with FAKE_OTHERS="old,p2,unix:$SKDIR/s2" socket work "$SKDIR/s:/srv/c.sock"
+check "socket: ...and a list that fails is no list without it (#309)" 1 "could not read which boxes" sk_with FAKE_LIST_FAILS=1 socket work "$SKDIR/s:/srv/c.sock"
 check "socket: one for each box (#309)" 1 "has a host socket already" sk_with FAKE_HAS=/a:/b socket work "$SKDIR/s:/srv/c.sock"
 check "socket: something else at the path in the box is left alone (#309)" 1 "something else at /srv/c.sock" sk_with FAKE_TAKEN=1 socket work "$SKDIR/s:/srv/c.sock"
 check "socket: ...and nothing was added (#309)" 1 "" sk_asked
@@ -4108,6 +4113,7 @@ check "socket --remove: one that stays is an error (#309)" 1 "could not be remov
 check "info: shows the socket (#309)" 0 "SOCKET     /a/s → /srv/c.sock" sk_with FAKE_HAS=/a/s:/srv/c.sock info work
 # A snapshot that came with a clone or an import has the socket of another box.
 check "restore: a snapshot's socket that the box does not have is refused (#309)" 1 "box socket work /a:/b" sk_with FAKE_SNAP=/a:/b restore work s --force
+check "restore: ...with a way that needs no socket on this host (#309)" 1 "box new --name <new> --from work/s" sk_with FAKE_SNAP=/a:/b restore work s --force
 check "restore: ...and nothing was restored (#309)" 1 "" sk_asked
 sk_same() { FAKE_HAS="$1" sk_with FAKE_SNAP=/a:/b restore work s --force; }
 check "restore: ...one of another path too (#309)" 1 "does not have now" sk_same /c:/b
@@ -5629,7 +5635,7 @@ forensics() {   # forensics <instance> [bundle-root] — agent_forensics, out of
     eval "$(awk "/^forensic_line\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^keep_qemu_logs\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^agent_forensics\(\) \{/,/^\}/" "$1")"
-    agent_forensics "$2" "the finding this bundle was opened for."
+    agent_forensics "$2" "the finding this bundle was opened for." ${STILL:-}
   ' _ "$BOX" "$1" 2>&1
 }
 bundle_of() {   # bundle_of <instance> — drive it, and echo the bundle it reports
@@ -5686,8 +5692,12 @@ export FAKE_CONFIG='config:
 check "forensics: the expanded config is kept — volatile keys and all (#266)" 0 "" \
   bundle_has "$F3" config.yaml
 check "forensics: 'incus info' is kept beside it (#266)" 0 "" bundle_has "$F3" state.txt
+env_forensics() { STILL="$1" forensics "$2"; }
+stopped_hint() { forensics "$1" | grep wait-ready; }
 export FAKE_CONSOLE=$'Loading Linux 6.12 ...\nLoading initial ramdisk ...\n\n'
-check "forensics: a guest that may still be booting is not called hung (#266)" 0 "box:   box wait-ready " forensics "$F3"
+check "forensics: a guest that may still be booting is not called hung (#266)" 0 "box:   box wait-ready " env_forensics running "$F3"
+check "forensics: ...and nobody is sent to use a box that box had not finished (#266)" 0 "remove it, and make it again" env_forensics running "$F3"
+check "forensics: ...but one that stopped is not said to be booting (#266)" 1 "" stopped_hint "$F3"
 export FAKE_CONSOLE=$'Loading initial ramdisk ...\nKernel panic\n'
 check "forensics: ...but one that said more is not called booting (#266)" 1 "" forensics_says "$F3" "wait-ready"
 export FAKE_CONFIG=''
@@ -5928,7 +5938,7 @@ waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
   env PATH="$WDIR:$PATH" WSTATE="$WDIR/s" "$@" bash -c '
     set -euo pipefail
     die() { echo "box: $*" >&2; exit 1; }
-    agent_forensics() { echo "FORENSICS: $2" >&2; echo FORENSICS >> "$WSTATE/log"; }
+    agent_forensics() { echo "FORENSICS: $2${3:+ [$3]}" >&2; echo FORENSICS >> "$WSTATE/log"; }
     started_again=0
     for f in exact_list exact_state bounded instance_is_running stays_down start_again wait_agent; do
       eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/bounded 15 /bounded 1 /; s/SECONDS + 600/SECONDS + ${FAKE_MINUTES:-600}/")"
@@ -5948,7 +5958,7 @@ check "wait_agent: the extra start gets ten minutes of its own (#307)" 0 "ANSWER
 check "wait_agent: a call that hangs is ended, and the next one answers (#307)" 0 "ANSWERED" \
   waits "RUNNING" FAKE_HANGS=1 FAKE_ANSWERS=2
 check "wait_agent: ...not sat out (#307)" 1 "" grep -q "sat out" "$WDIR/s/log"
-check "wait_agent: a list that hangs is ended too, and is no verdict (#307)" 1 "did not answer within 10 minutes" \
+check "wait_agent: a list that hangs is ended too, and is no verdict (#307)" 1 "did not answer within 10 minutes. [running]" \
   waits "RUNNING" FAKE_LIST_HANGS=1 FAKE_MINUTES=3
 check "wait_agent: ...not sat out (#307)" 1 "" grep -q "sat out" "$WDIR/s/log"
 check "wait_agent: calls that all hang end with the ten minutes, here 3 seconds (#307)" 1 "did not answer within 10 minutes" \
