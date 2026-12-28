@@ -474,7 +474,7 @@ if incus network show boxnet >/dev/null 2>&1; then
     inf "      (if it does not come back: teardown-host.sh, then re-run the drill)"
     [ "$FIX" = 1 ] && {
       inf "restarting incus to respawn it…"
-      $SUDO systemctl restart incus && sleep 5
+      $SUDO systemctl restart incus || true   # returns once Incus is ready
       pgrep -af 'dnsmasq.*--interface=boxnet' >/dev/null 2>&1 \
         && inf "reverted: dnsmasq is serving boxnet again" \
         || inf "STILL missing — run teardown-host.sh and let the drill rebuild the network"

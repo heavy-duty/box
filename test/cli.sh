@@ -9409,6 +9409,7 @@ check "box-firewall.service: keeps the file for Incus through a restart (#327)" 
 check "box-firewall.service: is never refused for running often (#312)" 0 "" unit_has box-firewall.service Unit "StartLimitIntervalSec=0"
 check "box-firewall.service, incus drop-in: neither requires the other, nor does Incus want the firewall (#312, #327)" 1 "" \
   grep -E '^(Requires|BindsTo|Requisite)=|^Wants=.*box-firewall' "$ROOT/host/box-firewall.service" "$ROOT/host/incus-box.conf"
+check "incus drop-in: a VM killed for lack of memory leaves Incus alone (#342)" 0 "" unit_has incus-box.conf Service "OOMPolicy=continue"
 check "docker drop-in: box's rules come back with each start of Docker (#330)" 0 "" unit_has docker-box.conf Service "ExecStartPost=-/usr/local/sbin/box-firewall --docker"
 # nftables.service calls it whenever it has removed every rule: also when it is turned
 # on for the first time, or stopped, which the unit itself cannot see.
