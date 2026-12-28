@@ -3343,7 +3343,12 @@ case "$*" in
     for d in ${FAKE_REMOTE_DIRS:-}; do [ "$d" = "${*: -1}" ] && { echo d; exit 0; }; done; echo f; exit 0 ;;
   "file pull "*) [ -z "${FAKE_PULL_FAIL:-}" ] || { echo "Error: not found" >&2; exit 1; } ;;&
   "file pull -r -- "*) mkdir -p "${*: -1}/${5##*/}" && echo x > "${*: -1}/${5##*/}/inner"; exit 0 ;;
+  "file pull -- "*"/big.bin /dev/stdout") head -c 300000 /dev/zero; exit "${FAKE_CP_RC:-0}" ;;
+  "file pull -- "*" /dev/stdout") echo pulled; exit 0 ;;
   "file pull -- "*) echo pulled > "${*: -1}"; exit 0 ;;
+  "file push "*" -- - work/root/big.bin") echo "$(wc -c) bytes" >"$FAKE_PUSH_COPY"; exit 0 ;;
+  "file push "*" -- - work/root/cut.bin") head -c 10 >/dev/null; echo "Error: no space" >&2; exit 1 ;;
+  "file push "*" -- - "*) cat > "$FAKE_PUSH_COPY"; exit 0 ;;
   "file push "*) [ -z "${FAKE_PUSH_COPY:-}" ] || { a=("$@"); cp -- "${a[-2]}" "$FAKE_PUSH_COPY"; }; exit 0 ;;
 esac
 exit 0
@@ -3370,8 +3375,24 @@ cpin() {  # cpin <log> <stdin-text> <args...>
 }
 check "cp: stdin → a box file, as root" 0 "copied stdin → work:/root/in.txt" cpin "$CPL" "from-stdin" cp - work:in.txt
 check "cp: ...the bytes pushed are stdin's" 0 "from-stdin" cat "$CPW/pushed"
-# shellcheck disable=SC2016  # expands in the child shell
-check "cp: ...and no temp file is left behind" 0 "[]" bash -c 'printf "[%s]" "$(ls -A "${TMPDIR:-/tmp}" | grep "^box-cp-in\." )"'
+check "cp: ...owned root:root, mode 0644, parents created" 0 "" \
+  grep -qFx 'incus [file] [push] [-p] [--uid] [0] [--gid] [0] [--mode] [0644] [--] [-] [work/root/in.txt]' "$CPL"
+check "cp --user: stdin → a file of that user" 0 "copied stdin → work:/srv/ops/in.txt" cpin "$CPL" x cp --user ops - work:in.txt
+check "cp --user: ...owned by ops's uid and primary gid" 0 "" \
+  grep -qF '[--uid] [1500] [--gid] [1600] [--mode] [0644] [--] [-] [work/srv/ops/in.txt]' "$CPL"
+# No file may grow past 100 KiB here, so a copy kept on the way fails (#328).
+cpbig() {
+  local box=(env FAKE_INCUS_LOG="$CPL" FAKE_PUSH_COPY="$CPW/pushed" PATH="$CPSHIM:$PATH" "$BOX")
+  if [ "$1" = in ]; then (ulimit -f 100; head -c 300000 /dev/zero | "${box[@]}" cp - work:big.bin)
+  else (ulimit -f 100; "${box[@]}" cp work:big.bin - | wc -c; exit "${PIPESTATUS[0]}"); fi
+}
+check "cp: a big stdin is streamed, not kept on the host (#328)" 0 "copied stdin" cpbig in
+check "cp: ...and arrives whole" 0 "300000 bytes" cat "$CPW/pushed"
+check "cp: a big box file → stdout is streamed too (#328)" 0 "300000" cpbig out
+cpbroken() { FAKE_CP_RC=1 cpbig out; }
+check "cp: a pull that breaks off after some bytes is an error (#328)" 1 "300000" cpbroken
+check "cp: a push that breaks off is an error, with Incus's reason (#328)" 1 "box: Error: no space" cpin "$CPL" "$(head -c 5000 /dev/zero | tr '\0' x)" cp - work:cut.bin
+check "cp: ...and says that the file may be short" 1 "work:/root/cut.bin may be missing or cut short" cpin "$CPL" xx cp - work:cut.bin
 check "cp: stdin refuses a directory target (no name to land under)" 2 "name the remote FILE" \
   env FAKE_REMOTE_DIRS=/root/proj bash -c "$(declare -f cpin); CPW='$CPW' CPSHIM='$CPSHIM' BOX='$BOX' cpin '$CPL' x cp - work:proj"
 cpout() { (cd "$CPW" && env FAKE_INCUS_LOG="$CPL" PATH="$CPSHIM:$PATH" "$BOX" "$@" 2>/dev/null); }

@@ -722,7 +722,9 @@ A directory copied onto an existing directory lands inside it; onto a missing
 path it becomes that path, under any name, as with scp. A host path with a
 colon is written ./a:b.
 
-'-' as the host side is stdin or stdout, for one file.
+'-' as the host side is stdin or stdout, for one file of any size: it is
+streamed, not kept on the host. A copy that breaks off exits 1, and what came
+through until then stays. So do not read and write the same box file in one pipe.
 
 A shared tenant's members (box --as) use the same grammar, directories too: box
 reads and writes the host side AS THE MEMBER, before sudo, and hands the service
@@ -3627,9 +3629,11 @@ cp_box_side() { [[ "$1" =~ ^([A-Za-z0-9][A-Za-z0-9-]*):(.*)$ ]]; }
 
 # cp_incus <args...> — run incus; on failure, Incus's own reason, prefixed,
 # and a non-zero return the caller turns into exit 1 (after its cleanup).
-cp_incus() {
+# cp_incus_stdin leaves it the caller's stdin, for 'cp -'.
+cp_incus() { cp_incus_stdin "$@" </dev/null; }
+cp_incus_stdin() {
   local errf rc=0; errf="$(mktemp)"
-  incus "$@" 2>"$errf" </dev/null || rc=$?
+  incus "$@" 2>"$errf" || rc=$?
   if [ "$rc" -ne 0 ]; then
     if [ -s "$errf" ]; then sed 's/^/box: /' "$errf" >&2; else echo "box: incus $1 $2 failed (exit $rc)" >&2; fi
     rm -f "$errf"; return 1
@@ -3713,10 +3717,9 @@ cmd_cp() {
     if [[ "$abs" == */ ]] || [ "$(cp_remote_kind "$inst" "$box" "$abs")" = d ]; then
       usage_error "cp: from stdin, name the remote FILE, not a directory — e.g. $box:${rpath%/}/notes.md"
     fi
-    local stmp; stmp="$(mktemp "${TMPDIR:-/tmp}/box-cp-in.XXXXXXXX")" || die "no private temp file for stdin"
-    cat > "$stmp" || { rm -f -- "$stmp"; die "could not read stdin"; }
-    cp_incus file push -p --uid "$uid" --gid "$gid" --mode 0644 -- "$stmp" "$inst$abs" || { rm -f -- "$stmp"; exit 1; }
-    rm -f -- "$stmp"
+    # Streamed: a copy in /tmp would be in RAM (#328).
+    cp_incus_stdin file push -p --uid "$uid" --gid "$gid" --mode 0644 -- - "$inst$abs" \
+      || die "the copy did not complete: $box:$abs may be missing or cut short"
     echo "box: copied stdin → $box:$abs" >&2
     return 0
   fi
@@ -3778,10 +3781,9 @@ cmd_cp() {
     # one remote FILE → stdout. A tree has no single byte stream.
     [ "$(cp_remote_kind "$inst" "$box" "$rsrc")" != d ] \
       || usage_error "cp: $box:$rsrc is a directory — stdout carries one file; tar it in the box first (box exec $box -- tar -C … -cf - …)"
-    local otmp; otmp="$(mktemp -d "${TMPDIR:-/tmp}/box-cp-out.XXXXXXXX")" || die "no private temp dir for the pull"
-    cp_incus file pull -- "$inst$rsrc" "$otmp/f" || { rm -rf -- "$otmp"; exit 1; }
-    cat -- "$otmp/f" || { rm -rf -- "$otmp"; die "could not write to stdout"; }
-    rm -rf -- "$otmp"
+    # Streamed (#328). Not '-': Incus takes that for a directory ./- where there
+    # is one, and a box that turns the file into a folder could make one.
+    cp_incus file pull -- "$inst$rsrc" /dev/stdout || exit 1
     echo "box: copied $box:$rsrc → stdout" >&2
     return 0
   fi
