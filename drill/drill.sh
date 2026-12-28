@@ -59,7 +59,8 @@
 #      chrony, skew, no tenant, root entry, /tmp, no swap, drop-ins, cp.    [19]
 #   C. Isolation baseline — does the trust boundary actually hold?
 #      (#15 section A)                                                     [12]
-#   E. box expose — a deliberate loopback door, opened and shut (#55).      [7]
+#   E. The doors — box expose, opened and shut (#55), and the ways from a
+#      box to a program on the host: a unix socket, vsock (#309).          [9]
 #   D. The isolation contract, STATED — not rehearsed. What it used to apply
 #      live is shipped, so C tests the real stack and a run leaves no
 #      D-phase mutations behind.                                           [0]
@@ -172,7 +173,7 @@ while [ $# -gt 0 ]; do
     # tool asked directly for its phases answered with four of eight. The whole
     # list is inside the window now, and test/cli.sh asserts that by driving
     # --help against the ledger's own keys rather than against a fixed string.
-    -h|--help) sed -n '2,68p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,69p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "drill: unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -297,7 +298,8 @@ declare -A PHASE_EXPECT=(
             # --autostart + restart + drop-in 2 + box cp 3 (#278)
   [C]=12    # C1–C7, plus archive-is-up, the peer clone, what a clone is: its
             # boots and its identity (#311), and one without name lookups (#320)
-  [E]=7     # box expose: add, list, info, the door, per-port, remove, shut
+  [E]=9     # box expose: add, list, info, the door, per-port, remove, shut;
+            # a container's host socket and a VM's vsock (#309)
   [D]=0     # D states the settled contract; it judges only a failed baseline
             # M was migration — 10 probes that built a pre-0.4.0 stack to prove
             # a transition nobody is left to take. Phase and feature retired
@@ -1331,7 +1333,7 @@ mint_box() {   # mint_box <log> <box-new args...> → box new's exit code
   wait "$pid"
 }
 
-DRILL_NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut tpl codex grok"
+DRILL_NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut cbhost cbreach tpl codex grok"
 
 # --- stage 1: consent, install, then re-enter inside the incus-admin group ---
 if [ "${IN_GROUP:-0}" != 1 ]; then
@@ -2364,7 +2366,7 @@ else
 fi
 
 # ===========================================================================
-phase E "E. box expose — a deliberate loopback door (#55)"
+phase E "E. The doors — box expose (#55), and from a box to the host (#309)"
 # ===========================================================================
 # archive is a running box. Start a DETACHED listener on 0.0.0.0 inside it,
 # expose the port, and prove the door works from the HOST's loopback. Then
@@ -2426,6 +2428,23 @@ if incus file push "$srv" archive/tmp/expose-www/index.html --create-dirs >/dev/
 else
   rm -f "$srv"
   no "could not push the test server into archive — expose phase did not run"
+fi
+
+# From a box to a program on this host (#309). A unix socket is for containers, so
+# one is minted for it; vsock is for VMs, and archive is one where there is KVM.
+if mint_box /tmp/mint-cbhost.log --name cbhost --container \
+   && bash "$CHECKOUT/drill/host-reach.sh" socket cbhost >/tmp/host-socket.log 2>&1; then
+  ok "$(tail -n1 /tmp/host-socket.log) (#309)"
+else
+  no "a container and its host socket (#309): $(tail -qn 3 /tmp/mint-cbhost.log /tmp/host-socket.log 2>/dev/null | tr '\n' ' ')"
+fi
+box rm cbhost --force >/dev/null 2>&1
+if [ "$KVM" != 1 ]; then
+  skipped E 1 "no /dev/kvm — the box is a container, and vsock is for VMs"
+elif bash "$CHECKOUT/drill/host-reach.sh" vsock archive >/tmp/host-vsock.log 2>&1; then
+  ok "$(tail -n1 /tmp/host-vsock.log) (#309)"
+else
+  no "a VM and a vsock listener on the host (#309): $(tail -n 3 /tmp/host-vsock.log | tr '\n' ' ')"
 fi
 
 # ===========================================================================

@@ -784,6 +784,8 @@ box restart <box>|all        # restart — one incus call, not down-then-start
 box rm <box> [--force]       # delete the box + its snapshots (asks first)
 box expose <box> <port> [<host-port>] | --list | --remove <port>
                              # forward a box port to host loopback — see a dev server
+box socket <box> <host-socket>:<path-in-box> | --remove
+                             # let a container box reach one unix socket of the host
 box incus <box> -- <args...> # escape hatch: any incus command, box resolved
 box wait-ready <box>         # wait until 'box exec' works; --booted: until it has started
 box checkup <box>            # is this guest fit for work? read-only fitness report
@@ -992,7 +994,8 @@ enforces it, layer by layer:
   the host's public IPs. Entry is `incus exec` over the local socket only —
   **no inbound path exists** — unless you punch one with `box expose`, and
   that door only ever opens onto the host's own loopback (`127.0.0.1`), never
-  the network.
+  the network. What a box can reach on the host beside that is vsock for a VM,
+  and for a container the one unix socket you give it: both are described below.
 
 The VM is the trust boundary: whatever runs inside — the coding agent, or
 anything a template ships — can run arbitrary code and touch nothing you care
@@ -1050,6 +1053,48 @@ stop it.
 What box promises is the field in `box info --json`, and that `box-isolate`
 and the host firewall are the same whether or not anything listens on vsock.
 
+### From a container to a program on the host: `box socket` (#309)
+
+A container box can be given one unix socket of the host, at a fixed path in the
+box:
+
+```sh
+box socket work /run/crew/work.sock:/srv/crew.sock
+box socket work --remove
+```
+
+- **The host path says which box it is.** Let your program make one socket for
+  each box, and give it to that box only. Every connection from it is that box,
+  and any program in it: they can all connect. Do not go by the peer's user or
+  process ID: those are of Incus's relay, which runs as the owner of the socket.
+- **What the box sends is untrusted input.** Limit its size, the time you wait
+  for it, and how many connections you keep open. The relay of today's Incus
+  holds 4096 at once, which takes about 180 MB of the host's memory, and closes
+  the ones above that. It passes bytes; do not count on file descriptors.
+- **Nothing else opens.** The box reaches that one path of the host. What it does
+  to the socket's path in the box, such as a symlink, changes only what its own
+  programs find there. `box-isolate` and the host firewall stay as they are.
+- **Your program may come and go.** The box starts without it, and while it is
+  away a connection is closed at once, so the box has to try again. The same
+  happens when more connections wait than your program's `listen` backlog holds.
+- **It works across restarts**, so the path in the box is not below `/run` or
+  `/tmp`: a box mounts those anew at each start, and often after the socket is
+  there. A box that puts a directory in the socket's place does not start until
+  `box socket <box> --remove`.
+- **Containers only**, host administrators only, one for each box. `box info`
+  shows it, and `box info --json` has it in `devices`, as `host-socket`.
+
+| | the socket |
+|---|---|
+| `box restart`, `box down` and `start` | stays |
+| `box rename` | stays, with the same host path: a path with the old name in it still means this box |
+| `box new --from` a box or a snapshot | is not taken along |
+| `box export` and `import` | the file names it, the imported box does not have it |
+| `box restore` | is as it was at the snapshot. A snapshot with a socket that the box does not have now is refused, because it may be the socket of the box it was cloned or imported from |
+
+`box incus` and Incus itself check none of this: `incus copy` takes the socket
+along, and then two boxes speak as one.
+
 ### Measured, not claimed
 
 Every clause above is probed live by an end-to-end drill, because the one time
@@ -1060,7 +1105,7 @@ drill installs the whole stack, mints the seed cold (box has one since
 0.11.0, #288), snapshots and
 clones, probes every boundary from inside the boxes, opens and shuts the
 `expose` door (and checks the contract survives it), and removes what it
-minted — currently **97 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
+minted — currently **99 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, #309 two on the ways to a program on the host, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
 history, including every trap that fooled a run into a wrong verdict.
 
 ### Run the drill yourself

@@ -896,7 +896,7 @@ fi
 head_ "Instances"
 left="$(incus list --format csv --columns ns 2>/dev/null)"
 [ -z "$left" ] && inf "(none)" || printf '        %s\n' "$left"
-for b in drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut tpl codex grok; do
+for b in drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut cbhost cbreach tpl codex grok; do
   incus config show "$b" >/dev/null 2>&1 || continue
   rm_b="box rm $b"; [ "$(incus config get "$b" user.box 2>/dev/null)" = 1 ] || rm_b="incus delete local:$b"
   inf "$b has a name that the drill uses. If the drill left it: $rm_b"
