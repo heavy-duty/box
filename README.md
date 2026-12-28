@@ -816,6 +816,7 @@ box doctor [--fix|--pin-dns] # is this host fit to mint boxes? diagnose from gro
 box setup-host               # one-time host setup: Incus, the boxnet stack, the firewall
 box updates [on|off|now]     # this host's nightly updates of Incus: look, switch, install at once
 box teardown-host [--purge-incus]   # remove the host stack (both name generations), and Incus's updates
+sudo box uninstall --everything     # the host as it was before box, Incus included (see Uninstall)
 box status                   # deprecated alias for `list`
 box help [<command>]         # full help, or one command's page
 ```
@@ -823,7 +824,8 @@ box help [<command>]         # full help, or one command's page
 Every command takes `--help`, and options come after the command
 (`box list --json`). Exit status: `0` ok, `1` it went wrong, `2` you asked
 wrong. `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed
-for 30 seconds; `setup-host` and `install.sh` use `3` for a host that is not ready yet.
+for 30 seconds; `setup-host` and `install.sh` use `3` for a host that is not ready yet;
+`uninstall --everything` uses `3` for something in Incus that box did not make.
 
 The three lifecycle verbs also take `all` where a box name goes — `box
 restart all`, `box start all`, `box down all`. `all` means exactly the boxes
@@ -1212,7 +1214,7 @@ discipline as `box revoke --purge`).
 
 ```sh
 box uninstall <version>            # one non-current version (side-by-side cleanup)
-box uninstall --all --purge-host   # everything: teardown-host (all boxes, the
+box uninstall --all --purge-host   # with the stack: teardown-host (all boxes, the
                                    #   boxnet stack, the firewall), then every
                                    #   version, the symlinks, legacy claudebox crumbs
 box uninstall                      # just the install — refuses while boxes exist
@@ -1226,6 +1228,57 @@ under `/var/lib/incus/users/`), then `box teardown-host` (add `--purge-incus`
 to drop Incus itself, `--yes`/`BOX_YES=1` for automation), then
 `box uninstall`. CI drills exactly this sequence and asserts zero residue —
 no networks, profiles, nft tables, systemd units, files or symlinks.
+
+### Everything, Incus included
+
+```sh
+sudo box uninstall --everything --dry-run   # what goes, with sizes, and what stays and why
+sudo box uninstall --everything             # shows the same list, and asks once
+```
+
+This leaves the server as it was before box: granted users with all they have,
+boxes, images, box's network and firewall, Incus with its data, the packages
+that host setup brought, their accounts, the kernel settings that Incus
+changed, and box itself (#321). It goes by `/etc/box/host-record`, where
+`box setup-host` writes each change down before it makes it. A host that an
+older box set up has no such record: the command refuses there and changes
+nothing.
+
+- **It goes on when your connection is lost**, as the systemd unit
+  `box-uninstall`. The same command again follows it. After a power cut or an
+  error, run it again: it goes on from what is left.
+- **What box did not make stops it**, before anything is removed: another
+  instance, volume, network, profile, image or project in Incus, by name.
+  `--delete-others` deletes those too. `--yes` and `BOX_YES=1` answer the
+  question, and are no yes to that.
+- **An Incus that was there before box stays**, with all that is in it. So does a
+  package that another one needs or that you asked `apt` for since, and
+  IPv4 or IPv6 forwarding where something else, like Docker, needs it. The list
+  names each and says why.
+- **`--keep-incus` leaves Incus** installed and working: its packages, kernel
+  settings, storage pool and `incusbr0`, and what box did not make. Its apt pin
+  and source stay too, so `apt upgrade` keeps it updated within 7.0; box's daily
+  timer goes. That Incus is yours from then on: a box installed later finds it
+  there, and never removes it.
+- **Not touched:** home directories (`~/.config/incus` stays), and boxes on other
+  hosts. A disk given as `BOX_STORAGE_SOURCE` was formatted by host setup: it is
+  empty afterwards, and what was on it before box is gone. Kernel modules
+  stay loaded until the next reboot.
+
+Exit status: 0 only when it has looked again and nothing is left, 1 when
+something is, by name, 2 for a wrong call or no terminal and no `--yes`, 3 when
+something that box did not make stopped it. `--dry-run` exits 0 also then.
+
+`--dry-run --json` prints the list as one object: `items` go, `others` are not
+box's, `keep` stays. `what` is for people; `kind`, `name` and `project` say the
+same in parts. `bytes`, `project` and `why` are `null` where there is nothing to
+say. A pool's `bytes` hold those of the boxes on it, so do not add them up:
+
+```json
+{"items":[{"what":"instance work (project default)","bytes":709644288,"kind":"instance","name":"work","project":"default","why":null}],
+ "others":[{"what":"volume default/photos (project default)","bytes":0,"kind":"volume","name":"default/photos","project":"default","why":null}],
+ "keep":[{"what":"package rsync","bytes":null,"kind":"package","name":"rsync","project":null,"why":"needed by backup-tool"}]}
+```
 
 ## Non-goals
 
