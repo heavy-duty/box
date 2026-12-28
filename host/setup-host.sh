@@ -12,6 +12,8 @@ here="$(dirname "$(dirname "$self")")"
 . "$here/host/doors.sh"
 # shellcheck source=SCRIPTDIR/profile-update.sh
 . "$here/host/profile-update.sh"
+# shellcheck source=SCRIPTDIR/record.sh
+. "$here/host/record.sh"
 
 # Byte-identical copy of bin/box's box_tier() — this script must know the
 # tier before any install tree exists, and test/cli.sh diffs the two copies
@@ -312,6 +314,27 @@ apt_get() {
   $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"
 }
 
+# apt_install <package...>: into the record, then onto the host (#321). A package
+# that is there and only upgraded shows its old version in brackets.
+apt_install() {
+  local will
+  will="$(apt_get -s install "$@")" || return 1
+  awk '$1 == "Inst" && $3 !~ /^\[/ { print "package " $2 }' <<<"$will" | record
+  apt_get install -y "$@"
+}
+
+# From here on the host is changed, so the record comes first (#321). Not on a host
+# that an older box has set up: what was there before that, nobody knows any more.
+if [ ! -e "$box_record" ]; then
+  if [ -e "$box_etc/systemd/system/box-firewall.service" ] || ip link show boxnet >/dev/null 2>&1; then
+    echo "NOTE: box set this host up before, and there is no record of what it changed then." >&2
+    echo "      So 'box uninstall --everything' does not work here (#321)." >&2
+  else
+    $SUDO install -d -m 0755 "$(dirname "$box_record")"
+    begin_record "$(command -v incus || true)"
+  fi
+fi
+
 # Incus 7.0 LTS comes from Debian's backports, and the pin takes nothing else
 # from there (#317). The source is written only where the host has none: Debian's
 # cloud images bring it. apt names a source only after its first update.
@@ -324,7 +347,7 @@ if ! grep -qx trixie-backports <<<"$suites"; then
 fi
 $SUDO install -m 644 "$here/host/box-incus.pref" /etc/apt/preferences.d/box-incus.pref
 # With the version, so that apt stops here when backports has no 7.0 any more.
-command -v incus >/dev/null || apt_get install -y 'incus=7.0.*'
+command -v incus >/dev/null || apt_install 'incus=7.0.*'
 have="$(server_version)"
 case "$have" in
   7.0|7.0.*) echo "incus: server $have" ;;
@@ -337,7 +360,12 @@ esac
 # Recommends it, and Debian cloud images skip Recommends — so a fresh host
 # built a bridge with no dnsmasq, and 'box doctor' flagged what nothing had
 # installed. Before the bridge exists, and a no-op once it is there.
-[ -x /usr/sbin/dnsmasq ] || apt_get install -y dnsmasq-base
+[ -x /usr/sbin/dnsmasq ] || apt_install dnsmasq-base
+if [ -e "$box_record" ] && ! grep -qx accounts-done "$box_record"; then
+  # An apt that was cut short has not marked them as dependencies.
+  recorded package | grep -vxE 'incus|dnsmasq-base' | xargs -r $SUDO apt-mark auto >/dev/null || true
+  { new_accounts; echo accounts-done; } | record
+fi
 
 if [ "$(id -u)" -eq 0 ]; then
   # Root needs no group: UID 0 opens /var/lib/incus/unix.socket regardless of
@@ -351,6 +379,7 @@ if [ "$(id -u)" -eq 0 ]; then
   login_user="${SUDO_USER:-}"
   if [ -n "$login_user" ] && [ "$login_user" != root ]; then
     if [[ " $(id -nG "$login_user") " != *" incus-admin "* ]]; then
+      echo "group $login_user incus-admin" | record
       usermod -aG incus-admin "$login_user"
       echo "added $login_user to incus-admin — log out and back in for your shell to pick it up"
     fi
@@ -365,6 +394,7 @@ if [ "$(id -u)" -eq 0 ]; then
 # 'id -nG' asks the process what it actually holds, which is what incus checks
 # when it opens /var/lib/incus/unix.socket.
 elif [[ " $(id -nG) " != *" incus-admin "* ]]; then
+  echo "group $(id -nu) incus-admin" | record
   $SUDO usermod -aG incus-admin "$(id -nu)"
   # Then finish the job rather than adjourning it. Exiting 0 here was a
   # success-shaped no-op: no boxnet, no ACL, no box-profile profile, no firewall —
@@ -678,10 +708,14 @@ if incus storage show default >/dev/null 2>&1; then
   fi
 else
   driver=btrfs
-  if ! command -v mkfs.btrfs >/dev/null 2>&1 && ! apt_get install -y btrfs-progs; then
+  if ! command -v mkfs.btrfs >/dev/null 2>&1 && ! apt_install btrfs-progs; then
     echo "storage: btrfs-progs was not installed — falling back to dir, for good (every clone is a full disk copy)" >&2
     driver=dir
   fi
+  [ ! -b "$BOX_STORAGE_SOURCE" ] || echo "disk $BOX_STORAGE_SOURCE" | record
+  { echo "incus-init pool"
+    incus profile device list default 2>/dev/null | grep -qx root || echo "incus-init profile"
+    incus network show incusbr0 >/dev/null 2>&1 || echo "incus-init network"; } | record
   if ! incus admin init --preseed <<PRESEED
 $(pool_block "$driver" "$BOX_STORAGE_SOURCE")
 networks:
@@ -966,6 +1000,7 @@ fi
 # ships it; enabling it here makes the host tier-ready, and costs a host that
 # never grants anyone nothing. Failure is a NOTE, not an error: the admin tier
 # does not depend on it.
+systemctl is-enabled --quiet incus-user.socket 2>/dev/null || echo "enabled incus-user.socket" | record
 $SUDO systemctl enable --now incus-user.socket 2>/dev/null \
   || echo "NOTE: could not enable incus-user.socket — 'box grant' (the restricted tier) needs it; this Incus may not ship incus-user (#74)." >&2
 
