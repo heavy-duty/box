@@ -394,6 +394,12 @@ jobs:
       - name: new VMs come up, three at once, ten times
         shell: bash test/debian-ctr.sh run {0}
         run: bash /opt/box/current/drill/parallel-new.sh 10 3
+      - name: a VM clone without name lookups is ready as fast (#320)
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          box new --name golden --vm --cpu 2 --memory 2GiB
+          bash /opt/box/current/drill/clone-offline.sh golden
+          box rm golden --force
       - name: what the boxes that failed left behind
         if: failure()
         shell: bash test/debian-ctr.sh run {0}
