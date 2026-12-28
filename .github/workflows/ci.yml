@@ -464,6 +464,8 @@ jobs:
         run: |
           uname -r; grep -m1 'model name' /proc/cpuinfo; ls -l /dev/kvm /dev/vhost-vsock || true
           dmesg | tail -n 60
+          # An Incus that crashed says so here and nowhere else.
+          journalctl -u incus.service --no-pager -o short-precise | grep -vE 'level=(info|debug)' | tail -n 400
           grep -H '^accel' /var/tmp/box-forensics-*/qemu.conf || true
           for f in /var/tmp/box-forensics-*/*; do
             if [ -f "$f" ]; then echo "=== $f"; tail -n 80 "$f"; fi
