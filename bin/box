@@ -257,6 +257,7 @@ CMDS=(
   "incus^<box> -- <args...>^box^Escape hatch: run any incus command against a box^fn:cmd_incus^"
   "doctor^[--fix | --pin-dns]^^Is this host fit to mint boxes? Diagnose the daemon, network, DNS, isolation^fn:cmd_doctor^"
   "setup-host^^^One-time host setup: Incus, the boxnet stack, the profile, the firewall^fn:cmd_setup_host^"
+  "updates^[show | on | off | now [--force]]^^Admin: this host's nightly updates of Incus, which wait for open sessions^fn:cmd_updates^"
   "grant^[--service [--share GROUP|--unshare]] [--pool NAME --pool-size SIZE] [--memory SIZE] [--cpu N] [--instances N] <user>^^Admin: give a host user (or a service, --service) the restricted tier — their own boxes, on the hardened boxnet^fn:cmd_grant^"
   "revoke^<user> [--purge [--purge-pool]] [--force]^^Admin: take the restricted tier back (--purge also deletes their boxes)^fn:cmd_revoke^"
   "teardown-host^[--purge-incus]^^Remove the box host stack (both name generations)^fn:cmd_teardown_host^"
@@ -397,6 +398,7 @@ EXIT STATUS
   1  it went wrong (Incus failed, no such box, aborted at a prompt)
   2  you asked wrong (unknown command, bad flag, destructive act without --force)
   3, 4  'box wait-ready' only: not ready in time; stopped or failed
+  3     'box updates now' too: a session is open, so the build waits
 
 THE MODEL
   A box carries NO credentials — and a fresh box carries no tooling to hold
@@ -1105,6 +1107,32 @@ then hands individual users the restricted tier with 'box grant <user>' —
 their own boxes, on this same hardened network, seeing nobody else's.
 EOF
 ;;
+    updates) cat <<'EOF'
+This host updates Incus by itself, within 7.0, once a night. Boxes keep running
+through an update, but an install restarts Incus, and that ends every open
+'box shell' and 'box exec'. So a new build waits for the first night on which
+none is open, in any project. One that has waited 7 days is a problem in
+'box doctor'.
+
+  box updates               on or off, the last run and how it ended, and the
+                            build that waits, if one does
+  box updates off           no nightly update; 'box setup-host' leaves it off
+  box updates on            nightly again; a night missed is made up for within
+                            the hour
+  box updates now           install at once. With a session open it installs
+                            nothing, names the boxes and exits 3
+  box updates now --force   install at once and end the sessions
+
+'on', 'off' and 'now' need root and ask sudo for it. 'now' also works while the
+nightly update is off. It exits 0 when Incus is up to date, 3 when a session is
+open, and with anything else the update failed.
+
+box does not know whether a session works or idles, so it ends none by itself.
+A program that knows stops handing out work, waits for its sessions to end, and
+runs 'box updates now'. A session opened between the look and the install, some
+seconds, still ends.
+EOF
+;;
     grant) cat <<'EOF'
 Give a host user the restricted tier. They get their own Incus project (via
 incus-user), and every box they mint lands on the SAME hardened boxnet as an
@@ -1484,7 +1512,7 @@ booted="" wait_timeout=""
 # be parsed out first, or 'box grant --memory 16GiB' silently loses its cap —
 # the rehearsal caught exactly that. Only a help request is box's.
 case "$cmd" in
-  setup-host|teardown-host|grant|revoke)
+  setup-host|updates|teardown-host|grant|revoke)
     for a in "$@"; do case "$a" in --help|-h) want_help=1 ;; esac; done
     args=("$@"); set -- ;;
 esac
@@ -1525,7 +1553,7 @@ while [ $# -gt 0 ]; do
       if [ "$cmd" = expose ] || [ "$cmd" = socket ]; then args+=("$1"); shift; continue; fi
       # the host verbs delegate their flags to the scripts they wrap;
       # uninstall parses its own (--all, --purge-host) the same way
-      case "$cmd" in setup-host|teardown-host|grant|revoke|uninstall) args+=("$1"); shift; continue ;; esac
+      case "$cmd" in setup-host|updates|teardown-host|grant|revoke|uninstall) args+=("$1"); shift; continue ;; esac
       if [ "$cmd" = exec ] || [ "$cmd" = incus ]; then
         usage_error "unknown option: $1 — a command's own flags go after --, as in '$(synopsis_of "$cmd")'"
       fi
@@ -4354,6 +4382,7 @@ host_script() {   # $1 = script basename under host/
   exec bash "$script" "${args[@]}"
 }
 cmd_setup_host()    { host_script setup-host.sh; }
+cmd_updates()       { host_script box-incus-update.sh; }
 cmd_teardown_host() { host_script teardown-host.sh; }
 cmd_grant()         { host_script grant-user.sh; }
 cmd_revoke()        { host_script revoke-user.sh; }

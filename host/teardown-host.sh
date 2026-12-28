@@ -148,9 +148,10 @@ fi
        If Incus is gone, remove it, then run this again: sudo ip link delete boxnet"
 
 # Boot-persistence units — both generations — and what keeps Incus on 7.0 and
-# updated: the timer with its service, the drop-in, the apt source and the pin
-# (#317).
-incus_files="/etc/systemd/system/box-incus-update.service /etc/systemd/system/box-incus-update.timer
+# updated: the timer with its service, script and state (#323), the drop-in, the
+# apt source and the pin (#317).
+incus_files="/usr/local/sbin/box-incus-update /var/lib/box/incus-update
+  /etc/systemd/system/box-incus-update.service /etc/systemd/system/box-incus-update.timer
   /etc/systemd/system/incus-startup.service.d/box.conf
   /etc/apt/sources.list.d/box-backports.sources /etc/apt/preferences.d/box-incus.pref"
 $SUDO systemctl disable --now box-incus-update.timer 2>/dev/null || true
@@ -163,7 +164,7 @@ $SUDO rm -f $incus_files \
            /etc/systemd/system/box-firewall-early.service /run/box-firewall.lock \
            /etc/systemd/system/nftables.service.d/box.conf \
            /etc/systemd/system/claudebox-firewall.service /usr/local/sbin/claudebox-firewall
-$SUDO rmdir /etc/systemd/system/nftables.service.d /etc/systemd/system/incus-startup.service.d 2>/dev/null || true   # not when it holds others' files
+$SUDO rmdir /etc/systemd/system/nftables.service.d /etc/systemd/system/incus-startup.service.d /var/lib/box 2>/dev/null || true   # not when it holds others' files
 $SUDO systemctl daemon-reload
 
 # What 'box grant --share' wrote: with boxnet gone no tenant has a box left to

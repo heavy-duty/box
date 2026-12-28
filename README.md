@@ -235,19 +235,42 @@ migrate a host, so recreate it.
 From then on the host updates Incus by itself. `box-incus-update.timer` runs
 once a day, between 05:00 and 06:00 (within an hour of the next boot if the host was off then), and installs the newest 7.0 build in backports,
 Incus's own packages and nothing else. Running boxes keep running through it, but
-on a night with a new build Incus restarts: every open `box shell` and `box exec`
-ends, after up to five minutes in which box can change nothing, so a `box new` may
-fail. An update that fails shows in `box
-doctor`, and `journalctl -u box-incus-update` says why. The files are:
+an install restarts Incus, and that ends every open `box shell` and `box exec`. So
+a new build waits for the first night on which none is open, in any project
+([#323](https://github.com/heavy-duty/box/issues/323)). For the half minute or so of
+the install box can change nothing, and a `box new` may fail.
+
+```sh
+box updates               # on or off, the last run and how it ended, the build that waits
+box updates off           # no nightly update; stays off after the next box setup-host
+box updates on
+box updates now           # install at once; with a session open: refused, exit 3, the boxes named
+box updates now --force   # install at once and end the sessions
+```
+
+`box doctor` reports an update that failed, and a build that has waited 7 days.
+`off` it names as a choice, not as a fault. What a night did is in
+`journalctl -u box-incus-update`.
+
+- box does not know whether a session works or idles, so it never ends one by itself.
+  A program that knows stops handing out work, waits for its sessions to end, and
+  runs `box updates now`.
+- A session opened between the look and the restart, some seconds, still ends.
+- **An ended session can look like a finished one**: `box exec` may exit 0, and its
+  command may go on running in the box. Do not read its exit code as the command's
+  after `now --force`.
+- The host that is always busy gets Incus's fixes late, until somebody makes room.
+
+The files are:
 
 - `/etc/apt/preferences.d/box-incus.pref`: Incus only as 7.0, from wherever apt has it.
 - `/etc/apt/sources.list.d/box-backports.sources`: only on a host without backports.
+- `/usr/local/sbin/box-incus-update`: what the timer and `box updates` run.
+- `/var/lib/box/incus-update`: how the last run ended, and the build that waits.
 - `incus-startup.service.d/box.conf` in `/etc/systemd/system`: without it, an update of a busy
   host could shut down every box.
 
-To choose the moment yourself, run `sudo systemctl disable --now
-box-incus-update.timer`. Then nothing updates Incus, and `box doctor` says so,
-until the next `box setup-host` turns it on again. box does not touch the updates of any other package.
+box does not touch the updates of any other package.
 
 Idempotent. Installs Incus and creates the isolation stack: the `boxnet` NAT
 bridge (sibling-name resolution off, resolver pinned to public upstreams —
@@ -791,6 +814,7 @@ box wait-ready <box>         # wait until 'box exec' works; --booted: until it h
 box checkup <box>            # is this guest fit for work? read-only fitness report
 box doctor [--fix|--pin-dns] # is this host fit to mint boxes? diagnose from ground truth
 box setup-host               # one-time host setup: Incus, the boxnet stack, the firewall
+box updates [on|off|now]     # this host's nightly updates of Incus: look, switch, install at once
 box teardown-host [--purge-incus]   # remove the host stack (both name generations), and Incus's updates
 box status                   # deprecated alias for `list`
 box help [<command>]         # full help, or one command's page

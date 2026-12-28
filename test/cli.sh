@@ -7347,7 +7347,10 @@ SHIM
 # Which 'incus' package the host has: Debian's, unless FAKE_INCUS_PKG says otherwise (#317).
 # shellcheck disable=SC2016  # expands in the stub
 printf '#!/bin/sh\n[ "${FAKE_INCUS_PKG:-}" != none ] || exit 1\nprintf %%s "${FAKE_INCUS_PKG:-7.0.2-1~bpo13+1}"\n' > "$SETUPSHIM/dpkg-query"
-chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/sudo" "$SETUPSHIM/lsblk" "$SETUPSHIM/apt-get" "$SETUPSHIM/dpkg-query"
+# How the nightly update of Incus stands before the run (#323).
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\n[ "$*" = "is-enabled box-incus-update.timer" ] || exit 1\necho "${FAKE_UPDATES:-not-found}"\n' > "$SETUPSHIM/systemctl"
+chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/sudo" "$SETUPSHIM/lsblk" "$SETUPSHIM/apt-get" "$SETUPSHIM/dpkg-query" "$SETUPSHIM/systemctl"
 # The host these runs are on: Debian 13, whatever this machine is (#317).
 printf 'ID=debian\nVERSION_ID="13"\n' > "$SETUPSHIM/os-release"
 export BOX_OS_RELEASE="$SETUPSHIM/os-release"
@@ -7698,12 +7701,18 @@ check "setup-host: ...Debian's backports, which this host lacked (#317)" 0 "" \
   installs box-backports.sources /etc/apt/sources.list.d/box-backports.sources
 check "setup-host: ...the guard for running boxes (#317)" 0 "" \
   installs incus-startup-box.conf /etc/systemd/system/incus-startup.service.d/box.conf
-check "setup-host: ...the update (#317)" 0 "" installs box-incus-update.service "box-incus-update.timer /etc/systemd/system/"
+check "setup-host: ...the update (#317)" 0 "" installs box-incus-update.service /etc/systemd/system/
+check "setup-host: ...its timer (#317)" 0 "" installs box-incus-update.timer /etc/systemd/system/
+check "setup-host: ...and what it runs (#323)" 0 "" installs box-incus-update.sh /usr/local/sbin/box-incus-update
 check "setup-host: ...and its timer on (#317)" 0 "" grep -qxF 'sudo systemctl enable --now box-incus-update.timer' "$W317/sudo"
+check "setup-host: updates that are on stay on (#323)" 0 "Host ready" sh317 FAKE_UPDATES=enabled
+check "setup-host: ...really (#323)" 0 "" grep -qxF 'sudo systemctl enable --now box-incus-update.timer' "$W317/sudo"
+check "setup-host: updates that are off stay off, and it says so (#323)" 0 "updates of Incus stay off, as you chose" sh317 FAKE_UPDATES=disabled
+check "setup-host: ...really (#323)" 1 "" grep -q 'enable.*box-incus-update' "$W317/sudo"
 check "setup-host: a host that has backports gets no second source (#317)" 0 "Host ready" sh317 FAKE_SUITES=trixie-backports
 check "setup-host: ...really (#317)" 1 "" grep -q box-backports.sources "$W317/sudo"
 # A host with no Incus: the 'sudo' puts it there when apt is asked for it.
-mkdir "$W317/fresh"; cp "$SETUPSHIM"/{lsblk,apt-get} "$W317/fresh/"
+mkdir "$W317/fresh"; cp "$SETUPSHIM"/{lsblk,apt-get,systemctl} "$W317/fresh/"
 cat > "$W317/fresh/sudo" <<SHIM
 #!/usr/bin/env bash
 case "\$*" in *"apt-get "*"install -y incus=7.0.*") [ -n "\${FAKE_NO_70:-}" ] && exit 100; cp "$SETUPSHIM/incus" "$W317/fresh/" ;; esac
@@ -7736,20 +7745,123 @@ for st in stopping maintenance ""; do
   check "incus-startup: a host that is '${st:-unknown}' shuts its boxes down (#317)" 0 "SHUTDOWN" stops "$st"
 done
 check "incus-startup: ...and it replaces Debian's own command (#317)" 0 "" grep -qxF 'ExecStop=' "$ROOT/host/incus-startup-box.conf"
-# The update, driven: <what 'update' ends with> <what 'install' ends with>.
-updates() { mkdir -p "$W317/apt"; : > "$W317/apt/log"
-  printf '#!/bin/sh\necho "$*" >> "%s"\ncase "$*" in *" update") exit %s ;; *) exit %s ;; esac\n' "$W317/apt/log" "$1" "$2" > "$W317/apt/apt-get"; chmod +x "$W317/apt/apt-get"
-  PATH="$W317/apt:$PATH" sh -c "$(sed -n "/^ExecStart=/,/'\$/p" "$ROOT/host/box-incus-update.service" | sed "s/^ExecStart=\/bin\/sh -c '//;s/'\$//;s/[$][$]/$/g")"; }
-check "update: installs Incus (#317)" 0 "" updates 0 0
-check "update: ...only Incus, and removes nothing (#317)" 0 "" grep -qE 'install -y --no-remove --only-upgrade incus$' "$W317/apt/log"
-check "update: a source that fails is a failure (#317)" 100 "" updates 100 0
-check "update: ...but Incus is updated all the same (#317)" 0 "" grep -q 'only-upgrade incus$' "$W317/apt/log"
-check "update: an install that fails is one too (#317)" 100 "" updates 0 100
+# 'box updates' and the service that runs the same script, driven (#323).
+U="$W317/updates"; mkdir "$U"
+cat > "$U/systemctl" <<'SHIM'
+#!/bin/sh
+echo "systemctl $*" >> "$U/log"
+case "$*" in
+  is-enabled*) echo "${ENABLED:-enabled}" ;;
+  is-active*) echo "${ACTIVE:-active}" ;;
+  *" SubState "*) echo "${SUBSTATE:-dead}" ;;
+  *" Result "*) echo "${RESULT:-success}" ;;
+  *" NextElapse"*) echo "Tue 2026-12-29 05:12:00 UTC" ;;
+esac
+SHIM
+# The host has 7.0.2-1; apt has $NEW, if anything.
+cat > "$U/apt-get" <<'SHIM'
+#!/bin/sh
+echo "apt-get $*" >> "$U/log"
+case "$*" in
+  *" update") exit "${UPDATE:-0}" ;;
+  *" -s "*) [ -z "${NEW:-}" ] || printf 'Inst incus-base [7.0.2-1] (9 x [amd64])\nInst incus [7.0.2-1] (%s Debian:13 [amd64])\nConf incus (%s x)\n' "$NEW" "$NEW" ;;
+  *" --download-only "*) exit "${DOWNLOAD:-0}" ;;
+  *) [ -z "${SLOW:-}" ] || { kill -TERM "$PPID"; sleep 0.3; }
+     [ "${INSTALL:-0}" = 0 ] || exit "$INSTALL"; echo "$NEW" > "$U/version"; echo installed >> "$U/log" ;;
+esac
+SHIM
+# shellcheck disable=SC2016  # expands in the stubs
+{
+printf '#!/bin/sh\ncat "$U/version"\n' > "$U/dpkg-query"
+printf '#!/bin/sh\necho "sleep $*" >> "$U/log"\n[ -z "${SHORT:-}" ] || rm -f "$U/ops"\n' > "$U/sleep"
+printf '#!/bin/sh\necho "incus $*" >> "$U/log"\n[ -z "${MUTE:-}" ] || exit 1\ncat "$U/ops" 2>/dev/null || echo "[]"\n' > "$U/incus"
+printf '#!/bin/sh\necho "sudo $*" >> "$U/log"\n' > "$U/sudo"
+printf '#!/bin/sh\necho "${FAKE_UID:-0}"\n' > "$U/id"
+}
+chmod +x "$U"/*
+fresh323() { rm -f "$U/ops" "$U/state"; echo 7.0.2-1 > "$U/version"; : > "$U/log"; }
+upd() { local v=(); while [[ "${1:-}" == *=* ]]; do v+=("$1"); shift; done; : > "$U/log"
+  env U="$U" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" "${v[@]}" bash "$BOX" updates "$@" 2>&1; }
+op() {   # op <description> <status> <instance> [<word of the command>], as Incus 7.0.2 prints it
+  printf -- '- id: ed147255\n  class: websocket\n  description: %s\n  status: %s\n  status_code: 103\n  resources:\n    instances:\n      - /1.0/instances/%s\n  metadata:\n    command:\n      - bash\n      - %s\n  may_cancel: true\n  err: ""\n' "$1" "$2" "$3" "${4:--l}"; }
+did() { grep -qx installed "$U/log"; }
+kept() { ! did; }
+
+fresh323; check "updates: nothing new (#323)" 0 "Incus 7.0.2-1 is the newest build" upd now
+check "updates: ...is remembered (#323)" 0 "nothing new" upd
+check "updates: ...and no session is asked for (#323)" 1 "" grep -q '^incus' <(upd now; cat "$U/log")
+fresh323; check "updates: a new build is installed when no session is open (#323)" 0 "Incus 7.0.3-1 is installed" upd NEW=7.0.3-1 now
+check "updates: ...only Incus, and nothing is removed (#317)" 0 "" grep -qE 'install -y --no-remove --only-upgrade incus$' "$U/log"
+order() { grep -oE ' update$|--download-only|operation list local: --all-projects|^installed$' "$U/log" | uniq | paste -sd' ' | xargs; }
+check "updates: ...downloaded first, then the look, then the install (#323)" 0 \
+  "update --download-only operation list local: --all-projects installed operation list local: --all-projects" order
+check "updates: ...and an earlier failure is over (#323)" 0 "" grep -q 'systemctl reset-failed box-incus-update.service' "$U/log"
+check "updates: ...and it is remembered (#323)" 0 "installed 7.0.3-1" upd
+for o in "Executing command" "Showing console"; do for st in Running Pending; do
+  fresh323; op "$o" $st 'ci?project=user-1001' > "$U/ops"
+  check "updates: a session makes a build wait: $o, $st (#323)" 3 "ci (project user-1001)" upd NEW=7.0.3-1 now
+  check "updates: ...really (#323)" 0 "" kept
+done; done
+check "updates: ...which is no failure (#323)" 1 "" grep -q problem <(upd)
+check "updates: ...and shows as a build that waits (#323)" 0 "waiting:  7.0.3-1, since 20" upd
+check "updates: --force installs all the same (#323)" 0 "is installed" upd NEW=7.0.3-1 now --force
+check "updates: ...without asking who is there (#323)" 0 "1" grep -c '^incus' "$U/log"
+check "updates: ...and nothing waits any more (#323)" 1 "" grep -q waiting <(upd)
+fresh323; { op "Executing command" Running web; op "Executing command" Running 'ci?project=lab'; op "Executing command" Running web; } > "$U/ops"
+check "updates: every box with a session is named, once (#323)" 0 "ci (project lab) web" bash -c 'grep "^  " | xargs' < <(upd NEW=7.0.3-1 now)
+fresh323; { op "Executing command" Success web; op "Snapshotting instance" Running web $'|-\n        x\n        description: Executing command\n        status: Running'; } > "$U/ops"
+check "updates: a session that ended, other work, or words in a command are none (#323)" 0 "is installed" upd NEW=7.0.3-1 now
+fresh323; op "Executing command" Running web > "$U/ops"
+check "updates: a short call of box's own does not cost a night (#323)" 0 "is installed" upd NEW=7.0.3-1 SHORT=1 now
+fresh323; check "updates: an Incus that does not answer is not 'no sessions' (#323)" 1 "does not say which sessions are open" upd NEW=7.0.3-1 MUTE=1 now
+check "updates: ...nothing is installed (#323)" 0 "" kept
+check "updates: ...and that is a failure (#323)" 0 "problem: the last Incus update failed" upd
+fresh323; check "updates: a source that fails is a failure (#317)" 100 "could not read every package source" upd UPDATE=100 NEW=7.0.3-1 now
+check "updates: ...but Incus is updated all the same (#317)" 0 "" did
+check "updates: ...and the problem named is the source, not Incus (#323)" 0 "could not read every package source: installed 7.0.3-1" upd
+check "updates: ...once, though the unit failed too (#323)" 0 "1" grep -c '^problem' <(upd RESULT=exit-code)
+fresh323; op "Executing command" Running web > "$U/ops"
+check "updates: ...with a session open it waits like any other night (#323)" 3 "web" upd UPDATE=100 NEW=7.0.3-1 now
+check "updates: ...and the source is still a problem (#323)" 0 "could not read every package source: Incus 7.0.3-1 waits" upd
+for v in DOWNLOAD INSTALL; do
+  fresh323; check "updates: an install that fails is a failure: $v (#317)" 100 "" upd $v=100 NEW=7.0.3-1 now
+  check "updates: ...also after a boot, when systemd has forgotten it: $v (#323)" 0 "problem: the last Incus update failed" upd
+done
+fresh323; check "updates: a stop lets a running install finish (#323)" 0 "is installed" upd NEW=7.0.3-1 SLOW=1 now
+wait323() { echo "waiting $(( $(date +%s) - $1 * 86400 - 60 )) 7.0.3-1" > "$U/state"; }
+fresh323; wait323 6; check "updates: six days of waiting are no problem (#323)" 1 "" grep -q problem <(upd)
+wait323 7; check "updates: seven are (#323)" 0 "problem: Incus 7.0.3-1 has waited 7 days" upd
+op "Executing command" Running web > "$U/ops"; upd NEW=7.0.4-1 now >/dev/null
+check "updates: ...and a newer build does not start them anew (#323)" 0 "problem: Incus 7.0.4-1 has waited 7 days" upd
+check "updates: ...but off is a choice, and no problem (#323)" 1 "" grep -q problem <(upd ENABLED=disabled ACTIVE=inactive RESULT=exit-code)
+check "updates: ...named as one (#323)" 0 "off, by choice" upd ENABLED=disabled ACTIVE=inactive
+echo 7.0.4-1 > "$U/version"; check "updates: a build that came in another way does not wait (#323)" 1 "" grep -qE 'waiting|problem' <(upd)
+fresh323; check "updates: off (#323)" 0 "Incus updates are off" upd off
+check "updates: ...turns the timer off (#323)" 0 "" grep -qx 'systemctl disable --now box-incus-update.timer' "$U/log"
+check "updates: ...and touches no running update (#323)" 1 "" grep -q 'systemctl stop' "$U/log"
+upd SUBSTATE=auto-restart off >/dev/null; check "updates: ...but ends the retries of a failed one (#323)" 0 "" grep -qx 'systemctl stop box-incus-update.service' "$U/log"
+check "updates: on (#323)" 0 "Incus updates are on" upd on
+check "updates: ...turns the timer on (#323)" 0 "" grep -qx 'systemctl enable --now box-incus-update.timer' "$U/log"
+for v in on off now; do
+  check "updates: $v asks for root (#323)" 0 "" upd FAKE_UID=1000 $v
+  check "updates: ...through sudo, with nothing done before: $v (#323)" 0 "sudo -- bash $ROOT/host/box-incus-update.sh $v" cat "$U/log"
+  check "updates: $v on a host without the timer names setup-host (#323)" 1 "box setup-host" upd ENABLED=not-found $v
+done
+upd FAKE_UID=1000 now --force >/dev/null; check "updates: ...--force goes along (#323)" 0 "now --force" cat "$U/log"
+check "updates: anybody may look (#323)" 0 "updates:  on" upd FAKE_UID=1000 show
+for a in "maybe" "on --force" "now --forse" "now now"; do
+  # shellcheck disable=SC2086  # words
+  check "updates: refuses '$a' (#323)" 2 "usage: box updates" upd $a
+done
+check "updates: the service runs the same script (#323)" 0 "" grep -qx 'ExecStart=/usr/local/sbin/box-incus-update now' "$ROOT/host/box-incus-update.service"
+check "updates: ...and a night that waits is no failure to it (#323)" 0 "" grep -qx 'SuccessExitStatus=3' "$ROOT/host/box-incus-update.service"
+check "updates: ...nor does a broken source mean tries without end (#323)" 0 "" grep -qx 'StartLimitBurst=4' "$ROOT/host/box-incus-update.service"
 # shellcheck disable=SC2016  # expands in the child shell
 check "pin: the five Incus packages, 7.0 only (#317)" 0 "" bash -c '
   grep -qxF "Package: incus incus-agent incus-base incus-client incus-extra" "$1" && grep -qxF "Pin: version 7.0.*" "$1" && grep -qxF "Pin-Priority: 990" "$1"' _ "$ROOT/host/box-incus.pref"
 for f in /etc/apt/sources.list.d/box-backports.sources /etc/apt/preferences.d/box-incus.pref \
          /etc/systemd/system/box-incus-update.service /etc/systemd/system/box-incus-update.timer \
+         /usr/local/sbin/box-incus-update /var/lib/box/incus-update \
          /etc/systemd/system/incus-startup.service.d/box.conf; do
   check "teardown-host: removes $f (#317)" 0 "" grep -qF "$f" "$ROOT/host/teardown-host.sh"
 done
@@ -9117,7 +9229,7 @@ chmod +x "$DOCSHIM/sysctl" "$DOCSHIM/ufw" "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DO
 
 rundoctor() { # rundoctor <state-dir> [--fix] — the real doctor, under shims
   local state="$1"; shift
-  env FAKE_NET_STATE="$state" FAKE_BOXNET_SHOW="${DOC_SHOW:-}" \
+  env BOX_UPDATE_STATE="${BOX_UPDATE_STATE:-/nonexistent}" FAKE_NET_STATE="$state" FAKE_BOXNET_SHOW="${DOC_SHOW:-}" \
       FAKE_IP4_ROUTES="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" \
       FAKE_IP4_BOXNET="${DOC_LIVE-5: boxnet    inet 10.88.0.1/24 scope global boxnet}" \
       NO_COLOR=1 FAKE_UID=1000 PATH="$DOCSHIM:$SHIMDIR:$PATH" \
@@ -9433,8 +9545,16 @@ check "doctor: ...and so is one that does not say (#317)" 1 "of a version it doe
 docverres() { ( export BOX_TIER=restricted; docver 6.0.4 rundoctor ) }
 check "doctor: ...also on the restricted tier (#317)" 1 "the Incus server is 6.0.4" docverres
 docunit() { ( export FAKE_DOC_UNIT="$1"; rundoctor "$D229" ) }
-check "doctor: Incus's daily update is on (#317)" 0 "box-incus-update.timer is active" rundoctor "$D229"
-check "doctor: ...and off is a problem (#317)" 1 "so Incus gets no updates" docunit "is-active box-incus-update.timer inactive"
+check "doctor: Incus's nightly update is on (#317)" 0 "OK    updates:  on" rundoctor "$D229"
+docoff() { docunit "is-enabled box-incus-update.timer disabled"; }
+check "doctor: ...and off by 'box updates off' is a choice, no problem (#323)" 0 "updates:  off, by choice" docoff
+docupdate() { ( echo "$1" > "$D229/updates"; export BOX_UPDATE_STATE="$D229/updates"; rundoctor "$D229" ) }
+check "doctor: a build that has waited 7 days is a problem, with what to do (#323)" 1 "fix: box updates now" docupdate "waiting 1700000000 99.0"
+check "doctor: ...one (#323)" 1 "1 problem(s)" docupdate "waiting 1700000000 99.0"
+check "doctor: a failed update is one also after a boot (#323)" 1 "DIRTY the last Incus update failed" docupdate "last 1700000000 failed"
+check "doctor: ...and a source of somebody else's is named as that (#323)" 1 "DIRTY the last Incus update could not read every package source" \
+  docupdate "last 1700000000 failed to read a package source (nothing new)"
+check "doctor: a timer that is on and does not run is a problem (#317)" 1 "so Incus gets no updates" docunit "is-active box-incus-update.timer inactive"
 check "doctor: ...and so is an update that failed (#317)" 1 "the last Incus update failed" \
   docunit "show box-incus-update.service exit-code"
 docres()    { ( BOX_TIER=restricted; export BOX_TIER; rundoctor "$D229" ) }

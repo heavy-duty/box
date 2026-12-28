@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# box updates [show | on | off | now [--force]]: this host's updates of Incus (#323).
+# setup-host puts it at /usr/local/sbin/box-incus-update, where the nightly
+# service runs the same 'now' that an admin does: one way to install, not two.
+#
+# 'now' exits 0 when Incus is up to date, 3 when open sessions made it wait (which
+# is no failure for the service), and anything else when the update failed.
+set -euo pipefail
+export LC_ALL=C   # apt's and systemd's words are read below
+
+timer=box-incus-update.timer; service=box-incus-update.service
+state="${BOX_UPDATE_STATE:-/var/lib/box/incus-update}"   # "last <epoch> <how it ended>", "waiting <epoch> <version>"
+
+usage() { echo "usage: box updates [show | on | off | now [--force]]" >&2; exit 2; }
+die() { echo "box updates: $1" >&2; exit 1; }
+
+force=""
+case "$#:$*" in
+  0:|1:show) verb=show ;;
+  1:on|1:off|1:now) verb="$1" ;;
+  "2:now --force"|"2:--force now") verb=now; force=1 ;;
+  *) usage ;;
+esac
+
+unit_is() { systemctl "is-$1" "$timer" 2>/dev/null || true; }
+unit() { systemctl show -P "$1" "$2" 2>/dev/null || true; }
+installed() { dpkg-query -W -f '${Version}' incus 2>/dev/null || true; }
+day() { date -d "@$1" '+%F %H:%M'; }
+
+# The build that waits, as "<epoch> <version>". What is installed decides, so one
+# that came in another way (apt upgrade) does not wait any more.
+waiting() {
+  local since version
+  read -r since version < <(sed -n 's/^waiting //p' "$state" 2>/dev/null) || return 0
+  ! dpkg --compare-versions "$version" gt "$(installed)" || echo "$since $version"
+}
+
+# 'box doctor' prints these lines too: "problem:" is a fault there, "fix:" its remedy.
+show() {
+  local enabled active last when how since version days
+  enabled="$(unit_is enabled)"; active="$(unit_is active)"
+  last="$(sed -n 's/^last //p' "$state" 2>/dev/null)" || true
+  case "$enabled" in
+    disabled) echo "updates:  off, by choice: nothing updates Incus (turn them on: box updates on)" ;;
+    enabled)  echo "updates:  on, every night; next: $(unit NextElapseUSecRealtime "$timer")" ;;
+  esac
+  if [ -n "$last" ]; then read -r when how <<<"$last"; echo "last run: $(day "$when"), $how"
+  else echo "last run: none yet"; fi
+  echo "Incus:    $(installed)"
+  read -r since version <<<"$(waiting)"
+  [ -z "$since" ] || echo "waiting:  $version, since $(day "$since")"
+
+  [ "$enabled" != disabled ] || return 0
+  if [ "$enabled" != enabled ]; then
+    echo "problem: $timer is ${enabled:-not there}, so Incus gets no updates"
+    echo "fix: box setup-host"
+  elif [ "$active" != active ]; then
+    echo "problem: $timer is ${active:-not active}, so Incus gets no updates"
+    echo "fix: box updates on"
+  fi
+  # Result, not is-failed: between two tries the unit is 'activating'.
+  # And it is 'success' again during a retry and after a boot: the file knows better.
+  if [[ "${how:-}" == "failed to read"* ]]; then
+    echo "problem: the last Incus update could not read every package source: ${how##*(}" | tr -d ')'
+    echo "fix: box updates now   (it shows which)"
+  elif [ "$(unit Result "$service")" != success ] || [ "${how:-}" = failed ]; then
+    echo "problem: the last Incus update failed"
+    echo "fix: box updates now   (it shows why; the night's own words: journalctl -u box-incus-update)"
+  fi
+  [ -n "$since" ] || return 0
+  days=$(( ($(date +%s) - since) / 86400 ))
+  if [ "$days" -ge 7 ]; then
+    echo "problem: Incus $version has waited $days days for a night without an open session"
+    echo "fix: box updates now   (it names the boxes; end their sessions first, or add --force)"
+  fi
+}
+
+# The boxes with an open 'box shell', 'box exec' or console, in every project, one a
+# line. No answer is a failure and not "none".
+sessions() {
+  local ops
+  ops="$(timeout -k 5 60 incus operation list local: --all-projects --format yaml </dev/null)" || return 1
+  # By indentation: what stands under metadata, the session's own command, is deeper.
+  awk '
+    function done() { if (open && live) print name; open = live = 0; name = "a box that Incus does not name" }
+    /^- /                { done() }
+    /^(- |  )[a-z_]+:/   { part = substr($0, 3); sub(/:.*/, "", part) }
+    /^(- |  )description: (Executing command|Showing console)$/ { open = 1 }
+    /^(- |  )status: (Running|Pending)$/ { live = 1 }
+    part == "resources" && /- \/1.0\/instances\// {
+      name = $0; sub(/.*\/instances\//, "", name)
+      if (sub(/\?project=/, " (project ", name)) name = name ")" }
+    END { done() }' <<<"$ops" | sort -u
+}
+
+apt() {
+  env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 "$@"
+}
+# Only incus, and through it the Incus packages of the same build. A changed file
+# under /etc keeps the operator's version, and nothing is ever removed.
+apt_incus() {
+  apt -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" install -y --no-remove --only-upgrade incus
+}
+
+how=failed; new=""; installing=""; stopping=""   # what 'now' has found out so far
+record() {
+  local since version
+  read -r since version <<<"$(waiting)"
+  [ -z "$new" ] || version="$new"   # a newer build does not start the wait anew
+  mkdir -p "$(dirname "$state")"
+  { echo "last $(date +%s) $how"
+    ! dpkg --compare-versions "${version:-0}" gt "$(installed)" || echo "waiting ${since:-$(date +%s)} $version"
+  } > "$state.new"
+  mv "$state.new" "$state"
+}
+
+# A stop, as at a shutdown. Bash runs this when the command it waits for has ended, so
+# a running install is finished first; the service lets it.
+stop() { stopping=1; [ -n "$installing" ] || { how="stopped before an install"; exit 143; }; }
+
+now() {
+  local plan open try source=0
+  trap record EXIT; trap stop TERM
+  # A source that cannot be read is a failure, but the install goes on: it may be
+  # somebody else's (#317).
+  apt -o APT::Update::Error-Mode=any update || source=$?
+  plan="$(apt_incus -s)"
+  if ! grep -qE '^(Inst|Conf|Remv) ' <<<"$plan"; then
+    new="$(installed)"; how="nothing new"
+    echo "Incus $new is the newest build."
+  else
+    new="$(sed -nE 's/^(Inst|Conf) incus (\[[^]]*\] )?\(([^ )]+).*/\3/p' <<<"$plan" | head -n 1)"
+    # Before the look at the sessions, so that little time is between that and the install.
+    apt_incus --download-only
+    if [ -z "$force" ]; then
+      # Up to 20 seconds, for box's own short calls look the same as a session.
+      for try in 1 2 3 4 5; do
+        [ "$try" = 1 ] || sleep 5
+        open="$(sessions)" || die "Incus does not say which sessions are open, so $new was not installed. --force installs without asking"
+        [ -n "$open" ] || break
+      done
+      if [ -n "$open" ]; then
+        how="waited, a session was open"
+        [ "$source" -eq 0 ] || how="failed to read a package source (Incus $new waits, a session was open)"
+        { echo "box updates: Incus $new waits. Its install would end the open sessions of:"
+          echo "  ${open//$'\n'/$'\n'  }"
+          echo "The first night without a session installs it. At once, whatever is open: box updates now --force"; } >&2
+        exit 3
+      fi
+    fi
+    installing=1; apt_incus
+    # The package's scripts do not say when the daemon stayed down.
+    [ -n "$stopping" ] || sessions >/dev/null || die "Incus $new is installed, but does not answer. See: journalctl -u incus"
+    how="installed $new"; echo "Incus $new is installed."
+  fi
+  if [ "$source" -ne 0 ]; then
+    how="failed to read a package source ($how)"
+    echo "box updates: apt could not read every package source, see above" >&2
+    exit "$source"
+  fi
+  # The failure of an earlier night is over, too.
+  systemctl reset-failed "$service" 2>/dev/null || true
+}
+
+[ "$verb" != show ] || { show; exit 0; }
+[ "$(id -u)" -eq 0 ] || exec sudo -- bash "$0" "$verb" ${force:+--force}
+[ "$(unit_is enabled)" != not-found ] || die "this host has no nightly update yet: box setup-host"
+case "$verb" in
+  on) systemctl enable --now "$timer"; echo "Incus updates are on." ;;
+  off)
+    systemctl disable --now "$timer"
+    # A try that failed would come back in ten minutes. A running one ends by itself.
+    [ "$(unit SubState "$service")" != auto-restart ] || systemctl stop "$service"
+    echo "Incus updates are off, also after the next 'box setup-host'. By hand: box updates now" ;;
+  now) now ;;
+esac

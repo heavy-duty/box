@@ -930,12 +930,20 @@ $SUDO install -m 644 "$here/host/box-firewall.service" \
 # nftables is on every host by now, on or off; this makes it call the two (#312).
 $SUDO install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
 # Incus updates itself, within 7.0 and nothing but Incus, and boxes keep running
-# through it (#317).
-$SUDO install -m 644 "$here/host/box-incus-update.service" \
-  "$here/host/box-incus-update.timer" /etc/systemd/system/
+# through it (#317). It waits for open sessions (#323).
+$SUDO install -m 755 "$here/host/box-incus-update.sh" /usr/local/sbin/box-incus-update
+$SUDO install -m 644 "$here/host/box-incus-update.service" /etc/systemd/system/
 $SUDO install -D -m 644 "$here/host/incus-startup-box.conf" /etc/systemd/system/incus-startup.service.d/box.conf
 $SUDO systemctl daemon-reload
-$SUDO systemctl enable --now box-incus-update.timer
+# A timer that is there and disabled is the choice of 'box updates off', and stays
+# (#323). So nothing may come between a new one and its enable.
+updates="$(systemctl is-enabled box-incus-update.timer 2>/dev/null)" || true
+$SUDO install -m 644 "$here/host/box-incus-update.timer" /etc/systemd/system/
+if [ "$updates" = disabled ]; then
+  echo "NOTE: updates of Incus stay off, as you chose. Turn them on: box updates on"
+else
+  $SUDO systemctl enable --now box-incus-update.timer
+fi
 $SUDO systemctl enable box-firewall.service box-firewall-early.service
 # RESTART, not 'enable --now'. The unit is RemainAfterExit, so once it has run
 # it stays "active" forever — and 'enable --now' does nothing to an active unit.

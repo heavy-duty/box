@@ -588,20 +588,17 @@ if [ "$FRESH" = 0 ]; then
 fi
 
 if [ "$FRESH" = 0 ]; then
-  head_ "Incus — its daily update within 7.0 (#317)"
-  is="$(systemctl is-active box-incus-update.timer 2>/dev/null)" || true
-  if [ "$is" = active ]; then
-    ok "box-incus-update.timer is active"
-  else
-    no "box-incus-update.timer is ${is:-not active}, so Incus gets no updates"
-    inf "fix:  box setup-host"
-  fi
-  # Result, not is-failed: between two tries the unit is 'activating'.
-  if [ "$(systemctl show -P Result box-incus-update.service 2>/dev/null)" != success ]; then
-    no "the last Incus update failed"
-    inf "see:  journalctl -u box-incus-update"
-    inf "then: sudo systemctl start box-incus-update"
-  fi
+  head_ "Incus — its nightly update within 7.0 (#317, #323)"
+  # What 'box updates' says, so that the two cannot disagree. Off is a choice there.
+  updates="$(bash "$(dirname "$0")/../host/box-incus-update.sh" show)" && [ -n "$updates" ] ||
+    no "cannot read the state of the updates of Incus (see why: box updates)"
+  while IFS= read -r line; do
+    case "$line" in
+      "problem: "*) no "${line#problem: }" ;;
+      "updates:  on"*) ok "$line" ;;
+      ?*) inf "$line" ;;
+    esac
+  done <<<"$updates"
 fi
 
 # The UFW blind spot: the ACL check further down compares the ACL's carve-out
