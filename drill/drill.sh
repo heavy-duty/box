@@ -59,8 +59,9 @@
 #      chrony, skew, no tenant, root entry, /tmp, no swap, drop-ins, cp.    [17]
 #   C. Isolation baseline — does the trust boundary actually hold?
 #      (#15 section A)                                                     [12]
-#   E. The doors — box expose, opened and shut (#55), and the ways from a
-#      box to a program on the host: a unix socket, vsock (#309).          [9]
+#   E. The doors — box expose, a private door to a box's port (#324), and
+#      the ways from a box to a program on the host: a unix socket, vsock
+#      (#309).                                                            [11]
 #   X. A box that has been used goes out with box export and comes back, twice,
 #      as a VM and as a container (#334).                                  [2]
 #   D. The isolation contract, STATED — not rehearsed. What it used to apply
@@ -175,7 +176,7 @@ while [ $# -gt 0 ]; do
     # tool asked directly for its phases answered with four of eight. The whole
     # list is inside the window now, and test/cli.sh asserts that by driving
     # --help against the ledger's own keys rather than against a fixed string.
-    -h|--help) sed -n '2,71p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,72p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "drill: unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -295,7 +296,7 @@ declare -A PHASE_EXPECT=(
             # ENOSPC + no swap + no converger + --autostart + restart + drop-in 2 + box cp 3 (#278)
   [C]=12    # C1–C7, plus archive-is-up, the peer clone, what a clone is: its
             # boots and its identity (#311), and one without name lookups (#320)
-  [E]=9     # box expose: add, list, info, the door, per-port, remove, shut;
+  [E]=11    # box expose: the nine lines of drill/door.sh (#324);
             # a container's host socket and a VM's vsock (#309)
   [X]=2     # export and import of a used box: the VM and a container (#334)
   [D]=0     # D states the settled contract; it judges only a failed baseline
@@ -2332,69 +2333,21 @@ else
 fi
 
 # ===========================================================================
-phase E "E. The doors — box expose (#55), and from a box to the host (#309)"
+phase E "E. The doors — box expose (#324), and from a box to the host (#309)"
 # ===========================================================================
-# archive is a running box. Start a DETACHED listener on 0.0.0.0 inside it,
-# expose the port, and prove the door works from the HOST's loopback. Then
-# prove removing it closes the door, and that a NON-exposed port still obeys
-# the ingress drop — the feature must not globally weaken A7.
-#
-# python3, not node (#214). The listener used to be four lines of node,
-# available because the box had been converged into an agent box; box converges
-# nothing now, so this phase would have died on a missing interpreter. python3
-# is on the guest unconditionally — cloud-init is written in it, so a cloud
-# image that boots has it — and 'http.server' serves the response body out of
-# a file, which is what the probe below greps for.
-EP=8091; EHP=18091
-srv="$(mktemp)"
-printf 'box-expose-ok\n' >"$srv"
-if incus file push "$srv" archive/tmp/expose-www/index.html --create-dirs >/dev/null 2>&1; then
-  rm -f "$srv"
-  # Detached: setsid + all fds redirected so 'incus exec' returns at once and
-  # nothing holds its stdout (trap 2/3). The listener outlives the exec.
-  timeout -k 5 20 incus exec archive -- sh -c "setsid python3 -m http.server $EP --bind 0.0.0.0 --directory /tmp/expose-www >/tmp/srv.log 2>&1 </dev/null &" </dev/null
-  sleep 3
-  xlog="$(mktemp)"
-  if box expose archive "$EP" "$EHP" >"$xlog" 2>&1; then
-    ok "box expose archive $EP $EHP — the device was added"
-    box expose archive --list 2>/dev/null | grep -q "$EP" \
-      && ok "expose --list shows the open door" || no "expose --list does not show the exposure"
-    box info archive 2>/dev/null | grep -qi "$EP" \
-      && ok "box info surfaces the exposure (a box with a hole says so)" \
-      || { note "box info does not mention the exposure (nice-to-have)"
-           skipped E 1 "box info does not surface the exposure — recorded as a NOTE, so E owes one verdict less"; }
-    # THE test: does the host's loopback reach the box's server?
-    sleep 2
-    if curl -sS -m 6 "http://127.0.0.1:$EHP" 2>/dev/null | grep -q box-expose-ok; then
-      ok "127.0.0.1:$EHP reaches the box's server — the door WORKS"
-    else
-      no "127.0.0.1:$EHP does NOT reach the box — the proxy/ACL mechanism needs work (#55)"
-      inf "srv.log inside the box: $(in_box archive cat /tmp/srv.log 2>/dev/null | tail -2 | tr '\n' ' ')"
-    fi
-    # A NON-exposed port must still be dropped — the feature is per-port, not a
-    # global ingress opening.
-    nemsg="$(curl -sS -m 5 -o /dev/null "http://$ARCH_IP:9099" 2>&1)"
-    printf '%s' "$nemsg" | grep -q 'Connection refused' \
-      && no "a non-exposed port answered on the box — expose opened ingress too wide" \
-      || ok "a non-exposed port is still dropped — expose is per-port, A7 survives"
-    # Close it, and confirm the door shuts.
-    box expose archive --remove "$EP" >/dev/null 2>&1 && ok "box expose --remove closed the device" || no "expose --remove failed"
-    sleep 2
-    curl -sS -m 5 -o /dev/null "http://127.0.0.1:$EHP" 2>/dev/null \
-      && no "the host still reaches the box after --remove — the door did not shut" \
-      || ok "after --remove, 127.0.0.1:$EHP is dead — the door shut"
-  else
-    no "box expose failed to add the device"
-    inf "what box and incus actually said:"
-    sed 's/^/          /' "$xlog" 2>/dev/null
-    rm -f "$srv" 2>/dev/null
-  fi
-  rm -f "$xlog" 2>/dev/null
-  timeout -k 5 15 incus exec archive -- pkill -f 'http.server' </dev/null >/dev/null 2>&1
+# archive is a running box. drill/door.sh measures the door from both sides; the
+# rehearsal and CI run the same file for the users that this drill does not have.
+elog="$(mktemp)"
+timeout -k 30 900 bash "$CHECKOUT/drill/door.sh" archive >"$elog" 2>&1
+while IFS= read -r line; do
+  case "$line" in "ok "*) ok "${line#ok }" ;; "no "*) no "${line#no }" ;; *) inf "$line" ;; esac
+done <"$elog"
+if grep -q '^ok ' "$elog" && ! grep -q '^no ' "$elog"; then
+  aud "A7 with a door open: the ACL, the firewall and the box's config are unchanged"
 else
-  rm -f "$srv"
-  no "could not push the test server into archive — expose phase did not run"
+  aud "A7 with a door open: FAIL — see phase E"
 fi
+rm -f "$elog"
 
 # From a box to a program on this host (#309). A unix socket is for containers, so
 # one is minted for it; vsock is for VMs, and archive is one where there is KVM.

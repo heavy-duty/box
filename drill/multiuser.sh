@@ -19,7 +19,8 @@
 #   b. they can box new / list / exec / snapshot / restore / clone their own box
 #   c. they cannot see another user's boxes
 #   d. the same box name in two projects does not collide
-#   e. box expose refuses for them (daemon-global state)
+#   e. they can open a door to their own box with box expose, and nobody else
+#      can use it (#324)
 #   f. box setup-host / box doctor answer with the honest restricted note
 #   g. their boxes ride boxnet and carry the full isolation contract
 #   h. the private incusbr-<uid> escape hatch is closed (boxnet is the ONLY network)
@@ -116,6 +117,19 @@ blind_to() {   # blind_to <user> <project> <an instance in it>
   incus info "$3" --project "$2" >/dev/null 2>&1 </dev/null || return 1
   ! as_u "$1" incus list --project "$2" --format csv --columns n 2>/dev/null | grep -q . \
     && ! as_u "$1" incus info "$3" --project "$2" >/dev/null 2>&1
+}
+
+# A criterion measured by drill/door.sh, which prints nine verdicts (#324).
+doors() {   # doors <criterion> <box> <user> [<tenant>]
+  local c="$1" line n=0; shift
+  while IFS= read -r line; do
+    case "$line" in
+      "ok "*) n=$((n + 1)); ok "($c) ${line#ok }" ;;
+      "no "*) n=$((n + 1)); no "($c) ${line#no }" ;;
+      *) inf "$line" ;;
+    esac
+  done < <(timeout -k 30 900 bash "$(dirname "$0")/door.sh" "$@" 2>&1 </dev/null)
+  [ "$n" -eq 9 ] || no "($c) drill/door.sh gave $n verdicts of 9"
 }
 
 # Feed one command to an interactive box entry path without granting it a
@@ -657,11 +671,11 @@ else
   aud "m. raw boxnet attach keeps ACL + nft drop + dns.mode (measured); loses only per-NIC port_isolation — the scoped guarantee in box-design.md"
 fi
 
-phase "e/f. the honest refusals — expose, setup-host, doctor"
-out="$(as_u "$U1" box expose mine 3000 2>&1)"; rc=$?
-[ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qi restricted \
-  && ok "(e) box expose refuses with the restricted message (rc=$rc)" \
-  || no "(e) box expose: rc=$rc, said: $(printf '%s' "$out" | head -1)"
+phase "e. a door to their own box, with no admin (#324)"
+doors e mine "$U1"
+aud "e. box expose as a restricted user: measured by drill/door.sh"
+
+phase "f. the honest refusals — setup-host, doctor"
 out="$(as_u "$U1" box setup-host 2>&1)"; rc=$?
 [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "restricted tier" \
   && ok "(f) box setup-host: the honest note, exit 0" \
@@ -670,7 +684,7 @@ out="$(as_u "$U1" box doctor 2>&1)"; rc=$?
 printf '%s' "$out" | grep -q "Access tier — restricted" \
   && ok "(f) box doctor answers at the restricted tier (rc=$rc)" \
   || no "(f) box doctor did not honor the tier (rc=$rc)"
-aud "e/f. expose refused; setup-host and doctor answer honestly at the tier"
+aud "f. setup-host and doctor answer honestly at the tier"
 
 phase "k. the grant survives an incus-user restart (the re-sync question, #74)"
 systemctl restart incus-user.socket 2>/dev/null
@@ -1036,6 +1050,12 @@ else
        && [ "$(cat "$mh/back/sub/f" 2>/dev/null)" = member-bytes ] && [ "$(stat -c %U "$mh/back/sub/f" 2>/dev/null)" = boxdrillm ]; then
       ok "(t) a member pulls it back, owned by the member, not the tenant (#278)"
     else no "(t) a member's pull did not land member-owned in their home"; fi
+    # A door as a member (#324): the socket is the member's, never the group's.
+    doors t drill-shared boxdrillm "$US"
+    out="$(runuser -u boxdrillo -- box --as "$US" expose drill-shared 3000 2>&1)"; rc=$?
+    [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q "boxdrillgrp" \
+      && ok "(t) an outsider opens no door to the tenant's box (#324)" \
+      || no "(t) an outsider's box expose: rc=$rc, said: $(printf '%s' "$out" | head -1)"
     runuser -u boxdrillm -- box --as "$US" rm drill-shared --force >/dev/null 2>&1
   else
     no "(t) a group member could not mint as the tenant:"; printf '%s\n' "$out" | tail -5 | sed 's/^/        /'

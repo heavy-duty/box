@@ -3,7 +3,7 @@
 An end-to-end rehearsal of box against a **real** Incus: install the CLI the way
 a user does, assert the stack the installer left, mint boxes, drive the whole
 surface, measure whether the isolation actually holds, open and shut a
-deliberate door with `box expose`, and tear
+private door with `box expose`, and tear
 everything down. It ends with a probe count graded against a declared floor,
 and — with `--emit-record` — the release record for
 [`drills/<version>.md`](../drills/README.md).
@@ -59,7 +59,7 @@ including an operator's own boxes on a shared host.
 | `NO_COLOR` | drop the ANSI, as does any stdout that is not a terminal — a record is pasted at least as often as it is read |
 
 `--help` prints the script's own header block. That block **is** the help text
-(`sed -n '2,71p' "$0"`), so a line added above it moves the window: keep the
+(`sed -n '2,72p' "$0"`), so a line added above it moves the window: keep the
 two together. `test/cli.sh` checks both halves of that — the window still covers
 the whole phase list, and the range quoted here and in `CONTRIBUTING.md` is the
 range the script runs, read out of the script rather than trusted.
@@ -74,7 +74,7 @@ The script prints **nine ledgered phases**, in this order, plus unkeyed
 sections (the install, the host setup, the summary, the audit answers) that
 emit no verdicts. Each phase declares how many verdicts a complete run of it
 emits; the table below is that declaration, and the summary grades the run
-against it as a floor. **95 probes** total.
+against it as a floor. **97 probes** total.
 
 **What a box drill proves is what box owns**: that a mint comes up, at the size
 it was asked for, on the shared placement contract and behind the real trust
@@ -92,7 +92,7 @@ else's contract.
 | **B** | **The box surface.** Version, the empty-host message, the seed's key allowlist that stops it naming a network, mint (root entry, no tenant, `--user` refusing — #291), list, info, snapshot, clone-from-a-snapshot-of-a-renamed-box, the `--from` clone honouring `--cpu`/`--memory`/`--disk` (#171), rename (running must refuse, stopped must work), the escape hatch and its isolation warning, the `rm` confirmation guard, and the CLI contract (typo'd command, typo'd flag, `list <box>`). **The boundary** gets its own treatment: the drill launches an instance box did *not* mint, aims `down`, `rm` and the escape hatch at it, and requires all three to refuse — and the instance to still be standing afterwards. Last, **boxes made at once** (#317): `drill/parallel-new.sh` mints five rounds of four VMs and requires all twenty to come up (a declared skip without `/dev/kvm`). | 44 |
 | **G** | **Guest interiors (#292).** What a fresh box holds, measured from inside it: `chronyc tracking` names a reference source and a ±3h `date -s` skew converges unattended to within 2s of the host clock inside 300s (VM only — a container shares the host clock and runs no chronyd, three declared skips); no regular user exists (#291); `box root` reaches uid 0 with `HOME=/root`; `box checkup` reports `seed/3` and the fixed 1.0 GiB `/tmp`, and a write past it gives ENOSPC; an unconverged VM has no swap (#290, a declared skip in a container); no converger on `PATH`; `--autostart` stamped on a real mint (#288); `box restart` brings the box back; a `firewall.d` drop-in port is reachable on the gateway and the next port stays dropped (#279); `box cp` round-trips a file and a directory through `/root` root-owned, and `--user` owns the file and the parents it made (#278). The clock probes run last, inside the guest, against its monotonic clock (#300). | 17 |
 | **C** | **Isolation baseline (#15 section A).** From inside a real box: public egress works; the box cannot reach a listener on the host's gateway; RFC1918 is dropped; a **sibling box is unreachable** (a listener runs on the peer so "refused" — the packet arrived — cannot masquerade as "dropped"); DNS does not enumerate the sibling; IPv6 is off; and the host cannot connect **into** a box. Before those, two clones of one snapshot are made with their source running: a clone boots at most twice (once, for a container), and source and clones differ in machine-id, hostname, MAC and address (#311), and `drill/clone-offline.sh` requires a clone to be ready about as fast while the host drops the boxes' name lookups (#320). | 12 |
-| **E** | **The doors: `box expose` (#55), and from a box to the host (#309).** A listener is started inside a box and the port exposed: the host's loopback must reach it, `expose --list` and `box info` must say the box has a hole in it, a **non**-exposed port must still be dropped (the feature is per-port, never a global ingress opening), and `--remove` must shut the door. Then `drill/host-reach.sh`: a container box, minted for it, reaches the one host socket that `box socket` gave it, also after a stop and a start, and its clone does not; and a VM box reaches a vsock listener on the host, which knows it by the CID in `box info --json` (a declared skip without `/dev/kvm`). | 9 |
+| **E** | **The doors: `box expose` (#324), and from a box to the host (#309).** `drill/door.sh` opens doors to a running box: a server on the box's own `127.0.0.1` answers through them, 20 MB there and back are unchanged, twenty connections at once and a silent one hold, the socket is the caller's alone, `^C` and `kill -9` leave no process in the box, and the ACL, the nft rules and the box's config are the same before, during and after. `drill/multiuser.sh` runs the same file as a restricted user and as a member of a shared tenant. Then `drill/host-reach.sh`: a container box, minted for it, reaches the one host socket that `box socket` gave it, also after a stop and a start, and its clone does not; and a VM box reaches a vsock listener on the host, which knows it by the CID in `box info --json` (a declared skip without `/dev/kvm`). | 11 |
 | **X** | **A used box out and back in (#334).** `box import` refuses every setting that box does not write and Incus does not stamp, so a stamp that its list misses would refuse an honest box. A box with a snapshot taken while it ran and a restart behind it is exported and imported, and the result makes the trip again: the drill's VM, and a container. The VM's is a declared skip without KVM. | 2 |
 | **D** | **The isolation contract, stated.** Not a rehearsal — see below. It judges only one thing: if phase C's baseline box could not reach the internet at all, it says out loud that every isolation result above is suspect rather than a pass. | 0 |
 | **T** | **Teardown.** Every box the drill minted is gone — and only those; a pre-existing operator box is left alone rather than counted as a failure. Skipped, declared, under `--keep-boxes`. | 1 |
@@ -233,11 +233,11 @@ still runs, but it declares the VM probe it did not run and says loudly that
 weaker one.
 
 **A reboot of the host.** The drill runs on the host that would go down, so
-this is a manual step (#312). On a host where the drill has passed, open a door
-and a drop-in port, reboot, and look whether both are there without help:
+this is a manual step (#312). On a host where the drill has passed, open a
+drop-in port, reboot, and look whether it is there without help:
 
 ```sh
-box new --name boot --autostart && box expose boot 8000
+box new --name boot --autostart
 echo 'tcp 9997' | sudo tee /etc/box/firewall.d/boot.conf
 sudo reboot
 # after it, before anything else:
@@ -334,8 +334,9 @@ Root only, opt-in twice (it creates system users and edits the group
 database). It creates two throwaway users, grants them the tier through the
 real `box grant`, mints real boxes as them, and measures — from inside those
 boxes — that each user is confined to their own project (a), the full
-lifecycle works (b), no cross-user visibility (c), names don't collide (d),
-`expose`/`setup-host`/`doctor` answer honestly at the tier (e/f), the boxes
+lifecycle works (b), no cross-user visibility (c), names don't collide (d), a
+door of `box expose` to their own box works and is theirs alone (e),
+`setup-host`/`doctor` answer honestly at the tier (f), the boxes
 ride `boxnet` under the full isolation contract including the cross-user
 sibling drop (g), the private-bridge escape hatches are closed (h), the grant
 survives an incus-user restart (k), `revoke --purge` erases one user

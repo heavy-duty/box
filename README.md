@@ -239,7 +239,7 @@ reach each other), and firewall rules blocking instance → host.
 Two units apply those rules at every boot, with nothing for you to do:
 `box-firewall-early.service` before Incus starts any box, and
 `box-firewall.service` after it, for what needs the bridge's address (the
-`firewall.d` ports and the doors of `box expose`). The second one starts the
+`firewall.d` ports). The second one starts the
 Incus daemon at every boot; should the first one fail, Incus still starts its
 boxes, the second one tries again, and `box doctor` says so. A drop-in for
 `nftables.service` restarts both, and with them Incus if it is not running,
@@ -252,8 +252,8 @@ starts there, and the boxes that start with it.
 |---|---|
 | UFW turned on or reset, or boxnet up late at a boot (`box doctor` reports these) | `sudo systemctl restart box-firewall` |
 | Docker installed, or restarted because a change of nftables took its rules (`box doctor` does not look at Docker) | `sudo systemctl restart box-firewall` |
-| nftables started, stopped, restarted or reloaded | `sudo systemctl restart incus` (or `box setup-host`), then `box restart <box>` for each box with a door. Open sessions of granted users end with the restart of Incus |
-| Every rule removed by hand (`nft flush ruleset`, `nft -f /etc/nftables.conf`) | `box setup-host`, then `box restart <box>` for each box with a door |
+| nftables started, stopped, restarted or reloaded | `sudo systemctl restart incus` (or `box setup-host`). Open sessions of granted users end with it |
+| Every rule removed by hand (`nft flush ruleset`, `nft -f /etc/nftables.conf`) | `box setup-host` |
 
 The last one runs no unit, so box's own rules are gone too, and boxes can reach
 the host and the private networks it routes until `box setup-host` has run. After
@@ -261,9 +261,7 @@ a change through the service, until Incus has its own rules back:
 
 - Boxes have no internet, as NAT is Incus's.
 - Private networks and the host stay closed to them, by box's own rules.
-- A connection that a box opened to the host while the rules were gone is cut,
-  except where nothing on the host tracked connections until then and the host's
-  side of it keeps sending first. `box restart <box>` ends that one.
+- A connection that a box opened to the host while the rules were gone is cut.
 
 So keep nftables rules of your own in a file you load by itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
@@ -343,7 +341,7 @@ the machine — so box layers a second tier on
 
 | tier           | who                              | what they hold                                                    |
 | -------------- | -------------------------------- | ----------------------------------------------------------------- |
-| **admin**      | root, or the `incus-admin` group | everything: all boxes, the stack, `setup-host`, `expose`, `grant` |
+| **admin**      | root, or the `incus-admin` group | everything: all boxes, the stack, `setup-host`, `grant`           |
 | **restricted** | the `incus` group                | their **own** boxes only, on the same hardened network            |
 | none           | everyone else                    | no socket, nothing                                                |
 
@@ -439,9 +437,9 @@ rights, is planned in `docs/plans/multi-owner-boxes.md` and not built.
 What a restricted user gets is the full contract: same ACL, same DNS
 isolation, same pinned resolver, same port isolation, same box↔box drop —
 and their boxes cannot reach another user's box, which is the same
-box↔box drop doing its one job. What they can't do stays honest: `box
-expose` (daemon-global state) says to ask an admin, `box setup-host` and
-`box doctor` answer at their tier instead of failing at it.
+box↔box drop doing its one job. `box expose` works for them too, and for the
+members of a shared tenant. What they can't do stays honest: `box setup-host`
+and `box doctor` answer at their tier instead of failing at it.
 
 `drill/multiuser.sh` rehearses all of it live — two users, real grants, real
 boxes, probes from inside — and CI runs it on every PR (container mode; the
@@ -608,8 +606,7 @@ preserving isolation. You can also `box new --name x --from work` to clone
 a box's live state, or roll a box back with `box restore work authed` — which
 asks first, since a rollback discards everything since the snapshot (`--force`
 skips the prompt, and scripts must pass it: with no terminal to ask on, box
-refuses rather than assuming yes). Doors opened with `box expose` stay with the
-source.
+refuses rather than assuming yes).
 
 `box new --from` returns while the clone finishes its first boot, in which
 cloud-init runs again to set it up under its own name. To wait for that:
@@ -691,9 +688,9 @@ restores is the artifact's truth (disk, config, snapshots); what box re-stamps
 on import is _this_ host's truth — the `user.box=1` boundary tag, the
 `box-profile` placement when every profile named by the artifact already exists
 on this host, and a fresh machine identity, the same move a clone gets. The
-doors of `box expose` and the host socket of `box socket` stay behind, and
-import names them. If the artifact names a profile this host lacks, Incus
-refuses it before box is consulted. An imported box can therefore never collide with the box it was
+host socket of `box socket` stays behind, and import names it. If the
+artifact names a profile this host lacks, Incus refuses it before box is
+consulted. An imported box can therefore never collide with the box it was
 exported from, unless you restore a snapshot that came with it. Import also
 refuses a name any existing instance already holds.
 `--instance-only` exports the live state without the snapshots.
@@ -718,28 +715,53 @@ and move the file like the secret it is.
 
 The isolation contract says no inbound path exists — which is one "no" too
 many when you're coding in a box and want its dev server in your browser.
-`box expose` is the deliberate exception:
+`box expose` opens a private door to one port of a box:
 
 ```sh
-box expose work 3000             # http://127.0.0.1:3000 → work:3000
-box expose work 3000 8080        # or pick the host port: 127.0.0.1:8080 → work:3000
-box expose work --list           # what doors are open
-box expose work --remove 3000    # close one
+box expose work 3000         # stays in the foreground; Ctrl-C closes the door
 ```
 
-The listen side is **always the host's own loopback** — never the network, no
-flag to widen it — so no other machine gains a path to the box. The in-box
-server must listen on `0.0.0.0`, not its own loopback (safe inside the
-isolation stack: only this door can reach it). A box with a hole says so:
-`box info` lists open exposures. Everything else on the box stays dropped —
-the door is per-port, punched and removable at runtime.
+It listens on a unix socket on the host that only you can use, and prints the
+line for your own computer, where you then open http://127.0.0.1:3000:
+
+```sh
+ssh -L 3000:/run/user/1000/box/work-3000.sock you@host
+```
+
+Both in one command, from your computer:
+
+```sh
+ssh -t -L 3000:/run/user/1000/box/work-3000.sock you@host box expose work 3000
+```
+
+Whoever may run commands in the box may open a door to it, with no admin: a
+[restricted user](#multi-user-hosts-the-restricted-tier) to their own boxes, and a
+member of a shared tenant with `box --as <tenant> expose …`, where the socket
+is the member's and not the group's. Each connection goes through one
+`incus exec` to `127.0.0.1` in the box, or `::1`, so the server needs to listen
+nowhere else. The ACL, the firewall and the box's config stay as they are, and
+when the command ends, by Ctrl-C or with your ssh session, nothing is left on
+the host or in the box.
+
+- **`--tcp <host-port>`** listens on the host's `127.0.0.1` instead: for a
+  browser on the host itself, or where the host's sshd has
+  `AllowStreamLocalForwarding` off. Every user of the host can then reach the
+  server, and box says so.
+- **Without a login session**, as after `sudo -u` or for a service account, the
+  socket is in a new directory in `/tmp` each time, still yours alone. A door
+  opened with `sudo box` is root's, so `ssh -L` as yourself cannot use it.
+- **A new connection costs one `incus exec`**, a fraction of a second. That is
+  fine for a dev server, whose connections stay open, and slow for one that
+  needs a connection for each file. Four start at once and the others wait their
+  turn: Incus gives up on a VM's agent after five seconds, and a busy one lost
+  connections when many came together.
 
 ## Commands
 
 ```
 box new --name <box> [--size small|medium|large] [--autostart] [--require-vm] [--from <src>[/<snap>]] [--cpu <n>] [--memory <size>] [--disk <size>] [--vm|--container]
 box list                     # list your boxes
-box info <box>               # one box: state, IP, exposures, provenance, snapshots
+box info <box>               # one box: state, IP, provenance, snapshots
 box shell [--user <u>] <box> # root by default; --user enters as one who exists
 box root <box>               # enter as root through the host's Incus authorization
 box exec [--user <u>] <box> -- <cmd...>   # run a command in the box (root by default)
@@ -762,8 +784,8 @@ box down <box>|all [--force]
 box start <box>|all          # start a stopped box
 box restart <box>|all        # restart — one incus call, not down-then-start
 box rm <box> [--force]       # delete the box + its snapshots (asks first)
-box expose <box> <port> [<host-port>] | --list | --remove <port>
-                             # forward a box port to host loopback — see a dev server
+box expose <box> <port> [--tcp <host-port>]
+                             # see a dev server: a private door, open until Ctrl-C
 box socket <box> <host-socket>:<path-in-box> | --remove
                              # let a container box reach one unix socket of the host
 box incus <box> -- <args...> # escape hatch: any incus command, box resolved
@@ -971,10 +993,9 @@ enforces it, layer by layer:
   host-level VPN don't resolve inside a box either.
 - **Host firewall** — instance → host is dropped except DNS/DHCP, including
   the host's public IPs. Entry is `incus exec` over the local socket only —
-  **no inbound path exists** — unless you punch one with `box expose`, and
-  that door only ever opens onto the host's own loopback (`127.0.0.1`), never
-  the network. What a box can reach on the host beside that is the ports you list in
-  `firewall.d`, vsock for a VM,
+  **no inbound path exists**. `box expose` makes none: it goes in the same way,
+  over `incus exec`, for whoever may run commands in the box anyway. What a box can reach
+  on the host is the ports you list in `firewall.d`, vsock for a VM,
   and for a container the one unix socket you give it: both are described below.
 
 The VM is the trust boundary: whatever runs inside — the coding agent, or
@@ -1085,9 +1106,9 @@ this contract was reasoned about instead of measured, the reasoning was wrong:
 box→box traffic was "covered" by an L3 drop that L2-switched frames never
 meet — a hole found by probing, not by reading the rules. On a bare host the
 drill installs the whole stack, mints the seed cold (#288), snapshots and
-clones, probes every boundary from inside the boxes, opens and shuts the
-`expose` door (and checks the contract survives it), and removes what it
-minted — currently **95 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, #309 two on the ways to a program on the host, #334 two on export and import, #329 took out six on flags that are gone, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
+clones, probes every boundary from inside the boxes, opens and shuts a
+door of `box expose` (and checks that the contract does not change), and removes what it
+minted — currently **97 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, #317 one on the Incus version and one on boxes made at once, #320 one on a clone without name lookups, #309 two on the ways to a program on the host, #334 two on export and import, #324 two on `box expose`, #329 took out six on flags that are gone, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
 history, including every trap that fooled a run into a wrong verdict.
 
 ### Run the drill yourself

@@ -449,6 +449,15 @@ jobs:
         run: |
           bash /opt/box/current/drill/host-reach.sh vsock golden
           box rm golden --force
+      # Containers have theirs in the multi-user rehearsal, criteria e and t.
+      - name: a granted user's door to their own VM (#324)
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          useradd -m -s /bin/bash dooruser
+          BOX_YES=1 box grant dooruser
+          runuser -u dooruser -- box new --name w --vm --cpu 2 --memory 2GiB
+          bash /opt/box/current/drill/door.sh w dooruser
+          BOX_YES=1 box revoke dooruser --purge
       - name: what the boxes that failed left behind
         if: failure()
         shell: bash test/debian-ctr.sh run {0}

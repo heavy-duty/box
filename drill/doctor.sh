@@ -390,8 +390,6 @@ export INCUS_PROJECT=default   # not in the restricted tier above, which has its
 
 # shellcheck source=SCRIPTDIR/../host/network-set.sh
 . "$(dirname "$0")/../host/network-set.sh"
-# shellcheck source=SCRIPTDIR/../host/doors.sh
-. "$(dirname "$0")/../host/doors.sh"
 
 head_ "Network — boxnet"
 if incus network show boxnet >/dev/null 2>&1; then
@@ -533,29 +531,10 @@ else
     :
   elif grep -qF 'chain acl.boxnet {' <<<"$rules"; then
     ok "Incus's rules for boxnet are loaded, the box-isolate ACL among them"
-    states=""
-    doors="$(doors)" && states="$(incus --project default list -f csv -c ns)" \
-      || { doors=""; no "cannot read the doors of box expose, so they were NOT checked"; }
-    while read -r ip port name; do
-      [ -n "$ip" ] || continue
-      if ! grep -qF "oifname \"boxnet\" ip daddr $ip tcp dport $port accept" <<<"$rules"; then
-        no "the door of $name on its port $port does not answer — the box-isolate ACL has no rule for it"
-        inf "fix:  box setup-host"
-      # Incus forwards to a running box only, and makes that rule when it starts.
-      elif grep -qxF "$name,RUNNING" <<<"$states" && ! grep -qE "tcp dport .* dnat (ip )?to $ip:$port\$" <<<"$rules"; then
-        no "the door of $name on its port $port does not answer — Incus's forward to it is gone"
-        inf "fix:  box restart $name"
-      fi
-    done <<<"$doors"
   else
     no "Incus's rules for boxnet are MISSING — no NAT, so boxes have no internet"
-    inf "fix:  sudo systemctl restart incus   (boxes keep running; open sessions of granted users end; box restart <box> puts back a door of box expose)"
+    inf "fix:  sudo systemctl restart incus   (boxes keep running; open sessions of granted users end)"
     inf "      still missing after that:  box setup-host"
-  fi
-  # Set on the bridge by box-firewall, and lost where boxnet came up after it.
-  if [ -n "$live" ] && [ "$(sysctl -n net.ipv4.conf.boxnet.route_localnet 2>/dev/null)" != 1 ]; then
-    no "route_localnet is off on boxnet — a door of box expose does not answer on 127.0.0.1"
-    inf "fix:  sudo systemctl restart box-firewall"
   fi
 fi
 

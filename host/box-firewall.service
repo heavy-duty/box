@@ -1,10 +1,9 @@
 [Unit]
 Description=Re-apply box host firewall rules
 # After Incus, whose bridge has its address by then (#312): the firewall.d
-# ports and the doors of 'box expose' need it. box-firewall-early.service has
-# put the rest in place before Incus. Wants=, because Debian starts Incus
-# through its socket and After= alone starts nothing; not Requires=, so that
-# the rules are applied without Incus as well.
+# ports need it. box-firewall-early.service has put the rest in place before
+# Incus. Wants=, because Debian starts Incus through its socket and After= alone
+# starts nothing; not Requires=, so that the rules are applied without Incus too.
 # After docker so DOCKER-USER exists; still fine if docker is absent.
 Wants=network.target incus.service
 After=network.target nftables.service docker.service incus.service

@@ -183,7 +183,7 @@ CMDS=(
   "restart^<box>|all^box,fleet^Restart a box, or all of yours — one incus call, not stop-then-start^incus:restart^restarted {}"
   "wait-ready^<box> [--booted] [--timeout <seconds>]^^Wait until a box takes 'box exec' — or, with --booted, until its system has finished starting^fn:cmd_wait_ready^"
   "rm^<box> [--force]^box,confirm^Delete a box and its snapshots — irreversible, and it asks first^fn:cmd_rm^^delete {} and all its snapshots"
-  "expose^<box> <port> [<host-port>] | --list | --remove <port>^box^Forward a box port to the host's loopback — see a dev server^fn:cmd_expose^"
+  "expose^<box> <port> [--tcp <host-port>]^^See a box's dev server: a private door to one port, open until Ctrl-C^fn:cmd_expose^"
   "socket^<box> <host-socket>:<path-in-box> | --remove^box^Let a container box reach one unix socket of the host^fn:cmd_socket^"
   "incus^<box> -- <args...>^box^Escape hatch: run any incus command against a box^fn:cmd_incus^"
   "doctor^[--fix | --pin-dns]^^Is this host fit to mint boxes? Diagnose the daemon, network, DNS, isolation^fn:cmd_doctor^"
@@ -360,8 +360,8 @@ creates no users), a thin seed, and nobody home. Box provisions and manages the
 VM; it does not converge it, so what the box becomes is installed inside it, by
 you, after it is up. With --from, clones an existing box or
 one of its snapshots — login state, git creds and clones carry over,
-isolation is preserved, and so are whatever users the source had. The doors of
-'box expose' and the socket of 'box socket' stay with the source.
+isolation is preserved, and so are whatever users the source had. The socket of
+'box socket' stays with the source.
 
 Every mint is the same shape (#214). There is no role axis and no convergence
 hook: box mints, hands you a box, and stops. To make one into a tenant, open a
@@ -774,8 +774,7 @@ snapshots). What box then re-stamps is THIS host's truth:
   · the user.box=1 boundary tag
   · the box-profile placement — re-assigned if the artifact's profile list
     differs — the placement contract is this host's, not the artifact's
-  · the doors of 'box expose' and the host socket of 'box socket' — left behind
-    and named, and the fixed address of the doors with them
+  · the host socket of 'box socket' — left behind and named
   · a fresh machine identity (reset_identity, exactly like a clone), so its
     DHCP lease can never collide with the box it was exported from
   · a fresh box id (user.box.id, #181) — importing is minting, and the box
@@ -795,8 +794,8 @@ pinned forever, the latest is refreshed each time, and a count says how many.
 
 Before the first start, box checks what the file configures on the host's side:
 settings, devices and snapshots. Only what box writes itself and what Incus
-stamps may be there: CPU, memory and disk size, --autostart, the doors of 'box
-expose', the host socket of 'box socket', user.* keys. Anything else, such as a
+stamps may be there: CPU, memory and disk size, --autostart, the host socket of
+'box socket', user.* keys. Anything else, such as a
 shared host folder, a raw.lxc key or a second NIC, is refused by name, and the
 import is removed again. There is no override: for a box of your own, take it off
 before 'box export' ('box incus <box> -- config unset {} <key>') and add it again
@@ -804,9 +803,8 @@ after the import.
 
 What is INSIDE the box stays its maker's: programs, users, keys and whatever
 runs at boot. Import a file from a stranger as you would run their program in a
-box, and give it no logins. Its snapshots can hold doors of 'box expose', and
-those open again with 'box restore'. A host socket in one does not: 'box restore'
-refuses a socket that the box does not have.
+box, and give it no logins. Its snapshots can hold a host socket, but 'box
+restore' refuses a socket that the box does not have.
 
 Auth state rides along by design — the artifact carries the box's whole disk,
 logins included. That is the point (log in once, keep the file), and the same
@@ -866,27 +864,34 @@ confirmation first; --force (-f) skips the prompt. With no TTY to confirm on
 EOF
 ;;
     expose) cat <<'EOF'
-Open a deliberate, loopback-only door to a port inside a box — for when you
-are coding in a box and want to see its dev server in your browser.
+Open a private door to a port inside a box, to see its dev server in your
+browser. The command stays in the foreground; Ctrl-C, or the end of your ssh
+session, closes the door and leaves nothing behind.
 
-  box expose <box> <port> [<host-port>]   # forward 127.0.0.1:<host-port> → box:<port>
-  box expose <box> --list                 # what doors are open
-  box expose <box> --remove <port>        # close one
+  box expose <box> <port>                      # a unix socket, for you alone
+  box expose <box> <port> --tcp <host-port>    # 127.0.0.1:<host-port> instead
+  box --as <tenant> expose <box> <port>        # as a member of a shared tenant
 
-The host side ALWAYS listens on 127.0.0.1 — no other machine can reach the
-box, only this host's loopback. There is no flag to widen that; if you need
-LAN exposure you are leaving the tool's threat model, and 'box incus' is the
-door (with its warning).
+On your own computer, with the line that box prints:
 
-The in-box server must listen on 0.0.0.0:<port>, not only its own loopback —
-a VM's forwarder connects to the box over the network. Inside an isolated box
-that is safe: nothing but this proxy can reach the port.
+  ssh -L 3000:/run/user/1000/box/web-3000.sock you@host
+  # then open http://127.0.0.1:3000
 
-A door belongs to its box: clones and imports of it start without.
+or both in one, from there:
 
-  box new --name web --size medium
-  box shell web        # inside: run a dev server on 0.0.0.0:3000
-  box expose web 3000  # then open http://127.0.0.1:3000 in your browser
+  ssh -t -L 3000:/run/user/1000/box/web-3000.sock you@host box expose web 3000
+
+It takes no admin: who may run commands in the box may open a door to it. The
+connections go through 'incus exec' to 127.0.0.1 (or ::1) in the box, so the
+server there needs to listen nowhere else, and neither the box nor the firewall
+is changed. The socket is yours: no other user of the host can connect to it.
+
+--tcp is for a browser on the host itself, and for a host whose sshd has
+AllowStreamLocalForwarding off. EVERY user of the host can reach such a door.
+
+Each new connection starts one 'incus exec'. That is fine for a dev server,
+whose connections stay open, and slow for one that needs a connection for each
+file.
 EOF
 ;;
     socket) cat <<'EOF'
@@ -1083,8 +1088,7 @@ admin socket (and the default project) until incus-admin is taken away. The
 grant says all of that out loud when it lands.
 
 The user's surface: new/list/info/shell/exec/snapshot/restore/export/
-import/rm on their own boxes. Not theirs: expose (edits daemon-global
-state), setup-host, grant. Admin boxes and other users' boxes are invisible to them, and the
+import/rm/expose on their own boxes. Not theirs: setup-host, grant. Admin boxes and other users' boxes are invisible to them, and the
 existing box-to-box drop means even their instances cannot reach a sibling.
 
 --service grants a SERVICE: a no-login system account a daemon runs as (a
@@ -1430,6 +1434,7 @@ as_cp() {
 # readable share record the grant wrote (sudoers itself is root's to read).
 SHARE_BIN="${BOX_SHARE_BIN:-/usr/local/bin/box}"
 SHARE_DIR="${BOX_SHARE_DIR:-/etc/box/shares}"
+as_box=()
 if [ "${1:-}" = --as ]; then
   as_user="${2:-}"
   [[ "$as_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || usage_error "--as needs a tenant name, e.g. 'box --as stage list'"
@@ -1447,7 +1452,9 @@ if [ "${1:-}" = --as ]; then
   # the member. It packs or unpacks the host side itself and hands the service
   # only a tar stream, so the service never names a host path.
   if [ "${1:-}" = cp ]; then as_cp "$as_user" "$@"; exit $?; fi
-  exec sudo -n -u "$as_user" -H -- "$SHARE_BIN" "$@"
+  # 'expose' (#324): the member listens, so it goes on below, as the member.
+  as_box=(sudo -n -u "$as_user" -H -- "$SHARE_BIN")
+  [ "${1:-}" = expose ] || exec "${as_box[@]}" "$@"
 fi
 
 # A service or shared tenant has no writable home (#281, #287): the incus CLI
@@ -1470,12 +1477,14 @@ fi
 # files), export/import to host paths, the host verbs — is refused. An editor
 # is pinned to /bin/false for good measure. 'cp' is allowed, but only through
 # '-' (stdin/stdout): the member's own shell opens the host file, as the
-# member, before sudo, so this process never names a host path (cmd_cp).
+# member, before sudo, so this process never names a host path (cmd_cp). And of
+# 'expose' only the steps into the box: the socket is the member's own (#324).
 AS_SHARED=0
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "$(id -un)" ] && [ -e "$SHARE_DIR/$(id -un)" ]; then
   AS_SHARED=1
   export VISUAL=/bin/false EDITOR=/bin/false
-  case "${1:-help}" in
+  case "${1:-help}:${2:-}" in expose:--door-check|expose:--door-serve) shared_verb=help ;; *) shared_verb="${1:-help}" ;; esac
+  case "$shared_verb" in
     new|list|info|checkup|shell|root|exec|cp|snapshot|restore|rm|down|start|restart|wait-ready|rename|help|version|-h|--help|-V|--version) ;;
     *) echo "box --as $(id -un): '${1:-}' is not available to a shared tenant's members — it reaches the host as $(id -un) (#287). Ask an admin." >&2
        exit 2 ;;
@@ -1491,6 +1500,7 @@ esac
 
 args=()
 booted="" wait_timeout=""
+door_tcp="" door_step=""
 # The host verbs hand EVERY argument to the script they wrap, verbatim
 # (#282, #283): box's own flags (--memory, --cpu, --force, --name …) must not
 # be parsed out first, or 'box grant --memory 16GiB' silently loses its cap —
@@ -1521,6 +1531,9 @@ while [ $# -gt 0 ]; do
     --json) json=1; shift ;;
     --tar-in) cp_stream=in; shift ;;     # internal: box --as … cp (#278)
     --tar-out) cp_stream=out; shift ;;   # internal: box --as … cp (#278)
+    --tcp) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--tcp needs a port of this host"; fi; door_tcp="$2"; shift 2 ;;
+    --door-check) door_step=check; shift ;;                      # internal: box --as … expose (#324)
+    --door-serve) door_step=serve; shift ;;                      # internal: the same
     --help|-h) want_help=1; shift ;;
     --version|-V) version; exit 0 ;;
     --) shift; args+=("$@"); break ;;
@@ -1531,8 +1544,8 @@ while [ $# -gt 0 ]; do
     -*)
       # doctor's flags belong to the doctor script, not to box
       if [ "$cmd" = doctor ]; then args+=("$1"); shift; continue; fi
-      # expose's and socket's own flags (--list, --remove) are positional, not box's
-      if [ "$cmd" = expose ] || [ "$cmd" = socket ]; then args+=("$1"); shift; continue; fi
+      # socket's own flag (--remove) is positional, not box's
+      if [ "$cmd" = socket ]; then args+=("$1"); shift; continue; fi
       # the host verbs delegate their flags to the scripts they wrap;
       # uninstall parses its own (--all, --purge-host, --everything) the same way
       case "$cmd" in setup-host|updates|teardown-host|grant|revoke|uninstall) args+=("$1"); shift; continue ;; esac
@@ -1569,6 +1582,9 @@ if [ -n "$remote" ]; then
   case "$cmd" in import|doctor|setup-host|updates|teardown-host|grant|revoke|uninstall)
     usage_error "'box $cmd' acts on the host it runs on, so it takes no --remote — run it on that host" ;;
   esac
+fi
+if [ -n "$door_tcp$door_step" ] && [ "$cmd" != expose ]; then
+  usage_error "--tcp is a 'box expose' flag (got it on '$cmd')"
 fi
 
 # --- preconditions ---------------------------------------------------------
@@ -2189,17 +2205,16 @@ wait_agent() {
   die "agent unreachable (inspect live: incus console $n)"
 }
 
-# The doors of 'box expose' stay with the box they were opened for (#311): their
-# host port and the fixed address they need are that box's, and Incus does not
-# start a second box with either. Neither goes the host socket of 'box socket'.
-# Needs the source's MAC gone, or Incus refuses the change.
 SOCKET_DEV="host-socket"   # the device of 'box socket' (#309)
+# The host socket stays with the box it was given to (#309). A box's fixed address
+# is its own: Incus does not start a second one with it (#311). Needs the source's
+# MAC gone, or Incus refuses the change.
 leave_devices() {   # $1 = instance
   local i="$1" devices d drop=()
   devices="$(bounded 60 incus config device list "$i" </dev/null)" || exit 1
   while IFS= read -r d; do
     case "$d" in
-      expose-*|"$SOCKET_DEV") drop+=("$d") ;;
+      "$SOCKET_DEV") drop+=("$d") ;;
       eth0) bounded 60 incus config device unset "$i" eth0 ipv4.address </dev/null || exit 1 ;;
     esac
   done <<<"$devices"
@@ -3157,22 +3172,6 @@ box_ipv4() {   # first address only; strips Incus's " (iface)" suffix. "-" if no
     | grep . || echo "-"
 }
 
-# The box's address ON BOXNET — which is NOT the same as "its first address".
-# A box running docker also carries 172.17.0.1 (docker0), and Incus happily
-# lists that FIRST. box_ipv4() hands you the decoy, and pointing anything at it
-# is pointing at the wrong interface: 'box expose' did exactly that until Incus
-# refused with `Connect IP "172.17.0.1" must be one of the instance's static
-# IPv4 addresses`. The drill has known this trap since run 4; the CLI had not.
-# Derive the prefix from the network rather than hardcoding it.
-box_net_ip() {   # 2 when Incus does not answer, 1 when the box has no such address
-  local pfx addresses
-  addresses="$(exact_list "$1" 4 2>/dev/null)" || return 2
-  pfx="$(bounded 15 incus network get "${remote}boxnet" ipv4.address 2>/dev/null | cut -d/ -f1 | cut -d. -f1-3)" || return 2
-  [ -n "$pfx" ] || return 1
-  printf '%s\n' "$addresses" \
-    | tr -d '"' | tr ' ,' '\n' | grep -E "^${pfx//./\\.}\.[0-9]+$" | head -n1 | grep .
-}
-
 # VIRTUAL-MACHINE is a mouthful in a table; anything unexpected passes through.
 short_type() {
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
@@ -3303,18 +3302,10 @@ cmd_info() {
   hdr+=(STATE "${state:--}" TYPE "$(short_type "$type")" IPV4 "$(box_ipv4 "$inst")")
   printf '%-11s%s\n' "${hdr[@]}"
 
-  # A box with a hole says so — an exposure visible only to --list is a hole
-  # info would deny. One line per open door.
-  local d listen
-  while IFS= read -r d; do
-    case "$d" in
-      expose-*) : ;;
-      "$SOCKET_DEV") printf '%-11s%s\n' SOCKET "$(socket_of "$inst" 2>/dev/null)"; continue ;;
-      *) continue ;;
-    esac
-    listen="$(incus config device get "$inst" "$d" listen 2>/dev/null)"
-    printf '%-11s%s → port %s\n' EXPOSED "${listen#tcp:}" "${d#expose-}"
-  done < <(incus config device list "$inst" 2>/dev/null)
+  # A box that reaches a socket of the host says so (#309).
+  local host_socket
+  host_socket="$(socket_of "$inst" 2>/dev/null)" || true
+  [ -z "$host_socket" ] || printf '%-11s%s\n' SOCKET "$host_socket"
 
   # What built this box, from what, when, with which box (#103). Nothing else
   # on the host records it — the instance config IS the store — so a stamp
@@ -3943,14 +3934,11 @@ foreign_config() {
         || k ~ /^volatile\.vm\.(needs_reset|rtc_adjustment|rtc_offset)$/ \
         || k ~ /^volatile\.(eth0\.(host_name|hwaddr|name)|root\.(apply_quota|io\.bus))$/
     }
-    # The root disk, the NIC of box-profile with the address that box expose
-    # pins, the doors of box expose and the socket of box socket: whole devices,
-    # not keys. The doors and the socket go before the first start (leave_devices).
+    # The root disk and the socket of box socket: whole devices, not keys. The
+    # NIC is the one of box-profile. The socket goes before the first start
+    # (leave_devices).
     function device_ok(k, v) {
       if (k == "root") return v ~ /^ path=\/ pool=[^ ]+( size=[0-9A-Za-z.]+)? type=disk$/
-      if (k == "eth0") return v ~ /^( ipv4\.address=[0-9.]+)? name=eth0 network=boxnet security\.port_isolation=true type=nic$/
-      if (k ~ /^expose-[0-9]+$/)
-        return v ~ /^ bind=host connect=tcp:0\.0\.0\.0:[0-9]+ listen=tcp:127\.0\.0\.1:[0-9]+ nat=true type=proxy$/
       if (k == "host-socket")
         return v ~ /^ bind=instance connect=unix:\/[A-Za-z0-9._\/-]+ listen=unix:\/[A-Za-z0-9._\/-]+ mode=0666 security\.gid=[0-9]+ security\.uid=[0-9]+ type=proxy$/
       return 0
@@ -4601,179 +4589,203 @@ cmd_incus() {
   incus "${out[@]}"
 }
 
-# A deliberate, loopback-only door to a box's port — for the one workflow the
-# "no inbound path" contract is too absolute for: you are coding in a box and
-# want to open its dev server in your browser.
+# --- expose (#324): a door to one port of a box, over 'incus exec' ----------
 #
-# Two decisions, both load-bearing:
-#   · The listen side is ALWAYS 127.0.0.1. The network-facing contract stays
-#     true — no other machine can reach the box; only THIS host's loopback gets
-#     a door. There is no flag to widen it; that is the escape hatch's job, with
-#     its warning.
-#   · Each exposure is a named proxy device (expose-<port>), so 'box info' and
-#     --list can see it and --remove can undo it. A box with a hole says so.
+# For the one workflow that "no inbound path" is too absolute for: a dev server
+# in the box, and your browser. Whoever may run a command in the box may open it,
+# and it changes nothing: no ACL rule, no firewall, no device on the box.
 #
-# Mechanism (VMs): an Incus 'proxy' device in NAT mode DNATs host
-# 127.0.0.1:<hostport> to the box's <ip>:<port>. The traffic rides the
-# network into the guest, so the in-box server must listen on 0.0.0.0 (not
-# just its own loopback) — inside an isolated box that is safe: boxnet +
-# port-isolation + the ingress drop mean only this door can reach it. Three
-# pieces beside the device itself, each one a drill-found absence:
-#   · a SCOPED ACL allow (this box's ip + this port only) — the ingress drop
-#     that makes A7 true would eat the DNAT'd packet;
-#   · route_localnet + a loopback masquerade on the host (box-firewall.sh) —
-#     Incus installs only the DNAT, and a loopback-sourced packet can neither
-#     leave the host nor be answered without them;
-#   · a static ipv4.address pin on the NIC — NAT mode refuses to start
-#     without one (see below).
-exposure_dev() { echo "expose-$1"; }   # device name for a port
+# systemd-socket-activate listens and starts one 'incus exec' for each
+# connection. It ends with this command, and its children with it (it asks the
+# kernel for that itself). Not 'systemd-run --user': sudo, a service account and
+# 'box --as' have no user manager, and one does not end with an ssh session.
+#
+# With 'box --as' the member makes the socket and waits, and at the first
+# connection hands it to the tenant's half (--door-serve), which accepts. So sudo
+# runs once a door and not once a connection.
 
-# The ACL allow of one door. One that is gone already is no error.
-drop_door_rule() {   # drop_door_rule <ip> <port>
-  local said
-  said="$(incus network acl rule remove "${remote}box-isolate" ingress \
-    action=allow "destination=$1/32" "destination_port=$2" protocol=tcp 2>&1)" && return 0
-  [[ "$said" != *"No matching rule"* ]] || return 0
-  echo "box: the rule that lets the host reach $1:$2 is still in the ACL box-isolate: $said" >&2
-  return 1
+# In the box: joins stdin and stdout to the port. Perl, because perl-base is
+# essential in Debian and nc is not; one process, so that nothing can be left over.
+# The end of one direction is passed on, and the other goes on. ::1 too, where
+# node's 'localhost' may be. With 'check' it only looks whether something answers.
+# shellcheck disable=SC2016  # perl's variables
+DOOR_JOIN='
+use strict; use Socket ":all"; use Errno; use IO::Handle;
+my ($port, $check) = @ARGV; my $s;
+syswrite(STDERR, "in\n") unless $check;      # the next connection may start, see DOOR_TURN
+for ([AF_INET, pack_sockaddr_in($port, INADDR_LOOPBACK)], [AF_INET6, pack_sockaddr_in6($port, IN6ADDR_LOOPBACK)]) {
+  socket(my $t, $_->[0], SOCK_STREAM, 0) or next;
+  connect($t, $_->[1]) or next;
+  $s = $t; last;
+}
+exit($s ? 0 : 3) if $check;
+$s or do { print STDERR "box: nothing listens on port $port in the box\n"; exit 3 };
+$SIG{PIPE} = "IGNORE";
+setsockopt($s, IPPROTO_TCP, TCP_NODELAY, 1);
+$_->blocking(0) for *STDIN{IO}, *STDOUT{IO}, $s;
+my @way = ([*STDIN{IO}, $s, ""], [$s, *STDOUT{IO}, ""]);   # from, to, not written yet
+while (1) {
+  my ($r, $w) = ("", "");
+  for (grep { $_ } @way) { if (length $_->[2]) { vec($w, fileno $_->[1], 1) = 1 } else { vec($r, fileno $_->[0], 1) = 1 } }
+  select($r, $w, undef, undef) > 0 or next;
+  for my $up (1, 0) {
+    my $d = $way[1 - $up] or next; my $n;
+    if (length $d->[2]) {
+      vec($w, fileno $d->[1], 1) or next;
+      $n = syswrite($d->[1], $d->[2]);
+      if (defined $n) { substr($d->[2], 0, $n) = ""; next }
+    } else {
+      vec($r, fileno $d->[0], 1) or next;
+      $n = sysread($d->[0], $d->[2], 65536) and next;
+    }
+    next if !defined $n && ($!{EAGAIN} || $!{EINTR});
+    exit 0 unless $up;                     # the server has ended, or nobody reads it
+    shutdown($s, 1); $way[0] = undef;      # the client has: what comes back still counts
+  }
+}'
+
+# For each connection: waits for its turn, and gives it back when the join runs in
+# the box, or has failed. For a VM, Incus opens several TLS connections to its agent
+# for one 'incus exec' and gives each five seconds, so many at once are lost.
+# $0 is a pipe with a byte in it for each turn; reading one blocks until there is one.
+DOOR_STARTS=4
+# shellcheck disable=SC2016  # expands in the shell it starts
+DOOR_TURN='
+exec {turns}<>"$0" || exit 1
+read -rN1 -u "$turns" _ || exit 1
+exec {said}> >(IFS= read -r line; printf . >&"$turns"; exec {turns}>&- >&2
+  [ "$line" = in ] || [ -z "$line" ] || printf "%s\n" "$line"; exec cat)
+exec {turns}>&-
+exec "$@" 2>&"$said" {said}>&-'
+
+door_pid="" door_watch="" door_dir="" door_files=()
+door_shut() {
+  trap '' INT TERM HUP
+  local p; for p in $door_pid $door_watch; do kill "$p" 2>/dev/null || true; done
+  [ "${#door_files[@]}" -eq 0 ] || rm -f -- "${door_files[@]}"
+  [ -z "$door_dir" ] || rmdir -- "$door_dir" 2>/dev/null || true
+  [ -z "${INCUS_CONF:-}" ] || [[ "$INCUS_CONF" != "${TMPDIR:-/tmp}"/box-incus.* ]] || rm -rf -- "$INCUS_CONF"
+}
+door_traps() { trap door_shut EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; }
+
+# door_listen <arguments...>: becomes the listener. It ends when box does, by
+# whatever signal. Its children get only a few variables by themselves.
+door_listen() {
+  local v envs=()
+  while IFS= read -r v; do case "$v" in LISTEN_*|SYSTEMD_LOG_LEVEL) ;; *) envs+=(-E "$v") ;; esac; done < <(compgen -e)
+  export SYSTEMD_LOG_LEVEL=err
+  exec setpriv --pdeathsig TERM systemd-socket-activate --inetd "${envs[@]}" "$@"
 }
 
-unpin() {
-  incus config device unset "$inst" eth0 ipv4.address \
-    || die "the address stays fixed; to free it: box incus ${inst#"$remote"} -- config device unset {} eth0 ipv4.address"
+door_into_box() { door_listen "$@" --accept bash -c "$DOOR_TURN" "/proc/$$/fd/$turns" incus exec "$inst" -T -- perl -e "$DOOR_JOIN" "$port"; }
+door_turns() { exec {turns}<> <(:); printf '%*s' "$DOOR_STARTS" '' >&"$turns"; }
+
+# What can be known before the door opens. A server that is not there yet is no
+# error: it may be started next.
+door_check() {
+  local st rc=0
+  st="$(exact_state "$inst")" || die "the incus daemon is not answering — diagnose it: box doctor"
+  [ "$st" = RUNNING ] || die "$box is ${st:-not running} — start it: box start $box$at_remote"
+  bounded 30 incus exec "$inst" -T -- perl -e "$DOOR_JOIN" "$port" check </dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    3) echo "box: nothing listens on port $port in $box yet; the door works as soon as something does" >&2 ;;
+    *) die "could not go into $box to reach its port $port (exit $rc)" ;;
+  esac
+}
+
+# The tenant's half: stdin is the member's listening socket, and stdout the reading
+# end of a pipe that only the member's box can write to. So the pipe ends when that
+# box does, by whatever signal. A signal cannot say it: the sudo between is root's.
+door_serve() {
+  if ! [ -S /dev/stdin ] || ! [ -p /dev/stdout ]; then usage_error "--door-serve is for 'box --as' alone"; fi
+  door_traps
+  exec 3<&0 4<&1 </dev/null >/dev/null
+  door_turns
+  (exec 4<&-; LISTEN_FDS=1 LISTEN_PID="$BASHPID" door_into_box) & door_pid=$!
+  (exec 3<&-; exec cat <&4) & door_watch=$!
+  wait -n "$door_pid" "$door_watch" || true
 }
 
 cmd_expose() {
-  local box="${args[0]}" a2="${args[1]:-}" a3="${args[2]:-}"
+  need_name; need_arg2
+  local box="${args[0]}" port="${args[1]}" p
+  [ "${#args[@]}" -eq 2 ] || usage_error "usage: $(synopsis_of expose)"
+  for p in "$port" ${door_tcp:+"$door_tcp"}; do
+    if ! [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$p" -gt 65535 ]; then usage_error "a port is a number from 1 to 65535, got '$p'"; fi
+  done
+  if [ "${#as_box[@]}" -eq 0 ]; then inst="$(resolve_box "$box")"; fi
+  case "$door_step" in
+    check) door_check; return ;;
+    serve) door_serve; return ;;
+  esac
+  command -v systemd-socket-activate >/dev/null || die "box expose needs systemd-socket-activate, which Debian has in its package systemd"
+  if [ "${#as_box[@]}" -eq 0 ]; then door_check; else "${as_box[@]}" expose --door-check ${remote:+--remote "${remote%:}"} "$box" "$port" || exit $?; fi
 
-  # Before ANY incus call: the door's plumbing (the box-isolate ACL, the
-  # host firewall's route_localnet + masquerade) is daemon-global state a
-  # restricted certificate cannot touch. Without this guard the failure is
-  # a lie — box_net_ip cannot read boxnet's (redacted) config, so the
-  # restricted user is told their running box "has no boxnet address yet".
-  if [ "$(box_tier)" = restricted ]; then
-    die "box expose edits the daemon-global ACL and firewall, which the restricted tier cannot modify — ask an incus-admin. (see #74)"
-  fi
-
-  # Read once, before anything is changed. eth0 is listed only where the box has
-  # one of its own, which is where a fixed address can be.
-  local devices pin=""
-  devices="$(incus config device list "$inst")" || die "could not read $box's devices, incus said why above"
-  if grep -qx eth0 <<<"$devices"; then
-    pin="$(incus config device get "$inst" eth0 ipv4.address)" || die "could not read $box's address, incus said why above"
-  fi
-
-  # --list
-  if [ "$a2" = "--list" ]; then
-    local found=0 d listen connect
-    while IFS= read -r d; do
-      case "$d" in expose-*) : ;; *) continue ;; esac
-      listen="$(incus config device get "$inst" "$d" listen)"
-      connect="$(incus config device get "$inst" "$d" connect)"
-      [ "$found" = 0 ] && echo "EXPOSURES for $box"
-      found=1
-      printf '  %-14s %s → %s\n' "${d#expose-}" "$listen" "$connect"
-    done <<<"$devices"
-    [ "$found" = 0 ] && echo "box: $box has no exposed ports"
-    return 0
-  fi
-
-  # --remove <port>
-  if [ "$a2" = "--remove" ]; then
-    local port="$a3"; [ -n "$port" ] || usage_error "usage: box expose $box --remove <port>"
-    local dev others; dev="$(exposure_dev "$port")"
-    grep -qxF -e "$dev" <<<"$devices" || die "$box has no exposure on port $port (see 'box expose $box --list')"
-    # The pin is the only record of the address in the door's rule, and it is
-    # there while the box is stopped. So it goes last, and the device after the
-    # rule: what fails before the end can be asked for again.
-    [ -n "$pin" ] || die "$box has no fixed address, so the ACL rule of this door cannot be found; nothing was changed (see: incus network acl show ${remote}box-isolate)"
-    drop_door_rule "$pin" "$port" || die "the door on port $port is still there"
-    incus config device remove "$inst" "$dev" >/dev/null || die "the door on port $port could not be closed"
-    echo "box: closed the door on port $port"
-    others="$(grep '^expose-' <<<"$devices" | grep -vxF -e "$dev" || true)"
-    [ -n "$others" ] || unpin
-    return 0
-  fi
-
-  # expose <port> [<host-port>]
-  local port="$a2" hport="${a3:-$a2}"
-  [ -n "$port" ] || usage_error "usage: $(synopsis_of expose)"
-  case "$port$hport" in *[!0-9]*) usage_error "ports must be numbers — got port='$port' host-port='$hport'" ;; esac
-
-  local ip rc=0; ip="$(box_net_ip "$inst")" || rc=$?
-  [ "$rc" -ne 2 ] || die "the incus daemon is not answering — diagnose it: box doctor"
-  [ "$rc" -eq 0 ] || die "$box has no boxnet address yet — is it running? (box info $box)"
-
-  local dev; dev="$(exposure_dev "$port")"
-  if grep -qxF -e "$dev" <<<"$devices"; then
-    die "$box already exposes port $port (change or remove it: box expose $box --remove $port)"
-  fi
-
-  # A VM's proxy device must be NAT mode — Incus supports proxy on containers in
-  # both modes, but on VMs "NAT mode only" (the userspace forkproxy is a
-  # container thing). NAT mode DNATs host:port → instance:port in netfilter, and
-  # it needs the host to be the instance's gateway, which boxnet makes true.
-  #
-  # And NAT mode needs a STATIC address. Incus resolves connect=0.0.0.0 to the
-  # NIC's ipv4.address — the device config, not the lease — and refuses when it
-  # is unset: `Instance has no static IPv4 address assigned to be used as the
-  # connect IP` (the 0.5.0 drill). The first cut pinned an address but the
-  # WRONG one (box_ipv4's docker0 decoy); the second cut removed the pin
-  # instead of correcting it. Third cut: pin the box's current BOXNET lease.
-  # Same address the box already holds, so nothing about its networking moves —
-  # the lease just becomes official. Left in place across exposures; unpinned
-  # when the last door closes.
-  local err pinned=""; err="$(mktemp)"
-  if [ -n "$pin" ]; then
-    ip="$pin"
+  door_traps
+  local listen sock="" lock fd run turns alive=""
+  if [ -n "$door_tcp" ]; then
+    listen="127.0.0.1:$door_tcp"
   else
-    # override copies the profile NIC into the instance with the key set; if a
-    # local eth0 already exists, override refuses and set is the right verb.
-    if ! incus config device override "$inst" eth0 "ipv4.address=$ip" >/dev/null 2>"$err" \
-       && ! incus config device set "$inst" eth0 "ipv4.address=$ip" >/dev/null 2>"$err"; then
-      echo "box: could not pin $box's boxnet address ($ip) as static — the NAT proxy requires one:" >&2
-      sed 's/^/  /' "$err" >&2; rm -f "$err"
-      die "expose failed"
+    for run in "${XDG_RUNTIME_DIR:-}" "/run/user/$(id -u)" ""; do
+      if [ -z "$run" ] || { [ -d "$run" ] && [ -O "$run" ] && [ -w "$run" ]; }; then break; fi
+    done
+    if [ -n "$run" ]; then
+      run="$run/box"; (umask 077; mkdir -p -- "$run"); chmod 700 -- "$run"
+    else
+      # No login session (sudo, a service account): a new directory each time.
+      run="$(mktemp -d /tmp/box-expose.XXXXXXXX)" || exit 1
+      door_dir="$run"
     fi
-    pinned=1
+    sock="$run/$box-$port.sock" lock="$run/$box-$port.lock" listen="$sock"
+    # The listener takes the place of any socket that is there, so only the
+    # holder of the lock may start one. The kernel frees it, however box ends.
+    while exec {fd}>"$lock"; do
+      flock -n "$fd" || die "you have a door to port $port of $box open already: $sock"
+      [ ! "$lock" -ef "/proc/self/fd/$fd" ] || break   # else its holder has just removed it
+      exec {fd}>&-
+    done
+    door_files=("$sock" "$lock")
+    rm -f -- "$sock"
   fi
-  # The scoped ACL allow, before the proxy uses it and after the pin, so that its
-  # address is on record. This box's IP and this port: it widens no other box.
-  if ! incus network acl rule add "${remote}box-isolate" ingress action=allow \
-         "destination=$ip/32" "destination_port=$port" protocol=tcp >/dev/null 2>"$err" \
-     && ! grep -q 'Duplicate of ingress rule' "$err"; then
-    echo "box: incus refused the ACL rule for the door:" >&2
-    sed 's/^/  /' "$err" >&2; rm -f "$err"
-    [ -z "$pinned" ] || unpin
-    die "expose failed"
-  fi
-  # connect=0.0.0.0 is deliberate: Incus resolves it to the instance's static
-  # IPv4 (the pin above). Naming an address here would work too, but 0.0.0.0
-  # cannot repeat the docker0 mistake — there is nothing to get wrong.
-  if incus config device add "$inst" "$dev" proxy \
-       "listen=tcp:127.0.0.1:$hport" "connect=tcp:0.0.0.0:$port" \
-       bind=host nat=true >/dev/null 2>"$err"; then
-    rm -f "$err"
-    echo "box: 127.0.0.1:$hport → $box:$port"
-    echo "box: (the in-box server must listen on 0.0.0.0:$port, not only its own loopback)"
-    # The device alone is not the door: the DNAT'd loopback packet also needs
-    # route_localnet on the bridge (box-firewall.sh installs it, with the
-    # masquerade). Readable without root — warn instead of handing over a
-    # door that silently does not answer.
-    if [ "$(cat /proc/sys/net/ipv4/conf/boxnet/route_localnet 2>/dev/null)" != 1 ]; then
-      echo "box: WARNING — route_localnet is off on boxnet, so this door will NOT answer." >&2
-      echo "box: the host firewall predates expose — apply it: sudo systemctl restart box-firewall" >&2
-    fi
+
+  if [ "${#as_box[@]}" -eq 0 ]; then
+    door_turns
+    (door_into_box -l "$listen") & door_pid=$!
   else
-    # NEVER swallow incus's reason — the first cut of this verb died with a bare
-    # "could not add the proxy device" and told the drill nothing.
-    echo "box: incus refused the proxy device:" >&2
-    sed 's/^/  /' "$err" >&2; rm -f "$err"
-    # The pin stays where the rule does: it names the rule's address.
-    drop_door_rule "$ip" "$port" || die "expose failed"
-    [ -z "$pinned" ] || unpin
-    die "expose failed"
+    exec {alive}<> <(:)   # see door_serve; the listener closes what it inherits
+    # shellcheck disable=SC2016  # expands in the shell it starts
+    (door_listen -l "$listen" bash -c 'exec "$@" 1<"$0"' "/proc/$$/fd/$alive" "${as_box[@]}" expose --door-serve ${remote:+--remote "${remote%:}"} "$box" "$port") & door_pid=$!
   fi
+  local up="" i
+  for ((i = 0; i < 100; i++)); do
+    kill -0 "$door_pid" 2>/dev/null || break
+    if [ -n "$sock" ]; then [ ! -S "$sock" ] || up=1
+    elif [[ "$(ss -Hltnp "sport = :$door_tcp" 2>/dev/null)" == *"pid=$door_pid,"* ]]; then up=1; fi
+    [ -z "$up" ] || break
+    sleep 0.05
+  done
+  [ -n "$up" ] || die "could not listen on $listen"
+
+  if [ -n "$door_tcp" ]; then
+    echo "box: http://127.0.0.1:$door_tcp → port $port of $box, until Ctrl-C"
+    echo "box: WARNING: every user of this host can reach it. Without --tcp only you can." >&2
+  else
+    chmod 600 -- "$sock"   # nobody else could connect before either
+    local near="$port"; [ "$near" -ge 1024 ] || near=$((near + 8000))   # lower ones are root's
+    echo "box: $sock → port $port of $box, until Ctrl-C"
+    echo "box: on your own computer run this, then open http://127.0.0.1:$near"
+    echo "  ssh -L $near:$sock $(id -un)@$(uname -n)"
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+      echo "box: the socket is root's, not $SUDO_USER's: run this without sudo, or use --tcp" >&2
+    fi
+  fi
+  # A lost ssh session without a terminal sends no signal, but 'tail -f' ends when
+  # nobody reads our stdout any more. On a regular file it sleeps until then; on
+  # /dev/null it would look once a second.
+  ([ -z "${fd:-}" ] || exec {fd}>&-; [ -z "$alive" ] || exec {alive}>&-; exec setpriv --pdeathsig TERM tail -c0 -f /usr/bin/env) & door_watch=$!
+  wait -n "$door_pid" "$door_watch" || true
+  kill -0 "$door_pid" 2>/dev/null || die "the door has ended by itself"
 }
 
 # One unix socket of the host for a container box (#309): an Incus proxy device
@@ -4889,7 +4901,7 @@ fi
 
 # These look the name up in Incus's list, where a snapshot's name or a 'remote:'
 # matches nothing, while 'incus config get' takes both (#307).
-if [ "$cmd" = rm ] || [ "$cmd" = wait-ready ] || [ "$cmd" = info ] || [ "$snap_rm" -eq 1 ]; then
+if [ "$cmd" = rm ] || [ "$cmd" = wait-ready ] || [ "$cmd" = info ] || [ "$cmd" = expose ] || [ "$snap_rm" -eq 1 ]; then
   case "${args[0]:-}" in
     */*) usage_error "'${args[0]}' is a snapshot, not a box — name the box alone, or to delete the snapshot: box snapshot rm <box> <label>" ;;
     *:*) usage_error "'${args[0]}' has a remote in it — name the box alone and add: --remote ${args[0]%%:*}" ;;

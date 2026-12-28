@@ -127,24 +127,19 @@ GW="$(ip -4 -o addr show dev "$NET" 2>/dev/null | awk '{ split($4, a, "/"); prin
 # DNS, DHCP and the drop-in ports, with or without UFW: UFW can be turned off, or
 # not take a rule (#312). With UFW active a packet has to pass both.
 #
-# Replies are accepted for 'box expose' (#55): a door's traffic reaches the box
-# masqueraded as the gateway, so the box's answer is input here, and without this
-# the door times out. By 'ct direction reply', because a connection that a box
-# opened while these rules were gone is established too, and must not outlive
-# their return (#312).
+# No reply is accepted: the host opens no connection to a box, and one that a box
+# opened while these rules were gone must not outlive their return (#312).
 #
-# Then, only what is sent to an address of the bridge itself, or broadcast, as
-# DHCP is. route_localnet (below) lets a box reach 127.0.0.0/8, and a resolver
-# that listens there, or on another address of the host, is not for boxes (#312).
-# After the replies: a door's carry 127.0.0.1. The kernel looks the address up
-# for each packet, so the rule holds before the bridge has one.
+# First, only what is sent to an address of the bridge itself, or broadcast, as
+# DHCP is: a resolver that listens on another address of the host is not for boxes
+# (#312). The kernel looks the address up for each packet, so the rule holds before
+# the bridge has one.
 #
 # One transaction, on every run: 'nft -f' applies all of it or none, so a rule
 # changed by a release lands, and a load that fails leaves the old ones (#312).
 rules="add table inet box
 add chain inet box input { type filter hook input priority -5 ; }
 flush chain inet box input
-add rule inet box input iifname $NET ct state established,related ct direction reply accept
 add rule inet box input iifname $NET fib daddr . iif type != { local, broadcast } drop
 add rule inet box input iifname $NET udp dport { 53, 67 } accept
 add rule inet box input iifname $NET tcp dport 53 accept"
@@ -169,9 +164,8 @@ add rule inet box input iifname $NET drop"
 #
 # The box-isolate ACL's rules once more (#312): Incus loads its own only when it
 # starts, so until then a flush of the host's rules opened every network that the
-# host routes, as docker's. Both must let a packet pass. A door is opened from
-# the host itself and does not come through here; its replies are input. IPv6
-# needs no rule: Incus turns it off on the bridge, and the kernel drops it there.
+# host routes, as docker's. Both must let a packet pass. IPv6 needs
+# no rule: Incus turns it off on the bridge, and the kernel drops it there.
 # The private ranges come first, so that no old connection passes them.
 private="$(IFS=,; echo "${PRIVATE[*]}")"
 rules+="
@@ -239,39 +233,6 @@ if [[ "$UFW_STATUS" == *"Status: active"* ]]; then
     ufw route allow in on "$NET"
   fi
 fi
-
-# --- The loopback door's missing half (box expose, #55) ----------------------
-#
-# 'box expose' publishes a box port on the host's 127.0.0.1 via an Incus
-# NAT-mode proxy device. Incus installs the DNAT (prerouting + output hooks)
-# and NOTHING else — its only SNAT is a hairpin rule for the box reaching its
-# own exposure. A host-local `curl 127.0.0.1:<hport>` is therefore DNAT'd
-# toward the box and then dies twice:
-#   · the kernel refuses to route a loopback-SOURCED packet out a
-#     non-loopback interface (a martian) unless route_localnet is set on the
-#     egress bridge;
-#   · even then, the box would reply to 127.0.0.1 — its OWN loopback —
-#     unless the source is rewritten to something it can answer.
-# This is exactly the plumbing Docker installs on docker0 to make
-# `-p 127.0.0.1:x:y` work: route_localnet=1 on the bridge, plus a masquerade
-# of loopback-sourced traffic leaving it (the box then sees the gateway and
-# replies through it). Scoped to boxnet only, never 'all'.
-#
-# route_localnet's known risk — it makes 127/8 a routable DESTINATION on the
-# interface, so a box could aim frames at the host's loopback services — is
-# covered by the inet-box input chain above: it drops what boxnet sends to an
-# address that is not the bridge's own, DNS too.
-if [ -e "/proc/sys/net/ipv4/conf/$NET/route_localnet" ]; then
-  sysctl -qw "net.ipv4.conf.$NET.route_localnet=1"
-else
-  echo "box-firewall: $NET does not exist yet — route_localnet not set; expose's loopback door stays dead until this script runs again" >&2
-fi
-nft -f - <<NFT
-add table inet box
-add chain inet box expose-snat { type nat hook postrouting priority 110 ; }
-flush chain inet box expose-snat
-add rule inet box expose-snat oifname $NET ip saddr 127.0.0.0/8 masquerade
-NFT
 
 # Docker rewrites FORWARD policy to DROP; DOCKER-USER is its escape hatch.
 if command -v docker >/dev/null && iptables -w -L DOCKER-USER -n >/dev/null 2>&1; then
