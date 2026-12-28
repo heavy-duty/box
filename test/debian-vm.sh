@@ -54,8 +54,8 @@ up() {
 case "${1:-}" in
   up) up ;;
   # -e as GitHub's own shell has it, and no input, so that no command eats the script.
-  run) vm 'cat > step.sh' < "$2"
-       vm 'cd box && GITHUB_WORKSPACE="$PWD" bash -e ../step.sh' </dev/null ;;
+  run) vm 'cat > /tmp/step.sh' < "$2"
+       vm 'cd box && GITHUB_WORKSPACE="$PWD" bash -e /tmp/step.sh' </dev/null ;;
   reboot)
     was="$(vm cat /proc/sys/kernel/random/boot_id)"
     vm sudo systemctl reboot || true
