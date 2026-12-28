@@ -263,7 +263,7 @@ CMDS=(
   "teardown-host^[--purge-incus]^^Remove the box host stack (both name generations)^fn:cmd_teardown_host^"
   "versions^^^List the installed box versions — the current default and the running one^fn:cmd_versions^"
   "use^<version>^^Switch the default box version (refuses while boxes exist)^fn:cmd_use^"
-  "uninstall^[<version>] [--all] [--purge-host]^^Remove one installed version, or the whole install — asks first, asserts the absence^fn:cmd_uninstall^"
+  "uninstall^[<version>] [--all] [--purge-host] | --everything [--dry-run [--json]] [--delete-others] [--keep-incus] [--yes]^^Remove one installed version, or the whole install — asks first, asserts the absence^fn:cmd_uninstall^"
   "status^^^Deprecated alias for 'list'^fn:cmd_status^"
   "help^[<command>]^^This help, or 'box help <command>' for one command^fn:cmd_help^"
 )
@@ -1289,6 +1289,10 @@ replacing the old "rm -rf two paths by hand" instructions.
   box uninstall --purge-host  run teardown-host first (all boxes, the boxnet
                               stack, the firewall — its own confirmation),
                               then remove the install
+  box uninstall --everything  the host as it was before box: all of that, and
+                              granted users' boxes, Incus with its data, the
+                              packages that host setup brought, its accounts,
+                              group memberships and kernel settings (#321)
 
 The full uninstall runs in the safe order: boxes first — it refuses while
 any exist (and names them) unless --purge-host tears them down; then the
@@ -1299,8 +1303,21 @@ discipline as 'box revoke --purge'). Asks before removing; --force or
 BOX_YES=1 skips the prompt. On a multi-user host, revoke granted users
 first: 'box revoke <user> --purge'.
 
+--everything goes by the record that host setup keeps (/etc/box/host-record),
+so what was there before box stays. It prints the whole list, asks once, and
+works on when the connection is lost: the same command follows it again. It can
+be run again after it stopped halfway. Exits 1, with names, while anything is
+left, and 3 when Incus has something that box did not make.
+
+  --dry-run         print the list and change nothing; with --json, for programs
+  --yes             do not ask, also without a terminal; the same as BOX_YES=1
+  --delete-others   also delete what box did not make. --yes is not a yes to that
+  --keep-incus      Incus stays, set up as it is, with its packages. apt keeps
+                    updating it, within 7.0, when you or the host run apt
+
   box uninstall 0.5.0
   box uninstall --all --purge-host
+  box uninstall --everything --dry-run
 EOF
 ;;
     status) cat <<'EOF'
@@ -1552,7 +1569,7 @@ while [ $# -gt 0 ]; do
       # expose's and socket's own flags (--list, --remove) are positional, not box's
       if [ "$cmd" = expose ] || [ "$cmd" = socket ]; then args+=("$1"); shift; continue; fi
       # the host verbs delegate their flags to the scripts they wrap;
-      # uninstall parses its own (--all, --purge-host) the same way
+      # uninstall parses its own (--all, --purge-host, --everything) the same way
       case "$cmd" in setup-host|updates|teardown-host|grant|revoke|uninstall) args+=("$1"); shift; continue ;; esac
       if [ "$cmd" = exec ] || [ "$cmd" = incus ]; then
         usage_error "unknown option: $1 — a command's own flags go after --, as in '$(synopsis_of "$cmd")'"
@@ -4531,22 +4548,54 @@ uninstall_confirm() {   # $1 = question. --force, or BOX_YES=1, or a TTY.
   case "$reply" in y|Y|yes|YES|Yes) return 0 ;; *) die "aborted." ;; esac
 }
 
+# The paths of an install, one a line: its tree, the PATH symlinks that resolve into
+# (or dangle at) it, and legacy crumbs: the pre-0.4.0 command name and the
+# pre-0.5.0 tree. A real uninstall leaves neither generation behind.
+install_paths() {   # $1 = install root
+  local p t
+  {
+    echo "$1"
+    while IFS= read -r p; do
+      if [ -L "$p" ]; then
+        t="$(readlink -f "$p" 2>/dev/null || true)"
+        [ -n "$t" ] || t="$(readlink "$p" 2>/dev/null || true)"
+        case "$t" in "$1"/*) echo "$p" ;; esac
+      fi
+      p="$(dirname "$p")/claudebox"
+      [ ! -L "$p" ] || echo "$p"
+    done < <(bin_links)
+    [ ! -d "$HOME/.local/share/claudebox" ] || echo "$HOME/.local/share/claudebox"
+  } | awk '!seen[$0]++'
+}
+
 # 'box uninstall' — the real uninstall #66 left as two rm -rf lines of prose.
 # The full removal runs in the documented order: boxes first (refuse while
 # they exist, or --purge-host tears the stack down with them), then trees and
 # symlinks, and it ENDS by PROVING the absence — like revoke --purge, the
 # last word is a re-check, not a hope.
 cmd_uninstall() {
-  local ir a ver="" all=0 purge_host=0 cur p t granted leftover=""
-  local targets=()
+  local ir a ver="" all=0 purge_host=0 everything=0 cur p granted leftover=""
+  local targets=() opts=()
   for a in ${args[@]+"${args[@]}"}; do
     case "$a" in
       --all) all=1 ;;
       --purge-host) purge_host=1 ;;
+      --everything) everything=1 ;;
+      --dry-run|--delete-others|--keep-incus|--yes) opts+=("$a") ;;
       -*) usage_error "unknown option: $a (see 'box help uninstall')" ;;
       *) [ -z "$ver" ] || usage_error "usage: $(synopsis_of uninstall)"; ver="$a" ;;
     esac
   done
+  if [ "$everything" -eq 1 ]; then
+    [ -z "$ver" ] || purge_host=1
+    [ "$all$purge_host" = 00 ] || usage_error "--everything includes the rest: give it no version, --all or --purge-host"
+    [ "$json" -eq 0 ] || opts+=(--json)
+    [ "$force" -eq 0 ] || usage_error "--everything takes --yes, not --force"
+    # From a checkout there is no install to remove, but there can be a host to clean.
+    if ir="$(install_root)"; then mapfile -t targets < <(install_paths "$ir"); fi
+    exec bash "$root/host/uninstall.sh" ${opts[@]+"${opts[@]}"} -- ${targets[@]+"${targets[@]}"}
+  fi
+  [ "${#opts[@]}" -eq 0 ] || usage_error "${opts[0]} goes with --everything"
   ir="$(install_root)" || die "this box runs from a working tree ($root), not a versioned install — nothing to uninstall (a checkout is removed with plain rm)"
   [ -w "$ir" ] || die "cannot write $ir — a global install is uninstalled as root: sudo box uninstall"
 
@@ -4599,23 +4648,8 @@ cmd_uninstall() {
   uninstall_confirm "remove the ENTIRE box install at $ir (every version)"
 
   # The removal set, gathered BEFORE anything is deleted, so the absence
-  # assert below re-checks exactly what was promised gone. PATH symlinks are
-  # removed only when they resolve into (or dangle at) THIS install root.
-  targets+=("$ir")
-  while IFS= read -r p; do
-    [ -L "$p" ] || continue
-    t="$(readlink -f "$p" 2>/dev/null || true)"
-    [ -n "$t" ] || t="$(readlink "$p" 2>/dev/null || true)"
-    case "$t" in "$ir"/*) targets+=("$p") ;; esac
-  done < <(bin_links)
-  # Legacy crumbs: the pre-0.4.0 command name and the pre-0.5.0 tree. A real
-  # uninstall leaves neither generation behind.
-  while IFS= read -r p; do
-    p="$(dirname "$p")/claudebox"
-    [ -L "$p" ] && targets+=("$p")
-  done < <(bin_links)
-  [ -d "$HOME/.local/share/claudebox" ] && targets+=("$HOME/.local/share/claudebox")
-  mapfile -t targets < <(printf '%s\n' "${targets[@]}" | awk '!seen[$0]++')
+  # assert below re-checks exactly what was promised gone.
+  mapfile -t targets < <(install_paths "$ir")
 
   # rm's exit code is not the verdict — the absence assert below is (a
   # half-removed tree must be reported as INCOMPLETE by name, not as a crash).

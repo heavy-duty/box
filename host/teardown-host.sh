@@ -154,6 +154,9 @@ incus_files="/usr/local/sbin/box-incus-update /var/lib/box/incus-update
   /etc/systemd/system/box-incus-update.service /etc/systemd/system/box-incus-update.timer
   /etc/systemd/system/incus-startup.service.d/box.conf
   /etc/apt/sources.list.d/box-backports.sources /etc/apt/preferences.d/box-incus.pref"
+# BOX_EVERYTHING is from uninstall.sh, which takes Incus and box's tree after this, or
+# keeps Incus with its updates (#321).
+[ "${BOX_EVERYTHING:-}" != incus-kept ] || incus_files="${incus_files%%/etc/apt/*}"
 $SUDO systemctl disable --now box-incus-update.timer 2>/dev/null || true
 $SUDO systemctl disable --now box-firewall-early.service 2>/dev/null || true
 $SUDO systemctl disable --now box-firewall.service 2>/dev/null || true
@@ -243,6 +246,7 @@ if $purge && [ -n "$has_incus" ]; then
     has_incus=""
   fi
 fi
-[ -z "$has_incus" ] || echo "Incus stays, and nothing updates it now: box's daily update went with its apt source and pin (#317)."
+[ -z "$has_incus" ] || [[ "${BOX_EVERYTHING:-}" = incus-@(goes|kept) ]] || echo "Incus stays, and nothing updates it now: box's daily update went with its apt source and pin (#317)."
 
+[ -z "${BOX_EVERYTHING:-}" ] || exit 0
 echo "Teardown complete. (The box install tree itself remains — 'box uninstall' removes it, with a zero-residue check.)"
