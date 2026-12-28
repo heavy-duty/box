@@ -307,6 +307,26 @@ whole run. It is a different artifact from `drills/<version>.md`: that one is
 per-release evidence read by the release guard, this one is the harness's
 ongoing log, and updating one never satisfies the purpose of the other.
 
+## Back to a server without box (`host-state.sh`)
+
+`host-state.sh` prints the state of a host as text: files and what is in them,
+packages, accounts, units, firewall and the kernel's network settings. Two of
+them side by side show whether `box uninstall --everything` left anything
+(#321). CI does this in a VM, for an empty server and for one with UFW rules and
+Docker. On a real server, that is on its way out or new, do it by hand:
+
+```sh
+sudo cp drill/host-state.sh /root/ && sudo bash /root/host-state.sh > before   # before install.sh
+# install box, use it, then:
+sudo box uninstall --everything
+sudo bash /root/host-state.sh > after; diff before after
+sudo reboot                                                                    # and once more
+```
+
+What may differ: a home where somebody used Incus for the first time has a
+`.config` or `.cache` folder now, and an update of Debian in the meantime
+shows too.
+
 ## Several boxes at once (`parallel-new.sh`)
 
 ```sh

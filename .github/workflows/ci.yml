@@ -208,6 +208,43 @@ jobs:
         if: always()
         uses: heavy-duty/ceremony/actions/sha-pinned@0.7.7
 
+  # 'box uninstall --everything' for real (#321): is the host the same afterwards as
+  # before box, also after a reboot? On an empty server, and on one with UFW rules and
+  # Docker of its own. The script says what is compared, and prints what differs.
+  uninstall-everything:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [empty, busy]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: boot a Debian 13 VM
+        run: bash test/debian-vm.sh up
+      - name: what is on the server already
+        shell: bash test/debian-vm.sh run {0}
+        run: bash test/uninstall-everything.sh own ${{ matrix.host }}
+      - name: reboot it, as UFW and Docker leave another state until then
+        run: bash test/debian-vm.sh reboot
+      - name: the state before box
+        shell: bash test/debian-vm.sh run {0}
+        run: bash test/uninstall-everything.sh before
+      - name: install box, use it, uninstall everything
+        shell: bash test/debian-vm.sh run {0}
+        run: bash test/uninstall-everything.sh use
+      - name: the state is the same
+        shell: bash test/debian-vm.sh run {0}
+        run: bash test/uninstall-everything.sh compare
+      - name: reboot
+        run: bash test/debian-vm.sh reboot
+      - name: the state is still the same
+        shell: bash test/debian-vm.sh run {0}
+        run: bash test/uninstall-everything.sh compare
+      - name: box can be installed again
+        shell: bash test/debian-vm.sh run {0}
+        run: bash test/uninstall-everything.sh again
+
   # The multi-user rehearsal, on a REAL incus — a GitHub runner is root on a
   # disposable VM, which is exactly the substrate the rehearsal needs. It runs
   # in container mode: the tier's mechanics (grant, confinement, the network
