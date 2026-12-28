@@ -234,6 +234,10 @@ still runs, but it declares the VM probe it did not run and says loudly that
 **the VM trust boundary was not validated** rather than passing quietly on a
 weaker one.
 
+**A graphics card.** `box gpu` moves the host's hardware, so no drill does it by
+itself. `test/cli.sh` drives it on a fake host. What the kernel, the card and
+NVIDIA's driver really do is a manual step, on a host with a card.
+
 **A reboot of the host.** The drill runs on the host that would go down, so
 this is a manual step (#312). On a host where the drill has passed, open a
 drop-in port, reboot, and look whether it is there without help:

@@ -130,6 +130,16 @@ if [ "$purge_pool" -eq 1 ]; then
     printf '  %s\n' "${foreign//$'\n'/$'\n'  }" >&2; exit 1
   fi
 fi
+if [ "$purge" -eq 1 ] && [ -e "${BOX_GPU_ROOT:-}/etc/box/gpu.lock" ] && has_project; then   # where 'box gpu' was used
+  # The purge pulls the plug on every box, and a card cut off like that may not work
+  # again until the host restarts.
+  held="$(bash "$(dirname "$0")/gpu.sh" holders)" || { echo "box revoke: Incus does not say which boxes have a graphics card. Nothing was purged." >&2; exit 1; }
+  held="$(awk -F'|' -v p="$project" '$1 == p && $6 != "" { print $2 }' <<<"$held" | sort -u | paste -sd' ')"
+  if [ -n "$held" ]; then
+    echo "box revoke: $held in $project has a graphics card or PCI device. Take it off first (see: box gpu), then run this again. Nothing was purged." >&2
+    exit 1
+  fi
+fi
 if [ "$purge" -eq 1 ]; then
   # An extra disk outlives its box, so it is easily forgotten (#340).
   if has_project; then

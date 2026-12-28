@@ -1,0 +1,18 @@
+[Unit]
+Description=Keep the graphics cards of boxes away from the host's driver
+# Before the two that load the host's drivers, and so also before Incus, which
+# starts boxes. No default dependencies: they would put this behind both.
+DefaultDependencies=no
+Before=systemd-modules-load.service systemd-udev-trigger.service sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/box-gpu boot
+# A driver that hangs does not hold up the boot. What is cut off here is put back,
+# or keeps the card without a driver; 'box start' refuses its box in both cases.
+TimeoutStartSec=60
+TimeoutStopSec=15
+
+[Install]
+WantedBy=sysinit.target

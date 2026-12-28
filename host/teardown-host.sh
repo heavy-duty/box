@@ -56,6 +56,16 @@ has_incus=""; ! command -v incus >/dev/null || has_incus=1
 apt_get() { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"; }
 no_answer="Incus does not answer, or not to you (see: incus project list)"
 
+# A card given to a box is the operator's to take back, at a moment of their
+# choosing: it loads the host's driver. Left here, no box would be there to do it.
+gpus="${BOX_GPU_ROOT:-}/etc/box/gpus"
+if [ -s "$gpus" ]; then
+  # The second is for an Incus that is gone or broken: it asks nothing of it.
+  fail "this host still keeps a card for boxes. Take it back first:
+$(sed 's/^\([^ ]*\).*/  box gpu take \1/' "$gpus")
+       If Incus does not answer: sudo bash $(cd "$(dirname "$0")" && pwd)/gpu.sh release <that address>. Nothing was removed."
+fi
+
 if [ -n "$has_incus" ]; then
   projects="$(incus project list -f csv -c n 2>/dev/null)" || projects=""
   grep -qE '^default( |$)' <<<"$projects" || fail "$no_answer. Nothing was removed."
@@ -139,8 +149,11 @@ systemctl disable --now box-incus-update.timer 2>/dev/null || true
 rm -f /etc/systemd/system/incus.service.d/box.conf
 systemctl daemon-reload
 systemctl disable --now box-firewall.service 2>/dev/null || true
+# Left where a 'box gpu give' was cut off; with a card given this does not come so far.
+[ ! -e /etc/systemd/system/box-gpu.service ] || systemctl disable box-gpu.service || true
 # shellcheck disable=SC2086  # a list of paths, none with a space
 rm -f $incus_files "${BOX_DISK_LOCK:-/etc/box/disk.lock}" \
+           /etc/systemd/system/box-gpu.service /usr/local/sbin/box-gpu /etc/box/gpu.lock \
            /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
            /etc/systemd/system/nftables.service.d/box.conf /etc/systemd/system/docker.service.d/box.conf
 rm -rf /run/box

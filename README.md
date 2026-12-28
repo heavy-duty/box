@@ -798,6 +798,118 @@ the host or in the box.
   turn: Incus gives up on a VM's agent after five seconds, and a busy one lost
   connections when many came together.
 
+## Give a box a graphics card: `box gpu`
+
+**Experimental:** not yet tried with a real card, and its form may change (#344). On a
+host where nobody uses it, nothing is different.
+
+For an NVIDIA card in the host and a VM box (`--vm`), by whoever can use `sudo` there:
+
+```sh
+box gpu                          # the cards, and who has them
+box gpu give work                # the host's card for work
+box gpu give lab --restart       # now for lab: stops both boxes, starts them again
+box gpu take --restart           # back to the host
+```
+
+A host with more than one card takes its address, as listed: `box gpu give work
+08:00.0`. One box has one card, and one card is in one box.
+
+**Boxes of granted users.** A name alone is a box of your own `box list`. A granted
+user's is named with its project: `box gpu give user-1001/work`. That user starts,
+stops and restarts the box with the card; without `sudo` they can neither move the
+card nor take it back. Their `box start` cannot see whether another user's box runs
+with the same card.
+
+Incus lets granted users attach any card with plain `incus`. The first `give` or `take`
+closes that for all of them, `box grant` does from then on, and `give` opens it for the
+one project. Incus knows only all of the host's cards or none. So **as long as a box
+of a user has a card, that user can attach every other graphics card of the host**, to
+a container too, copy the device to other boxes of theirs, or take it off. A second
+card that must stay out of their reach means: give the first to nobody but an admin's
+box. What they do beside a `give` or `take` is seen: those fail as long as anything of
+theirs holds a card that box did not give, and name it.
+
+A snapshot from that time still names the card. When the card has gone elsewhere,
+`box restore` refuses it, and so does Incus for a granted user. `box new --from
+work/label` makes a box of such a snapshot without the card.
+
+**With `--remote` box does not look for cards.** Start, restore, clone and remove a box
+that has one on its own host.
+
+**The card stays the box's until `take`**, while the box is down and over a
+restart of the box or the host. In that time the host cannot use it. Its record is
+`/etc/box/gpus`, and `box-gpu.service` keeps the card from the host's driver at
+each boot, before that loads. Plain Incus gives the card to the host's driver at
+each stop of the box and takes it away, in use or not, at the next start. A driver
+in use does not let go, and then the host hangs. So `box start` refuses a box whose
+card is not kept, and `box gpu give` puts that right. **`incus start` and Incus's
+own start at boot do not ask box**: should `box-gpu.service` have failed, look at
+`box doctor` before you start a box with a card that way.
+
+**The host has to stop using its driver first.** All NVIDIA cards of a host share
+it, so this holds for the others too: they lose the driver for a moment. `give`
+names the programs that use it and changes nothing. The card's sound output counts
+too, at `give` and at each start of the box: Incus takes it from the host's driver
+there, and that waits for its last user without end. A sound server of a desktop is
+such a user. Between `box restart` and the start behind it, and at a restart from
+inside the box, nothing looks: do not run one on that host while a box has the card.
+
+**The card is the host's only one.** Then `give` ends the host's screen, and it
+stays dark until `take`, also after a restart of the host. After `take` a desktop has
+its screen again. **The text console may not**: it comes back only with a driver that
+draws one, NVIDIA's from version 570 on. Debian 13's 550 does not, and there it stays
+dark until the host restarts. A desktop is ended by you, with all its programs, so
+work over SSH from another machine:
+
+```sh
+sudo systemctl stop display-manager
+box gpu give work
+# ... and to have the desktop back:
+box gpu take --restart
+sudo systemctl start display-manager
+```
+
+Without SSH the keyboard still works, in the dark: Ctrl+Alt+F2, your name, your
+password, `box gpu take --restart`, your password again for `sudo`, and then
+`sudo reboot`.
+
+**What the host needs:** VT-d or AMD-Vi/IOMMU on in the BIOS, and a slot whose
+IOMMU group holds nothing but the card; `give` says if not. **What the box needs:**
+the driver. box prints the line and installs nothing. On Debian, with `non-free` in
+its sources, then a restart of the box:
+
+```sh
+apt install linux-headers-amd64 nvidia-driver
+```
+
+A box with a card takes all its memory at the start.
+
+**What the other commands do with it:**
+
+| Command | With a card |
+|---|---|
+| `box new --from` | the clone never has it, from a snapshot of that time too |
+| `box restore` | stop the box first; refused where the snapshot has not the same card as the box now. Snapshot without the card: `box gpu take`, restore, give it again. Snapshot with a card that the box does not have: `box new --name <new> --from <box>/<label>` |
+| `box rm` | stop the box first, also with `--force`; then the card is with nobody until `give` or `take` |
+| `box down --force` | does what you say, but a card cut off like that may not work until the host restarts |
+| `box export` | refused, for snapshots of that time too, as an import takes no such file |
+| `box info` | shows the card's address |
+| `box teardown-host`, `box uninstall`, also with `--everything` | refused until `box gpu take` |
+| `box revoke --purge` | refused as long as a box of that user has a card |
+
+**After an interruption** (a power cut, ^C) no two boxes have the card. `box gpu`
+says where it is, and `give` or `take` goes on from there.
+
+**A card you gave a box by hand** (`incus config device add ...`), or that a profile
+gives it, is listed as that, and box leaves it alone. `give` and `take` print the
+command that takes it off; after that, give it with box.
+
+**What it costs in isolation.** The box controls that hardware. The IOMMU keeps it
+out of the host's memory, but what a box leaves in the card's memory or firmware,
+the next one that has the card may find. A card is as trusted as the boxes that had
+it.
+
 ## Commands
 
 ```
@@ -837,6 +949,8 @@ box expose <box> <port> [--tcp <host-port>]
                              # see a dev server: a private door, open until Ctrl-C
 box socket <box> <host-socket>:<path-in-box> | --remove
                              # let a container box reach one unix socket of the host
+box gpu [give <box> [<card>] | take [<card>]] [--restart [--no-wait]]
+                             # experimental: an NVIDIA card for a VM box, and back; alone: the list
 box incus <box> -- <args...> # escape hatch: any incus command, box resolved
 box wait-ready <box>         # wait until 'box exec' works; --booted: until it has started
 box checkup <box>            # is this guest fit for work? read-only fitness report
@@ -1318,6 +1432,12 @@ say. A pool's `bytes` hold those of the boxes on it, so do not add them up:
  "others":[{"what":"volume default/photos (project default)","bytes":0,"kind":"volume","name":"default/photos","project":"default","why":null}],
  "keep":[{"what":"package rsync","bytes":null,"kind":"package","name":"rsync","project":null,"why":"needed by backup-tool"}]}
 ```
+
+### A host that keeps a card for boxes
+
+Neither `box uninstall` nor `box teardown-host` gives a card back to the host by
+itself: that loads the host's driver, at a moment you choose. While one is kept for
+boxes (`box gpu`) they stop before they remove anything and name the `box gpu take`.
 
 ## Non-goals
 

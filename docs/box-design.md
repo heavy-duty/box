@@ -262,6 +262,55 @@ reserve is never more than the pool. `host/disk.sh` computes that once; `box dis
   restored container has no limit at all, and one with a snapshot is full once it has
   rewritten its own data, as what the snapshot keeps stays on the box's account.
 
+## A graphics card belongs to one side at a time
+
+Incus passes a card through to a VM, and that is what `box gpu` uses: one device,
+`gpu`, in one fixed form. What Incus does not have is an owner for the card between
+two starts. At each start of the box it unbinds the host's driver, whether that is
+in use or not, and at each stop it gives the card back. NVIDIA's driver waits in
+the kernel for its last user, without end, and what asked it to go hangs along.
+
+So box moves a card once, and keeps it:
+
+- **Three states**: the host's, kept for boxes (`vfio-pci` has it, `/etc/box/gpus`
+  names it), and kept with a device on one box. Which box is read from Incus each
+  time; there is no second record of it that could be wrong.
+- **The host lets go through `rmmod`**, which refuses a driver in use at once. box
+  never unbinds a host driver. `driver_override=vfio-pci` is set before, so that a
+  driver that is loaded again in between cannot take the card. Failure puts
+  everything back. Everything that can refuse is asked before a box is stopped.
+- **The text console** is let go before the `rmmod` and taken again after a `take`
+  or a failure. In the kernel's source it holds nothing that `rmmod` minds; NVIDIA
+  says it pins the driver. The write is harmless where it is not needed.
+- **Off before on.** The device leaves the old box before it reaches the new one,
+  and both are stopped. What ends in between leaves the card with nobody, and the
+  same command goes on from there. `box restore` brings devices
+  along, so with a card it does not run beside a `give`, and one that would change who
+  has the card is refused. `box new --from` leaves the card out of the copy itself.
+- **Never by force.** A box with a card is stopped by its own shutdown or not at
+  all: a card cut off in its work may not reset until the host restarts.
+- **`box-gpu.service`** claims the kept cards at boot, before the host's drivers
+  are loaded and before Incus. If it fails, nothing else on the host waits for it:
+  one bad card should not keep every box down. `box start` then refuses the box
+  that has the card. `incus start` and Incus's own start at boot do not ask box.
+- **`box import` still takes no file with a card.** An address is a fact about the
+  old host. `box export` refuses, rather than import making an exception.
+- **Nothing is different where nobody uses it.** The first `give` or `take` makes
+  `/etc/box/gpu.lock`. Without that file no other command asks Incus or the host
+  about cards, `box grant` and `box doctor` included.
+
+Only VMs: a container with a card has the host's own driver in it, which is a door
+through the isolation. Moving a card is root's, as it is the whole host's; the box
+can be in any project.
+
+Once a host uses this, `restricted.devices.gpu` of a granted project is `block`, and `allow` only while a box
+in it has a card, since Incus refuses to add the device otherwise. The key
+has no list of addresses, unlike the one for PCI devices. While it is open the user can
+act at any moment, so nothing that box read earlier counts. `give` and `take` close the
+project before the card goes on: Incus refuses that as long as an instance or a profile
+there has a card, and that refusal is a failure of the command. At the end they read once
+more who has the card. An interruption is put right by the next `give` or `take`.
+
 ## Multi-user hosts: access tiers
 
 The daemon socket is binary — `incus-admin` holds everything on the machine —

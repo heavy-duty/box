@@ -58,6 +58,13 @@ fi
 [ -e "$box_record" ] || fail "this host has no record of what box changed ($box_record): it was set up before box 0.12.0, or never. Nothing was changed. box alone is removed by: box uninstall --all"
 grep -qx 'format 1' "$box_record" || fail "$box_record is not in a format that this box knows. Nothing was changed."
 
+# Taken back by the operator, as that loads the host's driver.
+if [ -s "$(dirname "$box_record")/gpus" ]; then
+  fail "this host still keeps a card for boxes. Take it back first:
+$(sed 's/^\([^ ]*\).*/  box gpu take \1/' "$(dirname "$box_record")/gpus")
+       If Incus does not answer: sudo bash $here/gpu.sh release <that address>. Nothing was removed."
+fi
+
 stays=""; ! grep -qx incus-was-here "$box_record" || stays=1   # Incus, then
 [ "$keep_incus" -eq 0 ] || stays=1
 # What setup-host gave Incus goes too, but from an Incus that is kept: that one is to
@@ -348,8 +355,8 @@ stack_files="$box_etc/apt/preferences.d/box-incus.pref $box_etc/apt/sources.list
   $box_etc/systemd/system/box-firewall.service $box_etc/systemd/system/incus.service.d/box.conf
   $box_etc/systemd/system/box-incus-update.service $box_etc/systemd/system/box-incus-update.timer
   $box_etc/systemd/system/incus-startup.service.d/box.conf $box_etc/systemd/system/nftables.service.d/box.conf
-  $box_etc/systemd/system/docker.service.d/box.conf
-  /usr/local/sbin/box-firewall /usr/local/sbin/box-incus-update $var/lib/box/incus-update $var/lib/systemd/timers/stamp-box-incus-update.timer"
+  $box_etc/systemd/system/docker.service.d/box.conf $box_etc/systemd/system/box-gpu.service
+  /usr/local/sbin/box-firewall /usr/local/sbin/box-incus-update /usr/local/sbin/box-gpu $var/lib/box/incus-update $var/lib/systemd/timers/stamp-box-incus-update.timer"
 etc_box="$(dirname "$box_record")"
 read_files() {
   local f home

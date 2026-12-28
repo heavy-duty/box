@@ -826,6 +826,13 @@ done
 # a service and whom it is shared with. An admin reads every project; nothing
 # here is a finding unless a grant pool is missing.
 grants="$(incus project list --format csv --columns n 2>/dev/null | sed 's/ (current)$//' | grep '^user-' || true)"
+gpu_sh="$(dirname "$0")/../host/gpu.sh"
+gpu_used=""; gpu_unknown=""; gpu_held=""; gpu_cards=""
+if [ -e "${BOX_GPU_ROOT:-}/etc/box/gpu.lock" ]; then   # not where 'box gpu' was never used
+  gpu_used=1
+  gpu_held="$(bash "$gpu_sh" holders 2>/dev/null)" || gpu_unknown=1
+  gpu_cards="$(bash "$gpu_sh" list 2>/dev/null)"
+fi
 if [ -n "$grants" ]; then
   head_ "Grants"
   share_dir="${BOX_SHARE_DIR:-/etc/box/shares}"
@@ -856,10 +863,47 @@ if [ -n "$grants" ]; then
         no "$gp's grant pool $g_pool is missing — re-run: box grant ${g_user:-<user>}$([ "$g_svc" = true ] && echo " --service") --pool $g_pool --pool-size <size>"
       fi
     fi
+    if [ -n "$gpu_used" ] && [ "$(incus project get "$gp" restricted.devices.gpu 2>/dev/null || true)" = allow ]; then
+      if [ -n "$gpu_unknown" ]; then no "Incus does not say which boxes have a graphics card, and $gp may attach them"
+      elif grep -qE "^$gp\|([^|]*\|){4}gpu\|" <<<"$gpu_held"; then inf "  graphics cards: may attach any of this host, as long as an instance of it has one"
+      else
+        no "$gp may attach any graphics card of this host, and none of its boxes has one"
+        inf "fix:  incus project set $gp restricted.devices.gpu=block"
+      fi
+    fi
     if [ -n "$g_user" ] && [ -e "$share_dir/$g_user" ]; then
       inf "  shared with group: $(cat "$share_dir/$g_user") (box --as $g_user)"
     fi
   done <<<"$grants"
+fi
+
+# --- Cards of 'box gpu': said only where one is kept, or a box has one -------
+if grep -qE '^[^|]*\|[^|]*\|[^|]*\|1\|' <<<"$gpu_cards" || grep -q '|half|' <<<"$gpu_cards" || grep -qE '^([^|]*\|){5}gpu\|' <<<"$gpu_held"; then
+  head_ "Graphics cards"
+  while IFS='|' read -r g_card _ g_driver g_kept _ _ g_why; do
+    g_with="$(awk -F'|' -v slot="${g_card%.*}." 'index($7, slot) == 1 { print ($1 == "default" ? "" : $1 "/") $2 }' <<<"$gpu_held" | paste -sd' ')"
+    case "$g_with" in *' '*)
+      no "$g_card is in more than one box: $g_with. Started together, one loses it or the host hangs"
+      inf "fix:  box gpu give <box> ${g_card#0000:}   (it takes the card off the others)" ;;
+    esac
+    if [ "$g_kept" = half ] && [ -z "$g_with" ]; then
+      no "$g_card was left between the host and a box"; inf "fix:  box gpu take ${g_card#0000:}"
+    elif [ "$g_kept" != 1 ]; then
+      [ -z "$g_with" ] || inf "$g_card is in $g_with by hand: Incus gives it to the host at each stop (box gpu)"
+    elif [ -n "$g_why" ]; then no "$g_card was given to boxes, but $g_why"
+    elif [ "$g_driver" != vfio-pci ]; then
+      no "$g_card was given to boxes, but its driver is ${g_driver:-none}: starting a box with it could hang the host"
+      inf "see:  systemctl status box-gpu"
+      inf "fix:  box gpu give ${g_with:-<box>} ${g_card#0000:}   (or: box gpu take ${g_card#0000:})"
+    else ok "$g_card is kept for boxes (now: ${g_with:-none})"; fi
+  done <<<"$gpu_cards"
+  if grep -qE '^[^|]*\|[^|]*\|[^|]*\|1\|' <<<"$gpu_cards"; then
+    is="$(systemctl is-enabled box-gpu.service 2>/dev/null)" || true
+    [ "$is" = enabled ] || { no "box-gpu.service is ${is:-not enabled}, so the host's driver gets the card at the next boot"; inf "fix:  box setup-host"; }
+    if grep -qsx Y "${BOX_GPU_ROOT:-}/sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts"; then
+      no "vfio_iommu_type1.allow_unsafe_interrupts is on: a box with a card could send the host interrupts"
+    fi
+  fi
 fi
 
 # --- the box's DNS comes from the HOST's resolver. See issue #33. -----------

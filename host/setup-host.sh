@@ -904,6 +904,10 @@ else
   systemctl enable --now box-incus-update.timer
 fi
 
+# The service that keeps a given card at boot comes with 'box gpu give'. Where one
+# is given, this puts it back, and brings it to this version.
+if [ -s "${BOX_GPU_ROOT:-}/etc/box/gpus" ]; then bash "$here/host/gpu.sh" install; fi
+
 # incus-user is what serves the restricted tier (box grant). The incus package
 # ships it; enabling it here makes the host tier-ready, and costs a host that
 # never grants anyone nothing. Failure is a NOTE, not an error: the admin tier
