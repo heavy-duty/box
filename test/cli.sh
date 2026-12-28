@@ -4046,6 +4046,77 @@ check "bin/box: no lookup by a bare name is left (#309)" 1 "" \
   grep -nE 'incus list "?\$(1|i|n|inst|instance|target|box|name)\b' "$BOX"
 rm -rf "$PXDIR"
 
+# --- one unix socket of the host for a container box (#309) -----------------
+SKDIR="$(cd "$(mktemp -d)" && pwd -P)"
+cat > "$SKDIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SKDIR/log"
+dev() { [ -z "$1" ] || printf '  host-socket:\n    bind: instance\n    connect: unix:%s\n    listen: unix:%s\n    type: proxy\n' "${1%:*}" "${1#*:}"; }
+case "$*" in
+  "config get --expanded "*" user.box") echo 1 ;;
+  "config device list "*) [ -z "${FAKE_HAS:-}" ] || echo host-socket ;;
+  "config device add "*) [ -z "${FAKE_REFUSES:-}" ] || { echo "Error: Proxy devices are forbidden" >&2; exit 1; } ;;
+  "config device remove "*) [ -z "${FAKE_REFUSES:-}" ] || { echo "Error: not now" >&2; exit 1; } ;;
+  "config show "*/dead) echo "Error: no such snapshot" >&2; exit 1 ;;
+  "config show "*/*) echo devices:; dev "${FAKE_SNAP:-}"; echo 'name: s' ;;
+  "config show "*) printf 'config:\n  connect: no\ndevices:\n  other:\n    connect: tcp:x\n'; dev "${FAKE_HAS:-}"; echo 'name: work' ;;
+  "exec work -- sh -c "*) exit "${FAKE_TAKEN:-0}" ;;
+  "list "*"columns t") echo "${FAKE_TYPE-CONTAINER}" ;;
+  "list "*"columns s") echo "${FAKE_STATE-RUNNING}" ;;
+  "list user."*) [[ "$*" != *user.box=1* ]] || echo work,RUNNING,CONTAINER,0 ;;
+esac
+SHIM
+chmod +x "$SKDIR/incus"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SKDIR/s"
+ln -s "$SKDIR" "$SKDIR/link"; : > "$SKDIR/file"
+sk() { : > "$SKDIR/log"; env SKDIR="$SKDIR" PATH="$SKDIR:$PATH" "$BOX" "$@" </dev/null 2>&1; }
+sk_add() { sk socket work "${1:-$SKDIR/s:/srv/c.sock}"; }
+sk_with() { local v="$1"; shift; env "$v" bash -c "$(declare -f sk); \"\$@\"" _ sk "$@"; }
+export SKDIR BOX
+sk_asked() { grep -E '^(config device (add|remove)|snapshot) ' "$SKDIR/log"; }
+check "socket: a container gets one (#309)" 0 "/srv/c.sock in work → $SKDIR/s" sk_add
+check "socket: ...for every program in it, and the relay is no more than the socket's owner (#309)" 0 \
+  "config device add work host-socket proxy bind=instance listen=unix:/srv/c.sock connect=unix:$SKDIR/s mode=0666 security.uid=$(id -u) security.gid=$(id -g)" sk_asked
+check "socket: a VM is sent to vsock (#309)" 1 "over vsock" sk_with FAKE_TYPE=VIRTUAL-MACHINE socket work "$SKDIR/s:/srv/c.sock"
+check "socket: a type that cannot be read is no container (#309)" 1 "could not read the type" sk_with FAKE_TYPE= socket work "$SKDIR/s:/srv/c.sock"
+check "socket: a stopped box is refused (#309)" 1 "box start work" sk_with FAKE_STATE=STOPPED socket work "$SKDIR/s:/srv/c.sock"
+check "socket: ...and nothing was added (#309)" 1 "" sk_asked
+check "socket: one for each box (#309)" 1 "has a host socket already" sk_with FAKE_HAS=/a:/b socket work "$SKDIR/s:/srv/c.sock"
+check "socket: something else at the path in the box is left alone (#309)" 1 "something else at /srv/c.sock" sk_with FAKE_TAKEN=1 socket work "$SKDIR/s:/srv/c.sock"
+check "socket: ...and nothing was added (#309)" 1 "" sk_asked
+check "socket: a host path that is no socket (#309)" 1 "is no socket" sk_add "$SKDIR/file:/srv/c.sock"
+check "socket: ...or goes through a symlink, with the real one named (#309)" 1 "name $SKDIR/s" sk_add "$SKDIR/link/s:/srv/c.sock"
+for p in "$SKDIR/s" "$SKDIR/s:" "s:/srv/c" "$SKDIR/s:srv/c" "$SKDIR/s:/srv/../c" "$SKDIR/s:/srv/." "$SKDIR/./s:/srv/c" "$SKDIR//s:/srv/c" "$SKDIR/s:/srv/c/" "$SKDIR/s:/srv/a*" "$SKDIR/s:/srv/a b" "$SKDIR/s:/srv/c:1" $'/a:/srv/c\n/x'; do
+  check "socket: '${p#"$SKDIR"}' is refused (#309)" 2 "two full paths" sk_add "$p"
+done
+for p in /run/c /var/run/c /tmp/c /dev/c; do
+  check "socket: $p in the box would be hidden at a start (#309)" 2 "at every start" sk_add "$SKDIR/s:$p"
+done
+check "socket: a name with dots is a path like any other (#309)" 0 "/srv/..c/.d in work" sk_add "$SKDIR/s:/srv/..c/.d"
+mkdir "$SKDIR/tier"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\n[ "$1" = -u ] && echo 1000 || echo "ann incus"\n' > "$SKDIR/tier/id"; chmod +x "$SKDIR/tier/id"
+check "socket: the restricted tier is refused (#309)" 1 "ask an incus-admin" sk_with PATH="$SKDIR/tier:$PATH" socket work "$SKDIR/s:/srv/c.sock"
+check "socket: what Incus says is shown (#309)" 1 "Proxy devices are forbidden" sk_with FAKE_REFUSES=1 socket work "$SKDIR/s:/srv/c.sock"
+check "socket: not over --remote (#309)" 1 "run 'box socket' there" sk socket work "$SKDIR/s:/srv/c.sock" --remote lab
+check "socket: no path is a usage error (#309)" 2 "usage: box socket" sk socket work
+check "socket --remove (#309)" 0 "has no host socket any more" sk_with FAKE_HAS=/a:/b socket work --remove
+check "socket --remove: ...the device goes (#309)" 0 "config device remove work host-socket" sk_asked
+check "socket --remove: without one (#309)" 1 "work has no host socket" sk socket work --remove
+sk_stays() { FAKE_REFUSES=1 sk_with FAKE_HAS=/a:/b socket work --remove; }
+check "socket --remove: one that stays is an error (#309)" 1 "could not be removed" sk_stays
+check "info: shows the socket (#309)" 0 "SOCKET     /a/s → /srv/c.sock" sk_with FAKE_HAS=/a/s:/srv/c.sock info work
+# A snapshot that came with a clone or an import has the socket of another box.
+check "restore: a snapshot's socket that the box does not have is refused (#309)" 1 "box socket work /a:/b" sk_with FAKE_SNAP=/a:/b restore work s --force
+check "restore: ...and nothing was restored (#309)" 1 "" sk_asked
+sk_same() { FAKE_HAS="$1" sk_with FAKE_SNAP=/a:/b restore work s --force; }
+check "restore: ...one of another path too (#309)" 1 "does not have now" sk_same /c:/b
+check "restore: the box's own socket is no obstacle (#309)" 0 "restored work to s" sk_same /a:/b
+check "restore: nor is a snapshot without one (#309)" 0 "restored work to s" sk_with FAKE_HAS=/a:/b restore work s --force
+check "restore: a snapshot that cannot be read is not restored (#309)" 1 "could not read snapshot 'dead'" sk restore work dead --force
+export -n SKDIR BOX
+rm -rf "$SKDIR"
+
 # --- the CID is a field callers may rely on (#309) --------------------------
 VSDIR="$(mktemp -d)"
 cat > "$VSDIR/incus" <<'SHIM'
@@ -4953,6 +5024,8 @@ check "clone: ...that one (#311)" 0 "" before_start "$DOORLOG" "config device re
 doors_dead() { FAKE_DEVICES_DEAD=1 doors ""; }
 check "clone: devices that cannot be read end it (#311)" 1 "Error: no devices today" doors_dead
 check "clone: ...before the start (#311)" 1 "" grep '^incus start' "$DOORLOG"
+check "clone: the host socket stays with its source (#309)" 0 "box: not taken along: host-socket" doors $'host-socket\nroot'
+check "clone: ...before the first start (#309)" 0 "" before_start "$DOORLOG" "config device remove w2 -- host-socket"
 check "clone: says how to wait for cloud-init, which runs again (#311, #320)" 0 "box wait-ready w2 --booted" idclone
 # A box that needed the extra start, driven to the end (#307). Incus reads
 # STOPPED until that start; then box's own look into the guest runs for real,
@@ -9830,14 +9903,14 @@ check "probe ledger: the extracted block is valid bash" 0 "" bash -n "$LEDGERFN"
 # script around it, so the harness supplies it, exactly as the drill does.
 led() { bash -c "set -u; findings=(); . '$LEDGERFN'; $1"; }
 # A complete run: every phase emits what it declared.
-FULL='PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=7 [D]=0 [T]=1)'
+FULL='PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=9 [D]=0 [T]=1)'
 
 # shellcheck disable=SC2016  # the snippet is evaluated by led(), not here
-check "probe ledger: the declared total is 97" 0 "[97]" led 'printf "[%s]" "$(ledger_declared)"'
+check "probe ledger: the declared total is 99" 0 "[99]" led 'printf "[%s]" "$(ledger_declared)"'
 # The number CONTRIBUTING and drills/README.md have quoted all along with
 # nothing checking it. If a phase gains probes, both move together or this reds.
 check "probe ledger: ...which is the contract CONTRIBUTING states" 0 "" \
-  grep -qF '97-probe' "$ROOT/CONTRIBUTING.md"
+  grep -qF '99-probe' "$ROOT/CONTRIBUTING.md"
 # The README quotes the total too, and it was the ONE copy nothing checked —
 # so it sat at "84 checks, 84 passing" through a cut that moved every other
 # copy to 81. Driven off ledger_declared() like the rest, rather than a
@@ -9884,25 +9957,25 @@ check "probe ledger: ...and the total the README advertises (#214)" 0 "" \
 # The guard's own test, on the axis the round moved it: the denominator is
 # pinned and the numerator is free, so a run that HAD a failure is reportable.
 RQPROBE="$(mktemp)"
-printf 'currently **97 checks, 96 passing**\n' > "$RQPROBE"
-check "probe ledger: ...and a run with a failure is still quotable, 96/97" 0 "" \
+printf 'currently **99 checks, 98 passing**\n' > "$RQPROBE"
+check "probe ledger: ...and a run with a failure is still quotable, 98/99" 0 "" \
   readme_quotes_the_total "$RQPROBE"
 printf 'currently **84 checks, 84 passing**\n' > "$RQPROBE"
 check "probe ledger: ...while the drift that started this, 84/84, reds" 1 "advertises 84" \
   readme_quotes_the_total "$RQPROBE"
-printf 'currently **97 checks, 99 passing**\n' > "$RQPROBE"
+printf 'currently **99 checks, 101 passing**\n' > "$RQPROBE"
 check "probe ledger: ...and so does passing more probes than exist" 1 "more probes than exist" \
   readme_quotes_the_total "$RQPROBE"
 # The second copy, which 'head -1' would have read straight past: the first
 # total is correct here and the guard must still red.
-printf 'currently **97 checks, 96 passing**\nand elsewhere **84 checks, 84 passing**\n' > "$RQPROBE"
+printf 'currently **99 checks, 98 passing**\nand elsewhere **84 checks, 84 passing**\n' > "$RQPROBE"
 check "probe ledger: ...and a second total nothing would have read reds too" 1 "quotes 2 totals" \
   readme_quotes_the_total "$RQPROBE"
 rm -f "$RQPROBE"
 
 check "probe ledger: a complete run is short in nothing" 0 "[]" \
   led "$FULL; printf '[%s]' \"\$(ledger_short)\""
-check "probe ledger: a complete run's floor is the declared total" 0 "[97]" \
+check "probe ledger: a complete run's floor is the declared total" 0 "[99]" \
   led "$FULL; printf '[%s]' \"\$(ledger_expected)\""
 
 # THE regression. A phase that never executed used to be invisible: the pass
@@ -9918,7 +9991,7 @@ check "probe ledger: overshooting a phase is not a shortfall" 0 "[]" \
 
 # A declared skip is honest — it lowers the expectation by exactly its probes
 # and says so. The whole point is that the floor is never tuned down silently.
-check "probe ledger: a declared skip lowers the floor by its probes" 0 "[85]" \
+check "probe ledger: a declared skip lowers the floor by its probes" 0 "[87]" \
   led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_expected)\""
 check "probe ledger: ...so a declared skip is not a shortfall" 0 "[]" \
   led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
@@ -10046,39 +10119,39 @@ summary_lacks() {   # 0 when the composed run does NOT say $1
   local needle="$1"; shift
   ! run_summary "$1" 2>&1 | grep -qF -e "$needle"
 }
-COMPLETE="$FULL; pass=97; fail=0"
+COMPLETE="$FULL; pass=99; fail=0"
 
-check "drill summary: a complete run reports 97/97 and EXITS 0" 0 "97/97 passed, 0 failed" \
+check "drill summary: a complete run reports 99/99 and EXITS 0" 0 "99/99 passed, 0 failed" \
   run_summary "$COMPLETE"
 
 # THE regression, end to end. Phase C never executed: 62 verdicts, none of them
 # failing, and the drill used to leave here 0 with "62 passed, 0 failed" on the
 # line an operator transcribes into drills/<version>.md as proof.
 check "drill summary: a phase that never ran EXITS NON-ZERO" 1 "the drill ran SHORT:" \
-  run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=85"
+  run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=87"
 check "drill summary: ...naming the short phase, against the full denominator" 1 \
-  "short in: C(0/12)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=85"
-check "drill summary: ...and the record carries 85/97, not a clean 85" 1 \
-  "85/97 passed, 1 failed" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=85"
+  "short in: C(0/12)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=87"
+check "drill summary: ...and the record carries 87/99, not a clean 87" 1 \
+  "87/99 passed, 1 failed" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=87"
 # The verdict names both roads to a short phase, not just the commoner one.
 check "drill summary: ...and does not diagnose 'never ran' as the only cause" 1 \
-  "or failed before emitting the rest" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=85"
+  "or failed before emitting the rest" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=87"
 
 # A DECLARED skip is the line between honest and tuned-down: same 62 verdicts,
 # but the run said which nine it was not going to emit, and why.
 check "drill summary: a declared skip lowers the floor and EXITS 0" 0 \
-  "85/85 passed, 0 failed" \
-  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=85"
+  "87/87 passed, 0 failed" \
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=87"
 check "drill summary: ...and the SKIP survives into the findings block" 0 \
   "SKIP: no isolation stack" \
-  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=85"
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=87"
 
 # The other road to non-zero: nothing short, one thing genuinely failed. Both
 # roads have to work, and the second must not be reported as the first.
 check "drill summary: a complete run with one real FAIL EXITS NON-ZERO" 1 \
-  "96/97 passed, 1 failed" run_summary "$COMPLETE; pass=96; fail=1"
+  "98/99 passed, 1 failed" run_summary "$COMPLETE; pass=98; fail=1"
 check "drill summary: ...and is not mislabelled as a short run" 0 "" \
-  summary_lacks "the drill ran SHORT:" "$COMPLETE; pass=96; fail=1"
+  summary_lacks "the drill ran SHORT:" "$COMPLETE; pass=98; fail=1"
 
 # ---------------------------------------------------------------------------
 # The record emitter (#152). drills/README.md asks a record for six things and
@@ -10480,7 +10553,7 @@ check "drill record: a tree dirtied AFTER the install records the clean ref" 0 \
 # --- the record itself ------------------------------------------------------
 # A finished drill, pinned so every field is assertable. record_collect fills
 # only what is not already set, which is what lets a test pin the world away.
-RECSTATE="PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=7 [D]=0 [M]=10 [T]=1)
+RECSTATE="PHASE_RAN=([I]=1 [A]=9 [B]=48 [G]=19 [C]=12 [E]=9 [D]=0 [M]=10 [T]=1)
 REC_VERSION=9.9.9; REC_DATE=2026-07-21; REC_HOST='bare Debian 13, Incus 6.0.2'
 REC_RUN_ID=drill-9.9.9-20260721-01; REC_TREE_SHA=abc1234
 REC_TREE_REF=release/9.9.9; REC_TREE_REPO=heavy-duty/box
@@ -10490,7 +10563,7 @@ emit() {   # emit <state> → the record that state produces, on stdout
   rec "$RECSTATE; $1; record_write '$RECOUT'" >/dev/null 2>&1
   cat "$RECOUT" 2>/dev/null
 }
-CLEAN='pass=97; fail=0'
+CLEAN='pass=99; fail=0'
 
 # drills/README.md:34-42 asks for six things. One check each, because a record
 # missing one of them is the hand-transcription this replaces, reintroduced.
@@ -10526,15 +10599,15 @@ record_invocation_names_a_tree() { emit "$1" | grep -qE '^`.*--(repo|ref) '; }
 check "drill record: ...and names no repo or ref in it, there being none to get wrong" \
   1 "" record_invocation_names_a_tree "$CLEAN"
 check "drill record: gives the numbers and the wall clock" 0 \
-  "**97/97 passed, 0 failed.** 41 minutes wall clock." emit "$CLEAN"
+  "**99/99 passed, 0 failed.** 41 minutes wall clock." emit "$CLEAN"
 check "drill record: carries the per-phase ledger a single total cannot say" 0 \
   "B 48/48" emit "$CLEAN"
 check "drill record: states the floor and the table's total as two facts" 0 \
-  "Probe floor: 97 expected this run; the table declares 97." emit "$CLEAN"
+  "Probe floor: 99 expected this run; the table declares 99." emit "$CLEAN"
 # DRILL_EXPECT can raise the floor above the table, and the record must not read
 # that as an error — the operator is deliberately demanding more than the table.
 check "drill record: ...which stays readable when DRILL_EXPECT raises the floor" 0 \
-  "Probe floor: 100 expected this run; the table declares 97." \
+  "Probe floor: 100 expected this run; the table declares 99." \
   emit "DRILL_EXPECT=100; $CLEAN"
 # The record is pasted into a file and read months later. Escape codes in it are
 # the peculiar thing this issue found: every script emitted ANSI unconditionally.
@@ -10557,19 +10630,19 @@ check "drill record: ...and says the judgement is the operator's to write" 0 \
 # 62 of 71 and failed none is not "62/62 passed" — and the record is precisely
 # where that fraction used to get written down as proof a release was drilled.
 check "drill record: a short run's denominator is the FLOOR, not what ran" 0 \
-  "**85/97 passed" emit "pass=85; fail=0; PHASE_RAN[C]=0"
+  "**87/99 passed" emit "pass=87; fail=0; PHASE_RAN[C]=0"
 check "drill record: ...and the short phase is named in it" 0 "C 0/12" \
-  emit "pass=85; fail=0; PHASE_RAN[C]=0"
+  emit "pass=87; fail=0; PHASE_RAN[C]=0"
 # A DECLARED skip is the honest half: the floor moves, and the record says which
 # probes were not expected and why — recorded as skipped, never as passing.
 check "drill record: a declared skip lowers the record's denominator" 0 \
-  "**85/85 passed" emit "pass=85; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  "**87/87 passed" emit "pass=87; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the skip is recorded AS a skip, beside the failures" 0 \
   "- SKIP: no isolation stack" \
-  emit "pass=85; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  emit "pass=87; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the waived probes are visible in the ledger line" 0 \
   "12 waived by declared skips" \
-  emit "pass=85; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
+  emit "pass=87; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: failures land in it verbatim, uncoloured" 0 "- FAIL: the boundary held open" \
   emit "pass=86; fail=1; no 'the boundary held open' >/dev/null"
 check "drill record: a clean run says so rather than leaving a bare heading" 0 \
@@ -10610,7 +10683,7 @@ run_emit() {   # run_emit <state> — EXIT STATUS is the drill's own
 }
 check "drill emit: a clean run writes the record and still EXITS 0" 0 \
   "record written:" run_emit "$CLEAN"
-check "drill emit: ...and the file on disk is the record" 0 "**97/97 passed, 0 failed.**" \
+check "drill emit: ...and the file on disk is the record" 0 "**99/99 passed, 0 failed.**" \
   cat "$RECOUT"
 check "drill emit: ...pinned to the run ID the drill announced at install time" 0 \
   "drill-9.9.9-20260721-01" cat "$RECOUT"
@@ -10628,15 +10701,15 @@ check "drill: ...and no phase header sends the operator to the closed audit" 1 "
 # before that `no` fires would put a clean sweep in the record on a short run,
 # which is the defect #153 closed.
 check "drill emit: a short run EXITS NON-ZERO with a record written" 1 \
-  "record written:" run_emit "pass=85; fail=0; PHASE_RAN[C]=0"
+  "record written:" run_emit "pass=87; fail=0; PHASE_RAN[C]=0"
 check "drill emit: ...and the record it wrote carries the shortfall, not a sweep" 0 \
   "FAIL: the drill ran SHORT:" cat "$RECOUT"
-check "drill emit: ...against the full denominator, 80/89" 0 "**85/97 passed" cat "$RECOUT"
+check "drill emit: ...against the full denominator, 80/89" 0 "**87/99 passed" cat "$RECOUT"
 check "drill emit: a short run has no unattributed summary probe" 1 "" \
   grep -q 'unattributed' "$RECOUT"
 short_ledgers_agree() {
   local out terminal emitted
-  out="$(run_emit 'pass=85; fail=0; PHASE_RAN[C]=0')"
+  out="$(run_emit 'pass=87; fail=0; PHASE_RAN[C]=0')"
   terminal="$(printf '%s\n' "$out" | grep '^  probes')"
   # shellcheck disable=SC2016
   emitted="$(sed -n '/^```$/,/^```$/p' "$RECOUT" | grep '^  probes')"

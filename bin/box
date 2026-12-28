@@ -253,6 +253,7 @@ CMDS=(
   "wait-ready^<box> [--booted] [--timeout <seconds>]^^Wait until a box takes 'box exec' — or, with --booted, until its system has finished starting^fn:cmd_wait_ready^"
   "rm^<box> [--force]^box,confirm^Delete a box and its snapshots — irreversible, and it asks first^fn:cmd_rm^^delete {} and all its snapshots"
   "expose^<box> <port> [<host-port>] | --list | --remove <port>^box^Forward a box port to the host's loopback — see a dev server^fn:cmd_expose^"
+  "socket^<box> <host-socket>:<path-in-box> | --remove^box^Let a container box reach one unix socket of the host^fn:cmd_socket^"
   "incus^<box> -- <args...>^box^Escape hatch: run any incus command against a box^fn:cmd_incus^"
   "doctor^[--fix | --pin-dns]^^Is this host fit to mint boxes? Diagnose the daemon, network, DNS, isolation^fn:cmd_doctor^"
   "setup-host^^^One-time host setup: Incus, the boxnet stack, the profile, the firewall^fn:cmd_setup_host^"
@@ -430,7 +431,7 @@ VM; it does not converge it, so what the box becomes is installed inside it, by
 you, after it is up. With --from, clones an existing box or
 one of its snapshots — login state, git creds and clones carry over,
 isolation is preserved, and so are whatever users the source had. The doors of
-'box expose' stay with the source.
+'box expose' and the socket of 'box socket' stay with the source.
 
 Every mint is the same shape (#214). There is no role axis and no convergence
 hook: box mints, hands you a box, and stops. To make one into a tenant, open a
@@ -964,6 +965,32 @@ A door belongs to its box: clones and imports of it start without.
   box expose web 3000  # then open http://127.0.0.1:3000 in your browser
 EOF
 ;;
+    socket) cat <<'EOF'
+Let a container box connect to one unix socket of the host, at a fixed path in
+the box. The box still reaches no other path of the host and no other address.
+
+  box socket work /run/crew/work.sock:/srv/crew.sock
+  box socket work --remove
+
+Give every box a host socket of its own: the program that listens there knows
+the box by the socket it called. Every program in the box can connect, and what
+it sends is untrusted input.
+
+  - Containers only. A VM box uses vsock: see the README.
+  - One socket for each box, and the box has to be running when you give it.
+  - The host socket has to be there when you give it. Its program may stop and
+    come back later: until then a connection from the box is closed at once.
+  - Both are full paths, of letters, digits, '.', '_' and '-'. The one of the
+    host goes through no symlink. The one in the box is not below /run or /tmp,
+    which the box mounts anew at every start, over the socket.
+  - The host sees the connections come from the owner of its socket. If another
+    user owns it later, remove the socket from the box and add it again.
+  - Host administrators only.
+
+The socket survives a restart and a rename. Clones and imports start without it.
+'box restore' does not bring back a socket that the box does not have now.
+EOF
+;;
     incus) cat <<'EOF'
 The door out. box wraps the box lifecycle and the isolation model, not
 all of Incus — so when you need something it doesn't wrap, run Incus through
@@ -1494,8 +1521,8 @@ while [ $# -gt 0 ]; do
     -*)
       # doctor's flags belong to the doctor script, not to box
       if [ "$cmd" = doctor ]; then args+=("$1"); shift; continue; fi
-      # expose's own flags (--list, --remove) are positional to it, not box's
-      if [ "$cmd" = expose ]; then args+=("$1"); shift; continue; fi
+      # expose's and socket's own flags (--list, --remove) are positional, not box's
+      if [ "$cmd" = expose ] || [ "$cmd" = socket ]; then args+=("$1"); shift; continue; fi
       # the host verbs delegate their flags to the scripts they wrap;
       # uninstall parses its own (--all, --purge-host) the same way
       case "$cmd" in setup-host|teardown-host|grant|revoke|uninstall) args+=("$1"); shift; continue ;; esac
@@ -2135,13 +2162,14 @@ wait_agent() {
 # start a second box with either. A file's other devices stay behind too: the
 # placement is this host's, and a disk or proxy from a stranger's file would
 # reach into the host. Needs the source's MAC gone, or Incus refuses the change.
+SOCKET_DEV="host-socket"   # the device of 'box socket' (#309)
 leave_devices() {   # leave_devices <instance> <clone|import>
   local i="$1" devices d drop=()
   devices="$(bounded 60 incus config device list "$i" </dev/null)" || exit 1
   while IFS= read -r d; do
     case "$d" in ""|root) continue ;; esac
     case "$2:$d" in
-      clone:expose-*|import:*) drop+=("$d") ;;
+      clone:expose-*|"clone:$SOCKET_DEV"|import:*) drop+=("$d") ;;
       clone:eth0) bounded 60 incus config device unset "$i" eth0 ipv4.address </dev/null || exit 1 ;;
     esac
   done <<<"$devices"
@@ -3345,7 +3373,11 @@ cmd_info() {
   # info would deny. One line per open door.
   local d listen
   while IFS= read -r d; do
-    case "$d" in expose-*) : ;; *) continue ;; esac
+    case "$d" in
+      expose-*) : ;;
+      "$SOCKET_DEV") printf '%-11s%s\n' SOCKET "$(socket_of "$inst" 2>/dev/null)"; continue ;;
+      *) continue ;;
+    esac
     listen="$(incus config device get "$inst" "$d" listen 2>/dev/null)"
     printf '%-11s%s → port %s\n' EXPOSED "${listen#tcp:}" "${d#expose-}"
   done < <(incus config device list "$inst" 2>/dev/null)
@@ -4779,6 +4811,81 @@ cmd_expose() {
   fi
 }
 
+# One unix socket of the host for a container box (#309): an Incus proxy device
+# that listens in the box. Its relay process is Incus's own, one for each box, and
+# may open only this host path. A VM cannot have one, and has vsock.
+socket_of() {   # socket_of <instance or instance/snapshot>: "host path → path in the box"
+  local config
+  config="$(incus config show "$1" </dev/null)" || return 1
+  awk -v dev="  $SOCKET_DEV:" '
+    /^[^ ]/ { on = ($0 == "devices:"); next }
+    on && /^  [^ ]/ { mine = ($0 == dev); next }
+    on && mine && $1 == "connect:" { host = $2 }
+    on && mine && $1 == "listen:" { inbox = $2 }
+    END { sub(/^unix:/, "", host); sub(/^unix:/, "", inbox); if (host != "") print host " → " inbox }' <<<"$config"
+}
+
+# A snapshot carries the devices of its time, and one that came with a clone or an
+# import those of another box, whose name the host path is.
+refuse_old_socket() {   # $1 = the box, $2 = the snapshot
+  local was now
+  was="$(socket_of "$inst/$2")" || die "could not read snapshot '$2', incus said why above"
+  [ -n "$was" ] || return 0
+  now="$(socket_of "$inst")" || die "could not read $1's config, incus said why above"
+  [ "$was" = "$now" ] \
+    || die "snapshot '$2' has the host socket $was, which $1 does not have now. If $1 may use it: box socket $1 ${was/ → /:}, and restore again"
+}
+
+cmd_socket() {
+  local box="${args[0]}" spec="${args[1]:-}" devices host inbox owner
+  if [ "${#args[@]}" -ne 2 ] || [ -z "$spec" ]; then usage_error "usage: $(synopsis_of socket)"; fi
+  if [ "$(box_tier)" = restricted ]; then
+    die "box socket opens a path of the host, which the restricted tier may not — ask an incus-admin (#309)"
+  fi
+  [ -z "$remote" ] || die "the socket is a path of the box's own host — run 'box socket' there"
+  devices="$(incus config device list "$inst")" || die "could not read $box's devices, incus said why above"
+
+  if [ "$spec" = --remove ]; then
+    grep -qxF -e "$SOCKET_DEV" <<<"$devices" || die "$box has no host socket"
+    incus config device remove "$inst" "$SOCKET_DEV" >/dev/null || die "the host socket could not be removed, incus said why above"
+    echo "box: $box has no host socket any more"
+    return 0
+  fi
+
+  case "$(inst_type_of "$inst")" in
+    container) ;;
+    virtual-machine) die "$box is a VM, and this is for containers. A VM reaches a program on the host over vsock: see 'vsock' in the README" ;;
+    *) die "could not read the type of $box" ;;
+  esac
+  ! grep -qxF -e "$SOCKET_DEV" <<<"$devices" || die "$box has a host socket already (box info $box) — first: box socket $box --remove"
+
+  # These characters only: Incus writes both paths into an AppArmor profile.
+  local path='(/[A-Za-z0-9._-]+)+'
+  if ! [[ "$spec" =~ ^$path:$path$ ]] || [[ "${spec/://}/" =~ /\.\.?/ ]]; then
+    usage_error "two full paths, as in /run/crew/$box.sock:/srv/crew.sock — of letters, digits, '.', '_' and '-' (got '$spec')"
+  fi
+  host="${spec%:*}" inbox="${spec#*:}"
+  # Measured: at a cold start the relay is often there before the box's systemd
+  # mounts /run, and then its socket is hidden under the mount.
+  case "$inbox" in /run/*|/var/run/*|/tmp/*|/dev/*|/proc/*|/sys/*)
+    usage_error "the box mounts what is below /run, /tmp, /dev, /proc and /sys at every start, over the socket — use another path in the box, such as /srv/${inbox##*/}" ;;
+  esac
+  [ -S "$host" ] || die "$host is no socket, or you may not look at it — the program on the host has to listen first"
+  # Incus resolves a symlink once, at the box's start, and not if the target is missing.
+  [ "$(realpath -e -- "$host")" = "$host" ] || die "$host goes through a symlink — name $(realpath -e -- "$host")"
+  # Running, so that a path that does not work is an error now and not at the next start.
+  [ "$(exact_state "$inst")" = RUNNING ] || die "$box is not running — first: box start $box"
+  # The relay deletes what is at its path.
+  # shellcheck disable=SC2016  # $1 is the guest shell's
+  bounded 15 incus exec "$inst" -- sh -c '[ -S "$1" ] || { [ ! -e "$1" ] && [ ! -L "$1" ]; }' _ "$inbox" </dev/null \
+    || die "$box has something else at $inbox, or could not be asked"
+  # The relay runs as the socket's owner, who may surely connect to it.
+  owner="$(stat -c '%u %g' -- "$host")" || die "could not read the owner of $host"
+  incus config device add "$inst" "$SOCKET_DEV" proxy bind=instance "listen=unix:$inbox" "connect=unix:$host" \
+    mode=0666 "security.uid=${owner% *}" "security.gid=${owner#* }" >/dev/null || die "incus refused the socket and said why above"
+  echo "box: $inbox in $box → $host"
+}
+
 # --- dispatch: driven by the table, not by a hand-written case --------------
 
 row="$(cmd_row "$cmd")" || unknown_command "$cmd"
@@ -4844,6 +4951,7 @@ case ",$pre," in *,box,*)
 esac
 case ",$pre," in *,arg2,*)    need_arg2 ;; esac
 case ",$pre," in *,stopped,*) require_stopped "$inst" "${args[0]}" ;; esac
+[ "$cmd" != restore ] || refuse_old_socket "${args[0]}" "${args[1]}"
 # The prompt comes from the ROW, never from here. A shared string can only be
 # right for one verb, and it was rm's — which is why 'restore' could not be
 # gated by adding the token alone (#105). A row with 'confirm' and no words is

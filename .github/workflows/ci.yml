@@ -322,6 +322,13 @@ jobs:
           sudo box new --name golden --container
           sudo bash /opt/box/current/drill/clone-offline.sh golden
           sudo box rm golden --force
+      - name: a container box reaches its one host socket, and its clone does not (#309)
+        shell: bash test/debian-vm.sh run {0}
+        run: |
+          set -eux
+          sudo box new --name reach --container
+          sudo bash /opt/box/current/drill/host-reach.sh socket reach
+          sudo box rm reach --force
       - name: uninstall drill — revoke clean, teardown, uninstall, ZERO residue
         # The full-removal order, end to end on the real daemon: revoke a
         # granted user (--purge asserts its own absence, incl. the incus-user
@@ -399,6 +406,10 @@ jobs:
         run: |
           box new --name golden --vm --cpu 2 --memory 2GiB
           bash /opt/box/current/drill/clone-offline.sh golden
+      - name: a VM box reaches a vsock listener here, and is known by its CID (#309)
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          bash /opt/box/current/drill/host-reach.sh vsock golden
           box rm golden --force
       - name: what the boxes that failed left behind
         if: failure()
