@@ -269,9 +269,9 @@ if [ "$os" != "debian 13" ]; then
   exit 1
 fi
 
-# The version of the Incus server, or nothing if none answers.
+# The version of this host's Incus server, or nothing if none answers.
 server_version() {
-  $SUDO incus info </dev/null 2>/dev/null \
+  $SUDO incus info local: </dev/null 2>/dev/null \
     | awk '$1 == "server_version:" { gsub(/"/, "", $2); v = $2 } END { print v }' || true
 }
 if command -v incus >/dev/null; then
@@ -285,6 +285,16 @@ if command -v incus >/dev/null; then
     *)  echo "ERROR: this host runs Incus $have, and box needs Incus 7.0." >&2
         echo "       box does not migrate a host. Keep what you need ('box export', with" >&2
         echo "       the box version you have), then recreate the host as a fresh Debian 13." >&2
+        echo "       Nothing was changed." >&2
+        exit 1 ;;
+  esac
+  # Debian's package only: the stop command and the pin below fit no other one, and
+  # somebody else's 7.0 would shut down without stopping its instances (#317).
+  pkg="$(dpkg-query -W -f '${Version}' incus 2>/dev/null)" || pkg=""
+  case "$pkg" in
+    7.0.*) ;;
+    *)  echo "ERROR: this host's Incus is not Debian's 'incus' package (found: ${pkg:-none})." >&2
+        echo "       box installs that one itself: recreate the host as a fresh Debian 13." >&2
         echo "       Nothing was changed." >&2
         exit 1 ;;
   esac
@@ -600,7 +610,7 @@ if incus storage show default >/dev/null 2>&1; then
       echo "       'default' reports NO source at all — so this run cannot prove it is" >&2
       echo "       already placed there, and creating it again is not on the table." >&2
       echo "       read it by hand:  incus storage show default" >&2
-      echo "       Nothing was changed." >&2
+      echo "       The pool was not changed." >&2
       exit 1
     fi
     # What the requested path names on this machine at this moment — read once,
@@ -630,7 +640,7 @@ if incus storage show default >/dev/null 2>&1; then
       echo "       Find the disk that holds it:  lsblk -o NAME,UUID   |   blkid -t UUID=${live:-<uuid>}" >&2
       echo "       ...then name THAT device, or unset BOX_STORAGE_SOURCE to re-run this" >&2
       echo "       script against the host as it stands." >&2
-      echo "       Nothing was changed." >&2
+      echo "       The pool was not changed." >&2
       exit 1
     fi
     if [ "$placed" -ne 0 ]; then
@@ -653,7 +663,7 @@ if incus storage show default >/dev/null 2>&1; then
       echo "       Moving a pool that carries boxes means moving every box's root device:" >&2
       echo "       that is a migration, not a re-run (issue #180). To re-run this script" >&2
       echo "       against the host as it stands, unset BOX_STORAGE_SOURCE." >&2
-      echo "       Nothing was changed." >&2
+      echo "       The pool was not changed." >&2
       exit 1
     fi
     # Report the device the operator named, not the UUID it became: on the

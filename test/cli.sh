@@ -2477,6 +2477,8 @@ case "$*" in
   "profile show box-profile") exit 0 ;;
   "profile edit box-profile")
     log "--project $p $*"; cat >"$GS/profile"; echo "fed $(cksum <"$GS/profile")" >>"$GS/log"
+    r="$(sed -n "s/^    pool: //p" "$GS/profile")"
+    [ "$(cat "$st/proj.limits.disk.pool.$r" 2>/dev/null)" != 0 ] || { echo "Error: Storage pool \"$r\" is not accessible from this project" >&2; exit 1; }
     # Incus 7 looks at every profile of the project, not only at this one (#317).
     r="$(cat "$st/root" 2>/dev/null || echo default)"
     [ "$(cat "$st/proj.limits.disk.pool.$r" 2>/dev/null)" != 0 ] || { echo "Error: Storage pool \"$r\" is not accessible from this project" >&2; exit 1; }
@@ -2543,6 +2545,9 @@ check "grant: a plain re-run re-applies the zero limits to every other pool (#28
 : >"$GS/log"
 check "grant --pool: re-run adopts the user's own pool" 0 "pool: gig already exists (200GiB, btrfs, svc's)" \
   gs_grant --service --pool gig --pool-size 100GiB svc
+check "grant --pool: a move to a second pool (#317)" 0 "confined to gig2" gs_grant --service --pool gig2 --pool-size 100GiB svc
+check "grant --pool: ...and back to the first, whose limit is 0 by now (#317)" 0 "confined to gig " gs_grant --service --pool gig --pool-size 100GiB svc
+rm "$GS/state"/pool-gig2*
 check "grant --pool: an undersized pool is refused" 1 "smaller than 300GiB" gs_grant --service --pool gig --pool-size 300GiB svc
 echo zfs >"$GS/state/pool-gig"
 check "grant --pool: a non-btrfs pool is refused" 1 "is zfs, not btrfs" gs_grant --service --pool gig --pool-size 100GiB svc
@@ -7173,7 +7178,7 @@ if [ -n "${FAKE_PROFILE_STATE:-}" ]; then
   esac
 fi
 case "$*" in
-  "info")                         [ "${FAKE_INCUS_VERSION:-7.0.2}" != none ] || exit 1
+  "info local:")                  [ "${FAKE_INCUS_VERSION:-7.0.2}" != none ] || exit 1
                                   printf 'environment:\n  server: incus\n  server_version: %s\n' "${FAKE_INCUS_VERSION:-7.0.2}" ;;
   "storage show default")         [ -n "${FAKE_HAVE_STORAGE:-}" ] || exit 1 ;;
   # The live pool's placement (#180): FAKE_POOL_SOURCE unset answers the way a
@@ -7224,7 +7229,7 @@ cat > "$SETUPSHIM/sudo" <<'SHIM'
 [ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
 # The one question it passes on: the version of the server, asked before anything
 # is written (#317).
-[ "$*" != "incus info" ] || exec incus info
+[ "$*" != "incus info local:" ] || exec incus info local:
 case "$*" in
   *"/box-firewall.sh") [ -z "${FAKE_PATH_LOG:-}" ] || echo "$PATH:" > "$FAKE_PATH_LOG" ;;
   *"nft list chain inet incus acl.boxnet") [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || exit 1 ;;
@@ -7252,7 +7257,10 @@ cat > "$SETUPSHIM/apt-get" <<'SHIM'
 [ "$1" = indextargets ] || exit 100
 printf '%s\n' trixie trixie-updates ${FAKE_SUITES:-}
 SHIM
-chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/sudo" "$SETUPSHIM/lsblk" "$SETUPSHIM/apt-get"
+# Which 'incus' package the host has: Debian's, unless FAKE_INCUS_PKG says otherwise (#317).
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\n[ "${FAKE_INCUS_PKG:-}" != none ] || exit 1\nprintf %%s "${FAKE_INCUS_PKG:-7.0.2-1~bpo13+1}"\n' > "$SETUPSHIM/dpkg-query"
+chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/sudo" "$SETUPSHIM/lsblk" "$SETUPSHIM/apt-get" "$SETUPSHIM/dpkg-query"
 # The host these runs are on: Debian 13, whatever this machine is (#317).
 printf 'ID=debian\nVERSION_ID="13"\n' > "$SETUPSHIM/os-release"
 export BOX_OS_RELEASE="$SETUPSHIM/os-release"
@@ -7577,7 +7585,7 @@ W317="$(mktemp -d)"
 sh317() { : > "$W317/sudo"; : > "$W317/incus"
   runsetup "${READY[@]}" FAKE_SUDO_LOG="$W317/sudo" FAKE_INCUS_LOG="$W317/incus" "$@"; }
 untouched() {   # nothing but the version was asked for, and whether sudo works
-  ! grep -vxF -e 'sudo true' -e 'sudo incus info' "$W317/sudo" && ! grep -vxF 'incus info' "$W317/incus"; }
+  ! grep -vxF -e 'sudo true' -e 'sudo incus info local:' "$W317/sudo" && ! grep -vxF 'incus info local:' "$W317/incus"; }
 for os in 'ubuntu 24.04' 'debian 12' 'debian 14' 'debian '; do
   printf 'ID=%s\nVERSION_ID="%s"\n' "${os% *}" "${os#* }" > "$W317/os"
   check "setup-host: refuses a host that is '$os' (#317)" 1 "Debian 13 hosts only, and this one says '$os'" sh317 BOX_OS_RELEASE="$W317/os"
@@ -7591,6 +7599,10 @@ done
 check "setup-host: ...and says to recreate the host (#317)" 1 "recreate the host as a fresh Debian 13" sh317 FAKE_INCUS_VERSION=6.0.4
 check "setup-host: an Incus that does not answer is refused too (#317)" 1 "does not say which version" sh317 FAKE_INCUS_VERSION=none
 check "setup-host: ...with nothing changed (#317)" 0 "" untouched
+for p in 1:7.0.2-debian13-202612181624 none; do
+  check "setup-host: refuses an Incus 7.0 that is not Debian's package: $p (#317)" 1 "not Debian's 'incus' package (found: $p)" sh317 FAKE_INCUS_PKG="$p"
+  check "setup-host: ...with nothing changed (#317)" 0 "" untouched
+done
 check "setup-host: takes 7.0 as Incus writes a bare one (#317)" 0 "incus: server 7.0" sh317 FAKE_INCUS_VERSION='"7.0"'
 check "setup-host: completes on Incus 7.0.2 (#317)" 0 "Host ready" sh317
 installs() { grep -qE "^sudo install .*/host/$1 .*$2\$" "$W317/sudo"; }

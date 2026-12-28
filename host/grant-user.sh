@@ -532,7 +532,12 @@ incus --project "$project" profile show box-profile >/dev/null 2>&1 </dev/null \
 # read that fails ends the grant: taken for "no pool", it would put the tenant on
 # the shared one (#312).
 grant_pool="$(incus project get "$project" user.box.pool </dev/null)"
-[ -z "$grant_pool" ] || pools="$(incus storage list --format csv -c n </dev/null)"   # for 7b, read before anything changes
+if [ -n "$grant_pool" ]; then
+  pools="$(incus storage list --format csv -c n </dev/null)"   # for 7b, read before anything changes
+  # A pool that an earlier grant moved away from still has the limit 0, and Incus 7
+  # lets no profile root there (#317).
+  incus project unset "$project" "limits.disk.pool.$grant_pool" </dev/null 2>/dev/null || true
+fi
 profile_update "$project" "$(sed "s/^    pool: default\$/    pool: ${grant_pool:-default}/" "$here/profiles/box-profile.yaml")"
 if [ -n "$grant_pool" ]; then
   echo "profile: box-profile installed in $project, rooted on $grant_pool"
@@ -552,7 +557,6 @@ if [ -n "$grant_pool" ]; then
      && ! err="$(incus --project "$project" profile device set default root pool="$grant_pool" 2>&1 </dev/null)"; then
     echo "box grant: could not move $project's default profile to pool '$grant_pool': $err" >&2; exit 1
   fi
-  incus project unset "$project" "limits.disk.pool.$grant_pool" </dev/null 2>/dev/null || true
   while read -r other; do
     if [ -z "$other" ] || [ "$other" = "$grant_pool" ]; then continue; fi
     if ! err="$(incus project set "$project" "limits.disk.pool.$other=0" </dev/null 2>&1)"; then

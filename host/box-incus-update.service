@@ -13,3 +13,6 @@ ExecStart=/usr/bin/apt-get -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force
 # As apt's own timers have it: a shutdown lets a running dpkg finish.
 KillMode=process
 TimeoutStopSec=900
+# apt waits for no other apt that is reading its lists.
+Restart=on-failure
+RestartSec=10min

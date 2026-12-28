@@ -229,13 +229,15 @@ box setup-host   # one run is enough
 A host is a Debian 13 that has no Incus yet. box runs on Incus 7.0 LTS, which
 `setup-host` installs from Debian's backports
 ([#317](https://github.com/heavy-duty/box/issues/317)). On another system, or on
-a host whose Incus is not 7.0, it stops before it changes anything: box does not
+a host whose Incus is not 7.0 or not Debian's package, it stops before it changes anything: box does not
 migrate a host, so recreate it.
 
 From then on the host updates Incus by itself. `box-incus-update.timer` runs
 once a day, between 05:00 and 06:00, and installs the newest 7.0 build in backports,
-Incus's own packages and nothing else. Running boxes keep running through it,
-but a `box new` at that moment may fail. An update that fails shows in `box
+Incus's own packages and nothing else. Running boxes keep running through it, but
+on a night with a new build Incus restarts: every open `box shell` and `box exec`
+ends, after up to five minutes in which box can change nothing, so a `box new` may
+fail. An update that fails shows in `box
 doctor`, and `journalctl -u box-incus-update` says why. The files are:
 
 - `/etc/apt/preferences.d/box-incus.pref`: Incus only as 7.0, from wherever apt has it.
