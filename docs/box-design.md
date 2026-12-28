@@ -203,7 +203,10 @@ the trust boundary.
 That last clause is the one that was assumed and turned out to be false, so it
 is spelled out here with the mechanism, and `drill/` tests it on every run.
 
-- **Box → host, LAN, RFC1918, CGNAT, link-local:** the `box-isolate` ACL.
+- **Box → host, LAN, RFC1918, CGNAT, link-local:** the `box-isolate` ACL,
+  and the same ranges again in `host/box-firewall.sh`. After a restart of
+  nftables, which removes both, box's rules are applied again at once and the
+  ACL only when Incus restarts.
 - **Box → box: an nftables *bridge-family* rule** (`host/box-firewall.sh`).
   It cannot be an ACL rule. Two boxes on one bridge share an L2 segment, so
   their frames are *switched* between bridge ports and never traverse the

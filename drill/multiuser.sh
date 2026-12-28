@@ -63,6 +63,13 @@ done
   echo "opt in explicitly:  sudo BOX_MULTIUSER_REHEARSAL=1 bash drill/multiuser.sh --yes" >&2
   exit 2
 }
+# This host's Incus, whatever root's client has saved (#312). The rehearsal users'
+# own project is Incus's choice, so they do not get the variable.
+export INCUS_PROJECT=default INCUS_REMOTE=local
+# shellcheck source=SCRIPTDIR/../host/interrupt.sh
+. "$(dirname "$0")/../host/interrupt.sh"
+runuser() { env -u INCUS_PROJECT runuser "$@"; }
+
 [ "$(id -u)" -eq 0 ] || { echo "multiuser.sh: root only (it creates users and grants tiers)." >&2; exit 1; }
 command -v box >/dev/null || { echo "multiuser.sh: no 'box' on PATH — the tier needs the global install (#71): sudo bash install.sh" >&2; exit 1; }
 command -v incus >/dev/null || { echo "multiuser.sh: incus is not installed — box setup-host first." >&2; exit 1; }
@@ -70,7 +77,7 @@ incus network show boxnet >/dev/null 2>&1 || { echo "multiuser.sh: no boxnet —
 
 if [ "$YES" -ne 1 ]; then
   [ -t 0 ] || { echo "multiuser.sh: no terminal to confirm on — pass --yes." >&2; exit 2; }
-  printf 'multiuser.sh: create users %s/%s, grant them the tier, mint boxes as them, then delete it all? [y/N] ' boxdrill1 boxdrill2
+  printf 'multiuser.sh: create users (boxdrill1 to boxdrill5, boxdrillsvc, boxdrillm, boxdrillo), grant them the tier, mint boxes as them, then delete it all, accounts and homes too? [y/N] '
   read -r reply
   case "$reply" in y|Y|yes|YES|Yes) : ;; *) echo "aborted."; exit 1 ;; esac
 fi
@@ -170,7 +177,18 @@ bounded_admin_down() { # bounded_admin_down <box>
 boxnet_gw()  { incus network get boxnet ipv4.address 2>/dev/null | cut -d/ -f1; }
 boxnet_pfx() { local gw; gw="$(boxnet_gw)"; printf '%s.' "${gw%.*}"; }
 
+# Criterion (p) runs 'box down all' as root, and deletes its own box: neither may
+# hit a box that is somebody's (#312).
+busy="$(incus list user.box=1 -f csv -c ns)" || { echo "multiuser.sh: Incus does not answer. Nothing was changed." >&2; exit 1; }
+busy="$(grep -E ",RUNNING\$|^$ADMINBOX," <<<"$busy" | cut -d, -f1 | paste -sd' ')" || true
+if [ -n "$busy" ]; then
+  echo "multiuser.sh: the rehearsal stops every box of the default project and deletes $ADMINBOX, and there are: $busy" >&2
+  echo "  Nothing was changed. Stop the running ones first (box down <box>), and remove or rename $ADMINBOX." >&2
+  exit 1
+fi
+
 cleanup() {
+  no_interrupt
   [ "$KEEP" = 1 ] && { echo "(--keep: users and boxes left for inspection)"; return; }
   echo
   echo "── cleanup"

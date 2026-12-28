@@ -32,6 +32,8 @@ set -euo pipefail
 
 self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 here="$(dirname "$(dirname "$self")")"
+# shellcheck source=SCRIPTDIR/profile-update.sh
+. "$here/host/profile-update.sh"
 
 usage() {
   echo "usage: box grant [--service [--share GROUP | --unshare]] [--pool NAME --pool-size SIZE] [--memory SIZE|none] [--cpu N|none] [--instances N|none] <user>" >&2
@@ -134,6 +136,11 @@ else
   echo "       re-run as root: $self $user" >&2
   exit 1
 fi
+PATH="$PATH:/usr/sbin:/sbin"   # usermod and visudo, for a root who came by a plain 'su'
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
+# This host's Incus, in its default project, whatever the client has saved (#312).
+export INCUS_PROJECT=default INCUS_REMOTE=local
 
 # Run a command as the granted user. 'runuser' when we are root (sudo may not
 # exist there), sudo -u otherwise. -H so incus's client state lands in THEIR
@@ -144,6 +151,8 @@ fi
 svc_home=""
 run_as() {
   local u="$1"; shift
+  # Their own project is Incus's choice, and 'default' is closed to them.
+  set -- env -u INCUS_PROJECT INCUS_REMOTE=local "$@"
   if [ -n "$svc_home" ]; then set -- env HOME="$svc_home" INCUS_CONF="$svc_home/incus" "$@"; fi
   if [ -n "$SUDO" ]; then $SUDO -u "$u" -H -- "$@" </dev/null
   else runuser -u "$u" -- "$@" </dev/null
@@ -151,8 +160,20 @@ run_as() {
 }
 
 getent passwd "$user" >/dev/null || { echo "box grant: no such user: $user" >&2; exit 1; }
+if [ -n "$share_group" ]; then
+  getent group "$share_group" >/dev/null || { echo "box grant --share: no such group: $share_group (box never creates host groups; groupadd it first)" >&2; exit 1; }
+  [ -x "$share_bin" ] || { echo "box grant --share: $share_bin is not there — sharing needs box installed globally (sudo install.sh), so every member runs the same path" >&2; exit 1; }
+fi
 uid="$(id -u "$user")"
 [ "$uid" -eq 0 ] && { echo "box grant: root does not need a tier — UID 0 owns the daemon socket outright." >&2; exit 1; }
+
+# --unshare first of all: whatever fails below, the group's way in is gone
+# (#318). The rule before its record, so a rule is never live without one.
+if [ "$unshare" -eq 1 ]; then
+  $SUDO rm -f -- "$sudoers_d/box-share-$user"
+  $SUDO rm -f -- "$share_dir/$user"
+  echo "share: $user is no longer shared ('box --as $user' now refuses everyone)"
+fi
 
 # An incus-admin member gets the full convergence anyway (#99). This used to
 # be a hard refusal, on the reasoning that admin membership wins at the socket
@@ -180,7 +201,8 @@ uid="$(id -u "$user")"
 #     it without first being taken out of incus-admin.
 # So provision, and say plainly at the end what the provisioning does not do.
 admin_member=0
-if id -nG "$user" | tr ' ' '\n' | grep -qx incus-admin; then
+groups="$(id -nG "$user")"
+if [[ " $groups " == *" incus-admin "* ]]; then
   admin_member=1
 fi
 # A service in incus-admin is not fenced by anything this grant converges: the
@@ -198,8 +220,9 @@ fi
 
 # The stack the tier converges ONTO must exist first. Checked via the daemon,
 # not config files: setup-host is the only thing that builds boxnet.
-incus network show boxnet >/dev/null 2>&1 </dev/null \
-  || { echo "box grant: no boxnet on this host — build the stack first: box setup-host" >&2; exit 1; }
+err="$(incus network show boxnet 2>&1 >/dev/null </dev/null)" \
+  || { echo "box grant: Incus does not show boxnet: ${err:-no reason given}" >&2
+       echo "           If this host has no box stack yet, build it first: box setup-host" >&2; exit 1; }
 
 # incus-user is the mechanism under the whole tier. Debian 13 and Ubuntu 24.04
 # ship it in the incus package; a host without it cannot hold this tier at all.
@@ -229,7 +252,7 @@ backout() {
     $SUDO gpasswd -d "$user" incus >/dev/null 2>&1 || true
     # VERIFY the removal — an unverified rollback printing a security
     # guarantee is a lie waiting for its day. Exact-token match, live DB.
-    if id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx incus; then
+    if [[ " $(id -nG "$user" 2>/dev/null) " == *" incus "* ]]; then
       echo "box grant: ROLLBACK INCOMPLETE — the grant failed AND $user is still in the 'incus' group." >&2
       echo "           remove it by hand NOW:  gpasswd -d $user incus   (then fix the cause and re-run)" >&2
       exit 1
@@ -277,25 +300,22 @@ backout() {
 # $SUDO's: a non-root admin runs this script too. The trap is set FIRST, and
 # a failed cleanup can never skip the group backout.
 cleanup_svc_home() { [ -z "$svc_home" ] || $SUDO rm -rf -- "$svc_home" || true; }
-# A share this run wrote, backed out with the rest when the grant fails (#287).
-share_written=0
-backout_share() {
-  [ "$share_written" -eq 1 ] || return 0
-  $SUDO rm -f -- "$sudoers_d/box-share-$user" "$sudoers_d/.box-share-$user.tmp" "$share_dir/$user" || true
-  echo "box grant: FAILED — the share this run wrote was removed again" >&2
-}
-trap 'cleanup_svc_home || true; backout_share || true; backout' EXIT
+# The share's two files are written under these names, and moved into place last
+# (step 8). sudo skips a name with a dot, so the rule is not live before that.
+tmp_record="$share_dir/.$user.tmp"; tmp_rule="$sudoers_d/.box-share-$user.tmp"
+cleanup_share_tmp() { [ -z "$share_group" ] || $SUDO rm -f -- "$tmp_record" "$tmp_rule" || true; }
+trap 'no_interrupt; cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT
 if [ "$service" -eq 1 ]; then
   svc_home="$($SUDO mktemp -d /tmp/box-grant.XXXXXX)"
   $SUDO chown "$user" "$svc_home"
 fi
 
-if id -nG "$user" | tr ' ' '\n' | grep -qx incus; then
+if [[ " $groups " == *" incus "* ]]; then
   was_member=1
   echo "group: $user already in 'incus'"
 else
+  added_group=1   # before the call, which can end in between: the rollback looks for itself
   $SUDO usermod -aG incus "$user"
-  added_group=1
   if [ "$admin_member" -eq 1 ]; then
     # Say why, because the group list alone would imply a restriction that is
     # not in force — the concern the old no-op was built around. It was a
@@ -362,7 +382,7 @@ if ! incus project show "$project" >/dev/null 2>&1 </dev/null; then
   touch_rc=0
   for attempt in 1 2 3; do
     touch_rc=0
-    touch_err="$(run_as_incus timeout 60 incus project list 2>&1 >/dev/null)" || touch_rc=$?
+    touch_err="$(run_as_incus timeout --foreground 60 incus project list 2>&1 >/dev/null)" || touch_rc=$?
     if [ "$touch_rc" -eq 0 ] || [ "$touch_rc" -eq 124 ]; then break; fi
     if incus project show "$project" >/dev/null 2>&1 </dev/null; then break; fi
     [ "$attempt" -eq 3 ] || sleep 2
@@ -453,10 +473,9 @@ if [ -n "$pool" ]; then
     fi
     echo "pool: $pool already exists ($have, btrfs, $user's)"
   else
-    if ! err="$(incus storage create "$pool" btrfs size="$pool_size" </dev/null 2>&1)"; then
+    if ! err="$(incus storage create "$pool" btrfs size="$pool_size" user.box.grant="$user" </dev/null 2>&1)"; then
       echo "box grant --pool: could not create pool '$pool': $err" >&2; exit 1
     fi
-    incus storage set "$pool" user.box.grant "$user" </dev/null
     echo "pool: created $pool ($pool_size btrfs loop file) for $user"
   fi
   # Incus enforces per-pool limits ONLY when the project also sets limits.disk
@@ -472,8 +491,11 @@ fi
 # The confinement itself runs on EVERY grant of a pooled project — given
 # --pool or read back from the marker — so a pool added to the host since is
 # zeroed by a plain re-run, exactly as the help promises.
-confine_pool="${pool:-$(incus project get "$project" user.box.pool </dev/null 2>/dev/null || true)}"
+# A read that fails ends the grant: taken for "no pool", it would put the tenant
+# on the shared one (#312).
+confine_pool="${pool:-$(incus project get "$project" user.box.pool </dev/null)}"
 if [ -n "$confine_pool" ]; then
+  pools="$(incus storage list --format csv -c n </dev/null)"
   incus project unset "$project" "limits.disk.pool.$confine_pool" </dev/null 2>/dev/null || true
   while read -r other; do
     if [ -z "$other" ] || [ "$other" = "$confine_pool" ]; then continue; fi
@@ -482,7 +504,7 @@ if [ -n "$confine_pool" ]; then
       echo "  (something of $project's already lives on '$other' — move or delete it, then re-run)" >&2
       exit 1
     fi
-  done < <(incus storage list --format csv -c n </dev/null)
+  done <<<"$pools"
   echo "pool: $project confined to $confine_pool (every other pool's limit is 0)"
 fi
 
@@ -523,55 +545,17 @@ if [ "$service" -eq 1 ]; then
   fi
 fi
 
-# 6d. Sharing (#287). The group may run box — only box, the global install's
-# stable path — as this service, and nothing else: no shell, no other command.
-# The sudoers drop-in is validated by visudo before it is moved into place, so
-# a bad write can never break sudo for the host. The share record beside it is
-# world-readable on purpose: 'box --as' reads it to tell a refused user which
-# group to join, and sudoers itself is root's to read.
-if [ -n "$share_group" ]; then
-  getent group "$share_group" >/dev/null || { echo "box grant --share: no such group: $share_group (box never creates host groups; groupadd it first)" >&2; exit 1; }
-  [ -x "$share_bin" ] || { echo "box grant --share: $share_bin is not there — sharing needs box installed globally (sudo install.sh), so every member runs the same path" >&2; exit 1; }
-  # The record FIRST: revoke and doctor key on it, so a rule can never be live
-  # without one. Both are removed again if this grant fails after writing them.
-  $SUDO install -d -m 0755 "$share_dir"
-  printf '%s\n' "$share_group" | $SUDO tee "$share_dir/$user" >/dev/null
-  $SUDO chmod 0644 "$share_dir/$user"
-  share_written=1
-  tmp_rule="$sudoers_d/.box-share-$user.tmp"
-  printf '# Written by box grant --share (#287); removed by --unshare and revoke.\n%%%s ALL=(%s) NOPASSWD: %s\n' "$share_group" "$user" "$share_bin" \
-    | $SUDO tee "$tmp_rule" >/dev/null
-  $SUDO chmod 0440 "$tmp_rule"
-  if ! $SUDO visudo -cf "$tmp_rule" >/dev/null 2>&1; then
-    $SUDO rm -f -- "$tmp_rule"
-    echo "box grant --share: the sudoers rule did not validate (visudo -cf) — nothing written" >&2; exit 1
-  fi
-  $SUDO mv -f -- "$tmp_rule" "$sudoers_d/box-share-$user"
-  echo "share: '$share_group' may act as $user through 'box --as $user …' (box only, never a shell)"
-  {
-    echo "box: ============================== WARNING =============================="
-    echo "box: everyone in '$share_group' holds EVERYTHING put inside $user's boxes:"
-    echo "box: agent logins, git credentials, SSH keys, shell history — whatever"
-    echo "box: anyone left there. A shared box is shared all the way down."
-    echo "box: share only what that whole group may hold."
-    echo "box: ====================================================================="
-  } >&2
-elif [ "$unshare" -eq 1 ]; then
-  $SUDO rm -f -- "$sudoers_d/box-share-$user" "$share_dir/$user"
-  echo "share: $user is no longer shared ('box --as $user' now refuses everyone)"
-fi
-
 # 7. The placement contract itself, installed into their project. Created if
 # missing, refreshed unconditionally — same convergence discipline as
 # setup-host's own profile handling, so a box upgrade propagates by re-run.
 incus --project "$project" profile show box-profile >/dev/null 2>&1 </dev/null \
   || incus --project "$project" profile create box-profile >/dev/null </dev/null
-incus --project "$project" profile edit box-profile < "$here/profiles/box-profile.yaml"
-# The shipped profile roots on 'default'; a grant pool (#282) re-points it, read
-# back from the project's marker so a re-run WITHOUT --pool keeps it.
-grant_pool="$(incus project get "$project" user.box.pool </dev/null 2>/dev/null || true)"
+# The shipped profile roots on 'default'. A grant pool (#282) takes its place in
+# the one edit, so that no failure leaves the tenant on the shared pool (#318).
+# Read back from the project's marker, so a re-run WITHOUT --pool keeps it.
+grant_pool="$(incus project get "$project" user.box.pool </dev/null)"
+profile_update "$project" "$(sed "s/^    pool: default\$/    pool: ${grant_pool:-default}/" "$here/profiles/box-profile.yaml")"
 if [ -n "$grant_pool" ]; then
-  incus --project "$project" profile device set box-profile root pool "$grant_pool" </dev/null
   echo "profile: box-profile installed in $project, rooted on $grant_pool"
 else
   echo "profile: box-profile installed in $project"
@@ -585,11 +569,45 @@ fi
 # would answer from the shared default project — a green that proves the
 # convergence nothing at all.
 if [ -n "$user_socket" ]; then
-  run_as_incus timeout 30 incus --project "$project" profile show box-profile >/dev/null 2>&1 \
+  run_as_incus timeout --foreground 30 incus --project "$project" profile show box-profile >/dev/null 2>&1 \
     || { echo "box grant: converged, but $user cannot reach $project's box-profile profile through incus-user — check journalctl -u incus-user" >&2; exit 1; }
 else
-  run_as "$user" timeout 30 incus profile show box-profile >/dev/null 2>&1 \
+  run_as "$user" timeout --foreground 30 incus profile show box-profile >/dev/null 2>&1 \
     || { echo "box grant: converged, but $user cannot see the box-profile profile through incus-user — check journalctl -u incus-user" >&2; exit 1; }
+fi
+
+# 8. Sharing (#287). The group may run box — only box, the global install's
+# stable path — as this service, and nothing else: no shell, no other command.
+# The sudoers drop-in is validated by visudo before it is moved into place, so
+# a bad write can never break sudo for the host. The share record beside it is
+# world-readable on purpose: 'box --as' reads it to tell a refused user which
+# group to join, and sudoers itself is root's to read.
+#
+# LAST, after every step that can fail: a share that stood before this run is
+# then never touched by a failed one (#318).
+if [ -n "$share_group" ]; then
+  $SUDO install -d -m 0755 "$share_dir"
+  printf '%s\n' "$share_group" | $SUDO tee "$tmp_record" >/dev/null
+  $SUDO chmod 0644 "$tmp_record"
+  printf '# Written by box grant --share (#287); removed by --unshare and revoke.\n%%%s ALL=(%s) NOPASSWD: %s\n' "$share_group" "$user" "$share_bin" \
+    | $SUDO tee "$tmp_rule" >/dev/null
+  $SUDO chmod 0440 "$tmp_rule"
+  if ! $SUDO visudo -cf "$tmp_rule" >/dev/null 2>&1; then
+    echo "box grant --share: the sudoers rule did not validate (visudo -cf) — nothing written" >&2; exit 1
+  fi
+  # The record FIRST: revoke and doctor key on it, so a rule can never be live
+  # without one.
+  $SUDO mv -f -- "$tmp_record" "$share_dir/$user"
+  $SUDO mv -f -- "$tmp_rule" "$sudoers_d/box-share-$user"
+  echo "share: '$share_group' may act as $user through 'box --as $user …' (box only, never a shell)"
+  {
+    echo "box: ============================== WARNING =============================="
+    echo "box: everyone in '$share_group' holds EVERYTHING put inside $user's boxes:"
+    echo "box: agent logins, git credentials, SSH keys, shell history — whatever"
+    echo "box: anyone left there. A shared box is shared all the way down."
+    echo "box: share only what that whole group may hold."
+    echo "box: ====================================================================="
+  } >&2
 fi
 
 trap - EXIT   # converged and verified: the grant stands

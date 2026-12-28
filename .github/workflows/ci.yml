@@ -287,26 +287,31 @@ jobs:
         # nobody measured this.
         run: |
           set -x
+          # not '! sudo ...': bash -e never ends a run on a negated command
+          gone() { if sudo "$@"; then echo "still there: $*"; exit 1; fi; }
           sudo useradd -m -s /bin/bash uninstdrill
           sudo BOX_YES=1 /usr/local/bin/box grant uninstdrill
           uid="$(id -u uninstdrill)"
           sudo BOX_YES=1 /usr/local/bin/box revoke uninstdrill --purge
           sudo test ! -e "/var/lib/incus/users/$uid"
-          ! sudo incus project show "user-$uid"
-          ! sudo incus config trust list --format csv | grep -q "incus-user-$uid"
+          gone incus project show "user-$uid"
+          if sudo incus config trust list --format csv | grep "incus-user-$uid"; then exit 1; fi
           # The COMBINED verb, --force only, deliberately no BOX_YES and no
           # TTY: this is the exact invocation that used to die at teardown's
           # own prompt when consent was not forwarded (--purge-host now
           # passes --yes through under --force/BOX_YES).
           sudo /usr/local/bin/box uninstall --all --purge-host --force
           # zero residue: the daemon's state...
-          ! sudo incus network show boxnet
-          ! sudo incus profile show box-profile
-          ! sudo incus network acl show box-isolate
+          sudo incus project list >/dev/null   # an Incus that is down is not "gone"
+          gone incus network show boxnet
+          gone incus profile show box-profile
+          gone incus network acl show box-isolate
           # ...the firewall and its boot persistence...
-          ! sudo nft list table inet box
-          ! sudo nft list table bridge box
+          gone nft list table inet box
+          gone nft list table bridge box
           sudo test ! -e /etc/systemd/system/box-firewall.service
+          sudo test ! -e /etc/systemd/system/box-firewall-early.service
+          sudo test ! -e /etc/systemd/system/nftables.service.d/box.conf
           sudo test ! -e /usr/local/sbin/box-firewall
           # ...and the install itself: files AND symlinks, both name generations
           sudo test ! -e /opt/box

@@ -228,10 +228,46 @@ Idempotent. Installs Incus and creates the isolation stack: the `boxnet` NAT
 bridge (sibling-name resolution off, resolver pinned to public upstreams —
 `BOX_DNS` overrides), the `box-isolate` ACL (drops all RFC1918/CGNAT/
 link-local egress), the `box-profile` profile (port-isolated NICs — boxes can't
-reach each other), and firewall rules blocking instance → host. All rules
-re-apply at boot via `box-firewall.service` — no post-reboot ritual.
+reach each other), and firewall rules blocking instance → host.
+
+Two units apply those rules at every boot, with nothing for you to do:
+`box-firewall-early.service` before Incus starts any box, and
+`box-firewall.service` after it, for what needs the bridge's address (the
+`firewall.d` ports and the doors of `box expose`). The second one starts the
+Incus daemon at every boot; should the first one fail, Incus still starts its
+boxes, the second one tries again, and `box doctor` says so. A drop-in for
+`nftables.service` restarts both, and with them Incus if it is not running,
+whenever that service starts, stops, restarts or reloads, as each of those
+removes every rule on the host (Debian's `/etc/nftables.conf` begins with that).
+Where nftables is enabled, that holds for a boot into `rescue.target` too: Incus
+starts there, and the boxes that start with it.
+
+| After | Run |
+|---|---|
+| UFW turned on or reset, or boxnet up late at a boot (`box doctor` reports these) | `sudo systemctl restart box-firewall` |
+| Docker installed, or restarted because a change of nftables took its rules (`box doctor` does not look at Docker) | `sudo systemctl restart box-firewall` |
+| nftables started, stopped, restarted or reloaded | `sudo systemctl restart incus` (or `box setup-host`), then `box restart <box>` for each box with a door. Open sessions of granted users end with the restart of Incus |
+| Every rule removed by hand (`nft flush ruleset`, `nft -f /etc/nftables.conf`) | `box setup-host`, then `box restart <box>` for each box with a door |
+
+The last one runs no unit, so box's own rules are gone too, and boxes can reach
+the host and the private networks it routes until `box setup-host` has run. After
+a change through the service, until Incus has its own rules back:
+
+- Boxes have no internet, as NAT is Incus's.
+- Private networks and the host stay closed to them, by box's own rules.
+- A connection that a box opened to the host while the rules were gone is cut,
+  except where nothing on the host tracked connections until then and the host's
+  side of it keeps sending first. `box restart <box>` ends that one.
+
+So keep nftables rules of your own in a file you load by itself.
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
+
+Exit status: `0` the host is ready (or you are in the restricted tier, for whom
+it checks nothing and says so), `3` Incus has to get off the xtables
+firewall first and the message says how. Any other status is a fault, `1` for
+most. (`install.sh` exits `3` whenever the host setup it was asked for did not
+finish, whatever the reason.)
 
 The stack's subnet is `10.88.0.0/24` when free. setup-host **never builds on
 a subnet something else already claims** — most tellingly when this machine's
@@ -508,7 +544,7 @@ it somewhere the tenant owns once: `npm config set prefix ~/.local`) — and
 anything genuinely needing `apt` is one `box root` away. A staging box's
 `ops` gets its passwordless sudo from rig-templates' `staging-box` role
 (`USER_SUDO`), not from box: box has no templates since 0.11.0 (#288).
-This is **mint-time only** — cloud-init runs once, so boxes minted before this
+This is **mint-time only** — the seed is fixed at the mint, so boxes minted before this
 change still have their sudoers entry.
 
 **Anything that joins or admits stays yours, and now so does everything
@@ -578,7 +614,16 @@ preserving isolation. You can also `box new --name x --from work` to clone
 a box's live state, or roll a box back with `box restore work authed` — which
 asks first, since a rollback discards everything since the snapshot (`--force`
 skips the prompt, and scripts must pass it: with no terminal to ask on, box
-refuses rather than assuming yes).
+refuses rather than assuming yes). Doors opened with `box expose` stay with the
+source.
+
+cloud-init runs its first-boot steps again in a clone (Incus gives every copy a
+new instance-id): the package update, the packages and the seed's commands.
+`box new --from` returns while they run, so wait for them before you use `apt`:
+
+```sh
+box wait-ready feature --booted
+```
 
 Forgotten what you called a checkpoint? `box info work` prints the box's
 snapshot labels and the `--from` line to clone one.
@@ -609,12 +654,15 @@ Three things it deliberately does not do:
 - **It cannot reach off-box state.** A tailnet join, a GitHub runner
   registration, a pushed commit: those are records held somewhere else, and
   no filesystem rollback undoes them.
-- **A `--from` clone gets no `pristine` of its own.** A clone skips
-  cloud-init entirely, so it has no pristine moment to capture, and
+- **A `--from` clone gets no `pristine` of its own.** It starts from a disk
+  the source has used, so it has no pristine moment to capture, and
   box will not label a source's worked-in state as one. Cloning a _box_
   inherits the source's snapshots (a real `pristine` among them, if the
   source had one); cloning a _snapshot_ starts with none. `box new` says
-  which of the two you got.
+  which of the two you got. Do not `box restore` an inherited snapshot: Incus
+  puts the source's network identity and box id back with it, and refuses to
+  start the clone while the source exists. Clone it instead:
+  `box new --name fresh --from feature/pristine`.
 
 On a host whose storage pool uses the `dir` driver, a snapshot is a full
 multi-GB copy rather than a near-free copy-on-write mark, so the mint
@@ -645,10 +693,13 @@ does not promise migration across box releases. Everything `incus import`
 restores is the artifact's truth (disk, config, snapshots); what box re-stamps
 on import is _this_ host's truth — the `user.box=1` boundary tag, the
 `box-profile` placement when every profile named by the artifact already exists
-on this host, and a fresh machine identity, the same move a clone gets. If the
+on this host, and a fresh machine identity, the same move a clone gets. Of the
+devices only the root disk is taken along; import names the ones it leaves
+behind, such as the doors of `box expose` or a disk that was added. If the
 artifact names a profile this host lacks, Incus refuses it before box is
 consulted. An imported box can therefore never collide with the box it was
-exported from. Import also refuses a name any existing instance already holds.
+exported from, unless you restore a snapshot that came with it. Import also
+refuses a name any existing instance already holds.
 `--instance-only` exports the live state without the snapshots.
 
 **The file is a credential.** A box's disk carries everything inside it —
@@ -687,6 +738,7 @@ box root <box>               # enter as root through the host's Incus authorizat
 box exec [--user <u>] <box> -- <cmd...>   # run a command in the box (root by default)
 box cp [--user <u>] <src> <dst>           # copy files host ↔ box, scp-style (<box>:<path>)
 box snapshot <box> [label]   # checkpoint (label defaults to manual-<epoch>)
+box snapshot rm <box> <label> [--force]   # delete one checkpoint
 box restore <box> <snap> [--force]
                              # roll back to a snapshot — destructive, asks first
                              # 'pristine' is auto-marked at mint: back to
@@ -706,6 +758,7 @@ box rm <box> [--force]       # delete the box + its snapshots (asks first)
 box expose <box> <port> [<host-port>] | --list | --remove <port>
                              # forward a box port to host loopback — see a dev server
 box incus <box> -- <args...> # escape hatch: any incus command, box resolved
+box wait-ready <box>         # wait until 'box exec' works; --booted: until it has started
 box checkup <box>            # is this guest fit for work? read-only fitness report
 box doctor [--fix|--pin-dns] # is this host fit to mint boxes? diagnose from ground truth
 box setup-host               # one-time host setup: Incus, the boxnet stack, the firewall
@@ -716,7 +769,8 @@ box help [<command>]         # full help, or one command's page
 
 Every command takes `--help`, and options come after the command
 (`box list --json`). Exit status: `0` ok, `1` it went wrong, `2` you asked
-wrong.
+wrong. `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed
+for 30 seconds; `setup-host` and `install.sh` use `3` for a host that is not ready yet.
 
 The three lifecycle verbs also take `all` where a box name goes — `box
 restart all`, `box start all`, `box down all`. `all` means exactly the boxes
@@ -898,6 +952,7 @@ enforces it, layer by layer:
   contract, not a default.
 - **`box-isolate` ACL** — drops all egress to private space (RFC1918,
   CGNAT, link-local), with a single carve-out to the gateway so DNS works.
+  The host firewall drops the same ranges, and every new connection into a box.
 - **Sibling isolation, at L2** — two boxes on one bridge are _switched_,
   never routed, so no L3 rule can separate them (learned the hard way; see
   below). `security.port_isolation` on every box NIC plus an nft
@@ -918,7 +973,7 @@ about.
 
 ### Opening a port to the gateway: `/etc/box/firewall.d` (#279)
 
-Boxes reach nothing on the host but DNS and DHCP. A tool that runs a service
+Boxes reach nothing on the host but DNS and DHCP at the gateway. A tool that runs a service
 boxes must call at bootstrap (a CI manager's callback, a pull-through mirror)
 opens it with a drop-in, one file per tool:
 
@@ -928,16 +983,45 @@ tcp 9997
 ```
 
 Each non-comment line is `tcp PORT` or `udp PORT` (1–65535). Each port is
-accepted **from boxnet to the gateway address only**, before the final drop,
-so the host's other addresses on that port stay closed, and so does every
-other gateway port. On a UFW host the same rules are UFW allows tagged
-`box-firewall.d`, converged on every run. A malformed line is reported as
-`file:line` and **its whole file is skipped** (fail closed). The other files
-still apply. To apply an edit: `sudo systemctl restart box-firewall`. The
-files are re-read at every boot and every `setup-host` too. `box doctor` lists
-the active ports, and `teardown-host` leaves the directory alone, because the
-files belong to the tools that wrote them. To check that the installed
-firewall reads drop-ins: `box-firewall --supports dropins` (exit 0).
+accepted **from boxnet to the gateway address only**, before the final drop, so
+the host's other addresses on that port stay closed, and so does every other
+gateway port. On a UFW host the same ports are also UFW allows tagged
+`box-firewall.d`, converged on every run. A packet has to pass both, so a `ufw
+allow` of your own opens nothing to boxes without a drop-in. A malformed line
+is reported as `file:line` and **its whole file is skipped** (fail closed). The
+other files still apply. To apply an edit: `sudo systemctl restart
+box-firewall`. The files are re-read at every boot and every `setup-host` too.
+`box doctor` lists the active ports, and `teardown-host` leaves the directory
+alone, because the files belong to the tools that wrote them. To check that the
+installed firewall reads drop-ins: `box-firewall --supports dropins` (exit 0).
+
+### From a VM to a program on the host: vsock (#309)
+
+A VM box can connect to the host over vsock (`AF_VSOCK`), which is not a
+network: no address, no route, no DNS. The host is CID 2, and a program there
+listens on a port of its own choosing. box does not set this up and does not
+stop it.
+
+- **The box's network rules do not apply to it.** Every program on the host
+  that listens on vsock can be reached by every VM on the host. Incus listens
+  there itself, for its guest agent. So a listener is open to all of them, and
+  has to decide for each connection whether it wants that caller.
+- **The caller is known by its CID**, a number the host's kernel gives, not
+  the guest. `box info <box> --json` has it in `config`, as
+  `volatile.vsock_id`, and `user.box.id` beside it. Take the caller from
+  there, never from what it says, and refuse a CID that is no running box's.
+- **Look it up for each connection.** Incus draws the number at the first
+  start and keeps it over restarts, and a clone gets one of its own. But a
+  stopped box does not hold its number: if another VM has it when the box
+  starts, Incus draws a new one.
+- **VM boxes only.** A container has no CID of its own. But a program in one may
+  reach such a listener too: vsock in Debian 13's kernel (6.12) knows no network
+  namespaces, so with the `vsock_loopback` module loaded a container connects as
+  any program on the host does, with CID 1. That is no box's, and one more
+  reason to refuse a CID you cannot look up.
+
+What box promises is the field in `box info --json`, and that `box-isolate`
+and the host firewall are the same whether or not anything listens on vsock.
 
 ### Measured, not claimed
 
@@ -949,7 +1033,7 @@ drill installs the whole stack, mints the seed cold (box has one since
 0.11.0, #288), snapshots and
 clones, probes every boundary from inside the boxes, opens and shuts the
 `expose` door (and checks the contract survives it), and removes what it
-minted — currently **92 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
+minted — currently **94 checks, 79 passing** in the last record (0.11.0-rc1's, of the 89 it had; #278 then added three `box cp` probes, #311 two on what a clone is, and #300 fixed the clock probes that blinded the rest of the guest-interiors phase). [drill/RUNS.md](drill/RUNS.md) is the full
 history, including every trap that fooled a run into a wrong verdict.
 
 ### Run the drill yourself
@@ -967,8 +1051,9 @@ git log --oneline -1                                    #   checkout — this co
                                                         #   the drill that will judge
 bash drill/doctor.sh    # read-only: is this host healthy and the stack live?
 bash drill/drill.sh     # FULL end-to-end — mutates the host; use a machine you own
-bash drill/wipe.sh      # scorched earth: strip BOTH name generations, images and
-                        #   (--purge-storage) the pool, so a run starts from bare
+bash drill/wipe.sh      # scorched earth: strip BOTH name generations and
+                        #   (--purge-storage) the pool and its images, so a run
+                        #   starts from bare
 ```
 
 To drill something other than latest `main` — a release ref, or a PR branch

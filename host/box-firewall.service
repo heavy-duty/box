@@ -1,8 +1,16 @@
 [Unit]
 Description=Re-apply box host firewall rules
+# After Incus, whose bridge has its address by then (#312): the firewall.d
+# ports and the doors of 'box expose' need it. box-firewall-early.service has
+# put the rest in place before Incus. Wants=, because Debian starts Incus
+# through its socket and After= alone starts nothing; not Requires=, so that
+# the rules are applied without Incus as well.
 # After docker so DOCKER-USER exists; still fine if docker is absent.
-After=network.target incus.service docker.service
-Wants=network.target
+Wants=network.target incus.service
+After=network.target nftables.service docker.service incus.service
+# No limit on how often: by default systemd refuses the sixth start in ten
+# seconds, and rules that were asked for again have to be applied.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

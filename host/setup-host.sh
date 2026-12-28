@@ -3,19 +3,27 @@
 # the box-profile profile. Idempotent. Ubuntu 24.04 / Debian 13.
 set -euo pipefail
 
-self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+# -P: run through the 'current' symlink, this still is the tree in versions/ (#313).
+self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
 here="$(dirname "$(dirname "$self")")"
+# shellcheck source=SCRIPTDIR/network-set.sh
+. "$here/host/network-set.sh"
+# shellcheck source=SCRIPTDIR/doors.sh
+. "$here/host/doors.sh"
+# shellcheck source=SCRIPTDIR/profile-update.sh
+. "$here/host/profile-update.sh"
 
 # Byte-identical copy of bin/box's box_tier() — this script must know the
 # tier before any install tree exists, and test/cli.sh diffs the two copies
 # so they cannot drift.
 box_tier() {
   [ "$(id -u)" -eq 0 ] && { printf 'admin\n'; return; }
-  local groups; groups="$(id -nG 2>/dev/null | tr ' ' '\n')"
-  if   printf '%s\n' "$groups" | grep -qx incus-admin; then printf 'admin\n'
-  elif printf '%s\n' "$groups" | grep -qx incus;       then printf 'restricted\n'
-  else printf 'none\n'
-  fi
+  local groups; groups="$(id -nG 2>/dev/null)"
+  case " $groups " in
+    *" incus-admin "*) printf 'admin\n' ;;
+    *" incus "*)       printf 'restricted\n' ;;
+    *)                 printf 'none\n' ;;
+  esac
 }
 
 # A restricted (incus-group) user cannot build daemon-global state, and
@@ -44,6 +52,11 @@ else
   echo "       re-run this as root: $self" >&2
   exit 1
 fi
+PATH="$PATH:/usr/sbin:/sbin"   # nft and usermod, for a root who came by a plain 'su'
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
+# This host's Incus, in its default project, whatever the client has saved (#312).
+export INCUS_PROJECT=default INCUS_REMOTE=local
 
 # --- The subnet: never build on one something already owns ------------------
 # (#80.) The stack's subnet was hardcoded, and running setup-host INSIDE a box
@@ -242,6 +255,10 @@ case "$BOX_STORAGE_SOURCE" in
      exit 1 ;;
 esac
 
+# A sudo that refuses is found out here. Every run needs it further down, where a
+# failure would read as something else, as firewall rules that are gone (#312).
+$SUDO true || { echo "ERROR: host setup needs root, and sudo refused. Nothing was changed." >&2; exit 1; }
+
 # apt, unattended-safe. install.sh now runs us without a human watching, and
 # a fresh cloud image has apt-daily/unattended-upgrades holding the dpkg lock
 # for the first minutes of its life — plain 'apt-get install' then waits on it
@@ -254,10 +271,16 @@ apt_get() {
   $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"
 }
 
-if ! command -v incus >/dev/null; then
+# nft, before Incus and whatever else is installed (#313). box-firewall.sh uses
+# it on every host, a UFW one too: the bridge table that keeps boxes apart is
+# nft. And Incus picks its firewall driver when it starts: with no nft it takes
+# xtables, which refuses the address ranges in the ACL below, so installing nft
+# after it is too late.
+if ! command -v nft >/dev/null || ! command -v incus >/dev/null; then
   apt_get update
-  apt_get install -y incus
 fi
+command -v nft >/dev/null || apt_get install -y nftables
+command -v incus >/dev/null || apt_get install -y incus
 
 # dnsmasq-base serves boxnet's DHCP and DNS (#280). The incus package only
 # Recommends it, and Debian cloud images skip Recommends — so a fresh host
@@ -279,7 +302,7 @@ if [ "$(id -u)" -eq 0 ]; then
   # about someone else's account, which is the only thing it can be asked.
   login_user="${SUDO_USER:-}"
   if [ -n "$login_user" ] && [ "$login_user" != root ]; then
-    if ! id -nG "$login_user" | grep -qw incus-admin; then
+    if [[ " $(id -nG "$login_user") " != *" incus-admin "* ]]; then
       usermod -aG incus-admin "$login_user"
       echo "added $login_user to incus-admin — log out and back in for your shell to pick it up"
     fi
@@ -293,8 +316,8 @@ if [ "$(id -u)" -eq 0 ]; then
 # permission error that named neither the group nor the re-login. Argless
 # 'id -nG' asks the process what it actually holds, which is what incus checks
 # when it opens /var/lib/incus/unix.socket.
-elif ! id -nG | grep -qw incus-admin; then
-  $SUDO usermod -aG incus-admin "$USER"
+elif [[ " $(id -nG) " != *" incus-admin "* ]]; then
+  $SUDO usermod -aG incus-admin "$(id -nu)"
   # Then finish the job rather than adjourning it. Exiting 0 here was a
   # success-shaped no-op: no boxnet, no ACL, no box-profile profile, no firewall —
   # and the burden of knowing that on the reader of a NOTE (#63). 'sg' runs us
@@ -302,13 +325,44 @@ elif ! id -nG | grep -qw incus-admin; then
   # The guard makes that at most one hop: if sg somehow lands without the
   # group, we fail loudly instead of forking forever.
   if [ -z "${BOX_SETUP_HOST_REEXEC:-}" ]; then
-    echo "added $USER to incus-admin — re-running under the new group (no re-login needed)"
+    echo "added $(id -nu) to incus-admin — re-running under the new group (no re-login needed)"
     export BOX_SETUP_HOST_REEXEC=1
     exec sg incus-admin -c "$(printf '%q ' bash "$self" "$@")"
   fi
   echo "ERROR: still not in incus-admin after usermod + sg." >&2
   echo "       log out and back in, then re-run: box setup-host" >&2
   exit 1
+fi
+
+# An Incus that was here before nft was still runs on xtables, and only a
+# restart makes it choose again (#313). Never under a running instance, box's or
+# anybody's: that is the operator's moment to pick. An unreadable list, and any
+# state but STOPPED, counts as running. Exit 3: nothing is broken, the host is
+# not ready.
+# box's rules go in before any restart, because Incus takes nftables only where
+# nft rules are in use already, or no xtables rules are: on a host with legacy
+# iptables rules it would choose xtables every time. '|| true': what the caller
+# reads next says whether it was enough.
+restart_incus() { $SUDO bash "$here/host/box-firewall.sh" || true; $SUDO systemctl restart incus; }
+incus_driver() { incus info </dev/null 2>/dev/null | awk '$1 == "firewall:" && !d { d = $2 } END { print d }'; }
+if [ "$(incus_driver)" = xtables ]; then
+  if ! running="$(incus list --all-projects --format csv --columns ns </dev/null 2>/dev/null)" \
+     || grep -qvE '^$|,STOPPED$' <<<"$running"; then
+    echo "ERROR: Incus runs with the xtables firewall driver, and box needs nftables." >&2
+    echo "       This run would restart Incus to change that, but instances are running" >&2
+    echo "       (or could not be listed: incus list --all-projects). Stop them, then:" >&2
+    echo "         box setup-host" >&2
+    exit 3
+  fi
+  echo "incus: restarting it, so that it uses nftables (no instance is running)"
+  restart_incus
+  if [ "$(incus_driver)" = xtables ]; then
+    echo "ERROR: Incus still runs with the xtables firewall driver after the restart, and" >&2
+    echo "       box needs nftables. box's own nft rules have to load for Incus to choose" >&2
+    echo "       it. See what stops them, then run this again:" >&2
+    echo "         sudo nft list table bridge box ; sudo journalctl -u incus -n 50" >&2
+    exit 3
+  fi
 fi
 
 # Storage pool + base config (safe to re-run: skipped once the pool exists).
@@ -342,6 +396,10 @@ fi
 # drive every driver/source combination against it — and so the unset case is
 # provably the same bytes it has always been.
 #
+# The source stands under 'config:', with the pool's other options. Incus reads a
+# preseed strictly: beside the driver it is an unknown field, and the whole
+# document is refused (#316).
+#
 # The source is a SINGLE-QUOTED YAML scalar, never a plain one. A plain scalar
 # ends at ' #', YAML's comment marker, so '/data/bulk/a #archive' — a legal
 # directory name and a legal Incus source — would reach the daemon as
@@ -359,7 +417,7 @@ fi
 pool_block() {
   local src="$2"
   printf 'storage_pools:\n- name: default\n  driver: %s\n' "$1"
-  [ -z "$src" ] || printf "  source: '%s'\n" "${src//\'/\'\'}"
+  [ -z "$src" ] || printf "  config:\n    source: '%s'\n" "${src//\'/\'\'}"
 }
 
 # One YAML scalar, off a 'key: value' line, with none of it lost. Reading such
@@ -603,7 +661,10 @@ if incus storage show default >/dev/null 2>&1; then
   fi
 else
   driver=btrfs
-  command -v mkfs.btrfs >/dev/null 2>&1 || apt_get install -y btrfs-progs || driver=dir
+  if ! command -v mkfs.btrfs >/dev/null 2>&1 && ! apt_get install -y btrfs-progs; then
+    echo "storage: btrfs-progs was not installed — falling back to dir, for good (every clone is a full disk copy)" >&2
+    driver=dir
+  fi
   if ! incus admin init --preseed <<PRESEED
 $(pool_block "$driver" "$BOX_STORAGE_SOURCE")
 networks:
@@ -713,7 +774,7 @@ else
       echo "         nothing, so what is attached to the bridge is unknown. Converging" >&2
       echo "         RENUMBERS it, so nothing was changed. Check the daemon and re-run." >&2
     elif [ -z "$attached" ]; then
-      incus network set boxnet ipv4.address="$BOX_GW/24"
+      network_set boxnet ipv4.address="$BOX_GW/24"
       echo "boxnet: ipv4.address converged $BOXNET_IPV4_DRIFT -> $BOX_GW/24 (nothing attached)"
       unset BOXNET_IPV4_DRIFT
     else
@@ -730,7 +791,7 @@ else
   # The isolation contract's own keys, converged unconditionally. Neither
   # depends on the operator's subnet choice, and both are safe to set with
   # instances attached — which is the whole difference from the key above.
-  incus network set boxnet ipv6.address=none ipv4.nat=true
+  network_set boxnet ipv6.address=none ipv4.nat=true
 fi
 
 # ACL: default egress allow (internet), explicit drops for private space.
@@ -760,14 +821,47 @@ acl_drop_dest() {   # acl_drop_dest <cidr> <gw> → the cidr, or two ranges arou
   local IFS=,; echo "${parts[*]}"
 }
 incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create box-isolate
+# With boxnet on the ACL already, the edit below makes Incus flush the ACL's nft
+# chain, and that fails where something removed every rule on the host, as a
+# restart of nftables does (#312). Only a start of Incus builds them again: it
+# skips a 'network set' that changes nothing. A first run has no ACL on boxnet.
+acl_loaded() { $SUDO nft list chain inet incus acl.boxnet >/dev/null 2>&1; }
+if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] && ! acl_loaded; then
+  echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; open sessions of granted users end; a door of 'box expose' needs: box restart <box>)"
+  restart_incus
+  # boxnet can lose a race for its address at that start (#314).
+  if ! acl_loaded; then
+    echo "ERROR: Incus did not bring boxnet up at this restart. It tries again by itself" >&2
+    echo "       within about a minute. Wait for that, then run: box setup-host" >&2
+    echo "       When it stays so, this says why: sudo journalctl -u incus -n 50" >&2
+    exit 1
+  fi
+fi
+private="$(bash "$here/host/box-firewall.sh" --list-private)"
+# The edit replaces the ingress rules too, so the one that 'box expose' adds for
+# each door is written again; without it the door times out (#312). Two boxes can
+# hold one address, and Incus refuses a rule that is there twice.
+if ! doors="$(doors)"; then
+  echo "ERROR: could not read which doors of 'box expose' are open, and writing the ACL" >&2
+  echo "       without them would shut them. Run this again: box setup-host" >&2
+  exit 1
+fi
+ingress="$(awk -v net="${BOX_GW%.*}." 'index($1, net) == 1 && !seen[$1, $2]++ {
+  printf "- action: allow\n  destination: %s/32\n  destination_port: \"%s\"\n  protocol: tcp\n  state: enabled\n", $1, $2 }' <<<"$doors")"
+while read -r ip port name; do
+  case "$ip" in ""|"${BOX_GW%.*}".*) continue ;; esac
+  echo "WARNING: the door of $name on its port $port does not answer: $name has no fixed address" >&2
+  echo "         in boxnet's subnet ($BOX_GW/24). Give it a free one, run this again, then restart it:" >&2
+  echo "           incus config device set $name eth0 ipv4.address=${BOX_GW%.*}.<n>; box setup-host; box restart $name" >&2
+done <<<"$doors"
 {
   printf 'description: ""\negress:\n- action: allow\n  destination: %s/32\n  state: enabled\n' "$BOX_GW"
-  for blk in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
+  for blk in $private; do
     printf -- '- action: drop\n  destination: %s\n  state: enabled\n' "$(acl_drop_dest "$blk" "$BOX_GW")"
   done
-  printf 'ingress: []\n'
+  if [ -n "$ingress" ]; then printf 'ingress:\n%s\n' "$ingress"; else printf 'ingress: []\n'; fi
 } | incus network acl edit box-isolate
-incus network set boxnet security.acls=box-isolate \
+network_set boxnet security.acls=box-isolate \
   security.acls.default.egress.action=allow \
   security.acls.default.ingress.action=drop
 
@@ -777,7 +871,7 @@ incus network set boxnet security.acls=box-isolate \
 # from inside one box resolved another's name and address. Connection blocked,
 # reconnaissance wide open. dns.mode=none stops it registering instance records;
 # forwarding for public names is unaffected (verified live).
-incus network set boxnet dns.mode=none
+network_set boxnet dns.mode=none
 
 # A box's resolver must not be a function of the host's VPN posture (#33).
 # The bridge's dnsmasq forwards to whatever sits in the HOST's /etc/resolv.conf
@@ -790,7 +884,7 @@ incus network set boxnet dns.mode=none
 # lever — the bridge has no first-class upstream key. Verified live on the
 # drill host: pin applied, box resolves, cold mint survives.
 BOX_DNS="${BOX_DNS:-1.1.1.1 8.8.8.8}"
-incus network set boxnet raw.dnsmasq \
+network_set boxnet raw.dnsmasq \
   "$(printf 'no-resolv\n'; for s in $BOX_DNS; do printf 'server=%s\n' "$s"; done)"
 
 # Sibling isolation itself is NOT an ACL rule — an L3 ACL never sees frames
@@ -804,30 +898,36 @@ incus network set boxnet raw.dnsmasq \
 
 # --- Firewall coexistence ---------------------------------------------------
 # Hosts running UFW (INPUT drop) and/or Docker (FORWARD drop) silently eat
-# boxnet traffic. Punch minimal, ordered holes; the Incus ACL still layers
-# on top. The trailing deny also blocks instance -> host's own (public) IPs,
-# which the RFC1918-only ACL cannot express. Rules live in
-# box-firewall.sh; a boot-time systemd unit re-applies the runtime-only
-# parts (nft table, DOCKER-USER) after every reboot.
-# The no-UFW path drives nft directly, and a stock Debian 13 cloud image ships
-# neither nftables nor UFW — install the dependency we are about to use.
-if ! command -v ufw >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
-  apt_get install -y nftables
-fi
+# boxnet traffic: box-firewall.sh opens what a box needs there. It also loads
+# box's own rules, which keep boxes off the host's own (public) IPs too; the
+# RFC1918-only ACL cannot express those. Two units run it at every boot, before
+# Incus starts and after.
 $SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
 # The drop-in directory tools write their ports into (#279). Made here so it
 # is discoverable; never removed by teardown — the files are the tools'.
 $SUDO install -d -m 0755 /etc/box/firewall.d
-$SUDO install -m 644 "$here/host/box-firewall.service" /etc/systemd/system/
+$SUDO install -m 644 "$here/host/box-firewall.service" \
+  "$here/host/box-firewall-early.service" /etc/systemd/system/
+# nftables is on every host by now, on or off; this makes it call the two (#312).
+$SUDO install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
 $SUDO systemctl daemon-reload
-$SUDO systemctl enable box-firewall.service
+$SUDO systemctl enable box-firewall.service box-firewall-early.service
 # RESTART, not 'enable --now'. The unit is RemainAfterExit, so once it has run
 # it stays "active" forever — and 'enable --now' does nothing to an active unit.
 # Re-running setup-host after upgrading the tool therefore installed the new
 # rules to /usr/local/sbin and never applied them: the host kept the old
 # firewall, silently, and the box→box hole stayed open through a release that
 # claimed to close it. Restart re-runs the script, which is idempotent by design.
-$SUDO systemctl restart box-firewall.service
+# The early unit too (#312), though it does its work at boot: one that cannot
+# run is then found now, and not at the next boot.
+# A host without these rules is not ready, though everything on it would seem to
+# work (#313).
+if ! $SUDO systemctl restart box-firewall-early.service box-firewall.service; then
+  echo "ERROR: the host firewall could not be applied: boxes may reach each other and" >&2
+  echo "       this host. See why, then run this again:" >&2
+  echo "         systemctl status box-firewall-early box-firewall" >&2
+  exit 1
+fi
 
 # incus-user is what serves the restricted tier (box grant). Debian 13 and
 # Ubuntu 24.04 ship it inside the incus package; enabling it here makes the
@@ -984,19 +1084,10 @@ else
   PROJECTS_UNREAD=1
 fi
 
-if ! incus profile show box-profile >/dev/null 2>&1; then
-  incus profile create box-profile
+if ! incus --project default profile show box-profile >/dev/null 2>&1; then
+  incus --project default profile create box-profile
 fi
-incus profile edit box-profile < "$here/profiles/box-profile.yaml"
-
-# The sibling drop is the one rule whose absence is invisible: everything keeps
-# working, and boxes can simply reach each other. Assert it landed.
-if $SUDO nft list table bridge box >/dev/null 2>&1; then
-  echo "Isolation: box-to-box drop is live (nft bridge table 'box')."
-else
-  echo "WARNING: the box-to-box drop is NOT active — boxes can reach each other." >&2
-  echo "         check: sudo /usr/local/sbin/box-firewall ; sudo nft list table bridge box" >&2
-fi
+profile_update default "$(cat "$here/profiles/box-profile.yaml")"
 
 # The one contract key this run deliberately left drifted, restated where it
 # will still be on screen: the detection happens ~100 lines of install output
@@ -1057,5 +1148,11 @@ fi
 if [ -n "$PROFILE_UNCONVERGED$PROFILE_HALFDONE$PROJECTS_UNREAD" ]; then
   exit 1
 fi
+
+# The installer's note that its host setup never finished (#313). It has now, by
+# whichever door, so the next install has nothing to offer again.
+case "$here" in
+  */versions/*) $SUDO rm -f "$(dirname "$(dirname "$here")")/host-setup-incomplete" || true ;;
+esac
 
 echo "Host ready. Launch with: box new --name <box>"

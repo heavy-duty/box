@@ -125,6 +125,12 @@ if [ -z "${BOX_INSTALL_SOURCE:-}" ]; then
 fi
 command -v tar  >/dev/null 2>&1 || die "tar is required but was not found. Please install tar and re-run."
 
+# A 'box' that is no link into $DEST is not from here, and the link below would
+# replace it: another program has that name too (#312).
+if [ -e "$BINDIR/box" ] && { [ ! -L "$BINDIR/box" ] || [[ "$(readlink -m "$BINDIR/box")" != "$(readlink -m "$DEST")"/* ]]; }; then
+  die "$BINDIR/box is there and is no link into $DEST, so it may be another program. Move it away, or set BOX_BIN to another directory. If it is box's link from another BOX_HOME, remove it. Nothing was changed."
+fi
+
 # $VDIR/INSTALLED_FROM is a ONE-LINE file: it is written with printf '%s\n' and
 # read back with a bare `cat` (below, and by the drill), so a value carrying a
 # newline would make that contract false and every reader would silently see
@@ -218,8 +224,9 @@ fi
 
 # --- temp workspace --------------------------------------------------------
 TMPDIR="$(mktemp -d)"
-cleanup() { rm -rf "$TMPDIR"; }
+cleanup() { trap '' INT; rm -rf "$TMPDIR"; }
 trap cleanup EXIT
+trap 'exit 130' INT   # also where the command that ^C hits only fails
 
 # --- acquire the tree ------------------------------------------------------
 if [ -n "${BOX_INSTALL_SOURCE:-}" ]; then
@@ -365,26 +372,13 @@ else
 fi
 
 # --- put box on PATH -------------------------------------------------------
-# ln -sfn converges, and that includes HEALING: a stale or dangling
+# ln -sfn converges, and that includes HEALING: a dangling
 # $BINDIR/box (say, its tree half-removed by hand) must never block or wedge
 # an install — it gets repointed at the current chain, whatever it said before.
+# One that leads to a file outside $DEST was refused above (#312).
 mkdir -p "$BINDIR"
 ln -sfn "$DEST/current/bin/box" "$BINDIR/box"
 log "linked $BINDIR/box -> $DEST/current/bin/box"
-# 0.4.0 renamed the binary (clean cut): clear a stale claudebox symlink so it
-# cannot dangle at the old bin path forever. Old BOXES keep working — the CLI
-# honors their legacy tag — it is only the old command name that retires.
-if [ -L "$BINDIR/claudebox" ]; then
-  rm -f "$BINDIR/claudebox"
-  log "removed the old claudebox symlink — the command is 'box' now (your existing boxes keep working)"
-fi
-# 0.5.0 moved the install tree from ~/.local/share/claudebox to ~/.local/share/box.
-# Sweep the old tree so an upgrade does not leave a stale copy behind.
-OLD_DEST="$HOME/.local/share/claudebox"
-if [ -d "$OLD_DEST" ] && [ "$OLD_DEST" != "$DEST" ]; then
-  rm -rf "$OLD_DEST"
-  log "removed the old install tree at $OLD_DEST (it now lives at $DEST)"
-fi
 
 # A global (root) install is run by OTHER users, but mv preserves the tarball's
 # root:root ownership and GitHub's archives carry no world bits on some paths — so
@@ -443,17 +437,22 @@ esac
 # #115 is about, in the one case where the operator's boxes make it costly.
 # $VDIR is unambiguously the version this run installed, which is the version
 # whose host contract we are being asked to satisfy.
+#
+# "Has made this decision" is not "has a ready host" (#313): a first install
+# whose host setup FAILED was never offered it again. The note this script leaves
+# before it starts host setup, removed when that finishes, says so.
+SETUP_NOTE="$DEST/host-setup-incomplete"
 setup_ok=""
 setup_declined=""
+if [ "$had_install" -eq 1 ] && [ -e "$SETUP_NOTE" ]; then
+  log "host setup was started on this host and never finished — offering it again."
+  had_install=0
+fi
 if [ "$had_install" -eq 1 ]; then
   log "this host already had a box install — skipping host setup (re-apply stack changes any time: box setup-host)"
   setup_declined=1
 elif [ -n "${BOX_SKIP_SETUP_HOST:-}" ]; then
   log "skipping host setup (BOX_SKIP_SETUP_HOST is set)."
-  setup_declined=1
-elif [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
-  warn "cannot set up the host: it needs root and sudo was not found."
-  warn "  run this as root to finish: $VDIR/host/setup-host.sh"
   setup_declined=1
 elif confirm "Set up this machine as a box host now? (installs Incus + the isolation stack; needs sudo)"; then
   # </dev/null because under 'curl … | bash' this script IS stdin: a child that
@@ -461,8 +460,10 @@ elif confirm "Set up this machine as a box host now? (installs Incus + the isola
   # it prompts on /dev/tty, so an interactive host can still authenticate.
   # setup-host re-execs itself under sg incus-admin if it must add you to the
   # group; that re-exec is a child here and completes the whole setup in one go.
+  : > "$SETUP_NOTE"
   if bash "$VDIR/host/setup-host.sh" </dev/null; then
     setup_ok=1
+    rm -f "$SETUP_NOTE"
   else
     warn "host setup did not complete — box is installed, the host is not ready."
     warn "  fix the error above and re-run: box setup-host"
@@ -488,3 +489,8 @@ if [ -n "$migrated_from" ]; then
   log "note: your pre-0.7.0 install was migrated to versions/$migrated_from and 'box versions' now lists it."
   log "  keep it to roll back ('box use $migrated_from'), or remove it: box uninstall $migrated_from"
 fi
+
+# Host setup was asked for and did not finish: say it in the one place an
+# unattended install reads (#313). 3, and not 1: box itself is installed, which
+# 1 never means here. Declined or skipped stays 0.
+if [ -z "$setup_ok$setup_declined" ]; then exit 3; fi

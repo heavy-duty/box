@@ -58,7 +58,7 @@
 #   G. Guest interiors — what a fresh box holds, measured from inside (#292).
 #      chrony, skew, no tenant, root entry, /tmp, no swap, drop-ins, cp.    [19]
 #   C. Isolation baseline — does the trust boundary actually hold?
-#      (#15 section A)                                                      [9]
+#      (#15 section A)                                                     [11]
 #   E. box expose — a deliberate loopback door, opened and shut (#55).      [7]
 #   D. The isolation contract, STATED — not rehearsed. What it used to apply
 #      live is shipped, so C tests the real stack and a run leaves no
@@ -145,12 +145,15 @@ SELF="$(readlink -f "$0")"
 # anywhere else must still drill the tree the script belongs to rather than
 # whichever directory the operator happened to be standing in.
 CHECKOUT="$(cd -- "$(dirname -- "$SELF")/.." && pwd)"
+# shellcheck source=SCRIPTDIR/../host/interrupt.sh
+. "$CHECKOUT/host/interrupt.sh"
 # A full drill is an admin rehearsal of the host stack, and that stack lives in
 # the default project. INCUS_PROJECT overrides the client's saved project
 # without rewriting ~/.config/incus/config.yml, so an admin who was last using
 # their restricted user-<uid> project cannot accidentally drill that weaker
 # surface (the failed 0.10.0 cut did exactly that, #263).
-export INCUS_PROJECT=default
+# INCUS_REMOTE likewise: the drill deletes, and only on this host (#312).
+export INCUS_PROJECT=default INCUS_REMOTE=local
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -291,7 +294,8 @@ declare -A PHASE_EXPECT=(
             # a container) + no tenant + box root + checkup seed + /tmp cap +
             # ENOSPC + no swap + no converger + no stamp + role refused +
             # --autostart + restart + drop-in 2 + box cp 3 (#278)
-  [C]=9     # C1–C7, plus archive-is-up and the peer clone
+  [C]=11    # C1–C7, plus archive-is-up, the peer clone, and what a clone is:
+            # its boots and its identity (#311)
   [E]=7     # box expose: add, list, info, the door, per-port, remove, shut
   [D]=0     # D states the settled contract; it judges only a failed baseline
             # M was migration — 10 probes that built a pre-0.4.0 stack to prove
@@ -1326,6 +1330,8 @@ mint_box() {   # mint_box <log> <box-new args...> → box new's exit code
   wait "$pid"
 }
 
+DRILL_NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl codex grok"
+
 # --- stage 1: consent, install, then re-enter inside the incus-admin group ---
 if [ "${IN_GROUP:-0}" != 1 ]; then
   if [ "$YES" -ne 1 ]; then
@@ -1334,7 +1340,8 @@ This will, ON THIS HOST ($(hostname)):
   · install Incus and a systemd unit
   · create a network (boxnet), an ACL, and a profile
   · rewrite firewall rules (nft or UFW, and Docker's DOCKER-USER chain)
-  · create and destroy instances named: drill, clone, archive, peer, payroll, cbprobe, cbcopy, tpl, codex, grok
+  · delete the box installation at $BOX_SHARE, every version of it, and $BOX_BINDIR/box
+  · create and destroy instances named: ${DRILL_NAMES// /, }
 Only do this on a machine you can format.
 EOF
     [ -t 0 ] || { echo "drill: no TTY to confirm on — pass --yes if you mean it." >&2; exit 2; }
@@ -1368,14 +1375,42 @@ EOF
   # password. 'sudo -v' remains the interactive fallback.
   sudo -n true 2>/dev/null || sudo -v || { echo "drill: need sudo (the host setup installs packages and firewall rules)"; exit 1; }
 
+  # >>> drill claims — extracted by test/cli.sh and DRIVEN.
+  # What the drill deletes has to be box's, or made by this run (#312). An instance
+  # with one of its names may be somebody's work, so it is never deleted unasked.
+  if command -v incus >/dev/null 2>&1; then
+    have="$(sudo env INCUS_REMOTE=local timeout -k 5 60 incus --project default list -f csv -c n </dev/null)" \
+      || { echo "drill: Incus does not answer (see: sudo incus list). Nothing was changed." >&2; exit 1; }
+    taken=""
+    for n in $DRILL_NAMES; do ! grep -qxF "$n" <<<"$have" || taken="$taken $n"; done
+    if [ -n "$taken" ]; then
+      echo "drill: there are instances with names that the drill uses and deletes:$taken" >&2
+      echo "  Nothing was changed. If an earlier drill left them, delete them: sudo env INCUS_REMOTE=local incus --project default delete -f$taken" >&2
+      echo "  If one is yours, give it another name first: box rename <old> <new>" >&2
+      exit 1
+    fi
+  fi
+  others="$(find "$BOX_SHARE/" -mindepth 1 -maxdepth 1 ! -name versions ! -name current ! -name host-setup-incomplete -printf '%f ' 2>/dev/null)" || true
+  if [ -n "$others" ]; then
+    echo "drill: $BOX_SHARE is deleted by the drill, and holds what is not box's: $others" >&2
+    echo "  Nothing was changed. Move that away, or set BOX_HOME to another directory." >&2
+    exit 1
+  fi
+  if [ -e "$BOX_BINDIR/box" ] && { [ ! -L "$BOX_BINDIR/box" ] || [[ "$(readlink -m "$BOX_BINDIR/box")" != "$(readlink -m "$BOX_SHARE")"/* ]]; }; then
+    echo "drill: $BOX_BINDIR/box is no link into $BOX_SHARE, so it may be another program. Nothing was changed." >&2
+    echo "  Move it away, or set BOX_BIN to another directory. If it is box's link from another BOX_HOME, remove it." >&2
+    exit 1
+  fi
+  # <<< drill claims
+
   # Pre-setup observations must be READ BEFORE install.sh, because install.sh
   # is now what runs setup-host. Read after it and setup has already had its
   # chance to act, so the observation says nothing.
-  # setup-host.sh installs nftables itself when neither nft nor UFW exists
-  # (a stock Debian 13 cloud image ships neither). This is a tripwire: if it
-  # fires, that fix regressed.
+  # setup-host.sh installs nftables itself where there is no nft, with UFW or
+  # without (a stock Debian 13 cloud image ships neither). Looked for in the sbin
+  # directories too, which a Debian user's PATH leaves out.
   fw_absent_pre=0
-  if ! command -v nft >/dev/null 2>&1 && ! command -v ufw >/dev/null 2>&1; then
+  if ! PATH="$PATH:/usr/sbin:/sbin" command -v nft >/dev/null 2>&1; then
     fw_absent_pre=1
   fi
 
@@ -1426,8 +1461,12 @@ EOF
   # (round 3, #225). The first one ran above the rm -rf, where the host is still
   # untouched, so a tree that moved during the operator's think-time is never
   # installed at all.
-  BOX_INSTALL_SOURCE="$CHECKOUT" bash "$CHECKOUT/install.sh" \
-    || { echo "install failed"; exit 1; }
+  BOX_INSTALL_SOURCE="$CHECKOUT" bash "$CHECKOUT/install.sh" || {
+    rc=$?
+    if [ "$rc" -eq 3 ]; then echo "drill: box is installed, but host setup did not finish (its error is above)"
+    else echo "install failed"; fi
+    exit 1
+  }
   # ...and the second is the copy itself, the only half of the window no earlier
   # check can reach: install.sh reads the tree while this line's subject is free
   # to be edited, and the bytes that landed are then neither answer. There is a
@@ -1493,7 +1532,7 @@ EOF
 
   phase - "Host setup (Incus, boxnet, ACL, profile, firewall)"
   if [ "$fw_absent_pre" = 1 ]; then
-    note "neither nft nor ufw present pre-setup — setup-host.sh must install nftables itself (it fixed this once; watch that it still does)"
+    note "no nft pre-setup — setup-host.sh must install nftables itself (it fixed this once; watch that it still does)"
   fi
 
   # apt's lock is held by apt-daily / unattended-upgrades on a fresh cloud
@@ -1502,7 +1541,7 @@ EOF
   # Say what we are waiting for, and give up rather than hang forever.
   if ! command -v incus >/dev/null 2>&1; then
     inf "installing incus (waiting for the apt lock if a background upgrade holds it)…"
-    if ! sudo DEBIAN_FRONTEND=noninteractive timeout 600 \
+    if ! sudo DEBIAN_FRONTEND=noninteractive timeout --foreground 600 \
            apt-get -o DPkg::Lock::Timeout=300 install -y incus; then
       echo "drill: 'apt-get install incus' failed or timed out." >&2
       echo "  a background apt job usually holds the lock. check with:" >&2
@@ -1524,7 +1563,7 @@ EOF
     # group yet. usermod ONLY: the stack build waits until after the clean
     # below, which is the entire reason for owning the sequence.
     inf "DRILL_OWNS_SETUP=1 — the drill owns the host setup"
-    id -nG | grep -qw incus-admin || sudo usermod -aG incus-admin "$USER"
+    id -nG | grep -qw incus-admin || sudo usermod -aG incus-admin "$(id -nu)"
   else
     inf "install.sh ran the host setup — asserting what it left, in-group, next"
   fi
@@ -1571,8 +1610,10 @@ if [ "${DRILL_OWNS_SETUP:-0}" != 1 ]; then
   incus network show boxnet        >/dev/null 2>&1 || missing="$missing boxnet"
   incus network acl show box-isolate >/dev/null 2>&1 || missing="$missing box-isolate"
   incus profile show box-profile       >/dev/null 2>&1 || missing="$missing box-profile"
-  # Last thing setup-host does, so it doubles as "it ran to the end".
-  sudo nft list table bridge box   >/dev/null 2>&1 || missing="$missing nft-bridge-box"
+  # The rule itself, not only the table it belongs in (#312).
+  sibling_drop="$(sudo nft list chain bridge box forward 2>/dev/null)" || sibling_drop=""
+  grep -qF 'meta ibrname "boxnet" meta obrname "boxnet" drop' <<<"$sibling_drop" \
+    || missing="$missing nft-box-to-box-drop"
   if [ -n "$missing" ]; then
     echo "drill: FATAL — install.sh reported success but left an INCOMPLETE stack:$missing" >&2
     echo "  install.sh is supposed to run the host setup itself (#64), and setup-host" >&2
@@ -1592,8 +1633,8 @@ fi
 # set' then has to push the change onto every live NIC, which is how run 6
 # stalled. An aborted run also leaves the D-phase mutations (dns.mode=none, NIC
 # filtering) in place, so setup would be converging against a moving target.
-# Take the boxes down and revert the mutations FIRST; then the host is a
-# clean-ish slate and setup-host is the no-op it should be.
+# So stage 1 wants its boxes gone, and the mutations are reverted FIRST; then the
+# host is a clean-ish slate and setup-host is the no-op it should be.
 # A host still carrying a previous run's phase-D mutations mints boxes with no
 # DNS, and then reports the resulting breakage as a finding. Refuse to run.
 # NOTE: dns.mode=none is now part of the SHIPPED stack (it closes the sibling
@@ -1610,12 +1651,8 @@ if [ -n "$dirty" ]; then
   incus profile device unset box-profile eth0 security.ipv4_filtering >/dev/null 2>&1
 fi
 
-inf "clearing anything a previous run left behind…"
-# One name at a time — 'incus delete -f a b c' aborts at the first MISSING name,
-# which is how run 2 inherited run 1's boxes and cascaded five false FAILs.
-for n in drill clone archive peer payroll cbprobe cbcopy cbnotours tpl codex grok; do
-  timeout -k 5 60 incus delete -f "$n" >/dev/null 2>&1
-done
+# No box of a previous run is left here: stage 1 refuses to start with one (#312).
+inf "reverting anything a previous run left on the network and the profile…"
 if incus network show boxnet >/dev/null 2>&1; then
   timeout -k 5 30 incus network unset boxnet dns.mode >/dev/null 2>&1
 fi
@@ -1635,7 +1672,7 @@ left="$(incus list --format csv --columns n 2>/dev/null | tr '\n' ' ')"
 # proves is idempotency: a second run over a cleaned host is a no-op that
 # restores the stack rather than a fresh build.
 inf "running setup-host.sh (post-clean convergence: restores dns.mode and any reverted mutations)…"
-if ! timeout -k 10 300 "$BOX_SHARE/current/host/setup-host.sh"; then
+if ! timeout --foreground -k 10 300 "$BOX_SHARE/current/host/setup-host.sh"; then
   echo "drill: setup-host.sh failed or timed out (>5 min)." >&2
   echo "  it should take seconds on a host that already has incus. usual causes:" >&2
   echo "    · instances still attached to boxnet while its ACLs are reconfigured" >&2
@@ -1773,6 +1810,7 @@ seedenv="$BOX_SHARE/current/seed/box.env"
 # What the drill plants on the host comes back out on ANY exit — an aborted
 # run must not leave a seed that kills every 'box new', or an open gateway port.
 drill_restore() {
+  no_interrupt
   [ ! -f /tmp/cbdrill-seed.env ] || { cp /tmp/cbdrill-seed.env "$seedenv" && rm -f /tmp/cbdrill-seed.env; }
   if [ -e /etc/box/firewall.d/cbdrill.conf ]; then
     sudo rm -f /etc/box/firewall.d/cbdrill.conf
@@ -2133,11 +2171,41 @@ wait_box archive && ok "archive is back up (agent answering)" \
 
 # Sibling isolation needs a sibling. Clone from the snapshot — fast, no cold mint.
 printf '\n  cloning a peer for the sibling probes…\n'
+# The daemon's own account of the clone's boots (#311), taken while it is made:
+# afterwards nothing on the host says how often a guest has been started.
+incus monitor --type=lifecycle --format=json >/tmp/peer-events.log 2>/dev/null </dev/null &
+MONITOR=$!
+t0=$SECONDS
 if mint_box /tmp/mint-peer.log --name peer --from archive/authed && wait_box peer; then
-  ok "peer minted from archive/authed and answering"
+  ok "peer minted from archive/authed and answering  ($((SECONDS - t0))s)"
 else
   no "peer clone failed or never answered — tail: $(mint_evidence /tmp/mint-peer.log)"
 fi
+kill "$MONITOR" 2>/dev/null; wait "$MONITOR" 2>/dev/null
+
+# What a clone is (#311). A VM's first boot learns its new name and identity and
+# its second is the one to use; a container is written before it starts.
+boots_max=2; [ "$(incus list '^peer$' --format csv --columns t 2>/dev/null)" = CONTAINER ] && boots_max=1
+boots="$(grep '/instances/peer"' /tmp/peer-events.log 2>/dev/null | grep -cE '"action":"instance-(started|restarted)"')"
+if [ "$boots" -ge 1 ] && [ "$boots" -le "$boots_max" ]; then
+  ok "the clone booted $boots time(s) before it was handed over, $boots_max allowed (#311)"
+else
+  no "the clone booted $boots time(s), 1 to $boots_max expected — a 0 means the daemon's events were not read (#311)"
+fi
+
+# Two clones of one snapshot, and the box they came from, all three running.
+mint_box /tmp/mint-twin.log --name twin --from archive/authed --memory 1GiB && wait_box twin
+ids="$(for b in archive peer twin; do
+  printf '%s %s %s %s\n' "$(in_box "$b" cat /etc/machine-id)" "$(in_box "$b" hostname)" \
+    "$(in_box "$b" sh -c 'cat /sys/class/net/e*/address' | head -1)" "$(boxnet_ip "$b")"
+done)"
+if [ "$(awk 'NF == 4' <<<"$ids" | wc -l)" -eq 3 ] && [ "$(awk 'NR > 1 { print $2 }' <<<"$ids" | paste -sd' ')" = "peer twin" ] \
+   && [ "$(tr ' ' '\n' <<<"$ids" | sort | uniq -d | wc -l)" -eq 0 ]; then
+  ok "a source and two clones of it, all running, share no machine-id, hostname, MAC or address (#311)"
+else
+  no "a source and its two clones share an identity, or one could not be read (#311): $(paste -sd';' <<<"$ids")"
+fi
+box rm twin --force >/dev/null 2>&1
 
 # C1 — public egress (#15 A1; resolving the hostname also proves A5, gateway DNS)
 BASELINE_OK=1
@@ -2377,11 +2445,11 @@ if [ "$KEEP" = 1 ]; then
 else
   phase T "T. Teardown — every box the drill minted is gone"
   # every name the drill can have left, whatever branch a partial run took
-  for n in drill clone archive peer tpl codex grok; do box rm "$n" --force >/dev/null 2>&1; done
+  for n in drill clone archive peer twin tpl codex grok; do box rm "$n" --force >/dev/null 2>&1; done
   # Assert OUR boxes are gone — not that the host is empty. The rm loop above
   # already embodies the discipline (only names the drill minted); demanding
   # 'no boxes yet' here would flag any pre-existing operator box as a failure.
-  leftover="$(box list 2>/dev/null | grep -E '^(drill|clone|archive|peer|tpl|codex|grok)([[:space:]]|$)' || true)"
+  leftover="$(box list 2>/dev/null | grep -E '^(drill|clone|archive|peer|twin|tpl|codex|grok)([[:space:]]|$)' || true)"
   [ -z "$leftover" ] && ok "teardown: every box the drill minted is gone" \
                      || no "a drill box survived teardown: $(printf '%s' "$leftover" | awk '{print $1}' | tr '\n' ' ')"
 fi

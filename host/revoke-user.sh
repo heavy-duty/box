@@ -40,6 +40,8 @@ else
   echo "ERROR: box revoke needs root and 'sudo' was not found." >&2
   exit 1
 fi
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
 
 getent passwd "$user" >/dev/null || { echo "box revoke: no such user: $user" >&2; exit 1; }
 uid="$(id -u "$user")"
@@ -49,25 +51,45 @@ project="user-$uid"
 bridge="incusbr-$uid"
 [ "${#bridge}" -gt 15 ] && bridge="user-$uid"
 
+# What Incus does not say is not a "no" (#312).
+# shellcheck source=SCRIPTDIR/incus.sh
+. "$(dirname "$0")/incus.sh"
+answers=1
+projects="$(incus project list -f csv -c n 2>/dev/null)" && grep -qE '^default( |$)' <<<"$projects" || answers=""
+has_project() { grep -qE "^$project( |\$)" <<<"$projects"; }
+stopped() { echo "box revoke: $1. The purge is NOT complete: run the same command again" >&2; exit 1; }
+
 # A SERVICE grant (#281's marker) is revoked differently (#285): its daemon
 # must drain first (gig deregisters its runners on stop), every profile and
 # custom volume a tool made goes with --purge, and the grant's pool stays
 # unless --purge-pool says otherwise.
 service=0; grant_pool=""
-if incus project show "$project" >/dev/null 2>&1 </dev/null; then
-  [ "$(incus project get "$project" user.box.service </dev/null 2>/dev/null || true)" = true ] && service=1
-  grant_pool="$(incus project get "$project" user.box.pool </dev/null 2>/dev/null || true)"
+if [ -n "$answers" ] && has_project; then
+  marker="$(incus project get "$project" user.box.service)" || answers=""
+  [ "$marker" != true ] || service=1
+  grant_pool="$(incus project get "$project" user.box.pool)" || answers=""
 fi
 # The grant pool is found by its OWN marker (user.box.grant=<user>), not only
 # through the project: a purge that removed the project and then failed to
 # delete the pool must still be able to finish on a re-run (#282, #285).
-if [ -z "$grant_pool" ]; then
-  while read -r p_; do
-    [ -n "$p_" ] || continue
-    if [ "$(incus storage get "$p_" user.box.grant </dev/null 2>/dev/null || true)" = "$user" ]; then grant_pool="$p_"; break; fi
-  done < <(incus storage list --format csv -c n </dev/null 2>/dev/null)
+if [ -n "$answers" ] && [ -z "$grant_pool" ]; then
+  pools="$(incus storage list --format csv -c n)" || answers=""
+  for p_ in $pools; do
+    owner="$(incus storage get "$p_" user.box.grant)" || { answers=""; break; }
+    if [ "$owner" = "$user" ]; then grant_pool="$p_"; break; fi
+  done
 fi
-if [ "$service" -eq 0 ] && [ "$force" -eq 1 ]; then
+if [ -z "$answers" ]; then
+  if [ "$purge" -eq 1 ]; then
+    echo "box revoke: Incus does not answer, or not to you (see: incus project list). Nothing was purged." >&2
+    echo "       This works without Incus, and takes $user's access alone:  box revoke $user" >&2
+    exit 1
+  fi
+  echo "NOTE: Incus does not answer, so this did not look whether $user is a service with running" >&2
+  echo "      units, or what $user has in Incus. The group is taken all the same." >&2
+fi
+# Not where the project is gone or unknown: that may be a second run (#312).
+if [ -n "$answers" ] && has_project && [ "$service" -eq 0 ] && [ "$force" -eq 1 ]; then
   echo "box revoke: --force is for service grants (it overrides the running-unit refusal); $project is not one" >&2; exit 2
 fi
 if [ "$service" -eq 1 ]; then
@@ -90,17 +112,20 @@ if [ "$service" -eq 1 ]; then
   fi
 fi
 
+if [ "$purge_pool" -eq 1 ] && [ -z "$grant_pool" ] && ! has_project; then
+  echo "purge: $user has no grant pool any more"; purge_pool=0   # a second run
+fi
 if [ "$purge_pool" -eq 1 ]; then
   [ -n "$grant_pool" ] || { echo "box revoke: $project has no grant pool to purge" >&2; exit 2; }
-  owner="$(incus storage get "$grant_pool" user.box.grant </dev/null 2>/dev/null || true)"
+  owner="$(incus storage get "$grant_pool" user.box.grant)" || { echo "box revoke: cannot read pool $grant_pool. Nothing was purged." >&2; exit 1; }
   [ "$owner" = "$user" ] || { echo "box revoke: pool $grant_pool is not $user's grant pool (user.box.grant=${owner:-unset}) — not deleting it" >&2; exit 1; }
   # Refused BEFORE anything is purged: a pool something else uses would leave
   # the purge half-done at the last step.
   # Image entries are CACHES, not users: minting on a pool leaves the image's
   # volume there, and every project holding that image fingerprint lists it
   # (measured in the rehearsal). They are dropped before the pool goes.
-  pool_used="$(incus storage show "$grant_pool" </dev/null 2>/dev/null \
-    | awk '/^used_by:/{u=1;next} u&&/^- /{print $2;next} u&&!/^- /{u=0}' || true)"
+  pool_show="$(incus storage show "$grant_pool")" || { echo "box revoke: cannot read pool $grant_pool. Nothing was purged." >&2; exit 1; }
+  pool_used="$(awk '/^used_by:/{u=1;next} u&&/^- /{print $2;next} u&&!/^- /{u=0}' <<<"$pool_show")"
   foreign="$(grep -v "project=$project\(&\|\$\)" <<<"$pool_used" | grep -v '^/1\.0/images/' || true)"
   if [ -n "$foreign" ]; then
     echo "box revoke: pool $grant_pool is used outside $project — refusing --purge-pool:" >&2
@@ -133,13 +158,14 @@ fi
 # daemon and is not this script's to remove, so "revoked" would still be the
 # script claiming something it did not perform. Recorded here, spoken below.
 admin_member=0
-if id -nG "$user" | tr ' ' '\n' | grep -qx incus-admin; then
+groups="$(id -nG "$user")"
+if [[ " $groups " == *" incus-admin "* ]]; then
   admin_member=1
 fi
 
 # The group, first — access ends even if a purge step below trips.
 dropped_group=0
-if id -nG "$user" | tr ' ' '\n' | grep -qx incus; then
+if [[ " $groups " == *" incus "* ]]; then
   $SUDO gpasswd -d "$user" incus >/dev/null
   dropped_group=1
   if [ "$admin_member" -eq 1 ]; then
@@ -160,6 +186,19 @@ fi
 if [ "$admin_member" -eq 1 ]; then
   echo "NOTE: $user is in 'incus-admin' and keeps FULL access to every project on this host"
   echo "      regardless of what follows. To actually lock them out:  gpasswd -d $user incus-admin"
+fi
+
+# A shared tenant's sudoers rule and share record (#287) go with ANY revoke:
+# the tier is what they gave a group access to. Before any process is ended, as
+# with the rule members can start new ones (#318).
+sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/box/shares}"
+# Keyed on the world-readable record the grant writes beside the rule, so a
+# revoke with nothing to remove makes no privileged call to find that out.
+if [ -e "$share_dir/$user" ]; then
+  # The rule first: if that fails, the record stays, and a second run tries again.
+  $SUDO rm -f -- "$sudoers_d/box-share-$user"
+  $SUDO rm -f -- "$share_dir/$user"
+  echo "share: removed — 'box --as $user' refuses everyone now"
 fi
 
 # Supplementary groups are fixed AT LOGIN: the database change above does
@@ -190,18 +229,8 @@ if pgrep -u "$user" >/dev/null 2>&1; then
   fi
 fi
 
-# A shared tenant's sudoers rule and share record (#287) go with ANY revoke:
-# the tier is what they gave a group access to.
-sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/box/shares}"
-# Keyed on the world-readable record the grant writes beside the rule, so a
-# revoke with nothing to remove makes no privileged call to find that out.
-if [ -e "$share_dir/$user" ]; then
-  $SUDO rm -f -- "$sudoers_d/box-share-$user" "$share_dir/$user"
-  echo "share: removed — 'box --as $user' refuses everyone now"
-fi
-
 if [ "$purge" -eq 0 ]; then
-  if incus project show "$project" >/dev/null 2>&1 </dev/null; then
+  if has_project; then
     echo "kept: project $project and its boxes (still running — revoking a person does not kill their workloads)"
     if [ "$admin_member" -eq 1 ]; then
       # "restores access" would be the wrong promise here: no access was lost.
@@ -232,39 +261,43 @@ fi
 # --purge: unmake what the tier made. Instances one at a time — a wildcard
 # delete that half-fails leaves a state nobody can name; a loop that fails
 # names the box it failed on (the wipe.sh discipline).
-if incus project show "$project" >/dev/null 2>&1 </dev/null; then
+if has_project; then
+  list="$(incus --project "$project" list --format csv --columns n)" || stopped "Incus did not list the boxes of $project"
   while IFS=, read -r inst _; do
     [ -n "$inst" ] || continue
     echo "purge: deleting instance $inst"
-    incus --project "$project" delete -f "$inst" </dev/null
-  done < <(incus --project "$project" list --format csv --columns n 2>/dev/null)
+    incus --project "$project" delete -f "$inst" || stopped "instance $inst was not deleted"
+  done <<<"$list"
 
+  list="$(incus --project "$project" image list --format csv --columns f)" || stopped "Incus did not list the images of $project"
   while IFS=, read -r fp _; do
     [ -n "$fp" ] || continue
-    incus --project "$project" image delete "$fp" </dev/null
-  done < <(incus --project "$project" image list --format csv --columns f 2>/dev/null)
+    incus --project "$project" image delete "$fp" || stopped "image $fp was not deleted"
+  done <<<"$list"
 
   # A service's project holds what its tool made: profiles beyond box's own and
   # custom volumes, each of which blocks the project delete (#285). All of them
   # go — every profile but 'default' (which a project always has), and every
   # custom volume on every pool the project used.
   if [ "$service" -eq 1 ]; then
+    list="$(incus --project "$project" profile list --format csv --columns n)" || stopped "Incus did not list the profiles of $project"
     while IFS=, read -r prof _; do
       if [ -z "$prof" ] || [ "$prof" = default ]; then continue; fi
       echo "purge: deleting profile $prof"
-      incus --project "$project" profile delete "$prof" </dev/null
-    done < <(incus --project "$project" profile list --format csv --columns n 2>/dev/null)
+      incus --project "$project" profile delete "$prof" || stopped "profile $prof was not deleted"
+    done <<<"$list"
     # Pool by pool: a pool-less 'storage volume list' is not in every 6.0.x
     # client, and a listing that errors into /dev/null deletes nothing — the
     # rehearsal's purge then died on "Only empty projects can be removed".
-    while IFS=, read -r vpool _; do
-      [ -n "$vpool" ] || continue
+    pools="$(incus storage list --format csv -c n)" || stopped "Incus did not list its pools"
+    for vpool in $pools; do
+      list="$(incus --project "$project" storage volume list "$vpool" --format csv --columns tn)" || stopped "Incus did not list the volumes on $vpool"
       while IFS=, read -r vtype vname _; do
         [ "$vtype" = custom ] || continue
         echo "purge: deleting custom volume $vpool/$vname"
-        incus --project "$project" storage volume delete "$vpool" "$vname" </dev/null
-      done < <(incus --project "$project" storage volume list "$vpool" --format csv --columns tn 2>/dev/null)
-    done < <(incus storage list --format csv --columns n 2>/dev/null)
+        incus --project "$project" storage volume delete "$vpool" "$vname" || stopped "volume $vpool/$vname was not deleted"
+      done <<<"$list"
+    done
   fi
 
   # Both names, for one release (#229 D7). install.sh skips host setup on an
@@ -274,10 +307,10 @@ if incus project show "$project" >/dev/null 2>&1 </dev/null; then
   # names three probes (list / image list / storage volume list) that are all
   # empty, because the blocker is a profile none of them shows. The box-net
   # line comes out with the rest of D7's compatibility, one release from now.
-  incus --project "$project" profile delete box-profile >/dev/null 2>&1 </dev/null || true
-  incus --project "$project" profile delete box-net >/dev/null 2>&1 </dev/null || true  # pre-0.10.0 name (#229)
-  incus project delete "$project" </dev/null \
-    || { echo "box revoke: could not delete $project — something is still in it (incus --project $project list / image list / storage volume list)" >&2; exit 1; }
+  incus --project "$project" profile delete box-profile >/dev/null 2>&1 || true
+  incus --project "$project" profile delete box-net >/dev/null 2>&1 || true  # pre-0.10.0 name (#229)
+  incus project delete "$project" \
+    || stopped "could not delete $project; if something is still in it: incus --project $project list / image list / storage volume list"
   echo "purge: project $project removed"
 fi
 
@@ -290,27 +323,28 @@ if [ -n "$grant_pool" ]; then
     while IFS= read -r ref; do
       case "$ref" in /1.0/images/*) ;; *) continue ;; esac
       fp="${ref#/1.0/images/}"; fp="${fp%%\?*}"
-      incus storage volume delete "$grant_pool" "image/$fp" </dev/null >/dev/null 2>&1 || true
-    done < <(incus storage show "$grant_pool" </dev/null 2>/dev/null \
+      incus storage volume delete "$grant_pool" "image/$fp" >/dev/null 2>&1 || true
+    done < <(incus storage show "$grant_pool" \
       | awk '/^used_by:/{u=1;next} u&&/^- /{print $2;next} u&&!/^- /{u=0}' | sort -u)
-    incus storage delete "$grant_pool" </dev/null \
-      || { echo "box revoke: could not delete pool $grant_pool (incus storage show $grant_pool)" >&2; exit 1; }
+    incus storage delete "$grant_pool" \
+      || stopped "could not delete pool $grant_pool (incus storage show $grant_pool)"
     echo "purge: grant pool $grant_pool removed"
   else
     echo "kept: grant pool $grant_pool ('box revoke $user --purge --purge-pool' deletes it)"
   fi
 fi
 
-if incus network delete "$bridge" >/dev/null 2>&1 </dev/null; then
+if incus network delete "$bridge" >/dev/null 2>&1; then
   echo "purge: private bridge $bridge removed"
 fi
 
 # The trust-store certificate incus-user minted for them. Named, not guessed:
 # incus-user calls it incus-user-<uid>.
+list="$(incus config trust list --format csv --columns nf)" || stopped "Incus did not list its certificates"
 while IFS=, read -r name fp _; do
   [ "$name" = "incus-user-$uid" ] || continue
-  incus config trust remove "$fp" </dev/null && echo "purge: trust-store certificate $name removed"
-done < <(incus config trust list --format csv --columns nf 2>/dev/null)
+  incus config trust remove "$fp" && echo "purge: trust-store certificate $name removed"
+done <<<"$list"
 
 # incus-user's per-user client state (their key pair). Removed so a future
 # re-grant starts clean instead of trusting a key the purge revoked.
@@ -348,16 +382,20 @@ fi
 # cleanup path whose entire job is to prove access is gone.
 # Un-racy in practice today — the trust store is small and likely one write —
 # so this is defensive, not a live defect. Captured so it cannot become one.
-trust_csv="$(incus config trust list --format csv --columns nf 2>/dev/null || true)"
+# Each read has to succeed: what Incus does not say is not gone (#312).
+projects="$(incus project list -f csv -c n)" || stopped "Incus did not say whether $project is gone"
+nets="$(incus network list -f csv)" || stopped "Incus did not say whether $bridge is gone"
+trust_csv="$(incus config trust list --format csv --columns nf)" || stopped "Incus did not say whether $user's certificate is gone"
 
 leftover=""
-incus project show "$project" >/dev/null 2>&1 </dev/null && leftover="$leftover $project"
-incus network show "$bridge" >/dev/null 2>&1 </dev/null && leftover="$leftover $bridge"
+has_project && leftover="$leftover $project"
+grep -q "^$bridge," <<<"$nets" && leftover="$leftover $bridge"
 # Leading newline so the first CSV row anchors like the `^` this replaces.
 [[ $'\n'"$trust_csv" == *$'\n'"incus-user-$uid,"* ]] \
   && leftover="$leftover cert:incus-user-$uid"
-$SUDO test -d "/var/lib/incus/users/$uid" 2>/dev/null \
-  && leftover="$leftover /var/lib/incus/users/$uid"
+# "not there" has to be the answer of a test that ran, and not of a failed sudo.
+$SUDO test ! -d "/var/lib/incus/users/$uid" \
+  || leftover="$leftover /var/lib/incus/users/$uid"
 if [ -n "$leftover" ]; then
   echo "box revoke: purge INCOMPLETE — still present:$leftover" >&2
   exit 1
