@@ -625,7 +625,7 @@ box wait-ready feature --booted
 ```
 
 A clone installs and updates nothing by itself, as its image has the packages, so
-it is ready as fast without a network. Its package lists are as old as its
+it is ready as fast without name lookups. Its package lists are as old as its
 source's: run `apt update` in it before `apt install`.
 
 Forgotten what you called a checkpoint? `box info work` prints the box's

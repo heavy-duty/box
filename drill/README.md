@@ -40,7 +40,8 @@ Roughly 20–40 minutes, most of it cold boxes.
 
 Boxes it creates and deletes by name: `drill`, `clone`, `archive`, `peer`,
 `twin`, `tpl`, plus the throwaway `cbprobe`, `cbcopy`,
-`cbnotours` and `payroll` probes, and `cbopen` and `cbcut`. The per-role `codex` and `grok` mints went
+`cbnotours` and `payroll` probes, and `cbopen` and `cbcut`. While `cbcut` boots, no box on the host can look up a
+name (#320). The per-role `codex` and `grok` mints went
 with #214: they proved a payload box no longer installs. It refuses to touch any other instance,
 including an operator's own boxes on a shared host.
 

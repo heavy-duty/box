@@ -5,8 +5,8 @@
 #
 # Makes two clones of a box, one after the other, and times each from 'box new'
 # until 'box wait-ready --booted' returns. While the second is made, the host
-# drops every DNS packet of the boxes, of all of them, so each lookup has to run
-# out. A clone that repeats a first-boot step that needs the network takes minutes
+# drops the DNS queries to the gateway, those of every box on it, so each lookup
+# has to run out. A clone that repeats a first-boot step that needs the network takes minutes
 # longer then. Exit 0: the second took at most a minute longer than the first.
 # The clones are called cbopen and cbcut, and are removed. Needs sudo, for nft.
 set -uo pipefail
@@ -20,9 +20,13 @@ if grep -qxE 'cbopen|cbcut' <<<"$have"; then
 fi
 
 log="$(mktemp)" || exit 2
+blocked=""
 clean() {
   trap '' INT TERM
-  sudo nft delete table inet cbdrill 2>/dev/null
+  if [ -n "$blocked" ] && ! sudo nft delete table inet cbdrill; then
+    echo "clone-offline: the boxes' DNS is still blocked. Run: sudo nft delete table inet cbdrill" >&2
+  fi
+  rm -f "$log"
   box rm cbopen --force </dev/null >/dev/null 2>&1
   box rm cbcut --force </dev/null >/dev/null 2>&1
 }
@@ -44,7 +48,8 @@ ready cbopen; open=$took
 resolves cbopen || { echo "clone-offline: a clone resolves no names, so there is nothing to compare" >&2; exit 1; }
 box rm cbopen --force </dev/null >/dev/null 2>&1
 
-sudo nft -f - <<'N' || { echo "clone-offline: could not block DNS" >&2; exit 1; }
+blocked=1
+sudo nft -f - <<'N' || { blocked=""; echo "clone-offline: could not block DNS" >&2; exit 1; }
 add table inet cbdrill
 add chain inet cbdrill input { type filter hook input priority -10 ; }
 add rule inet cbdrill input iifname "boxnet" meta l4proto { tcp, udp } th dport 53 drop
