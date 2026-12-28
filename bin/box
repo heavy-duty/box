@@ -1787,6 +1787,17 @@ fleet_op() {   # $1 = incus subcommand, $2 = the box's state. Echoes the sub to
   esac
 }
 
+# Incus stops a VM by its power button, pressed once, and waits ten minutes for it.
+# The guest hears it only once systemd-logind runs, which can be some seconds after
+# 'box exec' works (#338). So that service is started first: a call that returns when it
+# runs, and does nothing where it does. A guest that does not answer costs 5 seconds.
+# A container's stop is a signal, which its init takes from the beginning.
+wake_for_stop() {   # $1 = instance
+  [ "$(exact_list "$1" t 2>/dev/null)" = VIRTUAL-MACHINE ] || return 0
+  bounded 5 incus exec "$1" -- true </dev/null >/dev/null 2>&1 || return 0
+  bounded 60 incus exec "$1" -- systemctl start systemd-logind.service </dev/null >/dev/null 2>&1 || true
+}
+
 run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
                 # $3 = "--force" or "" (the 'forceable' token, resolved)
   local sub="$1" tmpl="$2" fflag="${3:-}" rows fleet n st stu op opflag err rc=0 ran=0 failed=0 begun=() end w
@@ -1849,6 +1860,7 @@ run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
     # the graceful path (#236 D1).
     opflag=""
     if [ "$op" = "$sub" ]; then opflag="$fflag"; fi
+    case "$op$opflag" in stop|restart) wake_for_stop "$(iname_of "$n")" ;; esac
     # </dev/null per box: without it the first incus call drains the 'while'
     # loop's stdin and the fleet silently stops after one box.
     # word-split intentionally, as in the single-box path below.
@@ -5053,6 +5065,15 @@ case ",$pre," in *,forceable,*)
   ;;
 esac
 
+# The caller's stdin is for the verbs that pass it on, or ask. Incus reads one that it
+# has no use for to its end when it makes a snapshot, and hangs on an open pipe
+# (#338). So every other verb has none from here on; confirm() has asked by now. What
+# those that keep it call beside their own work needs a </dev/null of its own.
+case "$cmd" in
+  exec|shell|root|cp|incus|expose|doctor|setup-host|updates|teardown-host|grant|revoke|uninstall) ;;
+  *) exec </dev/null ;;
+esac
+
 case "$action" in
   fn:*)
     "${action#fn:}"
@@ -5066,6 +5087,7 @@ case "$action" in
       run_fleet "$sub" "$ok" "$force_flag" || exit $?
       exit 0
     fi
+    case "$sub$force_flag" in stop|restart) wake_for_stop "$inst" ;; esac
     # word-split intentionally: a subcommand may carry a flag ("delete -f"),
     # and $force_flag is one word or the empty string (#236 D1)
     # shellcheck disable=SC2086

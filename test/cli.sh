@@ -3908,6 +3908,76 @@ start_ctrl_c() {   # ^C while box waits: the group is stopped, as a terminal doe
 check "start: ^C ends the wait, and it was said before that the box is started (#336)" 130 "box: started work" start_ctrl_c
 rm -rf "$WRDIR"
 
+# --- a stop that the guest can hear, and nobody else's stdin (#338) -----------
+# The stub writes down each call, with '< pipe' where it got the caller's stdin.
+HS="$(mktemp -d)"
+cat > "$HS/incus" <<'SHIM'
+#!/usr/bin/env bash
+in=""; [ "$(readlink "/proc/$$/fd/0")" != "$(cat "$HS/pipe" 2>/dev/null)" ] || in=" < pipe"
+printf '%s\n' "$*$in" >> "$HS/log"
+case "$*" in
+  "config get --expanded "*) echo 1 ;;
+  "list "*"--columns t") echo "${FAKE_TYPE:-VIRTUAL-MACHINE}" ;;
+  "list "*"--columns s") echo "${FAKE_STATE:-RUNNING}" ;;
+  "list "*"--columns nstS") printf 'one,RUNNING,VIRTUAL-MACHINE,0\ntwo,RUNNING,VIRTUAL-MACHINE,0\n' ;;
+  "list "*volatile.uuid) echo "work,u1" ;;
+  "exec "*" -- true") [ -z "${FAKE_MUTE:-}" ] ;;
+  "exec "*"getent passwd"*) echo "ann:x:1000:1000::/home/ann:/bin/bash" ;;
+  "exec "*"echo d; else echo f"*) echo f ;;
+  "exec "*mktemp*) echo /root/.box-cp.x ;;
+esac
+SHIM
+chmod +x "$HS/incus"
+hears() {   # hears [VAR=val ...] -- <box args...>: box, then the calls that matter in their order
+  local e=() rc=0; while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  rm -f "$HS/log" "$HS/pipe"
+  env HS="$HS" PATH="$HS:$PATH" "${e[@]+"${e[@]}"}" "$BOX" "$@" </dev/null >/dev/null 2>&1 || rc=$?
+  grep -oE '^(stop|restart|exec [a-z:]+ -- (true|systemctl)).*' "$HS/log" | paste -sd,; return "$rc"
+}
+LOGIND="systemctl start systemd-logind.service"
+check "down: a VM's login service is up before the button is pressed (#338)" 0 "exec work -- true,exec work -- $LOGIND,stop work" hears -- down work
+check "restart: ...there too (#338)" 0 "exec work -- true,exec work -- $LOGIND,restart work" hears -- restart work --no-wait
+check "down all: ...for each box (#338)" 0 "exec one -- $LOGIND,stop one,exec two -- true,exec two -- $LOGIND,stop two" hears -- down all
+check "down --remote: ...on that remote (#338)" 0 "exec lab:work -- $LOGIND,stop lab:work" hears -- down work --remote lab
+is_just() { local want="$1" got; shift; got="$("$@")"; echo "$got"; [ "$got" = "$want" ]; }
+check "down: a guest that does not answer is stopped as it is (#338)" 0 "" is_just "exec work -- true,stop work" hears FAKE_MUTE=1 -- down work
+check "down --force: asks nothing of the guest (#338)" 0 "" is_just "stop --force work" hears -- down work --force
+check "down all --force: ...neither (#338)" 0 "" is_just "stop --force one,stop --force two" hears -- down all --force
+check "down: ...nor of a container (#338)" 0 "" is_just "stop work" hears FAKE_TYPE=CONTAINER -- down work
+
+got_stdin() {   # got_stdin <box args...>: the calls that got the caller's stdin, an open pipe
+  rm -f "$HS/log" "$HS/fifo"; mkfifo "$HS/fifo"
+  ( exec 0<>"$HS/fifo"; readlink "/proc/self/fd/0" > "$HS/pipe"
+    env HS="$HS" PATH="$HS:$PATH" timeout 60 "$BOX" "$@" >/dev/null 2>&1 ) || true
+  [ -s "$HS/log" ] || echo "NO CALL"
+  sed -n 's/ < pipe$//p' "$HS/log"
+}
+# Every verb of the table is here: one that takes no input, or one that passes it on.
+NO_INPUT="new list info checkup snapshot restore export import rename down start restart wait-ready rm socket versions use help"
+TAKES_INPUT="exec shell root cp incus expose doctor setup-host updates teardown-host grant revoke uninstall"
+all_verbs() { sed -n '/^CMDS=(/,/^)/s/^  "\([a-z-]*\)^.*/\1/p' "$BOX" | sort | paste -sd' '; }
+# shellcheck disable=SC2086  # two lists of words
+check "stdin: this test knows every verb (#338)" 0 "" is_just "$(printf '%s\n' $NO_INPUT $TAKES_INPUT | sort | paste -sd' ')" all_verbs
+takes_input() { sed -n '/^# The caller.s stdin is for/,/^esac/s/^  \([a-z|-]*\)) ;;$/\1/p' "$BOX" | tr '|' ' '; }
+check "stdin: ...and box passes it on for these alone (#338)" 0 "" is_just "$TAKES_INPUT" takes_input
+for c in "new --name w --container" "new --name w --from work" "list" "info work" "checkup work" "snapshot work a" "snapshot rm work a --force" \
+         "restore work a --force" "rename work w" "down work" "down all" "start work" "start all" "restart work" "wait-ready work" "rm work --force" \
+         "socket work --remove"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "stdin: no call of 'box $c' gets it (#338)" 0 "" is_just "" got_stdin $c
+done
+check "stdin: ...nor of 'box export' (#338)" 0 "" is_just "" env FAKE_STATE=STOPPED bash -c "$(declare -f got_stdin); HS='$HS' BOX='$BOX'; got_stdin export work '$HS/x'"
+check "stdin: 'box exec' gives it to the command alone (#338)" 0 "" is_just "exec work -- runuser -u ann -- env SHELL=/bin/bash bash -lc cd ~ && exec \"\$@\" _ job" got_stdin exec --user ann work -- job
+check "stdin: ...'box shell' too (#338)" 0 "" is_just "exec work -- bash -l" got_stdin shell work
+check "stdin: ...'box incus' too (#338)" 0 "" is_just "config show work" got_stdin incus work -- config show
+echo x > "$HS/f"; mkdir "$HS/d"
+for c in "cp $HS/f work:f" "cp $HS/d work:d" "cp work:f $HS/g" "cp work:f -"; do
+  # shellcheck disable=SC2086
+  check "stdin: ...and no call of 'box ${c//$HS\//}' (#338)" 0 "" is_just "" got_stdin $c
+done
+check "stdin: 'box cp -' gives it to the push (#338)" 0 "file push" got_stdin cp - work:f
+rm -rf "$HS"
+
 # A 'timeout' for the front of PATH that makes every limit of box one second.
 quick_limits() {   # quick_limits <directory>
   mkdir -p "$1"
