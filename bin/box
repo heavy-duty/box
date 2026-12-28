@@ -44,8 +44,6 @@ BOX_STAMP_SCHEMA=1
 #   UID 0 / incus-admin  -> admin       (the full daemon socket)
 #   incus (only)         -> restricted  (incus-user: your own project, nothing else)
 #   neither              -> none        (no socket at all)
-# host/setup-host.sh carries a byte-identical copy (it runs before any install
-# tree exists); test/cli.sh diffs the two so they cannot drift.
 # The pool a restricted caller's grant confines them to (#282): the
 # user.box.pool marker box grant --pool stamps on user-<uid>. Empty for an
 # admin, an unpooled grant, or a project the caller cannot read.
@@ -190,7 +188,7 @@ CMDS=(
   "setup-host^^^One-time host setup: Incus, the boxnet stack, the profile, the firewall^fn:cmd_setup_host^"
   "updates^[show | on | off | now [--force]]^^Admin: this host's nightly updates of Incus, which wait for open sessions^fn:cmd_updates^"
   "grant^[--service [--share GROUP|--unshare]] [--pool NAME --pool-size SIZE] [--memory SIZE] [--cpu N] [--instances N] <user>^^Admin: give a host user (or a service, --service) the restricted tier — their own boxes, on the hardened boxnet^fn:cmd_grant^"
-  "revoke^<user> [--purge [--purge-pool]] [--force]^^Admin: take the restricted tier back (--purge also deletes their boxes)^fn:cmd_revoke^"
+  "revoke^<user> [--purge [--purge-pool]] [--force] [--yes]^^Admin: take the restricted tier back (--purge also deletes their boxes)^fn:cmd_revoke^"
   "teardown-host^[--purge-incus]^^Remove the box host stack^fn:cmd_teardown_host^"
   "versions^^^List the installed box versions — the current default and the running one^fn:cmd_versions^"
   "use^<version>^^Switch the default box version (refuses while boxes exist)^fn:cmd_use^"
@@ -987,8 +985,8 @@ Without it Incus starts no box: 'sudo systemctl restart box-firewall' repairs th
 Idempotent — safe to re-run after a box upgrade to pick up stack changes;
 install.sh runs it for you, so this is for re-applying by hand.
 
-One run is enough. If it has to add you to the incus-admin group it re-runs
-itself under that group — no re-login, no second invocation.
+It becomes root once, at the start, through sudo; root needs no sudo installed. It
+adds you to the incus-admin group: log in again for your shell to pick that up.
 
 The stack's subnet: 10.88.0.0/24 when free; with an existing boxnet it
 converges on the bridge's own subnet; and when the default is claimed by
@@ -1163,7 +1161,8 @@ revoke says so and names the loginctl command when it happens. With
 --purge, their sessions are terminated first (a stale session could quietly
 recreate the project, unhardened, afterwards — measured, not theoretical),
 then their boxes, images, project, private bridge and trust-store
-certificate are removed — irreversible, so it asks first.
+certificate are removed — irreversible, so it asks first; --yes or BOX_YES=1
+skips the question.
 
 On an incus-admin member a bare revoke takes back the 'incus' membership that
 grant added — reported as 'partial:', because it ends no access: incus-admin
@@ -4383,8 +4382,8 @@ cmd_doctor() {
 
 # The host lifecycle scripts, as first-class verbs — nobody should have to know
 # where the install tree keeps its scripts. Each execs the installed script
-# with its flags passed through; the script owns its own behavior (setup-host's
-# incus-admin re-login dance, teardown's confirmation, revoke's --purge).
+# with its flags passed through; the script owns its own behavior (becoming root,
+# teardown's confirmation, revoke's --purge).
 host_script() {   # $1 = script basename under host/
   local script="$root/host/$1"
   [ -f "$script" ] || die "$1 not found at $script — re-run install.sh"

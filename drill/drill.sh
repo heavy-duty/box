@@ -149,8 +149,8 @@ SELF="$(readlink -f "$0")"
 # anywhere else must still drill the tree the script belongs to rather than
 # whichever directory the operator happened to be standing in.
 CHECKOUT="$(cd -- "$(dirname -- "$SELF")/.." && pwd)"
-# shellcheck source=SCRIPTDIR/../host/interrupt.sh
-. "$CHECKOUT/host/interrupt.sh"
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$CHECKOUT/drill/interrupt.sh"
 # A full drill is an admin rehearsal of the host stack, and that stack lives in
 # the default project. INCUS_PROJECT overrides the client's saved project
 # without rewriting ~/.config/incus/config.yml, so an admin who was last using

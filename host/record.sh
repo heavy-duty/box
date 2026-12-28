@@ -26,8 +26,8 @@ record() {
   local new
   [ -e "$box_record" ] || { cat >/dev/null; return 0; }
   new="$(grep -vxF -f "$box_record" || true)"
-  [ -z "$new" ] || $SUDO tee -a "$box_record" <<<"$new" >/dev/null
-  $SUDO sync "$box_record"
+  [ -z "$new" ] || printf '%s\n' "$new" >> "$box_record"
+  sync "$box_record"
 }
 recorded() { sed -n "s/^$1 //p" "$box_record"; }   # the values of one kind
 
@@ -60,7 +60,7 @@ begin_record() {   # $1 = the Incus that is here, or nothing
     [ -d "$box_etc/dnsmasq.d" ] || echo "made-dir $box_etc/dnsmasq.d"
     apt-get -s autoremove 2>/dev/null | sed -n 's/^Remv \([^ ]*\).*/orphan \1/p'
   )"
-  $SUDO tee "$box_record.new" <<<"$text" >/dev/null
-  $SUDO sync "$box_record.new"
-  $SUDO mv "$box_record.new" "$box_record"
+  printf '%s\n' "$text" > "$box_record.new"
+  sync "$box_record.new"
+  mv "$box_record.new" "$box_record"
 }

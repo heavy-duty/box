@@ -13,48 +13,19 @@ here="$(dirname "$(dirname "$self")")"
 # shellcheck source=SCRIPTDIR/record.sh
 . "$here/host/record.sh"
 
-# Byte-identical copy of bin/box's box_tier() — this script must know the
-# tier before any install tree exists, and test/cli.sh diffs the two copies
-# so they cannot drift.
-box_tier() {
-  [ "$(id -u)" -eq 0 ] && { printf 'admin\n'; return; }
-  local groups; groups="$(id -nG 2>/dev/null)"
-  case " $groups " in
-    *" incus-admin "*) printf 'admin\n' ;;
-    *" incus "*)       printf 'restricted\n' ;;
-    *)                 printf 'none\n' ;;
-  esac
-}
-
-# A restricted (incus-group) user cannot build daemon-global state, and
-# telling them to escalate would be wrong twice: the stack is the admin's to
-# own, and if 'box new' works for them it already exists. Say so and succeed —
-# this must sit BEFORE the sudo resolution below, which would otherwise bury
-# the honest answer under a privilege error. Gated on the tier, not on
-# 'command -v sudo': having the sudo binary is not the same as holding a grant.
-if [ "$(id -u)" -ne 0 ] && [ "$(box_tier)" = restricted ]; then
+# The restricted tier has nothing to do on a host that an admin has set up. On one
+# that nobody has, sudo says whether this user may.
+groups=" $(id -nG) "
+if [ "$(id -u)" -ne 0 ] && [[ "$groups" == *" incus "* && "$groups" != *" incus-admin "* ]] \
+   && ip link show boxnet >/dev/null 2>&1; then
   echo "You are in the 'incus' group (restricted tier): you manage your own boxes," >&2
-  echo "but the host's daemon-global stack is built by an admin. It is already set" >&2
-  echo "up if 'box new' works. Nothing for you to do here." >&2
+  echo "and an admin has set this host up already. Nothing for you to do here." >&2
   exit 0
 fi
 
-# How we reach root, decided once. 'sudo' cannot be hardcoded: at UID 0 it is
-# unnecessary, and on a minimal root image it is not installed at all — this
-# script died on 'sudo: command not found' before doing anything, which made
-# install.sh's deliberate root path unusable on exactly the hosts it was for.
-if [ "$(id -u)" -eq 0 ]; then
-  SUDO=""
-elif command -v sudo >/dev/null 2>&1; then
-  SUDO="sudo"
-else
-  echo "ERROR: host setup needs root and 'sudo' was not found." >&2
-  echo "       re-run this as root: $self" >&2
-  exit 1
-fi
-PATH="$PATH:/usr/sbin:/sbin"   # nft and usermod, for a root who came by a plain 'su'
-# shellcheck source=SCRIPTDIR/interrupt.sh
-. "$(dirname "$0")/interrupt.sh"
+# shellcheck source=SCRIPTDIR/as-root.sh
+. "$(dirname "$0")/as-root.sh"
+as_root "$self" "$@"
 # This host's Incus, in its default project, whatever the client has saved (#312).
 export INCUS_PROJECT=default INCUS_REMOTE=local
 
@@ -253,10 +224,6 @@ case "$BOX_STORAGE_SOURCE" in
      exit 1 ;;
 esac
 
-# A sudo that refuses is found out here. Every run needs it further down, where a
-# failure would read as something else, as firewall rules that are gone (#312).
-$SUDO true || { echo "ERROR: host setup needs root, and sudo refused. Nothing was changed." >&2; exit 1; }
-
 # The host: Debian 13 with Incus 7.0 LTS, or none yet (#317). Decided here with
 # the other gates, before anything is written. BOX_OS_RELEASE is for the tests.
 # shellcheck disable=SC1090
@@ -269,32 +236,32 @@ fi
 
 # The version of this host's Incus server, or nothing if none answers.
 server_version() {
-  $SUDO incus info local: </dev/null 2>/dev/null \
+  incus info local: </dev/null 2>/dev/null \
     | awk '$1 == "server_version:" { gsub(/"/, "", $2); v = $2 } END { print v }' || true
 }
 # box's firewall (#330), and the drop-in that keeps Incus down without it (#327), in
 # that order: it has to be loaded before Incus is told to wait for it.
 install_firewall() {
-  $SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
+  install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
   # The directory tools write their ports into (#279). Made here so it is
   # discoverable; never removed by teardown — the files are the tools'.
-  $SUDO install -d -m 0755 /etc/box/firewall.d
-  $SUDO install -m 644 "$here/host/box-firewall.service" /etc/systemd/system/
+  install -d -m 0755 /etc/box/firewall.d
+  install -m 644 "$here/host/box-firewall.service" /etc/systemd/system/
   # nftables calls for box's rules after each of its own loads (#312), and Docker for
   # box's two. A drop-in for a service that is not there does nothing.
-  $SUDO install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
-  $SUDO install -D -m 644 "$here/host/docker-box.conf" /etc/systemd/system/docker.service.d/box.conf
-  $SUDO systemctl daemon-reload
-  $SUDO systemctl enable box-firewall.service
+  install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
+  install -D -m 644 "$here/host/docker-box.conf" /etc/systemd/system/docker.service.d/box.conf
+  systemctl daemon-reload
+  systemctl enable box-firewall.service
   # RESTART, not 'enable --now', which does nothing to a unit that is active: the
   # rules of this release have to be loaded, and not only installed.
-  if ! $SUDO systemctl restart box-firewall.service; then
+  if ! systemctl restart box-firewall.service; then
     echo "ERROR: the host firewall could not be applied, and without it Incus starts no" >&2
     echo "       box (#327). See why, then run this again: systemctl status box-firewall" >&2
     exit 1
   fi
-  $SUDO install -D -m 644 "$here/host/incus-box.conf" /etc/systemd/system/incus.service.d/box.conf
-  $SUDO systemctl daemon-reload
+  install -D -m 644 "$here/host/incus-box.conf" /etc/systemd/system/incus.service.d/box.conf
+  systemctl daemon-reload
 }
 
 if command -v incus >/dev/null; then
@@ -332,12 +299,8 @@ fi
 # a fresh cloud image has apt-daily/unattended-upgrades holding the dpkg lock
 # for the first minutes of its life — plain 'apt-get install' then waits on it
 # in complete silence, indefinitely. Bound the wait and never prompt.
-# 'env', not a bare VAR=val prefix: bash recognises assignments at PARSE time,
-# so with $SUDO empty (we are root) 'DEBIAN_FRONTEND=x apt-get' would have
-# already been parsed as a plain word and bash would try to EXECUTE it —
-# 'DEBIAN_FRONTEND=noninteractive: command not found'. env is immune.
 apt_get() {
-  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"
 }
 
 # apt_install <package...>: into the record, then onto the host (#321). A package
@@ -356,7 +319,7 @@ if [ ! -e "$box_record" ]; then
     echo "NOTE: box set this host up before, and there is no record of what it changed then." >&2
     echo "      So 'box uninstall --everything' does not work here (#321)." >&2
   else
-    $SUDO install -d -m 0755 "$(dirname "$box_record")"
+    install -d -m 0755 "$(dirname "$box_record")"
     begin_record "$(command -v incus || true)"
   fi
 fi
@@ -368,10 +331,10 @@ fi
 # shellcheck disable=SC2016  # apt fills it in
 suites="$(apt-get indextargets --format '$(RELEASE)' 'Created-By: Packages' 2>/dev/null || true)"
 if ! grep -qx trixie-backports <<<"$suites"; then
-  $SUDO install -m 644 "$here/host/box-backports.sources" /etc/apt/sources.list.d/box-backports.sources
+  install -m 644 "$here/host/box-backports.sources" /etc/apt/sources.list.d/box-backports.sources
   apt_get update
 fi
-$SUDO install -m 644 "$here/host/box-incus.pref" /etc/apt/preferences.d/box-incus.pref
+install -m 644 "$here/host/box-incus.pref" /etc/apt/preferences.d/box-incus.pref
 command -v nft >/dev/null || apt_install nftables   # Debian's cloud image has none
 install_firewall
 # With the version, so that apt stops here when backports has no 7.0 any more.
@@ -391,53 +354,15 @@ esac
 [ -x /usr/sbin/dnsmasq ] || apt_install dnsmasq-base
 if [ -e "$box_record" ] && ! grep -qx accounts-done "$box_record"; then
   # An apt that was cut short has not marked them as dependencies.
-  recorded package | grep -vxE 'incus|nftables|dnsmasq-base' | xargs -r $SUDO apt-mark auto >/dev/null || true
+  recorded package | grep -vxE 'incus|nftables|dnsmasq-base' | xargs -r apt-mark auto >/dev/null || true
   { new_accounts; echo accounts-done; } | record
 fi
 
-if [ "$(id -u)" -eq 0 ]; then
-  # Root needs no group: UID 0 opens /var/lib/incus/unix.socket regardless of
-  # who owns it, and there is nothing to re-exec into. The HUMAN needs it — and
-  # under 'sudo install.sh' that is SUDO_USER, not the root we are running as.
-  # Adding root to incus-admin would be a no-op that also left the actual user
-  # locked out of their own boxes.
-  # NOTE: 'id -nG "$name"' here is deliberate and NOT the bug fixed below. That
-  # bug was asking the DATABASE about our own process; this asks the database
-  # about someone else's account, which is the only thing it can be asked.
-  login_user="${SUDO_USER:-}"
-  if [ -n "$login_user" ] && [ "$login_user" != root ]; then
-    if [[ " $(id -nG "$login_user") " != *" incus-admin "* ]]; then
-      echo "group $login_user incus-admin" | record
-      usermod -aG incus-admin "$login_user"
-      echo "added $login_user to incus-admin — log out and back in for your shell to pick it up"
-    fi
-  fi
-# Group membership is a property of THIS PROCESS's credentials, not of the group
-# database — and the two disagree for exactly as long as it matters here.
-# 'id -nG "$USER"' names a user, so it reads /etc/group and reports incus-admin
-# the instant usermod returns; the running shell's own credentials still lack
-# it, because supplementary groups are fixed at login. So the old check passed
-# on a same-session re-run, sailed into the incus calls below, and died on a
-# permission error that named neither the group nor the re-login. Argless
-# 'id -nG' asks the process what it actually holds, which is what incus checks
-# when it opens /var/lib/incus/unix.socket.
-elif [[ " $(id -nG) " != *" incus-admin "* ]]; then
-  echo "group $(id -nu) incus-admin" | record
-  $SUDO usermod -aG incus-admin "$(id -nu)"
-  # Then finish the job rather than adjourning it. Exiting 0 here was a
-  # success-shaped no-op: no boxnet, no box-profile profile —
-  # and the burden of knowing that on the reader of a NOTE (#63). 'sg' runs us
-  # again with the new group in our credentials, no re-login, one invocation.
-  # The guard makes that at most one hop: if sg somehow lands without the
-  # group, we fail loudly instead of forking forever.
-  if [ -z "${BOX_SETUP_HOST_REEXEC:-}" ]; then
-    echo "added $(id -nu) to incus-admin — re-running under the new group (no re-login needed)"
-    export BOX_SETUP_HOST_REEXEC=1
-    exec sg incus-admin -c "$(printf '%q ' bash "$self" "$@")"
-  fi
-  echo "ERROR: still not in incus-admin after usermod + sg." >&2
-  echo "       log out and back in, then re-run: box setup-host" >&2
-  exit 1
+# Root needs no group. Whoever ran this does, for box's other commands.
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [[ " $(id -nG "$SUDO_USER") " != *" incus-admin "* ]]; then
+  echo "group $SUDO_USER incus-admin" | record
+  usermod -aG incus-admin "$SUDO_USER"
+  echo "added $SUDO_USER to incus-admin — log out and back in for your shell to pick it up"
 fi
 
 # Storage pool + base config (safe to re-run: skipped once the pool exists).
@@ -588,10 +513,8 @@ pool_cfg() {
 # with neither tool — all of which are "cannot be established", which the
 # matcher below treats as a refusal and never as a pass.
 #
-# 'lsblk' first, deliberately: it answers out of udev/sysfs and needs no
-# privilege, so a non-root run is not silently identity-blind. 'blkid' reads
-# the superblock itself and therefore needs the device open, i.e. root — but it
-# is the read INCUS ITSELF does to fill 'source' after formatting (fsUUID(),
+# 'lsblk' first: it answers out of udev/sysfs. 'blkid' reads the superblock
+# itself, which is the read INCUS ITSELF does to fill 'source' after formatting (fsUUID(),
 # driver_btrfs.go, lxc/incus@90429bf), so the two answers are the same string
 # by construction and the fallback cannot disagree with the primary.
 dev_fs_uuid() {
@@ -600,7 +523,7 @@ dev_fs_uuid() {
     uuid="$(lsblk --nodeps -rno UUID -- "$dev" 2>/dev/null | head -1 || true)"
   fi
   if [ -z "$uuid" ] && command -v blkid >/dev/null 2>&1; then
-    uuid="$($SUDO blkid -s UUID -o value -- "$dev" 2>/dev/null | head -1 || true)"
+    uuid="$(blkid -s UUID -o value -- "$dev" 2>/dev/null | head -1 || true)"
   fi
   printf '%s' "$uuid"
 }
@@ -810,11 +733,11 @@ fi
 # Incus loads its own rules, boxnet's NAT among them, when it starts and not again. So
 # after something removed every rule on the host, only a start of it brings them back:
 # it skips a change of the network that changes nothing (#312).
-if ip link show boxnet >/dev/null 2>&1 && ! $SUDO nft list chain inet incus pstrt.boxnet >/dev/null 2>&1; then
+if ip link show boxnet >/dev/null 2>&1 && ! nft list chain inet incus pstrt.boxnet >/dev/null 2>&1; then
   echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; open sessions of granted users end)"
-  $SUDO systemctl restart incus
+  systemctl restart incus
   # boxnet can lose a race for its address at that start (#314).
-  if ! $SUDO nft list chain inet incus pstrt.boxnet >/dev/null 2>&1; then
+  if ! nft list chain inet incus pstrt.boxnet >/dev/null 2>&1; then
     echo "ERROR: Incus did not bring boxnet up at this restart. It tries again by itself" >&2
     echo "       within about a minute. Wait for that, then run: box setup-host" >&2
     echo "       When it stays so, this says why: sudo journalctl -u incus -n 50" >&2
@@ -895,34 +818,34 @@ network_try boxnet incus admin init --preseed
 # pass both. 'prepend', to stand above an operator's own denies, of port 53 for one.
 if command -v ufw >/dev/null; then
   ufw_ok=1
-  $SUDO ufw prepend allow in on boxnet comment box || ufw_ok=""
-  $SUDO ufw route allow in on boxnet comment box || ufw_ok=""
+  ufw prepend allow in on boxnet comment box || ufw_ok=""
+  ufw route allow in on boxnet comment box || ufw_ok=""
   if [ -z "$ufw_ok" ]; then
     # Read into a variable, and not through a pipe (#102).
-    ufw_status="$($SUDO ufw status 2>/dev/null || true)"
+    ufw_status="$(ufw status 2>/dev/null || true)"
     echo "ERROR: UFW did not take box's two rules (see above). While it is active, boxes" >&2
     echo "       have no DNS and no internet. Once it works, run this again." >&2
     [[ "$ufw_status" != *"Status: active"* ]] || exit 1
   fi
 fi
 # Docker's come back with each start of it. One that runs already is not restarted.
-$SUDO /usr/local/sbin/box-firewall --docker ||
+box-firewall --docker ||
   { echo "ERROR: Docker's firewall did not take box's two rules (see above)." >&2; exit 1; }
 
 # Incus updates itself, within 7.0 and nothing but Incus, and boxes keep running
 # through it (#317). It waits for open sessions (#323).
-$SUDO install -m 755 "$here/host/box-incus-update.sh" /usr/local/sbin/box-incus-update
-$SUDO install -m 644 "$here/host/box-incus-update.service" /etc/systemd/system/
-$SUDO install -D -m 644 "$here/host/incus-startup-box.conf" /etc/systemd/system/incus-startup.service.d/box.conf
-$SUDO systemctl daemon-reload
+install -m 755 "$here/host/box-incus-update.sh" /usr/local/sbin/box-incus-update
+install -m 644 "$here/host/box-incus-update.service" /etc/systemd/system/
+install -D -m 644 "$here/host/incus-startup-box.conf" /etc/systemd/system/incus-startup.service.d/box.conf
+systemctl daemon-reload
 # A timer that is there and disabled is the choice of 'box updates off', and stays
 # (#323). So nothing may come between a new one and its enable.
 updates="$(systemctl is-enabled box-incus-update.timer 2>/dev/null)" || true
-$SUDO install -m 644 "$here/host/box-incus-update.timer" /etc/systemd/system/
+install -m 644 "$here/host/box-incus-update.timer" /etc/systemd/system/
 if [ "$updates" = disabled ]; then
   echo "NOTE: updates of Incus stay off, as you chose. Turn them on: box updates on"
 else
-  $SUDO systemctl enable --now box-incus-update.timer
+  systemctl enable --now box-incus-update.timer
 fi
 
 # incus-user is what serves the restricted tier (box grant). The incus package
@@ -930,7 +853,7 @@ fi
 # never grants anyone nothing. Failure is a NOTE, not an error: the admin tier
 # does not depend on it.
 systemctl is-enabled --quiet incus-user.socket 2>/dev/null || echo "enabled incus-user.socket" | record
-$SUDO systemctl enable --now incus-user.socket 2>/dev/null \
+systemctl enable --now incus-user.socket 2>/dev/null \
   || echo "NOTE: could not enable incus-user.socket — 'box grant' (the restricted tier) needs it; this Incus may not ship incus-user (#74)." >&2
 
 # Profile — box-profile, the placement contract: the isolated NIC and the root
@@ -952,7 +875,7 @@ fi
 # The installer's note that its host setup never finished (#313). It has now, by
 # whichever door, so the next install has nothing to offer again.
 case "$here" in
-  */versions/*) $SUDO rm -f "$(dirname "$(dirname "$here")")/host-setup-incomplete" || true ;;
+  */versions/*) rm -f "$(dirname "$(dirname "$here")")/host-setup-incomplete" || true ;;
 esac
 
 echo "Host ready. Launch with: box new --name <box>"

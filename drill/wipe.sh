@@ -40,8 +40,8 @@ PROFILES="box-profile"
 
 say()  { printf 'wipe: %s\n' "$*"; }
 
-# shellcheck source=SCRIPTDIR/../host/interrupt.sh
-. "$(dirname "$0")/../host/interrupt.sh"
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
 
 # teardown-host.sh needs root. Found out here, before the boxes are gone (#312).
 [ "$(id -u)" -eq 0 ] || sudo true || { say "root is needed, and sudo refused or is not there. Nothing was removed."; exit 1; }

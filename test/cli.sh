@@ -16,6 +16,10 @@ set -u
 unset BOX_YES
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0 FAIL=0
+# Nor may a check that forgets its stubs reach the sudo of this machine (#331).
+SAFE="$(mktemp -d)"
+printf '#!/bin/sh\necho "sudo: not in this suite: $*" >&2\nexit 1\n' > "$SAFE/sudo"; chmod +x "$SAFE/sudo"
+PATH="$SAFE:$PATH"
 
 # check <desc> <want_exit> <want_substr> <cmd...>
 # Runs cmd, asserts exit code and (if non-empty) that combined output
@@ -410,7 +414,8 @@ cat > "$SHIMDIR/id" <<'SHIM'
 # Fake `id`: -u prints $FAKE_UID, -nG prints $FAKE_GROUPS. Just enough for
 # install.sh's DEST branch, which only ever asks these two.
 case "${1:-}" in
-  -u)  printf '%s\n' "${FAKE_UID:-1000}" ;;
+  -u)  [ -z "${2:-}" ] || { printf '%s\n' "${FAKE_ID:-${FAKE_UID:-1000}}"; exit; }   # somebody else's
+       printf '%s\n' "${FAKE_UID:-1000}" ;;
   -nG) printf '%s\n' "${FAKE_GROUPS:-}" ;;
   -nu) exec /usr/bin/id "$@" ;;
   *)   exit 0 ;;
@@ -419,6 +424,9 @@ SHIM
 chmod +x "$SHIMDIR/id"
 # A PATH for a host without sudo (#312): everything in /usr/bin but that.
 NOSUDO="$(mktemp -d)"; ln -s /usr/bin/* "$NOSUDO"; rm -f "$NOSUDO/sudo" "$NOSUDO/incus"
+# What root changes the host with, as stubs: each hands itself to the 'root' beside it.
+root_cmds() { local d="$1" c; shift
+  for c; do printf '#!/bin/sh\nexec "%s/root" %s "$@"\n' "$d" "$c" > "$d/$c"; chmod +x "$d/$c"; done; }
 
 # ---------------------------------------------------------------------------
 # install.sh — #71 global/root install. bash -n first, then drive the actual
@@ -2152,15 +2160,51 @@ check "box_tier: neither → none"                   0 "none"       tier 1000 "u
 check "box_tier: incus-admin among thousands of groups → admin" 0 "admin" tier 1000 "incus-admin $(seq -s ' ' 20000)"
 rm -f "$TIERFN"
 
-# setup-host.sh must decide the tier BEFORE any install tree exists, so it
-# carries its own copy — and a drifted copy is two tiers pretending to be one.
-# Byte-identical, asserted.
-BINFN="$(mktemp)"; HOSTFN="$(mktemp)"
-awk '/^box_tier\(\) \{/,/^\}/' "$ROOT/bin/box"            > "$BINFN"
-awk '/^box_tier\(\) \{/,/^\}/' "$ROOT/host/setup-host.sh" > "$HOSTFN"
-check "box_tier: bin/box and setup-host.sh copies are byte-identical" 0 "" \
-  diff "$BINFN" "$HOSTFN"
-rm -f "$BINFN" "$HOSTFN"
+# The scripts that change the host become root once, and before anything else (#331).
+AR="$(mktemp -d)"
+cat > "$AR/sudo" <<'SHIM'
+#!/bin/sh
+printf 'sudo'; printf ' [%s]' "$@"; echo
+[ -z "${REFUSES:-}" ] || { echo "sudo: a password is required"; exit 1; }
+SHIM
+chmod +x "$AR/sudo"
+for c in incus systemctl; do printf '#!/bin/sh\necho "called before root: %s $*"\n' "$c" > "$AR/$c"; chmod +x "$AR/$c"; done
+as_user() {   # as_user <script> [VAR=val ...] -- <args...>: all that it does, where sudo runs nothing
+  local f="$1" e=(); shift; while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  env FAKE_UID=1000 FAKE_GROUPS=users PATH="$AR:$SHIMDIR:$NOSUDO" "${e[@]+"${e[@]}"}" bash "$ROOT/host/$f" "$@" </dev/null 2>&1; }
+as_user_is() { local want="$1" got; shift; got="$(as_user "$@")"; [ "$got" = "$want" ] || { echo "$got"; return 1; }; }
+SUDOS='sudo [-H] [--preserve-env=BOX_SUBNET,BOX_DNS,BOX_STORAGE_SOURCE] [--] [bash]'
+for c in "setup-host.sh" "teardown-host.sh --purge-incus" "grant-user.sh --service --cpu 2 gig" "revoke-user.sh gig --purge" "uninstall.sh --dry-run -- /a"; do
+  # shellcheck disable=SC2086  # words of a command line
+  set -- $c; f="$1"; shift
+  words="$(printf ' [%s]' "$ROOT/host/$f" "$@")"
+  check "$f: starts itself once as root, with the same arguments (#331)" 0 "" as_user_is "$SUDOS$words" "$f" -- "$@"
+  check "$f: ...and a sudo that refuses ends it (#331)" 1 "a password is required" as_user "$f" REFUSES=1 -- "$@"
+  mv "$AR/sudo" "$AR/away"
+  check "$f: ...as does none, which is said (#312, #331)" 1 "needs root, and 'sudo' was not found. Nothing was changed. Run it as root: bash $ROOT/host/$f" as_user "$f" -- "$@"
+  mv "$AR/away" "$AR/sudo"
+done
+for c in "teardown-host.sh" "revoke-user.sh gig" "uninstall.sh"; do
+  # shellcheck disable=SC2086  # words of a command line
+  set -- $c; f="$1"; shift
+  check "$f: BOX_YES goes along as an argument (#331)" 0 "[$ROOT/host/$f] [--yes]" as_user "$f" BOX_YES=1 -- "$@"
+done
+check "revoke: --yes is a yes too (#331)" 0 "[--yes] [gig] [--purge] [--yes]" as_user revoke-user.sh -- gig --purge --yes
+# What it is as root: the PATH of a plain 'su' gets the sbin directories, and a umask
+# that sudo keeps does not reach the files of the host.
+# shellcheck disable=SC2016  # expands in the child shell
+as_root_is() { env FAKE_UID=0 PATH="$SHIMDIR:$NOSUDO" bash -c 'umask 077; . "$1"; as_root me; umask; echo "$PATH:"' _ "$ROOT/host/as-root.sh"; }
+check "as_root: goes on where it is root already (#331)" 0 ":/usr/local/sbin:/usr/sbin:/sbin:" as_root_is
+check "as_root: ...with a umask that others can read (#331)" 0 "0022" as_root_is
+# The restricted tier has nothing to do where a host is set up. Where it is not, saying
+# so would be a first run that does nothing and succeeds (#63).
+# shellcheck disable=SC2016  # expands in the child shell or stub
+printf '#!/bin/sh\n[ -z "${NOLINK:-}" ]\n' > "$AR/ip"; chmod +x "$AR/ip"
+check "setup-host: a restricted user has nothing to do (#74)" 0 "Nothing for you to do here" as_user setup-host.sh FAKE_GROUPS="users incus" --
+check "setup-host: ...but on a host that is not set up yet, sudo decides (#63, #331)" 1 "a password is required" \
+  as_user setup-host.sh FAKE_GROUPS="users incus" NOLINK=1 REFUSES=1 --
+check "setup-host: ...as for an admin who was granted, too (#331)" 0 "sudo [-H]" as_user setup-host.sh FAKE_GROUPS="users incus incus-admin" --
+rm -rf "$AR"
 
 # The tier scripts parse and refuse bad usage without a daemon — drive them.
 check "grant: no argument is a usage error"      2 "usage: box grant"  bash "$ROOT/host/grant-user.sh"
@@ -2238,12 +2282,9 @@ check "grant: the touch's stderr is kept, not swallowed (#281)" 0 "" \
 check "grant: the old swallowing touch is gone" 1 "" \
   grep -qF 'incus project list >/dev/null 2>&1 || true' "$ROOT/host/grant-user.sh"
 check "grant --service: the throwaway home is removed on every exit" 0 "" \
-  grep -qF "trap 'no_interrupt; cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT" "$ROOT/host/grant-user.sh"
+  grep -qF "trap 'trap \"\" INT; cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT" "$ROOT/host/grant-user.sh"
 check "grant --service: the throwaway home lives under /tmp, never root's TMPDIR" 0 "" \
   grep -qF 'mktemp -d /tmp/box-grant.XXXXXX' "$ROOT/host/grant-user.sh"
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "grant --service: the home is made and handed over through \$SUDO" 0 "" \
-  grep -qF '$SUDO chown "$user" "$svc_home"' "$ROOT/host/grant-user.sh"
 
 # --- grant, driven (#282, #283): a stubbed host --------------------------------
 # A fake root host: id/getent/usermod/runuser/systemctl/pgrep/chown/timeout and
@@ -2402,8 +2443,6 @@ check "grant caps: --memory must be a size" 2 "--memory must be a size" gs_grant
 mkdir -p "$GS/sudoers.d" "$GS/shares"; : >"$GS/box"; chmod +x "$GS/box"
 # shellcheck disable=SC2016  # the $-strings expand in the child shell or stub, by design
 gs_stub visudo '[ -z "${GS_VISUDO_FAIL:-}" ] || exit 1; grep -q "^%[a-z_][a-z0-9_-]* ALL=([a-z_][a-z0-9_-]*) NOPASSWD: /" "$2"'
-# shellcheck disable=SC2016  # the $-strings expand in the child shell or stub, by design
-gs_stub tee 'cat >"$1"'
 # shellcheck disable=SC2016  # the $-strings expand in the child shell or stub, by design
 gs_stub getent 'case "$1 $2" in "passwd svc"|"group staging") exit 0 ;; *) exit 2 ;; esac'
 gs_share() { env BOX_SHARE_BIN="$GS/box" BOX_SHARE_DIR="$GS/shares" BOX_SUDOERS_D="$GS/sudoers.d" PATH="$GS/bin:$PATH" GS="$GS" GS_VISUDO_FAIL="${GS_VISUDO_FAIL:-}" bash "$ROOT/host/grant-user.sh" "$@"; }
@@ -2594,7 +2633,10 @@ rs_stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$RS/bin/$1"; chmod +x "$RS
 rs_stub id 'case "$*" in "-u") echo 0 ;; "-u svc") echo 1500 ;; "-nG svc") echo "svc incus" ;; *) exit 2 ;; esac'
 rs_stub getent '[ "$2" = svc ]'
 rs_stub gpasswd 'echo "gpasswd $*" >>"$RS/log"'
-rs_stub pgrep 'exit 1'
+rs_stub pgrep '[ -e "$RS/state/alive" ]'
+rs_stub systemctl 'echo "systemctl $*" >>"$RS/log"; [ "$1" != stop ] || [ ! -e "$RS/state/deaf" ] || { rm "$RS/state/deaf"; exit 124; }'
+rs_stub pkill 'echo "pkill $*" >>"$RS/log"; [ ! -e "$RS/state/alive" ] || [ -e "$RS/state/stays" ] || rm "$RS/state/alive"'
+rs_stub pidwait 'echo "pidwait $*" >>"$RS/log"; exit 1'
 rs_stub ps 'cat "$RS/state/units" 2>/dev/null; exit 0'
 rs_stub incus '[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 st="$RS/state"; log() { echo "incus $*" >>"$RS/log"; }
@@ -2630,7 +2672,8 @@ case "$*" in
   *) echo "STUB: unexpected incus ${p:+--project $p }$*" >&2; exit 3 ;;
 esac'
 }
-rs_stub timeout 'shift 4; exec /usr/bin/timeout 1 "$@"'   # a hang ends soon here
+# shellcheck disable=SC2016  # expands in the child shell or stub
+rs_stub timeout 'case "$3" in pidwait|systemctl) shift 2; exec "$@" ;; esac; shift 4; exec /usr/bin/timeout 1 "$@"'   # a hang ends soon here
 rs_reset() { rm -rf "$RS/state" "$RS/log"; mkdir -p "$RS/state"; : >"$RS/log"; echo true >"$RS/state/service"; echo gig >"$RS/state/pool"; echo svc >"$RS/state/pool-owner"; }
 rs_revoke() { env PATH="$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" "$@"; }
 rs_log() { cat "$RS/log"; }
@@ -2645,19 +2688,14 @@ cat > "$INTSHIM/incus" <<'SHIM'
 case "$*" in *"$INT_AT"*) trap 'kill $!; exit 1' INT; /bin/sleep 30 & echo "$*" >> "$INT_LOG"; wait ;; *) [ ! -s "$INT_LOG" ] || echo "$*" >> "$INT_LOG" ;; esac
 exit "$rc"
 SHIM
-# sudo's command has a terminal of its own: of that ^C only sudo itself dies.
-cat > "$INTSHIM/sudo" <<'SHIM'
-#!/bin/bash
-case "$*" in "ufw show added") echo "ufw route allow in on boxnet" ;; *"$INT_AT"*) echo "$*" >> "$INT_LOG"; kill -INT $$ ;; *) [ ! -s "$INT_LOG" ] || echo "$*" >> "$INT_LOG" ;; esac
-SHIM
+sed 's|"$INT_NEXT/incus"|"$INT_NEXT/${0##*/}"|; s|case "$\*"|case "${0##*/} $*"|' "$INTSHIM/incus" > "$INTSHIM/systemctl"; cp "$INTSHIM/systemctl" "$INTSHIM/ufw"
 printf '#!/bin/sh\nexec /usr/bin/timeout "$@"\n' > "$INTSHIM/timeout"
-printf '#!/bin/sh\n' > "$INTSHIM/ufw"
-chmod +x "$INTSHIM/incus" "$INTSHIM/sudo" "$INTSHIM/timeout" "$INTSHIM/ufw"
+chmod +x "$INTSHIM"/*
 int_at() {   # int_at <the call> <dir of the next incus> <command...>: how it ended, and the calls from there on
   local rc=0 p i; export INT_AT="$1" INT_NEXT="$2" INT_LOG="$INTSHIM/log"; shift 2; : > "$INT_LOG"
   env --default-signal=INT setsid "$@" </dev/null >/dev/null 2>&1 & p=$!
   for i in {1..300}; do [ ! -s "$INT_LOG" ] || break; /bin/sleep 0.1; done
-  [[ "$INT_AT" != *delete* ]] || kill -INT -- "-$p"
+  kill -INT -- "-$p"
   wait "$p" || rc=$?
   echo "exit $rc, calls: $(wc -l < "$INT_LOG")"
 }
@@ -2733,11 +2771,20 @@ check "revoke: ...the rule file is gone" 1 "" test -e "$RS/sudoers.d/box-share-s
 # A purge that stops at processes it cannot end has taken the rule that lets
 # members start them (#318).
 rs_reset; : >"$RS/state/service"; : >"$RS/state/pool"; echo rule >"$RS/sudoers.d/box-share-svc"; echo staging >"$RS/shares/svc"
-mkdir "$RS/alive"; printf '#!/bin/sh\n' >"$RS/alive/pgrep"; for c in pkill loginctl sleep; do cp "$RS/alive/pgrep" "$RS/alive/$c"; done; chmod +x "$RS/alive"/*
+: >"$RS/state/alive"; : >"$RS/state/stays"
 check "revoke --purge: refuses under processes that stay (#318)" 1 "refusing to purge under them" \
-  env BOX_YES=1 BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/alive:$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc --purge
+  env BOX_YES=1 BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc --purge
 check "revoke --purge: ...with the share rule gone already (#318)" 1 "" test -e "$RS/sudoers.d/box-share-svc"
 rm -f "$RS/sudoers.d/box-share-svc"
+rs_reset; : >"$RS/state/alive"
+check "revoke --purge: ends the user's processes and waits for that (#331)" 0 "everything the tier created is gone" rs_revoke svc --purge --purge-pool
+# shellcheck disable=SC2016  # expands in the child shell or stub
+check "revoke --purge: ...logins and their manager first, then what is left, without a TERM (#331)" 0 \
+  "gpasswd -d svc incus,systemctl stop user-1500.slice,pkill -KILL -u svc,pidwait -u svc" bash -c 'head -n 4 "$1" | paste -sd,' _ "$RS/log"
+rs_reset; : >"$RS/state/alive"; : >"$RS/state/deaf"; rs_revoke svc --purge >/dev/null 2>&1
+# shellcheck disable=SC2016  # expands in the child shell or stub
+check "revoke --purge: ...and a login that ignores the TERM gets a KILL, not systemd's 90 seconds (#331)" 0 \
+  "systemctl stop user-1500.slice,systemctl kill -s KILL user-1500.slice,systemctl stop user-1500.slice,pkill" bash -c 'sed -n 2,5p "$1" | paste -sd,' _ "$RS/log"
 rs_reset; mkdir "$RS/sudoers.d/box-share-svc"; echo staging >"$RS/shares/svc"   # a rule that rm refuses
 check "revoke: a share rule that cannot be removed fails the revoke (#318)" 1 "" \
   env BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc
@@ -2755,8 +2802,9 @@ check "revoke: group removal is the lockout" 0 "" \
 check "revoke --purge: restarts incus-user after removing a uid's state (it caches it; rehearsal finding)" 0 "" \
   grep -qF 'systemctl stop incus-user.service' "$ROOT/host/revoke-user.sh"
 check "revoke --purge: ...the service, never the socket" 1 "" grep -qF 'stop incus-user.socket' "$ROOT/host/revoke-user.sh"
+# shellcheck disable=SC2016  # a literal in the target file
 check "revoke: purge terminates live sessions first" 0 "" \
-  grep -qF 'loginctl terminate-user' "$ROOT/host/revoke-user.sh"
+  grep -qF 'systemctl stop "user-$uid.slice"' "$ROOT/host/revoke-user.sh"
 check "revoke: purge refuses under unkillable sessions" 0 "" \
   grep -qF 'refusing to purge under them' "$ROOT/host/revoke-user.sh"
 check "revoke: bare revoke warns about held sessions" 0 "" \
@@ -2766,7 +2814,7 @@ check "revoke: the purge asserts the certificate's absence too" 0 "" \
 # A failed grant must not leave a half-granted user: if THIS run added the
 # group, the exit path takes it back (and the trap disarms only on success).
 check "grant: backs out its own group-add on failure" 0 "" \
-  grep -qE "^trap '([a-z_]+( \|\| true)?; )*backout' EXIT" "$ROOT/host/grant-user.sh"
+  grep -qE "^trap 'trap \"\" INT; ([a-z_]+( \|\| true)?; )*backout' EXIT" "$ROOT/host/grant-user.sh"
 check "grant: the back-out disarms on success" 0 "" \
   grep -qF 'trap - EXIT' "$ROOT/host/grant-user.sh"
 # The backout must VERIFY the removal and scream when it cannot — an
@@ -2807,7 +2855,7 @@ check "revoke: purge removes the trust-store certificate" 0 "" \
 # snapshots, backups, the box-profile profile — theirs not at all). Grepping the
 # new prose would prove only that the prose exists, so both tier scripts are
 # DRIVEN end to end under shims, the same seam setup-host is driven through:
-# every incus and sudo call is logged, and the assertions are made against
+# every incus and root call is logged, and the assertions are made against
 # those logs — what the run did, not what the source says it would do.
 # ---------------------------------------------------------------------------
 GSHIM="$(mktemp -d)"; W99="$(mktemp -d)"
@@ -2841,22 +2889,15 @@ case "$*" in
 esac
 exit 0
 SHIM
-cat > "$GSHIM/sudo" <<'SHIM'
-#!/usr/bin/env bash
-# Fake sudo: logs and swallows — EXCEPT 'sudo test', which is run for real.
-# Both scripts route filesystem probes through it on purpose (/var/lib/incus
-# is not traversable by a non-root admin, so an unprivileged stat lies), and
-# both directions matter here: revoke's absence assert must see incus-user's
-# state directory as genuinely absent on a clean machine, and grant's socket
-# check must see the shimmed unix.socket.user as genuinely present.
-[ -n "${FAKE_SUDO_LOG:-}" ] && printf 'sudo %s\n' "$*" >> "$FAKE_SUDO_LOG"
-case "${1:-}" in test) shift; test "$@"; exit $? ;; esac
-exit 0
+cat > "$GSHIM/root" <<'SHIM'
+#!/bin/sh
+echo "$*" >> "$FAKE_ROOT_LOG"
 SHIM
+chmod +x "$GSHIM/root"; root_cmds "$GSHIM" usermod gpasswd runuser
 printf '#!/usr/bin/env bash\nexit 0\n'                > "$GSHIM/getent"
 printf '#!/usr/bin/env bash\nexit 0\n'                > "$GSHIM/systemctl"
 printf '#!/usr/bin/env bash\nexit 1\n'                > "$GSHIM/pgrep"
-chmod +x "$GSHIM/incus" "$GSHIM/sudo" "$GSHIM/getent" "$GSHIM/systemctl" "$GSHIM/pgrep"
+chmod +x "$GSHIM/incus" "$GSHIM/getent" "$GSHIM/systemctl" "$GSHIM/pgrep"
 
 # The pinned incus-user socket. box grant resolves it through INCUS_DIR (the
 # client's own first choice), so a directory here is the whole seam.
@@ -2865,9 +2906,9 @@ mkdir -p "$W99/incusdir"; : > "$W99/incusdir/unix.socket.user"
 rungrant() { # rungrant <groups> <state-dir> [VAR=val ...] — the real grant, shimmed
   local groups="$1" state="$2"; shift 2
   mkdir -p "$state"
-  env FAKE_UID=1000 FAKE_GROUPS="$groups" FAKE_STATE="$state" \
+  env FAKE_UID=0 FAKE_ID=1000 FAKE_GROUPS="$groups" FAKE_STATE="$state" \
       FAKE_HAVE_BOXNET=1 FAKE_PROJECT_LAZY=1 INCUS_DIR="$W99/incusdir" \
-      FAKE_INCUS_LOG="$state/incus.log" FAKE_SUDO_LOG="$state/sudo.log" \
+      FAKE_INCUS_LOG="$state/incus.log" FAKE_ROOT_LOG="$state/root.log" \
       PATH="$GSHIM:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/grant-user.sh" dev1
 }
 
@@ -2893,7 +2934,7 @@ check "grant: ...and names the group that has to go for it to bind" 0 "gpasswd -
 # EACCES (it ignores INCUS_SOCKET and permissions entirely), so the decision
 # is pinned here and MEASURED on real Incus in drill/multiuser.sh criterion o.
 check "grant: the admin member IS added to 'incus' — the user socket's group (#101)" 0 "" \
-  grep -qF 'usermod -aG incus dev1' "$A/sudo.log"
+  grep -qF 'usermod -aG incus dev1' "$A/root.log"
 check "grant: their project is still narrowed to boxnet" 0 "" \
   grep -qF 'project set user-1000 restricted.networks.access=boxnet' "$A/incus.log"
 check "grant: their project still gets snapshots" 0 "" \
@@ -2907,23 +2948,18 @@ check "grant: box-profile is still installed INTO their project" 0 "" \
 # an incus-admin member an unpinned touch never reaches incus-user at all, and
 # the project it was supposed to create never appears.
 check "grant: the touch is pinned at incus-user's socket (the admin socket would win)" 0 "" \
-  grep -qF "INCUS_SOCKET=$W99/incusdir/unix.socket.user" "$A/sudo.log"
+  grep -qF "INCUS_SOCKET=$W99/incusdir/unix.socket.user" "$A/root.log"
 check "grant: the user-side proof names their project (an unqualified show proves nothing)" 0 "" \
-  grep -qF -- '--project user-1000 profile show box-profile' "$A/sudo.log"
-# The socket existence probe rides $SUDO, like revoke's: /var/lib/incus is not
-# traversable by a non-root admin, and a bare [ -e ] there false-fails into an
-# exit that blames incus-user for a socket that is present (#101 review).
-check "grant: the socket probe goes through sudo, not a bare [ -e ]" 0 "" \
-  grep -qF "test -e $W99/incusdir/unix.socket.user" "$A/sudo.log"
+  grep -qF -- '--project user-1000 profile show box-profile' "$A/root.log"
 
 # --- the restricted user: unchanged, and unpinned ---------------------------
 R="$W99/restricted"
 check "grant: a plain user is still added to 'incus'" 0 "added dev1 to 'incus'" \
   rungrant "users" "$R"
 check "grant: ...via usermod (the log, not the prose)" 0 "" \
-  grep -qF 'usermod -aG incus dev1' "$R/sudo.log"
+  grep -qF 'usermod -aG incus dev1' "$R/root.log"
 check "grant: ...and their client is left to its own socket fallback" 1 "" \
-  grep -qF 'INCUS_SOCKET' "$R/sudo.log"
+  grep -qF 'INCUS_SOCKET' "$R/root.log"
 
 # --- the failure path: what this run added comes back, and says what didn't --
 F="$W99/failed"
@@ -2933,7 +2969,7 @@ check "grant: ...says their admin socket was neither granted nor removed here" 1
   rungrant "users incus-admin" "$W99/f2" FAKE_FAIL_NARROW=1
 # The membership IS this run's now, so the backout IS its business (#101).
 check "grant: ...and DOES roll the 'incus' membership back (this run added it)" 0 "" \
-  grep -qF 'gpasswd -d dev1 incus' "$F/sudo.log"
+  grep -qF 'gpasswd -d dev1 incus' "$F/root.log"
 check "grant: ...while refusing to call that rollback a lockout" 1 "closed incus-user's socket, NOT" \
   rungrant "users incus-admin" "$W99/f3" FAKE_FAIL_NARROW=1
 
@@ -2941,7 +2977,7 @@ check "grant: ...while refusing to call that rollback a lockout" 1 "closed incus
 mkdir "$W99/noid"
 cat > "$W99/noid/id" <<'SHIM'
 #!/usr/bin/env bash
-case "$*" in -nG*) ! grep -qs 'gpasswd -d' "$FAKE_STATE/sudo.log" || exit 1 ;; esac
+case "$*" in -nG*) ! grep -qs 'gpasswd -d' "$FAKE_STATE/root.log" || exit 1 ;; esac
 exec "$SHIMDIR/id" "$@"
 SHIM
 chmod +x "$W99/noid/id"
@@ -2954,8 +2990,8 @@ check "grant: a rollback that cannot be checked is not called done" 1 "ROLLBACK 
 runrevoke() { # runrevoke <groups> <state-dir> [script args...]
   local groups="$1" state="$2"; shift 2
   mkdir -p "$state"
-  env FAKE_UID=1000 FAKE_GROUPS="$groups" FAKE_STATE="$state" BOX_YES=1 \
-      FAKE_HAVE_PROJECT=1 FAKE_INCUS_LOG="$state/incus.log" FAKE_SUDO_LOG="$state/sudo.log" \
+  env FAKE_UID=0 FAKE_ID=1000 FAKE_GROUPS="$groups" FAKE_STATE="$state" BOX_YES=1 \
+      FAKE_HAVE_PROJECT=1 FAKE_INCUS_LOG="$state/incus.log" FAKE_ROOT_LOG="$state/root.log" \
       PATH="$GSHIM:$SHIMDIR:$PATH" bash "$ROOT/host/revoke-user.sh" dev1 "$@"
 }
 # The granted admin member is in BOTH groups — that is what 'box grant' leaves
@@ -2973,7 +3009,7 @@ check "revoke: ...naming the group that would actually lock them out" 0 "gpasswd
 # The mirror of grant's flip: there IS a privileged call now, and it is the
 # membership grant added — asserted against the log, not the prose.
 check "revoke: ...having actually dropped the 'incus' membership (the log)" 0 "" \
-  grep -qF 'gpasswd -d dev1 incus' "$V/sudo.log"
+  grep -qF 'gpasswd -d dev1 incus' "$V/root.log"
 check "revoke: ...calling that key incus-user's, not their daemon access" 0 "NOT their daemon access" \
   runrevoke "$GRANTED" "$W99/v4"
 # An admin member who was never granted: nothing to take, and it still says so
@@ -2986,7 +3022,7 @@ check "revoke: ...saying their access is incus-admin's, untouched here" 0 "which
 # Absence of the LOG, not of a line in it: an ungranted admin member's bare
 # revoke makes no privileged call whatsoever, so the file is never created.
 check "revoke: ...having made NO privileged call at all (no membership to drop)" 1 "" \
-  test -e "$N/sudo.log"
+  test -e "$N/root.log"
 P="$W99/purge"
 check "revoke --purge: still unmakes the provisioning" 0 "purged:" \
   runrevoke "$GRANTED" "$P" --purge
@@ -2997,11 +3033,6 @@ check "revoke --purge: ...the project really was deleted (the log, not the summa
 check "revoke --purge: ...deleting the contract" 0 "" \
   grep -qF 'profile delete box-profile' "$P/incus.log"
 rm -rf "$GSHIM" "$W99"
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "setup-host: the restricted gate precedes the sudo resolution" 0 "" bash -c '
-  gate="$(grep -n "restricted tier" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  sudo="$(grep -n "^elif command -v sudo" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  [ -n "$gate" ] && [ -n "$sudo" ] && [ "$gate" -lt "$sudo" ]'
 # dnsmasq-base (#280): installed when missing, skipped once there,
 # and BEFORE the bridge is created (Incus needs it to serve boxnet).
 check "setup-host: installs dnsmasq-base when it is missing" 0 "" \
@@ -7146,17 +7177,12 @@ check "teardown-host.sh is valid bash" 0 "" bash -n "$ROOT/host/teardown-host.sh
 # ---------------------------------------------------------------------------
 # Revoke leaves NOTHING (the grant/revoke cleanliness pass). The gap this
 # closes: --purge removed /var/lib/incus/users/<uid> but never RE-CHECKED it —
-# the one path its own absence assert did not cover. And the stat must ride
-# $SUDO: /var/lib/incus is not traversable by a non-root admin, so a bare
-# [ -d ] answers "absent" for a directory that is very much there.
+# the one path its own absence assert did not cover.
 # ---------------------------------------------------------------------------
 check "revoke: purge removes the incus-user state directory" 0 "" \
   grep -qF '/var/lib/incus/users/' "$ROOT/host/revoke-user.sh"
 check "revoke: the absence assert covers the incus-user state too" 0 "" \
   bash -c 'awk "/Assert absence/,0" "'"$ROOT"'/host/revoke-user.sh" | grep -q "/var/lib/incus/users/"'
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "revoke: the state checks go through \$SUDO test (an unprivileged stat lies)" 0 "" \
-  grep -qF '$SUDO test -d "/var/lib/incus/users/$uid"' "$ROOT/host/revoke-user.sh"
 
 # ---------------------------------------------------------------------------
 # The #80 guard and BOX_SUBNET. setup-host run inside a box used to build a
@@ -7164,7 +7190,7 @@ check "revoke: the state checks go through \$SUDO test (an unprivileged stat lie
 # routes, intermittent egress blackouts. The guard's two pure functions are
 # extracted and DRIVEN (a shim ip serves canned route tables, the same seam as
 # the shim id), and then the WHOLE script is driven end to end under shims:
-# the refusal paths must exit 1 having touched nothing (the incus/sudo shims
+# the refusal paths must exit 1 having touched nothing (the incus/root shims
 # log every call, and the log must not exist), the converge path must still
 # run, and BOX_SUBNET must plumb through to every derived value.
 # ---------------------------------------------------------------------------
@@ -7365,23 +7391,26 @@ case "$*" in
 esac
 exit 0
 SHIM
-cat > "$SETUPSHIM/sudo" <<'SHIM'
+cat > "$SETUPSHIM/root" <<'SHIM'
 #!/usr/bin/env bash
-# Fake sudo: logs to $FAKE_SUDO_LOG and swallows everything — the driven
+# What root would do: logs to $FAKE_ROOT_LOG and does nothing — the driven
 # setup-host must never mutate the machine running this suite.
-[ -n "${FAKE_SUDO_LOG:-}" ] && printf 'sudo %s\n' "$*" >> "$FAKE_SUDO_LOG"
-[ -z "${FAKE_SUDO_FAIL:-}" ] || case "$*" in *"$FAKE_SUDO_FAIL"*) exit 1 ;; esac
-# The one question it passes on: the version of the server, asked before anything
-# is written (#317).
-[ "$*" != "incus info local:" ] || exec incus info local:
+case "$*" in
+  "apt-get indextargets "*) printf '%s\n' trixie trixie-updates ${FAKE_SUITES:-}; exit ;;
+  # How the nightly update of Incus stands before the run (#323).
+  "systemctl is-enabled box-incus-update.timer") echo "${FAKE_UPDATES:-not-found}"; exit ;;
+  "systemctl is-enabled "*) exit 1 ;;
+esac
+[ -n "${FAKE_ROOT_LOG:-}" ] && printf '%s\n' "$*" >> "$FAKE_ROOT_LOG"
+[ -z "${FAKE_ROOT_FAIL:-}" ] || case "$*" in *"$FAKE_ROOT_FAIL"*) exit 1 ;; esac
 case "$*" in
   # FAKE_FLUSHED names a file that stands for "Incus's nft rules are gone", which only
   # a restart of Incus mends (#312); FAKE_HELD one for "box's rules did not load, so
   # Incus is down", which a restart of box's firewall mends (#327).
   "nft list chain inet incus pstrt.boxnet") echo "$PATH:" > "${FAKE_PATH_LOG:-/dev/null}"; [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || exit 1 ;;
-  "systemctl restart box-firewall.service") rm -f "${FAKE_HELD:-/nonexistent}" ;;
+  "systemctl restart box-firewall.service") /usr/bin/rm -f "${FAKE_HELD:-/nonexistent}" ;;
   "ufw status") [ -z "${FAKE_UFW_ON:-}" ] || echo "Status: active" ;;
-  "systemctl restart incus") [ -n "${FAKE_RACE_LOST:-}" ] || rm -f "${FAKE_FLUSHED:-/nonexistent}" ;;
+  "systemctl restart incus") [ -n "${FAKE_RACE_LOST:-}" ] || /usr/bin/rm -f "${FAKE_FLUSHED:-/nonexistent}" ;;
 esac
 exit 0
 SHIM
@@ -7399,42 +7428,42 @@ dev="${*: -1}"
 [ "$dev" = "${FAKE_DEV_UUID_FOR:-/dev/sdb}" ] || exit 32
 printf '%s\n' "$FAKE_DEV_UUID"
 SHIM
-cat > "$SETUPSHIM/apt-get" <<'SHIM'
-#!/usr/bin/env bash
-# Fake apt-get, for the one call that needs no root: which suites the host has.
-[ "$1" = indextargets ] || exit 100
-printf '%s\n' trixie trixie-updates ${FAKE_SUITES:-}
-SHIM
 # Which 'incus' package the host has: Debian's, unless FAKE_INCUS_PKG says otherwise (#317).
 # shellcheck disable=SC2016  # expands in the stub
 printf '#!/bin/sh\n[ "${FAKE_INCUS_PKG:-}" != none ] || exit 1\nprintf %%s "${FAKE_INCUS_PKG:-7.0.2-1~bpo13+1}"\n' > "$SETUPSHIM/dpkg-query"
-# How the nightly update of Incus stands before the run (#323).
-# shellcheck disable=SC2016  # expands in the stub
-printf '#!/bin/sh\n[ "$*" = "is-enabled box-incus-update.timer" ] || exit 1\necho "${FAKE_UPDATES:-not-found}"\n' > "$SETUPSHIM/systemctl"
-chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/sudo" "$SETUPSHIM/lsblk" "$SETUPSHIM/apt-get" "$SETUPSHIM/dpkg-query" "$SETUPSHIM/systemctl"
+chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/root" "$SETUPSHIM/lsblk" "$SETUPSHIM/dpkg-query"
+SETUPCMDS=(install rm usermod nft systemctl apt-get apt-mark box-firewall); root_cmds "$SETUPSHIM" "${SETUPCMDS[@]}"
+echo accounts-done > "$SETUPSHIM/record"   # a host that has its record
 # The host these runs are on: Debian 13, whatever this machine is (#317).
 printf 'ID=debian\nVERSION_ID="13"\n' > "$SETUPSHIM/os-release"
 export BOX_OS_RELEASE="$SETUPSHIM/os-release"
 
 runsetup() { # runsetup [VAR=val ...] — the real setup-host, under shims
-  env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" \
+  env FAKE_UID=0 FAKE_GROUPS="users incus-admin" SUDO_USER= BOX_HOST_RECORD="$SETUPSHIM/record" \
       PATH="$SETUPSHIM:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/setup-host.sh"
 }
 
 W80="$(mktemp -d)"
-nouser() { ( unset USER; runsetup FAKE_GROUPS=users BOX_SETUP_HOST_REEXEC=1 FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" ); }
-check "setup-host: adds to the group the user it runs as, without \$USER too (#312)" 1 "still not in incus-admin" nouser
+READY=(FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET='5: boxnet    inet 10.88.0.1/24 scope global boxnet'
+       FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_HAVE_PROFILE=1)
+check "setup-host: says that the one who ran it was added to the group, by name (#331)" 0 "added ann to incus-admin" \
+  runsetup "${READY[@]}" SUDO_USER=ann FAKE_GROUPS=users FAKE_ROOT_LOG="$W80/ann.log"
+check "setup-host: ...really, and never root (#331)" 0 "usermod -aG incus-admin ann" grep '^usermod' "$W80/ann.log"
+for u in "SUDO_USER=" "SUDO_USER=root"; do
+  check "setup-host: root by itself completes (#331): $u" 0 "Host ready" runsetup "${READY[@]}" $u FAKE_GROUPS=root FAKE_ROOT_LOG="$W80/$u.log"
+  check "setup-host: ...and gets no group (#331): $u" 1 "" grep '^usermod' "$W80/$u.log"
+done
 # Refusal 1: an EXPLICIT pin on the subnet the default gateway sits inside —
 # the inside of a box, and the operator said 10.88 out loud. A pin is never
 # silently overridden, so this refuses exactly as it did pre-autopick.
 check "setup-host: a pinned gw-claimed subnet REFUSES and names issue #80" 1 "issue #80" \
   runsetup BOX_SUBNET=10.88.0.0/24 FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" \
-           FAKE_INCUS_LOG="$W80/g1.log" FAKE_SUDO_LOG="$W80/s1.log"
+           FAKE_INCUS_LOG="$W80/g1.log" FAKE_ROOT_LOG="$W80/s1.log"
 check "setup-host: ...naming BOX_SUBNET as the way out" 1 "BOX_SUBNET" \
   runsetup BOX_SUBNET=10.88.0.0/24 FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST"
 check "setup-host: the refusal made NO incus call (refuse precedes mutation)" 1 "" \
   test -e "$W80/g1.log"
-check "setup-host: the refusal made NO sudo call either" 1 "" \
+check "setup-host: the refusal changed nothing either" 1 "" \
   test -e "$W80/s1.log"
 # Refusal 2: a pin on a subnet a foreign interface owns an address inside.
 check "setup-host: a pinned foreign-claimed subnet REFUSES" 1 "virbr7" \
@@ -7460,7 +7489,7 @@ check "setup-host: a prior boxnet claiming the subnet CONVERGES (no false positi
 # value from it — the bridge address, and the drill's and doctor's reads of that.
 check "setup-host: BOX_SUBNET drives a fresh build to completion" 0 "Host ready" \
   runsetup BOX_SUBNET=10.89.0.0/24 FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" \
-           FAKE_INCUS_LOG="$W80/g2.log" FAKE_SUDO_LOG="$W80/s2.log"
+           FAKE_INCUS_LOG="$W80/g2.log" FAKE_ROOT_LOG="$W80/s2.log"
 check "setup-host: ...the bridge derives from BOX_SUBNET" 0 "" \
   grep -qxF '  |     ipv4.address: 10.89.0.1/24' "$W80/g2.log"
 # The nested case with ZERO flags — #80's tables, no pin, no bridge: the
@@ -7468,7 +7497,7 @@ check "setup-host: ...the bridge derives from BOX_SUBNET" 0 "" \
 # value must follow the pick, not the default.
 check "setup-host: nested with no flags auto-picks and completes" 0 "Host ready" \
   runsetup FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" \
-           FAKE_INCUS_LOG="$W80/g3.log" FAKE_SUDO_LOG="$W80/s3.log"
+           FAKE_INCUS_LOG="$W80/g3.log" FAKE_ROOT_LOG="$W80/s3.log"
 check "setup-host: ...announcing the auto-pick" 0 "auto-picked 10.89.0.0/24" \
   runsetup FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST"
 check "setup-host: ...the bridge follows the pick" 0 "" \
@@ -7656,26 +7685,24 @@ check "setup-host: ...and the run still completes" 0 "Host ready" "${RUNBLIND[@]
 
 # --- a complete run, and the note of an installer (#313) --------------------
 W313="$(mktemp -d)"
-READY=(FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="$B_88"
-       FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_HAVE_PROFILE=1)
 # An installed copy, with the note its installer left beside versions/.
 mkdir -p "$W313/i/versions/1"; cp -r "$ROOT/host" "$ROOT/VERSION" "$ROOT/profiles" "$W313/i/versions/1/"
-installed() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
+installed() { env FAKE_UID=0 SUDO_USER= BOX_HOST_RECORD="$SETUPSHIM/record" FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
   "${READY[@]}" "$@" bash "$W313/i/versions/1/host/setup-host.sh"; }
-check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_SUDO_LOG="$W313/done" FAKE_INCUS_LOG="$W313/done.incus"
+check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_ROOT_LOG="$W313/done" FAKE_INCUS_LOG="$W313/done.incus"
 check "setup-host: ...and takes the installer's note away (#313)" 0 "" \
-  grep -qxF "sudo rm -f $W313/i/host-setup-incomplete" "$W313/done"
+  grep -qxF "rm -f $W313/i/host-setup-incomplete" "$W313/done"
 ln -s versions/1 "$W313/i/current"
-env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" "${READY[@]}" FAKE_SUDO_LOG="$W313/linked" \
+env FAKE_UID=0 SUDO_USER= BOX_HOST_RECORD="$SETUPSHIM/record" FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" "${READY[@]}" FAKE_ROOT_LOG="$W313/linked" \
   bash "$W313/i/current/host/setup-host.sh" >/dev/null 2>&1
 check "setup-host: ...also when run through the 'current' symlink (#313)" 0 "" \
-  grep -qxF "sudo rm -f $(cd "$W313" && pwd -P)/i/host-setup-incomplete" "$W313/linked"
-check "setup-host: a run that does not complete leaves the note (#313)" 1 "" installed FAKE_SUDO_FAIL="restart box-firewall" FAKE_SUDO_LOG="$W313/undone"
+  grep -qxF "rm -f $(cd "$W313" && pwd -P)/i/host-setup-incomplete" "$W313/linked"
+check "setup-host: a run that does not complete leaves the note (#313)" 1 "" installed FAKE_ROOT_FAIL="restart box-firewall" FAKE_ROOT_LOG="$W313/undone"
 check "setup-host: ...not touched at all (#313)" 1 "" grep -q host-setup-incomplete "$W313/undone"
-check "setup-host: enables box-firewall for the next boot (#312)" 0 "" grep -qxF "sudo systemctl enable box-firewall.service" "$W313/done"
-check "setup-host: ...and starts it now (#312)" 0 "" grep -qxF "sudo systemctl restart box-firewall.service" "$W313/done"
+check "setup-host: enables box-firewall for the next boot (#312)" 0 "" grep -qxF "systemctl enable box-firewall.service" "$W313/done"
+check "setup-host: ...and starts it now (#312)" 0 "" grep -qxF "systemctl restart box-firewall.service" "$W313/done"
 for u in nftables docker incus; do
-  check "setup-host: ...with the drop-in of $u.service (#312, #327, #330)" 0 "" grep -qE "sudo install .*/$u-box.conf /etc/systemd/system/$u.service.d/box.conf\$" "$W313/done"
+  check "setup-host: ...with the drop-in of $u.service (#312, #327, #330)" 0 "" grep -qE "install .*/$u-box.conf /etc/systemd/system/$u.service.d/box.conf\$" "$W313/done"
 done
 # Incus is told to wait for the rules only once they have loaded (#327).
 in_order() {   # in_order <log> <line...>: they stand there in this order, the first of each
@@ -7687,21 +7714,21 @@ check "setup-host: loads the firewall, and then has Incus wait for it (#327)" 0 
 # A host that box itself keeps Incus down on is repaired by the same command (#327).
 mkdir -p "$W313/etc/systemd/system/incus.service.d"; : > "$W313/etc/systemd/system/incus.service.d/box.conf"; : > "$W313/held"
 check "setup-host: brings back an Incus that box's firewall held (#327)" 0 "Host ready" \
-  runsetup "${READY[@]}" BOX_ETC="$W313/etc" BOX_HOST_RECORD="$W313/norecord" FAKE_HELD="$W313/held" FAKE_SUDO_LOG="$W313/heldlog"
-: > "$W313/held"
+  runsetup "${READY[@]}" BOX_ETC="$W313/etc" BOX_HOST_RECORD="$W313/norecord" FAKE_HELD="$W313/held" FAKE_ROOT_LOG="$W313/heldlog"
+: > "$W313/held"; : > "$W313/down"
 check "setup-host: ...and touches nothing for one that is down by itself (#327)" 1 "Nothing was changed" \
-  runsetup "${READY[@]}" BOX_ETC="$W313/none" FAKE_HELD="$W313/held" FAKE_SUDO_LOG="$W313/down"
+  runsetup "${READY[@]}" BOX_ETC="$W313/none" FAKE_HELD="$W313/held" FAKE_ROOT_LOG="$W313/down"
 check "setup-host: ...really (#327)" 1 "" grep -E 'install|systemctl' "$W313/down"
 # UFW gets its two rules once, whether it is on or off (#330).
-mkdir "$W313/ufw"; printf '#!/bin/sh\nexit 1\n' > "$W313/ufw/ufw"; chmod +x "$W313/ufw/ufw"   # there; it is asked through sudo
+mkdir "$W313/ufw"; ln -s "$SETUPSHIM/root" "$W313/ufw/root"; root_cmds "$W313/ufw" ufw
 withufw() { runsetup "${READY[@]}" "$@" PATH="$SETUPSHIM:$SHIMDIR:$W313/ufw:$PATH"; }
-check "setup-host: a host with UFW completes (#330)" 0 "Host ready" withufw FAKE_SUDO_LOG="$W313/ufwlog"
+check "setup-host: a host with UFW completes (#330)" 0 "Host ready" withufw FAKE_ROOT_LOG="$W313/ufwlog"
 check "setup-host: ...with two rules in it, without an address (#80, #330)" 0 \
-  "sudo ufw prepend allow in on boxnet comment box,sudo ufw route allow in on boxnet comment box" \
-  paste -sd, <(grep " ufw " "$W313/ufwlog")
-check "setup-host: a UFW that is off and refuses them is said (#330)" 0 "UFW did not take box's two rules" withufw FAKE_SUDO_FAIL="ufw route"
-check "setup-host: ...and one that is active ends it (#330)" 1 "UFW did not take box's two rules" withufw FAKE_SUDO_FAIL="ufw route" FAKE_UFW_ON=1
-check "setup-host: gives a Docker that runs box's rules at once (#330)" 0 "" grep -qxF "sudo /usr/local/sbin/box-firewall --docker" "$W313/done"
+  "ufw prepend allow in on boxnet comment box,ufw route allow in on boxnet comment box" \
+  paste -sd, <(grep "^ufw " "$W313/ufwlog")
+check "setup-host: a UFW that is off and refuses them is said (#330)" 0 "UFW did not take box's two rules" withufw FAKE_ROOT_FAIL="ufw route"
+check "setup-host: ...and one that is active ends it (#330)" 1 "UFW did not take box's two rules" withufw FAKE_ROOT_FAIL="ufw route" FAKE_UFW_ON=1
+check "setup-host: gives a Docker that runs box's rules at once (#330)" 0 "" grep -qxF "box-firewall --docker" "$W313/done"
 check "setup-host: with another default remote, sets up this host (#312)" 0 "" here_only runsetup "${READY[@]}"
 check "setup-host: waits for a box that is busy when it updates box-profile (#318)" 0 "Host ready" \
   runsetup "${READY[@]}" FAKE_BUSY="$W313/busy" FAKE_INCUS_LOG="$W313/busylog"
@@ -7709,8 +7736,8 @@ check "setup-host: ...with a second try (#318)" 0 "2" grep -c 'profile edit box-
 check "setup-host: makes no ACL, and no rule by hand (#330)" 1 "" grep -E ' acl |security\.acls|nft (-f|add|insert)' "$W313/done" "$W313/done.incus"
 : > "$W313/flushed"
 check "setup-host: Incus's nft rules gone from under boxnet are repaired (#312)" 0 "restarting it to load them again" \
-  runsetup "${READY[@]}" FAKE_FLUSHED="$W313/flushed" FAKE_SUDO_LOG="$W313/flush"
-check "setup-host: ...by one restart of Incus (#312)" 0 "1" grep -cxF 'sudo systemctl restart incus' "$W313/flush"
+  runsetup "${READY[@]}" FAKE_FLUSHED="$W313/flushed" FAKE_ROOT_LOG="$W313/flush"
+check "setup-host: ...by one restart of Incus (#312)" 0 "1" grep -cxF 'systemctl restart incus' "$W313/flush"
 runsetup "${READY[@]}" FAKE_PATH_LOG="$W313/path" PATH="$SETUPSHIM:$SHIMDIR:$NOSUDO" >/dev/null 2>&1
 check "setup-host: ...found also from a PATH without sbin (#312)" 0 "" grep -q ':/usr/sbin:' "$W313/path"
 nft_race() { : > "$W313/flushed"; runsetup "${READY[@]}" FAKE_FLUSHED="$W313/flushed" FAKE_RACE_LOST=1 FAKE_INCUS_LOG="$W313/race"; }
@@ -7718,43 +7745,37 @@ check "setup-host: ...and a boxnet that does not come up with it ends the run, w
 check "setup-host: ...before the network is touched (#314)" 1 "" grep -q 'preseed' "$W313/race"
 rm -f "$W313/flushed"
 check "setup-host: ...and none where they are there (#312)" 1 "" grep -q 'restart incus' "$W313/done"
-check "setup-host: a sudo that refuses is found out first (#312)" 1 "sudo refused. Nothing was changed." \
-  runsetup "${READY[@]}" FAKE_SUDO_FAIL=t FAKE_SUDO_LOG="$W313/nosu"
-check "setup-host: ...with nothing more tried (#312)" 0 "" test "$(cat "$W313/nosu")" = "sudo true"
-nofw() { runsetup "${READY[@]}" FAKE_SUDO_FAIL="systemctl restart box-firewall"; }
+nofw() { runsetup "${READY[@]}" FAKE_ROOT_FAIL="systemctl restart box-firewall"; }
 check "setup-host: a firewall that could not be applied is a failure (#313)" 1 "the host firewall could not be applied" nofw
-runsetup "${READY[@]}" FAKE_SUDO_FAIL="systemctl restart box-firewall" FAKE_SUDO_LOG="$W313/nofw" >/dev/null 2>&1
+runsetup "${READY[@]}" FAKE_ROOT_FAIL="systemctl restart box-firewall" FAKE_ROOT_LOG="$W313/nofw" >/dev/null 2>&1
 check "setup-host: ...and Incus is not told to wait for it (#327)" 1 "" grep 'incus-box.conf' "$W313/nofw"
 notready() { local o; o="$(nofw 2>&1)"; ! grep -q "Host ready" <<<"$o"; }
 check "setup-host: ...and the host is not called ready (#313)" 0 "" notready
 rm -rf "$W313"
 
-# What host setup writes down for 'box uninstall --everything' (#321). Its sudo does
-# the record for real and nothing else, and Incus is there once apt has "installed" it.
+# What host setup writes down for 'box uninstall --everything' (#321). What root
+# runs there does nothing, and Incus is there once apt has "installed" it.
 REC="$(mktemp -d)"; mkdir "$REC/bin" "$REC/etc" "$REC/sys" "$REC/box"
-cp "$SETUPSHIM"/{lsblk,apt-get,dpkg-query} "$REC/bin/"; mv "$REC/bin/apt-get" "$REC/bin/apt-suites"
-cat > "$REC/bin/sudo" <<'SHIM'
+cp "$SETUPSHIM"/{lsblk,dpkg-query} "$REC/bin/"
+cat > "$REC/bin/root" <<'SHIM'
 #!/usr/bin/env bash
 case "$*" in
-  "tee "*"$REC"/*|"mv $REC/"*|"sync $REC/"*) exec "$@" ;;
+  "apt-get -s autoremove") echo "Remv dusty [1]"; exit ;;
   *" -s install incus="*) printf 'Inst lxcfs (6 Debian:13 [amd64])\nInst libold [1.0] (1.1 Debian:13 [amd64])\nInst incus (7 Debian:13 [amd64]) []\nConf incus (7 Debian:13 [amd64])\n'; exit ;;
   *" -s install "*) printf 'Inst %s (1 Debian:13 [amd64])\n' "${@: -1}"; exit ;;
   *" install -y incus="*) cp "$BOX_HOST_RECORD" "$REC/at-install"; [ -z "${REC_CUT:-}" ] || exit 1
     ln -s "$SETUPSHIM/incus" "$REC/bin/incus"; echo 'incus:x:987:' >> "$REC/etc/group"; echo 'dnsmasq:x:999:65534::' >> "$REC/etc/passwd"; echo 1 > "$REC/sys/net/ipv4/ip_forward" ;;
   "usermod -aG "*) cp "$BOX_HOST_RECORD" "$REC/at-usermod" ;;
 esac
-exec "$SETUPSHIM/sudo" "$@"
+exec "$SETUPSHIM/root" "$@"
 SHIM
-# shellcheck disable=SC2016  # expands in the child shell
-printf '#!/bin/sh\ncase "$*" in "-s autoremove") echo "Remv dusty [1]" ;; *) exec "$REC/bin/apt-suites" "$@" ;; esac\n' > "$REC/bin/apt-get"
-printf '#!/bin/sh\nexit 1\n' > "$REC/bin/systemctl"
 # shellcheck disable=SC2016
 printf '#!/bin/sh\n[ "$*" != "link show boxnet" ] || [ -n "$FAKE_IP_LINK" ] || exit 1\nexec "$SHIMDIR/ip" "$@"\n' > "$REC/bin/ip"
-chmod +x "$REC/bin/"*
+chmod +x "$REC/bin/"*; root_cmds "$REC/bin" "${SETUPCMDS[@]}"
 rec_host() { rm -rf "$REC/bin/incus" "$REC/box/"* "$REC/sys/net"; mkdir -p "$REC/sys/net/ipv4"; echo 0 > "$REC/sys/net/ipv4/ip_forward"
   echo root:x:0: > "$REC/etc/group"; printf 'root:x:0:0::\nann:x:1000:1000::\n' > "$REC/etc/passwd"; echo ann:100000:65536 | tee "$REC/etc/subuid" > "$REC/etc/subgid"; }
 recsetup() { env REC="$REC" SHIMDIR="$SHIMDIR" SETUPSHIM="$SETUPSHIM" BOX_HOST_RECORD="$REC/box/host-record" BOX_ETC="$REC/etc" BOX_PROC_SYS="$REC/sys" \
-  FAKE_UID=1000 FAKE_GROUPS="users incus-admin" FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" \
+  FAKE_UID=0 SUDO_USER= FAKE_GROUPS="users incus-admin" FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" \
   PATH="$REC/bin:$SHIMDIR:$NOSUDO" "$@" bash "$ROOT/host/setup-host.sh" 2>&1; }
 has() { grep -qx "$1" "$REC/box/host-record"; }
 rec_host
@@ -7767,12 +7788,12 @@ for k in 'package libold' incus-was-here 'made-user root' 'had-user ann'; do che
 check "setup-host: ...the packages before apt brings them (#321)" 0 "package lxcfs" grep -x 'package lxcfs' "$REC/at-install"
 cp "$REC/box/host-record" "$REC/first"
 recsetup > /dev/null; check "setup-host: ...a second run changes nothing in it (#321)" 0 "" cmp "$REC/first" "$REC/box/host-record"
-rec_host; recsetup REC_CUT=1 > /dev/null; recsetup FAKE_SUDO_LOG="$REC/log" > /dev/null
+rec_host; recsetup REC_CUT=1 > /dev/null; recsetup FAKE_ROOT_LOG="$REC/log" > /dev/null
 check "setup-host: ...nor does one after a run that was cut short, though Incus is in by then (#321)" 0 "sysctl net/ipv4/ip_forward 0" grep ^sysctl "$REC/box/host-record"
 check "setup-host: ...which still notes the accounts (#321)" 0 "" has 'made-group incus'
-check "setup-host: ...and marks what apt had no time to mark (#321)" 0 "" grep -qx 'sudo apt-mark auto lxcfs' "$REC/log"
-rec_host; recsetup BOX_SETUP_HOST_REEXEC=1 FAKE_GROUPS=users > /dev/null
-check "setup-host: ...a membership before it is given (#321)" 0 "group $(id -un) incus-admin" grep ^group "$REC/at-usermod"
+check "setup-host: ...and marks what apt had no time to mark (#321)" 0 "" grep -qx 'apt-mark auto lxcfs' "$REC/log"
+rec_host; recsetup SUDO_USER=ann FAKE_GROUPS=users > /dev/null
+check "setup-host: ...a membership before it is given (#321)" 0 "group ann incus-admin" grep ^group "$REC/at-usermod"
 rec_host; ln -s "$SETUPSHIM/incus" "$REC/bin/incus"; recsetup FAKE_HAVE_STORAGE=1 > /dev/null
 check "setup-host: an Incus that was there is noted as such (#321)" 0 "" has incus-was-here
 check "setup-host: ...and its pool is not box's (#321)" 1 "" grep incus-init "$REC/box/host-record"
@@ -7783,10 +7804,10 @@ rm -rf "$REC"
 
 # --- the host: Debian 13 with Incus 7.0, or none yet (#317) ------------------
 W317="$(mktemp -d)"
-sh317() { : > "$W317/sudo"; : > "$W317/incus"
-  runsetup "${READY[@]}" FAKE_SUDO_LOG="$W317/sudo" FAKE_INCUS_LOG="$W317/incus" "$@"; }
-untouched() {   # nothing but the version was asked for, and whether sudo works
-  ! grep -vxF -e 'sudo true' -e 'sudo incus info local:' "$W317/sudo" && ! grep -vxF 'incus info local:' "$W317/incus"; }
+sh317() { : > "$W317/root"; : > "$W317/incus"
+  runsetup "${READY[@]}" FAKE_ROOT_LOG="$W317/root" FAKE_INCUS_LOG="$W317/incus" "$@"; }
+untouched() {   # nothing but the version was asked for
+  [ ! -s "$W317/root" ] && ! grep -vxF 'incus info local:' "$W317/incus"; }
 for os in 'ubuntu 24.04' 'debian 12' 'debian 14' 'debian '; do
   printf 'ID=%s\nVERSION_ID="%s"\n' "${os% *}" "${os#* }" > "$W317/os"
   check "setup-host: refuses a host that is '$os' (#317)" 1 "Debian 13 hosts only, and this one says '$os'" sh317 BOX_OS_RELEASE="$W317/os"
@@ -7806,7 +7827,7 @@ for p in 1:7.0.2-debian13-202612181624 none; do
 done
 check "setup-host: takes 7.0 as Incus writes a bare one (#317)" 0 "incus: server 7.0" sh317 FAKE_INCUS_VERSION='"7.0"'
 check "setup-host: completes on Incus 7.0.2 (#317)" 0 "Host ready" sh317
-installs() { grep -qE "^sudo install .*/host/$1 .*$2\$" "$W317/sudo"; }
+installs() { grep -qE "^install .*/host/$1 .*$2\$" "$W317/root"; }
 check "setup-host: ...with the pin (#317)" 0 "" installs box-incus.pref /etc/apt/preferences.d/box-incus.pref
 check "setup-host: ...Debian's backports, which this host lacked (#317)" 0 "" \
   installs box-backports.sources /etc/apt/sources.list.d/box-backports.sources
@@ -7815,24 +7836,24 @@ check "setup-host: ...the guard for running boxes (#317)" 0 "" \
 check "setup-host: ...the update (#317)" 0 "" installs box-incus-update.service /etc/systemd/system/
 check "setup-host: ...its timer (#317)" 0 "" installs box-incus-update.timer /etc/systemd/system/
 check "setup-host: ...and what it runs (#323)" 0 "" installs box-incus-update.sh /usr/local/sbin/box-incus-update
-check "setup-host: ...and its timer on (#317)" 0 "" grep -qxF 'sudo systemctl enable --now box-incus-update.timer' "$W317/sudo"
+check "setup-host: ...and its timer on (#317)" 0 "" grep -qxF 'systemctl enable --now box-incus-update.timer' "$W317/root"
 check "setup-host: updates that are on stay on (#323)" 0 "Host ready" sh317 FAKE_UPDATES=enabled
-check "setup-host: ...really (#323)" 0 "" grep -qxF 'sudo systemctl enable --now box-incus-update.timer' "$W317/sudo"
+check "setup-host: ...really (#323)" 0 "" grep -qxF 'systemctl enable --now box-incus-update.timer' "$W317/root"
 check "setup-host: updates that are off stay off, and it says so (#323)" 0 "updates of Incus stay off, as you chose" sh317 FAKE_UPDATES=disabled
-check "setup-host: ...really (#323)" 1 "" grep -q 'enable.*box-incus-update' "$W317/sudo"
+check "setup-host: ...really (#323)" 1 "" grep -q 'enable.*box-incus-update' "$W317/root"
 check "setup-host: a host that has backports gets no second source (#317)" 0 "Host ready" sh317 FAKE_SUITES=trixie-backports
-check "setup-host: ...really (#317)" 1 "" grep -q box-backports.sources "$W317/sudo"
-# A host with no Incus: the 'sudo' puts it there when apt is asked for it.
-mkdir "$W317/fresh"; cp "$SETUPSHIM"/{lsblk,apt-get,systemctl} "$W317/fresh/"
-cat > "$W317/fresh/sudo" <<SHIM
+check "setup-host: ...really (#317)" 1 "" grep -q box-backports.sources "$W317/root"
+# A host with no Incus: 'root' puts it there when apt is asked for it.
+mkdir "$W317/fresh"; cp "$SETUPSHIM/lsblk" "$W317/fresh/"
+cat > "$W317/fresh/root" <<SHIM
 #!/usr/bin/env bash
 case "\$*" in *"apt-get "*"install -y incus=7.0.*") [ -n "\${FAKE_NO_70:-}" ] && exit 100; cp "$SETUPSHIM/incus" "$W317/fresh/" ;; esac
-exec "$SETUPSHIM/sudo" "\$@"
+exec "$SETUPSHIM/root" "\$@"
 SHIM
-chmod +x "$W317/fresh/sudo"
-fresh317() { rm -f "$W317/fresh/incus"; : > "$W317/sudo"
-  env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$W317/fresh:$SHIMDIR:$PATH" \
-    "${READY[@]}" FAKE_SUDO_LOG="$W317/sudo" "$@" bash "$ROOT/host/setup-host.sh"; }
+chmod +x "$W317/fresh/root"; root_cmds "$W317/fresh" "${SETUPCMDS[@]}"
+fresh317() { rm -f "$W317/fresh/incus"; : > "$W317/root"
+  env FAKE_UID=0 SUDO_USER= BOX_HOST_RECORD="$SETUPSHIM/record" FAKE_GROUPS="users incus-admin" PATH="$W317/fresh:$SHIMDIR:$PATH" \
+    "${READY[@]}" FAKE_ROOT_LOG="$W317/root" "$@" bash "$ROOT/host/setup-host.sh"; }
 # Where the machine that runs this suite has an Incus of its own, there is no
 # such host to play.
 if ! command -v incus >/dev/null; then
@@ -7840,7 +7861,7 @@ if ! command -v incus >/dev/null; then
   # shellcheck disable=SC2016  # expands in the child shell
   check "setup-host: ...source, update, pin, install, in that order (#317)" 0 "source update pin install" bash -c '
     grep -oE "box-backports.sources|apt-get .* update|box-incus.pref|install -y incus=7.0.\*" "$1" | uniq \
-      | sed "s/box-back.*/source/;s/.* update/update/;s/box-incus.*/pin/;s/install -y.*/install/" | tail -n 4 | paste -sd" "' _ "$W317/sudo"
+      | sed "s/box-back.*/source/;s/.* update/update/;s/box-incus.*/pin/;s/install -y.*/install/" | tail -n 4 | paste -sd" "' _ "$W317/root"
   check "setup-host: stops where apt has no 7.0 any more (#317)" 100 "" fresh317 FAKE_NO_70=1
   check "setup-host: ...and an install that brought another version is an error (#317)" 1 \
     "box needs an Incus 7.0 server, and this one says '6.0.4'" fresh317 FAKE_INCUS_VERSION=6.0.4
@@ -8176,7 +8197,6 @@ cat > "$UUIDSHIM/driver" <<'SHIM'
 # rather than through env, so 'no tools at all' does not also mean 'no bash'.
 PATH="$1"
 . "$2"
-SUDO=""
 dev_fs_uuid /dev/sdb
 echo
 SHIM
@@ -8424,7 +8444,7 @@ check "setup-host: a fresh path-source host reports that path plainly" \
            FAKE_IP4_ADDRS="$A_GUEST"
 # shellcheck disable=SC2016  # $PATH and $@ belong to the inner bash
 check "setup-host: ...saying nothing about a UUID it does not have" 1 "" bash -c '
-  runsetup() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" \
+  runsetup() { env FAKE_UID=0 SUDO_USER= BOX_HOST_RECORD="$SETUPSHIM/record" FAKE_GROUPS="users incus-admin" \
       PATH="'"$SETUPSHIM:$SHIMDIR"':$PATH" "$@" bash "'"$ROOT"'/host/setup-host.sh"; }
   runsetup BOX_STORAGE_SOURCE=/data/bulk/incus BOX_SUBNET=10.89.0.0/24 \
            FAKE_POOL_SOURCE=/data/bulk/incus FAKE_IP4_DEFAULT="'"$D_INBOX"'" \
@@ -11799,7 +11819,7 @@ check "teardown-host: points at box uninstall when done" 0 "" \
 # terminal to ask on is a usage error, not a mute 'aborted'. Driven for real —
 # the gate sits above the first 'incus' call, so a daemon-free run reaches it.
 check "teardown-host: refuses without a TTY and names the override (#113)" 2 \
-  "--yes (or BOX_YES=1) means yes" env -u BOX_YES bash "$ROOT/host/teardown-host.sh" </dev/null
+  "--yes (or BOX_YES=1) means yes" env -u BOX_YES FAKE_UID=0 PATH="$SHIMDIR:$NOSUDO" bash "$ROOT/host/teardown-host.sh" </dev/null
 
 # #102's race, pinned as a CLASS rather than at the one site that had it
 # (#107). A daemon-free run cannot exercise a UFW teardown, so the shape is
@@ -11883,10 +11903,8 @@ check "no printf or id is piped into a reader that stops early, in bin/box, inst
 # What teardown-host takes out of UFW, driven against a ufw that is off, whose rules
 # only 'show added' lists (#312). Every other command is swallowed.
 UFWDEL="$(mktemp -d)"
-cat > "$UFWDEL/sudo" <<'SHIM'
+cat > "$UFWDEL/ufw" <<'SHIM'
 #!/usr/bin/env bash
-[ "$1" = ufw ] || exit 0
-shift
 case "$*" in
   "show added") echo "Added user rules (see 'ufw status' for running firewall):"; cat "$UFW_RULES" ;;
   status*) echo "Status: inactive" ;;
@@ -11896,8 +11914,7 @@ case "$*" in
      mv "$UFW_RULES.new" "$UFW_RULES" ;;
 esac
 SHIM
-printf '#!/bin/sh\nexit 1\n' > "$UFWDEL/ufw"   # there; it is asked through sudo
-chmod +x "$UFWDEL/sudo" "$UFWDEL/ufw"
+chmod +x "$UFWDEL/ufw"
 cat > "$UFWDEL/kept" <<'RULES'
 ufw allow 22/tcp comment 'not on boxnet at all'
 ufw allow in on boxnet9 to any port 9
@@ -11906,7 +11923,7 @@ RULES
     'ufw deny in on boxnet' 'ufw route allow in on boxnet' 'ufw deny in on boxnet from 10.0.0.0/8'; } > "$UFWDEL/rules"
 sed -n '/^ufw_rules() {/,/^done/p' "$ROOT/host/teardown-host.sh" > "$UFWDEL/part"
 # shellcheck disable=SC2016,SC2120  # expands in the child shell; one caller passes a variable
-ufwdel() { env PATH="$UFWDEL:$PATH" UFW_RULES="$UFWDEL/rules" "$@" bash -c 'set -euo pipefail; SUDO=sudo; . "$1"' _ "$UFWDEL/part" 2>&1; }
+ufwdel() { env PATH="$UFWDEL:$PATH" UFW_RULES="$UFWDEL/rules" "$@" bash -c 'set -euo pipefail; . "$1"' _ "$UFWDEL/part" 2>&1; }
 check "teardown-host: names each UFW rule that it deletes (#312)" 0 "UFW: ufw delete deny in on boxnet from 10.0.0.0/8" ufwdel UFW_REFUSES=1
 check "teardown-host: a rule that UFW keeps is reported (#312)" 0 "sudo ufw route delete allow in on boxnet" ufwdel UFW_REFUSES=1
 # shellcheck disable=SC2119
@@ -11967,52 +11984,7 @@ printf '#!/bin/sh\n[ -n "${TD_LINK:-}" ]\n' > "$TDW/ip"
 chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip" "$TDW/timeout"
 # Never the real ones: a run of this suite as root would delete them.
 mkdir "$TDW/sudoers.d" "$TDW/shares"; export BOX_SUDOERS_D="$TDW/sudoers.d" BOX_SHARE_DIR="$TDW/shares"
-teardown() { : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID=1000 PATH="$TDW:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/teardown-host.sh" --yes 2>&1; }
-check "teardown-host: a granted user's box refuses it, with the command (#312)" 1 "user-0   (box revoke root --purge)" teardown TD_GRANT=1
-check "teardown-host: ...or, for an account that is gone, the two that work (#312)" 1 \
-  "sudo useradd -M -u 4000000001 gig; box revoke gig --purge)" teardown TD_GONE=4000000001
-check "teardown-host: ...also where Incus has no name for it (#312)" 1 \
-  "sudo useradd -M -u 4000000001 <its old name>; box revoke" teardown TD_GONE=4000000001 TD_NONAME=1
-check "teardown-host: ...before anything is removed (#312)" 1 "" grep -E 'delete|sudo' "$TDW/log"
-# Nor is the admin's own to lose: named, with box's boxes still there (#312).
-for k in TD_USES=instances/web TD_USES=instances/mine2 TD_USES=profiles/lab TD_USES=profiles/box-profile2 TD_USES=networks/vlan5 TD_ON_PROFILE=instances/web; do
-  check "teardown-host: what is not box's refuses it, by name (#312): $k" 1 "  ${k#*=}   (not of box: take those off" teardown "$k"
-  check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -E 'delete|sudo' "$TDW/log"
-done
-refused() { grep -c "^  " "$TDW/refused"; }
-teardown TD_USES=instances/web TD_GRANT=1 > "$TDW/refused"
-check "teardown-host: ...beside a granted user's project, and nothing of box's own (#312)" 0 "2" refused
-check "teardown-host: deletes box's boxes (#312)" 0 "Teardown complete" teardown A=1
-td_deleted() { sed -n 's/^incus delete -f //p' "$TDW/log" | paste -sd' '; }
-check "teardown-host: ...really (#312)" 0 "" test "$(td_deleted)" = mine
-for k in TD_KEEP TD_LINK; do
-  check "teardown-host: a boxnet that stays ends it (#312): $k" 1 "its firewall was left in place" teardown $k=1
-  check "teardown-host: ...with the firewall still there (#312): $k" 1 "" grep 'sudo [^t]' "$TDW/log"
-done
-teardown TD_LAB=1 > "$TDW/lab"
-check "teardown-host: a project that box grant did not make is only named (#312)" 0 "" grep -qx '  project root' "$TDW/lab"
-# What Incus does not say is not a "no" (#312).
-for k in TD_DEAD=1 TD_HANG=1 TD_NOLIST=1 TD_PROJECT=user-1000; do
-  check "teardown-host: an Incus that does not answer, or not to this user, ends it (#312): $k" 1 "Nothing was removed" teardown $k
-  check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -E 'delete|sudo' "$TDW/log"
-done
-check "teardown-host: a sudo that refuses is found out first (#312)" 1 "Nothing was removed" teardown TD_NORIGHT=1
-check "teardown-host: ...with the boxes still there (#312)" 1 "" grep delete "$TDW/log"
-check "teardown-host: an Incus that stops answering keeps the firewall (#312)" 1 "firewall was left in place" teardown TD_DIES=1
-check "teardown-host: ...all of it (#312)" 1 "" grep 'sudo [^t]' "$TDW/log"
-check "teardown-host: a profile that stays is named (#312)" 1 "Incus still has: box-profile" teardown TD_PROFILE=1
-check "teardown-host: goes through where the admin's boxes are all there is (#312)" 0 "Teardown complete" teardown TD_NONE=1
-check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'sudo nft delete table inet box' "$TDW/log"
-# Docker changes the same tables; without -w a call that meets it just fails.
-check "teardown-host, box-firewall: iptables waits for its lock (#312)" 1 "" \
-  grep -nE '^[^#]*iptables -[^w]' "$ROOT/host/teardown-host.sh" "$ROOT/host/box-firewall.sh"
-share_order() { sed -n "s|^sudo find $TDW/sudoers.d -maxdepth 1 ( -name box-share-\* -o -name .box-share-\*.tmp ) -delete$|rule|p; s|^sudo rm -rf -- $TDW/shares$|record|p" "$TDW/log" | paste -sd' '; }
-check "teardown-host: ...the shares of box grant, the rule first (#318)" 0 "rule record" share_order
-for k in /run/box /etc/systemd/system/box-firewall.service /etc/systemd/system/{incus,docker,nftables}.service.d/box.conf; do
-  check "teardown-host: ...and $k (#312)" 0 "" grep -qE "^sudo rm .* $k( |\$)" "$TDW/log"
-done
-# On a host without sudo (#312). root there runs everything itself, so what
-# changes the host is a stub that logs, the same for both scripts.
+# As root, on a host without sudo (#312): what changes the host is a stub that logs.
 TDR="$TDW/nosudo"; mkdir "$TDR"; cp "$TDW/incus" "$TDW/ip" "$TDW/timeout" "$TDR"
 cat > "$TDR/nft" <<'SHIM'
 #!/bin/sh
@@ -12028,6 +12000,48 @@ SHIM
 chmod +x "$TDR/nft"
 for k in systemctl rm rmdir find ufw iptables docker apt-get; do ln -s nft "$TDR/$k"; done
 nosudo() { local u="$1" f="$2"; shift 2; : > "$TDW/log"; env TD_LOG="$TDW/log" FAKE_UID="$u" PATH="$TDR:$SHIMDIR:$NOSUDO" "$@" bash "$ROOT/$f" --yes ${TDARG:+"$TDARG"} 2>&1; }
+teardown() { nosudo 0 host/teardown-host.sh "$@"; }
+check "teardown-host: a granted user's box refuses it, with the command (#312)" 1 "user-0   (box revoke root --purge)" teardown TD_GRANT=1
+check "teardown-host: ...or, for an account that is gone, the two that work (#312)" 1 \
+  "sudo useradd -M -u 4000000001 gig; box revoke gig --purge)" teardown TD_GONE=4000000001
+check "teardown-host: ...also where Incus has no name for it (#312)" 1 \
+  "sudo useradd -M -u 4000000001 <its old name>; box revoke" teardown TD_GONE=4000000001 TD_NONAME=1
+check "teardown-host: ...before anything is removed (#312)" 1 "" grep -vE '^incus .*(list|show)( |$)' "$TDW/log"
+# Nor is the admin's own to lose: named, with box's boxes still there (#312).
+for k in TD_USES=instances/web TD_USES=instances/mine2 TD_USES=profiles/lab TD_USES=profiles/box-profile2 TD_USES=networks/vlan5 TD_ON_PROFILE=instances/web; do
+  check "teardown-host: what is not box's refuses it, by name (#312): $k" 1 "  ${k#*=}   (not of box: take those off" teardown "$k"
+  check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -vE '^incus .*(list|show)( |$)' "$TDW/log"
+done
+refused() { grep -c "^  " "$TDW/refused"; }
+teardown TD_USES=instances/web TD_GRANT=1 > "$TDW/refused"
+check "teardown-host: ...beside a granted user's project, and nothing of box's own (#312)" 0 "2" refused
+check "teardown-host: deletes box's boxes (#312)" 0 "Teardown complete" teardown A=1
+td_deleted() { sed -n 's/^incus delete -f //p' "$TDW/log" | paste -sd' '; }
+check "teardown-host: ...really (#312)" 0 "" test "$(td_deleted)" = mine
+for k in TD_KEEP TD_LINK; do
+  check "teardown-host: a boxnet that stays ends it (#312): $k" 1 "its firewall was left in place" teardown $k=1
+  check "teardown-host: ...with the firewall still there (#312): $k" 1 "" grep -v '^incus ' "$TDW/log"
+done
+teardown TD_LAB=1 > "$TDW/lab"
+check "teardown-host: a project that box grant did not make is only named (#312)" 0 "" grep -qx '  project root' "$TDW/lab"
+# What Incus does not say is not a "no" (#312).
+for k in TD_DEAD=1 TD_HANG=1 TD_NOLIST=1 TD_PROJECT=user-1000; do
+  check "teardown-host: an Incus that does not answer, or not to this user, ends it (#312): $k" 1 "Nothing was removed" teardown $k
+  check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -vE '^incus .*(list|show)( |$)' "$TDW/log"
+done
+check "teardown-host: an Incus that stops answering keeps the firewall (#312)" 1 "firewall was left in place" teardown TD_DIES=1
+check "teardown-host: ...all of it (#312)" 1 "" grep -v '^incus ' "$TDW/log"
+check "teardown-host: a profile that stays is named (#312)" 1 "Incus still has: box-profile" teardown TD_PROFILE=1
+check "teardown-host: goes through where the admin's boxes are all there is (#312)" 0 "Teardown complete" teardown TD_NONE=1
+check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'nft delete table inet box' "$TDW/log"
+# Docker changes the same tables; without -w a call that meets it just fails.
+check "teardown-host, box-firewall: iptables waits for its lock (#312)" 1 "" \
+  grep -nE '^[^#]*iptables -[^w]' "$ROOT/host/teardown-host.sh" "$ROOT/host/box-firewall.sh"
+share_order() { sed -n "s|^find $TDW/sudoers.d -maxdepth 1 ( -name box-share-\* -o -name .box-share-\*.tmp ) -delete$|rule|p; s|^rm -rf -- $TDW/shares$|record|p" "$TDW/log" | paste -sd' '; }
+check "teardown-host: ...the shares of box grant, the rule first (#318)" 0 "rule record" share_order
+for k in /run/box /etc/systemd/system/box-firewall.service /etc/systemd/system/{incus,docker,nftables}.service.d/box.conf; do
+  check "teardown-host: ...and $k (#312)" 0 "" grep -qE "^rm .* $k( |\$)" "$TDW/log"
+done
 check "teardown-host: root without sudo gets to the end (#312)" 0 "Teardown complete" nosudo 0 host/teardown-host.sh
 for k in 'systemctl disable --now box-firewall.service' 'nft delete table inet box' 'ufw delete allow in on boxnet to any port 9 comment a b' \
          'iptables -w -D DOCKER-USER -i boxnet -j ACCEPT' 'systemctl daemon-reload'; do
@@ -12065,7 +12079,7 @@ check "teardown-host: with another default remote, deletes on this host (#312)" 
 check "teardown-host: ...and an Incus that stays is said to get no updates now (#317)" 0 "nothing updates it now" purge TD_OTHER=1
 unsaid() { TDARG=--purge-incus nosudo 0 host/teardown-host.sh | grep "nothing updates it"; }
 check "teardown-host: ...one that went is not (#317)" 1 "" unsaid
-sed "s|/etc/apt/preferences.d/|$TDW/pref-|" "$ROOT/host/teardown-host.sh" > "$TDW/pinned.sh"; cp "$ROOT"/host/{interrupt,incus}.sh "$TDW/"; : > "$TDW/pref-box-incus.pref"
+sed "s|/etc/apt/preferences.d/|$TDW/pref-|" "$ROOT/host/teardown-host.sh" > "$TDW/pinned.sh"; cp "$ROOT"/host/{as-root,incus}.sh "$TDW/"; : > "$TDW/pref-box-incus.pref"
 pinleft() { env TD_LOG="$TDW/log" FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$TDW/pinned.sh" --yes 2>&1; }
 check "teardown-host: is not complete with the pin left (#317)" 1 "still there: $TDW/pref-box-incus.pref" pinleft
 mv "$TDR/incus" "$TDW/away"
@@ -12073,7 +12087,7 @@ check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardo
 check "teardown-host: ...taking box's rules (#312)" 0 "" grep -qx 'nft delete table inet box' "$TDW/log"
 check "teardown-host: ...but not from under a bridge that is still up (#312)" 1 "sudo ip link delete boxnet" purge TD_LINK=1
 mv "$TDW/away" "$TDR/incus"
-check "teardown-host: a user without sudo is told so (#312)" 1 "re-run this as root" nosudo 1000 host/teardown-host.sh
+check "teardown-host: a user without sudo is told so (#312)" 1 "Run it as root" nosudo 1000 host/teardown-host.sh
 check "teardown-host: ...before anything is touched (#312)" 0 "" test ! -s "$TDW/log"
 # drill/wipe.sh, driven with the same stubs, over a daemon with three projects.
 P3=$'default (current)\nuser-1000\nuser-1001'
@@ -12170,14 +12184,21 @@ check "drill: a host with UFW and no nft has none (#313)" 0 "absent=1" drill_non
 check "drill: ...and one whose nft is in sbin has it (#313)" 0 "absent=0" drill_nonft sbin
 int_td() {   # int_td <the call> <script>
   : > "$TDW/log"
-  int_at "$1" "$TDW" env TD_LOG="$TDW/log" TD_PROJECT="$P3" FAKE_UID=1000 PATH="$INTSHIM:$TDW:$SHIMDIR:$PATH" bash "$ROOT/$2" --yes
+  int_at "$1" "$TDR" env TD_LOG="$TDW/log" TD_PROJECT="$P3" FAKE_UID=0 PATH="$INTSHIM:$TDR:$SHIMDIR:$NOSUDO" bash "$ROOT/$2" --yes
 }
 check "teardown-host: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" int_td "delete -f" host/teardown-host.sh
 check "teardown-host: ...at one whose failure it would shrug off (#312)" 0 "exit 130, calls: 1" int_td "delete box-profile" host/teardown-host.sh
-check "teardown-host: ...and at a command of sudo's (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" host/teardown-host.sh
-check "teardown-host: ...one for UFW too (#312)" 0 "exit 130, calls: 1" int_td "ufw route delete" host/teardown-host.sh
+check "teardown-host: ...and at a command of the system's (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" host/teardown-host.sh
+check "teardown-host: ...one for UFW too (#312)" 0 "exit 130, calls: 1" int_td "ufw delete" host/teardown-host.sh
 check "wipe: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" int_td "delete -f" drill/wipe.sh
-check "wipe: ...and at a command of sudo's in teardown-host (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" drill/wipe.sh
+check "wipe: ...and in teardown-host (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" drill/wipe.sh
+# The scripts of the drill call sudo as they go. Its command has a terminal of its own:
+# of that ^C only sudo itself dies.
+# shellcheck disable=SC2016  # expands in the stub and in the child shell
+printf '#!/bin/bash\nkill -INT $$\n' > "$TDW/sudo"
+# shellcheck disable=SC2016
+drill_int() { env --default-signal=INT setsid -w env PATH="$TDW:$PATH" bash -c '. "$1"; sudo x || true; echo went on' _ "$ROOT/drill/interrupt.sh"; }
+check "drill: a ^C at a command of sudo's ends the script (#312)" 130 "" drill_int
 unset BOX_SUDOERS_D BOX_SHARE_DIR
 rm -rf "$TDW" "$INTSHIM"
 
@@ -12187,7 +12208,7 @@ rm -rf "$TDW" "$INTSHIM"
 # revoke-user.sh and teardown-host.sh, have their own tests and are stubs here too.
 # ---------------------------------------------------------------------------
 UE="$(mktemp -d)"; mkdir "$UE/bin" "$UE/host"
-cp "$ROOT"/host/{uninstall,record,incus,interrupt}.sh "$UE/host/"
+cp "$ROOT"/host/{uninstall,record,incus,as-root}.sh "$UE/host/"
 cat > "$UE/host/revoke-user.sh" <<'SHIM'
 echo "revoke $* BOX_YES=${BOX_YES:-}" >> "$UE/log"
 [ -z "${UE_NOREVOKE:-}" ] || exit 1

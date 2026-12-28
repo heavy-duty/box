@@ -11,7 +11,7 @@
 # did not make, and nobody agreed to delete that.
 set -euo pipefail
 
-dry=0; json=0; yes=0; keep_incus=0; delete_others=0; work=0; own=()
+dry=0; json=0; yes=0; keep_incus=0; delete_others=0; work=0; own=(); args=("$@")
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1 ;;
@@ -29,12 +29,11 @@ done
 
 fail() { echo "box uninstall: $1" >&2; exit "${2:-1}"; }
 [ "$json" -eq 0 ] || [ "$dry" -eq 1 ] || fail "--json goes with --dry-run" 2
-[ "$(id -u)" -eq 0 ] || fail "--everything needs root: sudo box uninstall --everything"
-export PATH="$PATH:/usr/sbin:/sbin" LC_ALL=C DEBIAN_FRONTEND=noninteractive
-SUDO=""   # for record.sh
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-# shellcheck source=SCRIPTDIR/interrupt.sh
-. "$here/interrupt.sh"
+# shellcheck source=SCRIPTDIR/as-root.sh
+. "$here/as-root.sh"
+as_root "$0" ${BOX_YES:+--yes} ${args[@]+"${args[@]}"}
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 # shellcheck source=SCRIPTDIR/incus.sh
 . "$here/incus.sh"
 # shellcheck source=SCRIPTDIR/record.sh

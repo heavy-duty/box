@@ -12,17 +12,18 @@
 #     incus-user state. Irreversible, so it asks first.
 set -euo pipefail
 
-usage() { echo "usage: box revoke <user> [--purge [--purge-pool]] [--force]" >&2; exit 2; }
+usage() { echo "usage: box revoke <user> [--purge [--purge-pool]] [--force] [--yes]" >&2; exit 2; }
 
 # --force and --purge-pool belong to SERVICE grants (#285): --force overrides
 # the running-unit refusal, --purge-pool also deletes the grant's own pool
 # (#282), which a plain --purge keeps.
-user=""; purge=0; purge_pool=0; force=0
+user=""; purge=0; purge_pool=0; force=0; yes="${BOX_YES:-}"
 for a in "$@"; do
   case "$a" in
     --purge) purge=1 ;;
     --purge-pool) purge_pool=1 ;;
     --force) force=1 ;;
+    --yes) yes=1 ;;
     -*) usage ;;
     *) [ -z "$user" ] || usage; user="$a" ;;
   esac
@@ -32,16 +33,9 @@ if [ "$purge_pool" -eq 1 ] && [ "$purge" -eq 0 ]; then
   echo "box revoke: --purge-pool goes with --purge (the pool can only go once the project has)" >&2; exit 2
 fi
 
-if [ "$(id -u)" -eq 0 ]; then
-  SUDO=""
-elif command -v sudo >/dev/null 2>&1; then
-  SUDO="sudo"
-else
-  echo "ERROR: box revoke needs root and 'sudo' was not found." >&2
-  exit 1
-fi
-# shellcheck source=SCRIPTDIR/interrupt.sh
-. "$(dirname "$0")/interrupt.sh"
+# shellcheck source=SCRIPTDIR/as-root.sh
+. "$(dirname "$0")/as-root.sh"
+as_root "$0" ${yes:+--yes} "$@"
 
 getent passwd "$user" >/dev/null || { echo "box revoke: no such user: $user" >&2; exit 1; }
 uid="$(id -u "$user")"
@@ -135,9 +129,9 @@ if [ "$purge_pool" -eq 1 ]; then
   fi
 fi
 if [ "$purge" -eq 1 ]; then
-  # Destructive and irreversible: a TTY to ask on, or BOX_YES=1, or refuse —
+  # Destructive and irreversible: a TTY to ask on, or --yes, or refuse —
   # the same non-interactive contract as install.sh.
-  if [ -z "${BOX_YES:-}" ]; then
+  if [ -z "$yes" ]; then
     if [ -t 0 ]; then
       printf 'box revoke: delete ALL of %s'\''s boxes, images and their project %s? this cannot be undone. [y/N] ' "$user" "$project"
       # EOF (Ctrl-D) is an answer too, and it is a refusal. Unguarded, 'read'
@@ -147,7 +141,7 @@ if [ "$purge" -eq 1 ]; then
       read -r reply || { echo "box revoke: aborted." >&2; exit 1; }
       case "$reply" in y|Y|yes|YES|Yes) : ;; *) echo "box revoke: aborted." >&2; exit 1 ;; esac
     else
-      echo "box revoke: refusing to --purge without a terminal to confirm on. BOX_YES=1 means yes." >&2
+      echo "box revoke: refusing to --purge without a terminal to confirm on. --yes (or BOX_YES=1) means yes." >&2
       exit 2
     fi
   fi
@@ -168,7 +162,7 @@ fi
 # The group, first — access ends even if a purge step below trips.
 dropped_group=0
 if [[ " $groups " == *" incus "* ]]; then
-  $SUDO gpasswd -d "$user" incus >/dev/null
+  gpasswd -d "$user" incus >/dev/null
   dropped_group=1
   if [ "$admin_member" -eq 1 ]; then
     echo "group: removed $user from 'incus' — that membership was incus-user's socket key, which"
@@ -198,8 +192,8 @@ sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/b
 # revoke with nothing to remove makes no privileged call to find that out.
 if [ -e "$share_dir/$user" ]; then
   # The rule first: if that fails, the record stays, and a second run tries again.
-  $SUDO rm -f -- "$sudoers_d/box-share-$user"
-  $SUDO rm -f -- "$share_dir/$user"
+  rm -f -- "$sudoers_d/box-share-$user"
+  rm -f -- "$share_dir/$user"
   echo "share: removed — 'box --as $user' refuses everyone now"
 fi
 
@@ -215,10 +209,11 @@ fi
 if pgrep -u "$user" >/dev/null 2>&1; then
   if [ "$purge" -eq 1 ]; then
     echo "sessions: $user has live processes — terminating them (a stale session could recreate the project, unhardened, after the purge)"
-    $SUDO loginctl terminate-user "$user" 2>/dev/null || true
-    $SUDO pkill -u "$user" 2>/dev/null || true
-    sleep 1
-    $SUDO pkill -9 -u "$user" 2>/dev/null || true
+    # Their logins and their manager. systemd gives those that ignore a TERM 90 seconds.
+    timeout --foreground 10 systemctl stop "user-$uid.slice" ||
+      { systemctl kill -s KILL "user-$uid.slice" && systemctl stop "user-$uid.slice"; } || true
+    pkill -KILL -u "$user" || true                       # what root started as them
+    timeout --foreground 10 pidwait -u "$user" || true   # until that has ended
     if pgrep -u "$user" >/dev/null 2>&1; then
       echo "box revoke: could not terminate $user's processes — refusing to purge under them" >&2
       echo "            (they retain the socket until those sessions end, and could recreate the project)" >&2
@@ -349,10 +344,7 @@ done <<<"$list"
 
 # incus-user's per-user client state (their key pair). Removed so a future
 # re-grant starts clean instead of trusting a key the purge revoked.
-# $SUDO test, not a bare [ -d ]: /var/lib/incus is not traversable by a
-# non-root admin, so an unprivileged stat answers "absent" for a directory
-# that is very much there — the same lie the absence assert below must dodge.
-if $SUDO test -d "/var/lib/incus/users/$uid" 2>/dev/null; then
+if [ -d "/var/lib/incus/users/$uid" ]; then
   # The running incus-user caches this uid's state and resets every one of
   # its connections until it restarts (measured: a re-grant right after a
   # purge failed with "connection reset by peer"). So stop the service FIRST
@@ -360,11 +352,11 @@ if $SUDO test -d "/var/lib/incus/users/$uid" 2>/dev/null; then
   # then remove the state. The cost, said out loud: every restricted user's
   # IN-FLIGHT incus-user stream drops — an open 'box shell' included; new
   # commands reconnect on their own.
-  if $SUDO systemctl is-active --quiet incus-user.service 2>/dev/null; then
+  if systemctl is-active --quiet incus-user.service 2>/dev/null; then
     echo "purge: restarting incus-user (it caches uid $uid's state) — other users' open box shell/exec sessions drop; new commands reconnect"
-    $SUDO systemctl stop incus-user.service 2>/dev/null || true
+    systemctl stop incus-user.service 2>/dev/null || true
   fi
-  $SUDO rm -rf "/var/lib/incus/users/$uid"
+  rm -rf "/var/lib/incus/users/$uid"
   echo "purge: incus-user state for uid $uid removed"
 fi
 
@@ -394,8 +386,7 @@ grep -q "^$bridge," <<<"$nets" && leftover="$leftover $bridge"
 # Leading newline so the first CSV row anchors like the `^` this replaces.
 [[ $'\n'"$trust_csv" == *$'\n'"incus-user-$uid,"* ]] \
   && leftover="$leftover cert:incus-user-$uid"
-# "not there" has to be the answer of a test that ran, and not of a failed sudo.
-$SUDO test ! -d "/var/lib/incus/users/$uid" \
+[ ! -d "/var/lib/incus/users/$uid" ] \
   || leftover="$leftover /var/lib/incus/users/$uid"
 if [ -n "$leftover" ]; then
   echo "box revoke: purge INCOMPLETE — still present:$leftover" >&2

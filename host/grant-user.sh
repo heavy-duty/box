@@ -64,6 +64,7 @@ share_group=""; unshare=0
 need_val() {
   if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "${2#-}" != "$2" ]; then echo "box grant: $1 needs a value" >&2; usage; fi
 }
+args=("$@")
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --service) service=1 ;;
@@ -125,27 +126,15 @@ for c in "cpu:$cap_cpu" "instances:$cap_instances"; do
     || { echo "box grant: --${c%%:*} must be a whole number, or none — got '$v'" >&2; exit 2; }
 done
 
-# Root, or sudo — same decision, same reasons as setup-host.sh: granting
-# needs usermod and a run-as-the-user touch, both root's to give.
-if [ "$(id -u)" -eq 0 ]; then
-  SUDO=""
-elif command -v sudo >/dev/null 2>&1; then
-  SUDO="sudo"
-else
-  echo "ERROR: box grant needs root and 'sudo' was not found." >&2
-  echo "       re-run as root: $self $user" >&2
-  exit 1
-fi
-PATH="$PATH:/usr/sbin:/sbin"   # usermod and visudo, for a root who came by a plain 'su'
-# shellcheck source=SCRIPTDIR/interrupt.sh
-. "$(dirname "$0")/interrupt.sh"
+# shellcheck source=SCRIPTDIR/as-root.sh
+. "$(dirname "$0")/as-root.sh"
+as_root "$self" "${args[@]}"
 # This host's Incus, in its default project, whatever the client has saved (#312).
 export INCUS_PROJECT=default INCUS_REMOTE=local
 
-# Run a command as the granted user. 'runuser' when we are root (sudo may not
-# exist there), sudo -u otherwise. -H so incus's client state lands in THEIR
-# home, not the admin's. stdin pinned: an incus client with a terminal on
-# stdin can go interactive and wedge a script that will never answer it.
+# Run a command as the granted user, with their home. stdin pinned: an incus client
+# with a terminal on stdin can go interactive and wedge a script that will never
+# answer it.
 # The throwaway home a service's user-side incus calls run with (#281): made
 # below, once the user is known, and removed on every exit path.
 svc_home=""
@@ -154,9 +143,7 @@ run_as() {
   # Their own project is Incus's choice, and 'default' is closed to them.
   set -- env -u INCUS_PROJECT INCUS_REMOTE=local "$@"
   if [ -n "$svc_home" ]; then set -- env HOME="$svc_home" INCUS_CONF="$svc_home/incus" "$@"; fi
-  if [ -n "$SUDO" ]; then $SUDO -u "$u" -H -- "$@" </dev/null
-  else runuser -u "$u" -- "$@" </dev/null
-  fi
+  runuser -u "$u" -- "$@" </dev/null
 }
 
 getent passwd "$user" >/dev/null || { echo "box grant: no such user: $user" >&2; exit 1; }
@@ -170,8 +157,8 @@ uid="$(id -u "$user")"
 # --unshare first of all: whatever fails below, the group's way in is gone
 # (#318). The rule before its record, so a rule is never live without one.
 if [ "$unshare" -eq 1 ]; then
-  $SUDO rm -f -- "$sudoers_d/box-share-$user"
-  $SUDO rm -f -- "$share_dir/$user"
+  rm -f -- "$sudoers_d/box-share-$user"
+  rm -f -- "$share_dir/$user"
   echo "share: $user is no longer shared ('box --as $user' now refuses everyone)"
 fi
 
@@ -227,7 +214,7 @@ err="$(incus network show boxnet 2>&1 >/dev/null </dev/null)" \
 # incus-user is the mechanism under the whole tier. Debian's
 # incus package ships it; a host without it cannot hold this tier at all.
 if ! systemctl is-active --quiet incus-user.socket; then
-  $SUDO systemctl enable --now incus-user.socket 2>/dev/null \
+  systemctl enable --now incus-user.socket 2>/dev/null \
     || { echo "box grant: incus-user.socket is not available — this Incus cannot serve the restricted tier (see #74)." >&2; exit 1; }
 fi
 
@@ -249,7 +236,7 @@ fi
 added_group=0; was_member=0
 backout() {
   if [ "$added_group" -eq 1 ]; then
-    $SUDO gpasswd -d "$user" incus >/dev/null 2>&1 || true
+    gpasswd -d "$user" incus >/dev/null 2>&1 || true
     # VERIFY the removal — an unverified rollback printing a security
     # guarantee is a lie waiting for its day. Exact-token match, live DB.
     # No answer is not a removal either.
@@ -298,18 +285,17 @@ backout() {
 }
 # A service's throwaway home, owned by it (the CLI writes its config there).
 # Under /tmp explicitly: root's own $TMPDIR may be a 0700 per-user dir
-# (libpam-tmpdir's /tmp/user/0) the service could never enter. Every step is
-# $SUDO's: a non-root admin runs this script too. The trap is set FIRST, and
-# a failed cleanup can never skip the group backout.
-cleanup_svc_home() { [ -z "$svc_home" ] || $SUDO rm -rf -- "$svc_home" || true; }
+# (libpam-tmpdir's /tmp/user/0) the service could never enter. The trap is set
+# FIRST, and a failed cleanup can never skip the group backout.
+cleanup_svc_home() { [ -z "$svc_home" ] || rm -rf -- "$svc_home" || true; }
 # The share's two files are written under these names, and moved into place last
 # (step 8). sudo skips a name with a dot, so the rule is not live before that.
 tmp_record="$share_dir/.$user.tmp"; tmp_rule="$sudoers_d/.box-share-$user.tmp"
-cleanup_share_tmp() { [ -z "$share_group" ] || $SUDO rm -f -- "$tmp_record" "$tmp_rule" || true; }
-trap 'no_interrupt; cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT
+cleanup_share_tmp() { [ -z "$share_group" ] || rm -f -- "$tmp_record" "$tmp_rule" || true; }
+trap 'trap "" INT; cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT
 if [ "$service" -eq 1 ]; then
-  svc_home="$($SUDO mktemp -d /tmp/box-grant.XXXXXX)"
-  $SUDO chown "$user" "$svc_home"
+  svc_home="$(mktemp -d /tmp/box-grant.XXXXXX)"
+  chown "$user" "$svc_home"
 fi
 
 if [[ " $groups " == *" incus "* ]]; then
@@ -317,7 +303,7 @@ if [[ " $groups " == *" incus "* ]]; then
   echo "group: $user already in 'incus'"
 else
   added_group=1   # before the call, which can end in between: the rollback looks for itself
-  $SUDO usermod -aG incus "$user"
+  usermod -aG incus "$user"
   if [ "$admin_member" -eq 1 ]; then
     # Say why, because the group list alone would imply a restriction that is
     # not in force — the concern the old no-op was built around. It was a
@@ -352,11 +338,7 @@ if [ "$admin_member" -eq 1 ]; then
     incus_dir="/var/lib/incus"; [ -e /run/incus/unix.socket ] && incus_dir="/run/incus"
   fi
   user_socket="$incus_dir/unix.socket.user"
-  # $SUDO test, not a bare [ -e ]: revoke-user.sh documents from measurement
-  # that /var/lib/incus is not traversable by a non-root admin, so an
-  # unprivileged stat answers "absent" for a socket that is very much there —
-  # and this check EXITS on absent. Same discipline, same reason (#101 review).
-  $SUDO test -e "$user_socket" \
+  [ -e "$user_socket" ] \
     || { echo "box grant: incus-user is active but $user_socket is not there — nothing can provision $project (journalctl -u incus-user)" >&2; exit 1; }
 fi
 
@@ -631,19 +613,19 @@ fi
 # LAST, after every step that can fail: a share that stood before this run is
 # then never touched by a failed one (#318).
 if [ -n "$share_group" ]; then
-  $SUDO install -d -m 0755 "$share_dir"
-  printf '%s\n' "$share_group" | $SUDO tee "$tmp_record" >/dev/null
-  $SUDO chmod 0644 "$tmp_record"
+  install -d -m 0755 "$share_dir"
+  printf '%s\n' "$share_group" > "$tmp_record"
+  chmod 0644 "$tmp_record"
   printf '# Written by box grant --share (#287); removed by --unshare and revoke.\n%%%s ALL=(%s) NOPASSWD: %s\n' "$share_group" "$user" "$share_bin" \
-    | $SUDO tee "$tmp_rule" >/dev/null
-  $SUDO chmod 0440 "$tmp_rule"
-  if ! $SUDO visudo -cf "$tmp_rule" >/dev/null 2>&1; then
+    > "$tmp_rule"
+  chmod 0440 "$tmp_rule"
+  if ! visudo -cf "$tmp_rule" >/dev/null 2>&1; then
     echo "box grant --share: the sudoers rule did not validate (visudo -cf) — nothing written" >&2; exit 1
   fi
   # The record FIRST: revoke and doctor key on it, so a rule can never be live
   # without one.
-  $SUDO mv -f -- "$tmp_record" "$share_dir/$user"
-  $SUDO mv -f -- "$tmp_rule" "$sudoers_d/box-share-$user"
+  mv -f -- "$tmp_record" "$share_dir/$user"
+  mv -f -- "$tmp_rule" "$sudoers_d/box-share-$user"
   echo "share: '$share_group' may act as $user through 'box --as $user …' (box only, never a shell)"
   {
     echo "box: ============================== WARNING =============================="

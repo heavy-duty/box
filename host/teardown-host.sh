@@ -19,20 +19,9 @@ for arg in "$@"; do
 done
 [ -n "${BOX_YES:-}" ] && yes=1
 
-# The same choice as setup-host's: root needs no sudo, and a host whose root has
-# a password may have none. Made before anything is deleted (#312).
-if [ "$(id -u)" -eq 0 ]; then
-  SUDO=""
-elif command -v sudo >/dev/null 2>&1; then
-  SUDO="sudo"
-else
-  echo "teardown-host: needs root, and 'sudo' was not found. Nothing was removed." >&2
-  echo "       re-run this as root: $0" >&2
-  exit 1
-fi
-PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su'
-# shellcheck source=SCRIPTDIR/interrupt.sh
-. "$(dirname "$0")/interrupt.sh"
+# shellcheck source=SCRIPTDIR/as-root.sh
+. "$(dirname "$0")/as-root.sh"
+as_root "$0" ${BOX_YES:+--yes} "$@"
 
 echo "This removes ALL boxes (uncommitted work in them is lost), the"
 echo "boxnet network, the box-profile profile, and the box firewall rules."
@@ -64,7 +53,7 @@ has_incus=""; ! command -v incus >/dev/null || has_incus=1
 # back with it, so box's firewall stays until Incus says they are gone.
 # shellcheck source=SCRIPTDIR/incus.sh
 . "$(dirname "$0")/incus.sh"
-apt_get() { $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"; }
+apt_get() { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"; }
 no_answer="Incus does not answer, or not to you (see: incus project list)"
 
 if [ -n "$has_incus" ]; then
@@ -106,9 +95,6 @@ if [ -n "$has_incus" ]; then
   fi
 fi
 
-# A sudo that refuses is found out here, not after the boxes are gone.
-$SUDO true || fail "root is needed, and sudo refused. Nothing was removed."
-
 if [ -n "$has_incus" ]; then
   # One delete at a time: a multi-name 'incus delete' aborts at the first missing
   # name.
@@ -142,25 +128,25 @@ incus_files="/usr/local/sbin/box-incus-update /var/lib/box/incus-update
 # BOX_EVERYTHING is from uninstall.sh, which takes Incus and box's tree after this, or
 # keeps Incus with its updates (#321).
 [ "${BOX_EVERYTHING:-}" != incus-kept ] || incus_files="${incus_files%%/etc/apt/*}"
-$SUDO systemctl disable --now box-incus-update.timer 2>/dev/null || true
+systemctl disable --now box-incus-update.timer 2>/dev/null || true
 # First what keeps Incus down without box's rules (#327): an Incus that stays would
 # not start again with that alone left behind.
-$SUDO rm -f /etc/systemd/system/incus.service.d/box.conf
-$SUDO systemctl daemon-reload
-$SUDO systemctl disable --now box-firewall.service 2>/dev/null || true
+rm -f /etc/systemd/system/incus.service.d/box.conf
+systemctl daemon-reload
+systemctl disable --now box-firewall.service 2>/dev/null || true
 # shellcheck disable=SC2086  # a list of paths, none with a space
-$SUDO rm -f $incus_files \
+rm -f $incus_files \
            /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
            /etc/systemd/system/nftables.service.d/box.conf /etc/systemd/system/docker.service.d/box.conf
-$SUDO rm -rf /run/box
-$SUDO rmdir /etc/systemd/system/{nftables,docker,incus,incus-startup}.service.d /var/lib/box 2>/dev/null || true   # not when it holds others' files
-$SUDO systemctl daemon-reload
+rm -rf /run/box
+rmdir /etc/systemd/system/{nftables,docker,incus,incus-startup}.service.d /var/lib/box 2>/dev/null || true   # not when it holds others' files
+systemctl daemon-reload
 
 # What 'box grant --share' wrote: with boxnet gone no tenant has a box left to
 # share. The rule before the record, as in box revoke (#318).
 sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/box/shares}"
-[ ! -d "$sudoers_d" ] || $SUDO find "$sudoers_d" -maxdepth 1 '(' -name 'box-share-*' -o -name '.box-share-*.tmp' ')' -delete
-[ ! -d "$share_dir" ] || $SUDO rm -rf -- "$share_dir"
+[ ! -d "$sudoers_d" ] || find "$sudoers_d" -maxdepth 1 '(' -name 'box-share-*' -o -name '.box-share-*.tmp' ')' -delete
+[ ! -d "$share_dir" ] || rm -rf -- "$share_dir"
 
 # UFW's rules on boxnet, as 'ufw show added' has them: it lists the rules
 # of a UFW that is off too, and those come back when it is turned on. Each is
@@ -168,7 +154,7 @@ sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/b
 ufw_rules() {
   local added
   command -v ufw >/dev/null || return 0
-  added="$($SUDO ufw show added 2>/dev/null)" || return 1
+  added="$(ufw show added 2>/dev/null)" || return 1
   sed -nE "/^ufw [^']* on boxnet( |\$)/{s/^ufw /delete /;s/^delete route /route delete /;p}" <<<"$added"
 }
 while IFS= read -r rule; do
@@ -176,19 +162,19 @@ while IFS= read -r rule; do
   echo "UFW: ufw $rule"
   # xargs, for the quotes UFW prints around a comment.
   readarray -t words <<<"$(xargs printf '%s\n' <<<"$rule")"
-  $SUDO ufw "${words[@]}" </dev/null || echo "NOTE: a UFW rule is still there. Remove it: sudo ufw $rule" >&2
+  ufw "${words[@]}" </dev/null || echo "NOTE: a UFW rule is still there. Remove it: sudo ufw $rule" >&2
 done <<<"$(ufw_rules)"
-$SUDO nft delete table inet box 2>/dev/null || true
-$SUDO nft delete table bridge box 2>/dev/null || true
+nft delete table inet box 2>/dev/null || true
+nft delete table bridge box 2>/dev/null || true
 if command -v docker >/dev/null; then
-  $SUDO iptables -w -D DOCKER-USER -i boxnet -j ACCEPT 2>/dev/null || true
-  $SUDO iptables -w -D DOCKER-USER -o boxnet -j ACCEPT 2>/dev/null || true
+  iptables -w -D DOCKER-USER -i boxnet -j ACCEPT 2>/dev/null || true
+  iptables -w -D DOCKER-USER -o boxnet -j ACCEPT 2>/dev/null || true
 fi
 
 # "Complete" is said of what is seen to be gone.
 left=""
 if command -v nft >/dev/null; then
-  tables="$($SUDO nft list tables)" || fail "cannot read the nft rules, so box's may still be there. Run this again."
+  tables="$(nft list tables)" || fail "cannot read the nft rules, so box's may still be there. Run this again."
   left="$(grep -xE 'table (inet|bridge) box' <<<"$tables" | paste -sd' ')" || true
 fi
 rules="$(ufw_rules)" || fail "cannot read UFW's rules (ufw show added), so box's may still be there. Run this again."
@@ -217,8 +203,8 @@ if $purge && [ -n "$has_incus" ]; then
     # leaves the daemon running and skips what is mounted. So stop it first: that
     # unmounts the pools (#312).
     # Whatever ends this halfway, the next run needs an Incus that answers.
-    trap 'no_interrupt; $SUDO systemctl start incus.socket incus-user.socket 2>/dev/null || true' EXIT
-    $SUDO systemctl stop incus-startup.service incus-user.service incus-user.socket incus.service incus.socket ||
+    trap 'trap "" INT; systemctl start incus.socket incus-user.socket 2>/dev/null || true' EXIT
+    systemctl stop incus-startup.service incus-user.service incus-user.socket incus.service incus.socket ||
       fail "box is gone from this host, but Incus did not stop, so it stays installed. Run this again."
     # The client too: a run after this one would take it for an Incus that is broken.
     apt_get purge -y incus incus-base incus-client ||

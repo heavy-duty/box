@@ -410,8 +410,6 @@ elif confirm "Set up this machine as a box host now? (installs Incus + the isola
   # </dev/null because under 'curl … | bash' this script IS stdin: a child that
   # reads stdin eats the installer's own remaining lines. sudo is unaffected —
   # it prompts on /dev/tty, so an interactive host can still authenticate.
-  # setup-host re-execs itself under sg incus-admin if it must add you to the
-  # group; that re-exec is a child here and completes the whole setup in one go.
   : > "$SETUP_NOTE"
   if bash "$VDIR/host/setup-host.sh" </dev/null; then
     setup_ok=1

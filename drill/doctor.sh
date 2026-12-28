@@ -41,8 +41,8 @@ case "${1:-}" in
   *) echo "usage: doctor.sh [--fix | --pin-dns]"; exit 2 ;;
 esac
 
-# shellcheck source=SCRIPTDIR/../host/interrupt.sh
-. "$(dirname "$0")/../host/interrupt.sh"
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
 
 bad=0
 # Colour resolved once, and dropped for NO_COLOR (set, any value, per the
