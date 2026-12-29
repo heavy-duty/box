@@ -153,6 +153,8 @@ CHECKOUT="$(cd -- "$(dirname -- "$SELF")/.." && pwd)"
 . "$CHECKOUT/drill/interrupt.sh"
 # shellcheck source=SCRIPTDIR/ask-dns.sh
 . "$CHECKOUT/drill/ask-dns.sh"
+# shellcheck source=SCRIPTDIR/private-net.sh
+. "$CHECKOUT/drill/private-net.sh"
 # A full drill is an admin rehearsal of the host stack, and that stack lives in
 # the default project. INCUS_PROJECT overrides the client's saved project
 # without rewriting ~/.config/incus/config.yml, so an admin who was last using
@@ -1639,23 +1641,6 @@ fi
 seedenv="$BOX_SHARE/seed/box.env"
 # What the drill plants on the host comes back out on ANY exit — an aborted
 # run must not leave a seed that kills every 'box new', or an open gateway port.
-# A private network behind this host, for C3: a listener in a namespace of its own. A box
-# would reach it over the host, as it would the host's LAN.
-PRIVATE=172.31.255.254
-private_net_on() {
-  { sudo ip netns add boxdrill && sudo ip link add boxdrill0 type veth peer name eth0 netns boxdrill &&
-    sudo ip addr add 172.31.255.253/30 dev boxdrill0 && sudo ip link set boxdrill0 up &&
-    sudo ip -n boxdrill addr add "$PRIVATE/30" dev eth0 && sudo ip -n boxdrill link set eth0 up &&
-    sudo ip -n boxdrill route add default via 172.31.255.253; } || return 1
-  sudo ip netns exec boxdrill timeout 300 python3 -m http.server 80 --directory /usr/share/box >/dev/null 2>&1 &
-  curl -s -m 5 --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null "http://$PRIVATE"
-}
-private_net_off() {   # its listener too
-  # shellcheck disable=SC2046  # one word a process
-  sudo kill $(sudo ip netns pids boxdrill 2>/dev/null) 2>/dev/null || true
-  sudo ip link delete boxdrill0 2>/dev/null || true
-  sudo ip netns delete boxdrill 2>/dev/null || true
-}
 drill_restore() {
   no_interrupt
   [ ! -f /tmp/cbdrill-seed.env ] || { sudo cp /tmp/cbdrill-seed.env "$seedenv" && rm -f /tmp/cbdrill-seed.env; }
@@ -2207,7 +2192,11 @@ fi
 sudo rm -f /run/box/firewall.nft
 if sudo systemctl restart incus.service 2>/dev/null; then held="Incus started"; else held=""; fi
 sudo systemctl restart box-firewall.service; back=""
-for _ in $(seq 30); do ! timeout 10 incus info >/dev/null 2>&1 || { back=1; break; }; sleep 1; done
+# A lookup by TCP that a box has open keeps the port of boxnet's DNS server for up to 150
+# seconds. Until then Incus has no boxnet, and it tries again once a minute (#361).
+for _ in $(seq 240); do
+  [[ "$(timeout 10 incus query /1.0/networks/boxnet 2>/dev/null)" != *'"status": "Created"'* ]] || { back=1; break; }; sleep 1
+done
 if [ -z "$held" ] && [ -n "$back" ] && wait_box archive; then
   ok "Incus does not start without box's rules, and one restart of box-firewall brings it back (#327)"
 else

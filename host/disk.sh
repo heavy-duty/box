@@ -96,12 +96,12 @@ disk_uncounted() {
   done
 }
 
-# btrfs writes a delete down up to half a minute later. A power cut before that brings the
-# volume back, with its data, and Incus knows nothing of it (#360). This waits for it as
+# btrfs writes a delete and a new volume down up to half a minute later. A power cut before
+# that brings the volume back, with its data, or loses it, and Incus knows nothing of it (#360). This waits for it as
 # 'btrfs subvolume delete --commit-after' does, by START_SYNC and WAIT_SYNC, which every
 # user may ask for. 'sync' would write out all that the boxes and the host write meanwhile:
 # seconds, and this takes a tenth of one.
-delete_kept() {
+pools_kept() {
   local mounts=() l
   while IFS= read -r l; do case "$l" in "${INCUS_DISKS%/disks}/storage-pools/"*) mounts+=("$l") ;; esac; done < <(findmnt -rn -t btrfs -o TARGET)
   [ "${#mounts[@]}" -eq 0 ] || perl -e '

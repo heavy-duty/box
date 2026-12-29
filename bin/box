@@ -1378,7 +1378,13 @@ strip_ansi() {   # stdin -> stdout: printable ASCII, tab and newline. Nothing el
 # Before box says "done" and somebody deletes the source: the kernel may keep what was written
 # in memory for half a minute, and a power cut until then leaves the file cut short (#360).
 on_disk() {   # on_disk <path>: what is no file that can be opened, with its whole file system
-  if [ -r "$1" ] && { [ -f "$1" ] || [ "${2:-}" = names ]; }; then sync -- "$1"; else sync -f -- "$tmp"; fi
+  local said
+  if [ -r "$1" ] && { [ -f "$1" ] || [ "${2:-}" = names ]; }; then
+    said="$(LC_ALL=C sync -- "$1" 2>&1)" && return
+    # Not every file system can do that for a folder.
+    if [ "${2:-}" != names ] || [[ "$said" != *"Invalid argument" ]]; then printf '%s\n' "$said" >&2; return 1; fi
+  fi
+  sync -f -- "$tmp"
 }
 
 # The way out of a box for every copy: <command...> writes a tar stream, and one
@@ -2997,7 +3003,7 @@ name_taken() {   # name_taken <instance>
 in_the_way() {   # in_the_way <instance> <what Incus said>: says it, and why
   local there
   if [ "${#2}" -le 2000 ]; then printf '%s\n' "$2"; else printf '%s ...\n' "${2:0:600}"; fi >&2
-  case "$2" in *"File exists"*|*"already exists on target"*|*"disallowed entries: ["*/storage-pools/*) ;; *) delete_noted; return 0 ;; esac
+  case "$2" in *"File exists"*|*"already exists on target"*|*"disallowed entries: ["*/storage-pools/*) ;; *) pools_noted; return 0 ;; esac
   there="$(exact_list "$1" n 2>/dev/null)" && [ -z "$there" ] || return 0
   echo "box: a volume of that name is on the pool, and Incus does not know it: most often a box that was removed just before a power cut. It still has its data. For an admin of the host: box doctor names it, with the command that deletes it. Or take another name" >&2
 }
@@ -3287,7 +3293,7 @@ cmd_new() {
         echo "box: instance: a slow launch, not the #93 client wedge. Removing what it made..." >&2
         bounded 30 incus delete --force "$instance" </dev/null >/dev/null 2>&1 \
           || die "$late, and what it made could not be removed. Remove it, then retry: box rm $name$at_remote"
-        delete_noted
+        pools_noted
       elif ! there="$(exact_list "$instance" n 2>/dev/null)"; then
         die "$late, and Incus does not say whether there is an instance '$name' now. Nothing was removed. Look before you retry: box list$at_remote"
       elif [ -n "$there" ]; then
@@ -3850,7 +3856,8 @@ cp_incus_stdin() {
 
 # What went into the box is on its disk too, before the original is deleted (#360).
 cp_kept() {   # cp_kept <box> <path in it>
-  bounded 600 incus exec "$inst" -- sync -f -- "$(dirname -- "$2")" </dev/null \
+  local run; run="$(incus_run)" || run=""
+  { bounded 600 incus exec "$inst" -- sync -f -- "$(dirname -- "$2")" </dev/null && incus_stayed "$run"; } \
     || die "it is not certain that $1:$2 is on the disk of the box, so keep the original"
 }
 
@@ -4089,8 +4096,8 @@ label_ok() {   # label_ok <box> <label>
   die "Incus takes the label '$(plain "$2")' for another one, because of the '%' in it, so nothing was done. To delete that snapshot: incus query --wait -X DELETE '$remote/1.0/instances/$(in_url "$1")/snapshots/$(in_url "$(in_url "$2")")$q'"
 }
 
-# After each delete, before box says so (#360). Of another host box can ask nothing.
-delete_noted() { [ -n "$remote" ] || delete_kept; }
+# After each delete and each new disk, before box says so (#360). Of another host box can ask nothing.
+pools_noted() { [ -n "$remote" ] || pools_kept; }
 
 # One snapshot, deleted (#308). The list is read first because Incus's own "not
 # found" would have to be told from every other failure by its words, and an
@@ -4113,7 +4120,7 @@ snapshot_rm() {
     usage_error "refusing to delete $box's 'pristine' snapshot without --force: it cannot be taken again"
   fi
   bounded 600 incus snapshot delete "$inst" "$label" </dev/null
-  delete_noted
+  pools_noted
   echo "box: deleted snapshot $label of $box"
 }
 
@@ -4198,7 +4205,7 @@ cmd_rm() {
       die "could not remove ${args[0]}, incus said why above"
     fi
   done
-  delete_noted
+  pools_noted
   echo "box: removed ${args[0]}"
   [ -z "$disks" ] || echo "box: its extra disks are with nobody now, and keep their data: $disks (see: box disk)"
   d="$(own_card "$hardware")"
@@ -4447,7 +4454,7 @@ remove_import() {   # remove_import <instance> <the id that this run gave it> <w
   fi
   bounded 600 incus delete "$t" </dev/null >/dev/null \
     || die "refused, and not started, but it could not be removed. $left. Remove it: incus delete $t"
-  delete_noted
+  pools_noted
   die "refused, and '$t' was removed again. The file is untouched"
 }
 
@@ -5796,7 +5803,7 @@ disk_give() {
     # Incus can fail after it noted the device, in a container that is full say.
     if bounded 60 incus config device get "$i" "$d" source </dev/null >/dev/null 2>&1; then now="could not give $d to $box completely, and said why above. $box has it on record: box disk take $d$at_remote"
     elif [ -z "$made" ]; then now="did not give $d to $box, and said why above. The disk is with nobody now, and keeps its data"
-    elif bounded 60 incus storage volume delete "$remote$d_pool" "$d" </dev/null >/dev/null; then delete_noted; now="did not give $d to $box, and said why above. The new disk was deleted again"
+    elif bounded 60 incus storage volume delete "$remote$d_pool" "$d" </dev/null >/dev/null; then pools_noted; now="did not give $d to $box, and said why above. The new disk was deleted again"
     else now="did not give $d to $box, and said why above. The new disk is with nobody: box disk rm $d$at_remote"
     fi
     die "Incus $now"
@@ -5808,6 +5815,7 @@ disk_give() {
     die "another command gave $d away at the same time, so $box does not get it. Who has it: box disk$at_remote"
   fi
   disk_unlock
+  [ -z "$made" ] || pools_noted
   if [ "$type" = CT ]; then echo "box: $box has the disk $d, at /mnt/$d. It keeps it until: box disk take $d$at_remote"
   else
     echo "box: $box has the disk $d. It keeps it until: box disk take $d$at_remote"
@@ -5842,7 +5850,7 @@ disk_rm() {
   confirm "delete the disk $d ($(disk_human "$d_max") on pool $d_pool) and all its data"
   [ "$force" -eq 1 ] || [ "$(disk_born "$d")" = "$born" ] || die "the name $d belongs to another disk now, or to none, so nothing was deleted (see: box disk$at_remote)"
   bounded 600 incus storage volume delete "$remote$d_pool" "$d" </dev/null >/dev/null || die "Incus did not delete $d, and said why above"
-  delete_noted
+  pools_noted
   echo "box: deleted the disk $d"
 }
 

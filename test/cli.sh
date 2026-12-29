@@ -457,7 +457,7 @@ case "$*" in
   "list "*"--columns t") echo CONTAINER ;;
   "config get "*|"file push "*) ;;
   "exec "*)
-    case "${FAKE_MEANWHILE:-}" in
+    [[ "$*" != *"${FAKE_AT:-}"* ]] || case "${FAKE_MEANWHILE:-}" in
       restart) ln -sfn two "$IR/run"; echo 2 > "$IR/pid" ;;
       stop) printf 'deactivating\nactive\n' > "$IR/stopping" ;;
       shutdown) printf 'active\ndeactivating\n' > "$IR/stopping" ;;
@@ -506,6 +506,10 @@ for how in restart stop shutdown; do
   check "box cp: ...nor under a copy in (#349)" 1 "The copy may not be whole." under FAKE_MEANWHILE=$how FAKE_KIND=d -- cp "$IR/src" work:/srv
   check "box cp --tar-in: ...nor under the half of box --as (#349)" 1 "What arrived in work is not known" under FAKE_MEANWHILE=$how -- cp --tar-in work:/srv/x
   check "box checkup: a $how of Incus is no clean report (#349)" 119 "How the command ended is not known" under FAKE_MEANWHILE=$how -- checkup work
+done
+for how in restart stop shutdown; do
+  check "box cp: a $how of Incus before the box has it on disk is no success (#361)" 1 "so keep the original" \
+    under FAKE_MEANWHILE=$how FAKE_AT=" sync -f " -- cp "$IR/src/f" work:/srv/f
 done
 check "box cp: an Incus that stays changes nothing (#349)" 0 "copied $IR/src → work:/srv/src" under FAKE_KIND=d -- cp "$IR/src" work:/srv
 check "box checkup: ...nor there (#349)" 0 "" quiet -- checkup work
@@ -643,7 +647,7 @@ sf_precut_ancestor() {
   while read -r c; do
     git -C "$ROOT" show "$c:bin/box" > "$out" 2>/dev/null || continue
     if grep -q '^rig_ref()' "$out"; then printf '%s' "$c"; return 0; fi
-  done < <(git -C "$ROOT" rev-list --max-count=500 HEAD 2>/dev/null)
+  done < <(git -C "$ROOT" rev-list HEAD -- bin/box 2>/dev/null)
   return 1
 }
 SFPRE="$(mktemp)"
@@ -2585,6 +2589,7 @@ case "$*" in
   "storage volume delete "*) log "--project $p $*" ;;
   "query --wait -X DELETE /1.0/projects/user-1500?force=1") log "$*"; : >"$st/project-gone" ;;
   "network delete "*) exit 1 ;;
+  "config trust remove ab12") log "$*"; [ -e "$st/stuck" ] || rm "$st/cert" ;;
   "config trust list --format csv --columns nf") [ ! -e "$st/cert" ] || printf "other,ff00\nincus-user-1500,ab12\n" ;;
   "query -X PATCH "*) log "$*" ;;
   *) echo "STUB: unexpected incus ${p:+--project $p }$*" >&2; exit 3 ;;
@@ -2720,6 +2725,11 @@ rs_reset; : >"$RS/state/cert"; : >"$RS/state/alive"
 check "revoke: a command that runs in a box is said to go on (#354)" 0 "goes on until it ends" rs_revoke svc
 check "revoke: the socket is closed to them, and to nobody else (#354)" 0 "" only_15
 check "revoke: ...and their certificate opens nothing for a connection from before (#354)" 0 'closed,incus query -X PATCH /1.0/certificates/ab12 -d {"projects": []}' paste -sd, "$RS/log"
+rs_reset; : >"$RS/state/cert"
+check "revoke --purge: the user's certificate goes (#361)" 0 "certificate incus-user-1500 removed" rs_revoke svc --purge
+check "revoke --purge: ...at Incus, and nobody else's (#361)" 0 "config trust remove ab12" grep -o 'config trust remove.*' "$RS/log"
+rs_reset; : >"$RS/state/cert"; : >"$RS/state/stuck"
+check "revoke --purge: ...and one that stays is no purge (#361)" 1 "still present: cert:incus-user-1500" rs_revoke svc --purge
 rs_stub setfacl 'exit 1'; rs_reset
 check "revoke: a socket that does not close is no revoke (#354)" 1 "svc still has access. Nothing was changed" rs_revoke svc --purge
 check "revoke: ...and nothing is deleted (#354)" 1 "" grep . "$RS/log"
@@ -2747,8 +2757,6 @@ export BOX_USER_SOCKET=/nonexistent/socket; unset BOX_USER_LIST
 check "revoke --purge: restarts incus-user after removing a uid's state (it caches it; rehearsal finding)" 0 "" \
   grep -qF 'systemctl stop incus-user.service' "$ROOT/host/revoke-user.sh"
 check "revoke --purge: ...the service, never the socket" 1 "" grep -qF 'stop incus-user.socket' "$ROOT/host/revoke-user.sh"
-check "revoke: the purge asserts the certificate's absence too" 0 "" \
-  bash -c 'awk "/Assert absence/,0" "'"$ROOT"'/host/revoke-user.sh" | grep -q "config trust list"'
 # The scoped guarantee (raw --network boxnet) is measured, not prose:
 check "rehearsal: measures the raw boxnet attach (criterion m)" 0 "" \
   grep -qF -- '--network boxnet' "$ROOT/drill/multiuser.sh"
@@ -2764,9 +2772,6 @@ check "rehearsal: grants an incus-admin-ONLY member on real Incus (criterion o)"
 # shellcheck disable=SC2016  # ditto
 check "rehearsal: ...and opens the user socket as them, not just the daemon" 0 "" \
   grep -qF 'INCUS_SOCKET="$sock"' "$ROOT/drill/multiuser.sh"
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "revoke: purge removes the trust-store certificate" 0 "" \
-  grep -qF 'config trust remove' "$ROOT/host/revoke-user.sh"
 
 # ---------------------------------------------------------------------------
 # #99: an incus-admin member is PROVISIONED, not refused. The distinction the
@@ -3400,7 +3405,8 @@ check "cp: ...as a failure of the unpacking" 1 "box: could not unpack what the b
 cp_env() { mkdir -p "$AC/mine"; tmp="$AC/mine" own_conf="$AC/mine" pcp work:nothing got2 >/dev/null 2>&1; test -d "$AC/mine"; }
 check "cp: a 'tmp' in the caller's environment is not taken for box's own" 0 "" cp_env
 for k in hidden newline bytes fifo through hardlink asked via top readonly long closedlink chainout label two up; do
-  check "cp: a made-up stream is refused as with --as ($k)" 1 "" evilpcp "$k" work:e out4
+  case "$k" in through|hardlink|up) why="could not unpack what the box sent" ;; top) why="e is a symlink in the box" ;; *) why="refusing the archive" ;; esac
+  check "cp: a made-up stream is refused as with --as ($k)" 1 "box: $why" evilpcp "$k" work:e out4
 done
 check "cp: a name nobody asked for does not land in a directory" 1 "it holds .bashrc, not notes.md" evilpcp renamed work:notes.md .
 check "cp: ...and none of them left anything" 1 "" bash -c "ls -A '$AC/host' | grep -E '^(out4|landed|\.bashrc|\.box-cp)'"
@@ -3516,6 +3522,11 @@ check "restore --force: skips the prompt and restores (#105)" 0 "restored work t
   runbox "$FLOG" restore work authed --force
 check "restore --force: ...and incus was really asked for the rollback (#105)" 0 "" \
   grep -qF 'incus snapshot restore work authed' "$FLOG"
+# A snapshot and a restore are the same box. 'box new' and 'box import' alone write the id.
+check "restore: ...and leaves the id alone (#181)" 1 "" grep -E '^incus (config|query).*(set|unset|=|PATCH|PUT).*user\.box\.id' "$FLOG"
+check "snapshot: makes one (#181)" 0 "" runbox "$CWORK/snap.log" snapshot work s9
+check "snapshot: ...really (#181)" 0 "" grep -qF 'incus snapshot create work s9' "$CWORK/snap.log"
+check "snapshot: ...and leaves the id alone (#181)" 1 "" grep -E '^incus (config|query).*(set|unset|=|PATCH|PUT).*user\.box\.id' "$CWORK/snap.log"
 
 # --- rm: its wording is unchanged, and its gate still holds -----------------
 # #105 moved the prompt out of the dispatch line and into the rows. rm's text
@@ -3543,7 +3554,7 @@ noted_first() {   # noted_first <command...>: what box says next, or else all th
   grep -A1 '^KEPT' <<<"$o" | paste -sd' ' | grep . || { printf '%s\n' "$o"; return 1; }
 }
 # shellcheck disable=SC2016  # expands in the bash it starts
-keeps() { env BOX_INCUS_DISKS="$KEEP/disks" PATH="$KEEP/real:$PATH" bash -c '. "$1"; delete_kept' _ "$ROOT/host/disk.sh" | paste -sd,; }
+keeps() { env BOX_INCUS_DISKS="$KEEP/disks" PATH="$KEEP/real:$PATH" bash -c '. "$1"; pools_kept' _ "$ROOT/host/disk.sh" | paste -sd,; }
 check "delete: it asks the pools of Incus, and no other file system (#360)" 0 "asked $KEEP/storage-pools/a $KEEP/storage-pools/b" keeps
 keeps_sync() { KEEP_RC=1 keeps; }
 check "delete: ...and one that does not know the question gets a sync (#360)" 0 "/b,synced" keeps_sync
@@ -4429,7 +4440,7 @@ check "export --force: ...and the old file is whole (#349)" 0 "old" cat "$EXDIR/
 check "export: ...a new one does not get its name (#349)" 1 "" exwork "$EXDIR/b.tar.gz"
 # A power cut right after 'exported' finds the file whole (#360).
 # shellcheck disable=SC2016  # expands in the stub
-printf '#!/bin/sh\necho "$(cat "$EXDIR/s" 2>/dev/null || echo none): $*" >> "$EXDIR/synced"\ncase "$*" in $FAKE_SYNC_FAIL) echo "sync: error: No space left on device" >&2; exit 1 ;; esac\n' > "$EXDIR/sync"; chmod +x "$EXDIR/sync"
+printf '#!/bin/sh\necho "$(cat "$EXDIR/s" 2>/dev/null || echo none): $*" >> "$EXDIR/synced"\ncase "$*" in $FAKE_SYNC_FAIL) echo "sync: error: ${FAKE_SYNC_SAYS:-No space left on device}" >&2; exit 1 ;; esac\n' > "$EXDIR/sync"; chmod +x "$EXDIR/sync"
 exsync() { rm -f "$EXDIR/synced"; env -u FAKE_HALF PATH="$EXDIR:$PATH" "$BOX" export work "$EXDIR/s" --force </dev/null 2>&1; }
 check "export: is on the disk before box says so (#360)" 0 "exported work" exsync
 # shellcheck disable=SC2016  # expands in the child shell
@@ -4439,6 +4450,9 @@ check "export: a file that does not get to the disk is a failure (#360)" 1 "so k
 check "export: ...and the old one stays (#360)" 0 "old" cat "$EXDIR/s"
 export FAKE_SYNC_FAIL='*'; exfolder() { FAKE_SYNC_FAIL="-- $EXDIR" exsync; }
 check "export: ...so is a name that does not (#360)" 1 "so keep work, and export it again" exfolder
+exnosync() { FAKE_SYNC_FAIL="-- $EXDIR" FAKE_SYNC_SAYS="Invalid argument" exsync; }
+check "export: ...a file system that cannot do that for a folder is synced whole (#361)" 0 "exported work" exnosync
+check "export: ...really (#361)" 0 "new: -f -- $EXDIR/s.part." tail -n 1 "$EXDIR/synced"
 unset FAKE_SYNC_FAIL; rm -f "$EXDIR/sync" "$EXDIR/s"
 ex_left() { find "$EXDIR" -name 'b.tar.gz*' -o -name '*.part.*' | grep .; }
 check "export: ...and leaves nothing (#349)" 1 "" ex_left
@@ -6444,18 +6458,6 @@ list_forged() { env FAKE_INCUS_LOG=/dev/null FAKE_ROW=$'work,RUNNING,CONTAINER,0
 check "list: a value with line breaks adds no box (#332)" 1 "0" list_forged
 check "info: ...and no line (#332)" 0 "IMAGE      debian STATE" infobox "$FORGED"
 rm -f "$FORGED"
-# A snapshot and a restore are the SAME box, so neither writes the key. cmd_new
-# and cmd_import are the only minting doors, and only they re-stamp.
-snapshot_leaves_id_alone() {
-  ! awk '/^cmd_snapshot\(\) \{/,/^\}/' "$ROOT/bin/box" | grep -q 'user\.box\.id'
-}
-check "snapshot: leaves the id alone — a snapshot is the same box (#181)" 0 "" \
-  snapshot_leaves_id_alone
-# 'restore' is a table row straight to 'incus snapshot restore', so there is no
-# function to inspect: what proves it is that the row has no re-stamp in it.
-check "restore: is a passthrough row, so it cannot rewrite the id (#181)" 0 "" \
-  bash -c 'grep -F "\"restore^" "'"$ROOT"'/bin/box" | grep -qv "user.box.id"'
-
 # --- a schema from the future is not a broken box --------------------------
 # A box outlives the release that minted it, so an OLDER box will one day read
 # a NEWER box's stamp. It shows what it understands and says so; refusing to
@@ -9414,9 +9416,20 @@ docwall() { ( export FAKE_WALL="" FAKE_EDITED="$DOCSTATE/edited" "$@"; rundoctor
 check "doctor --fix: sets it (#357)" 0 "set: limits.disk.pool.default" docwall A=1
 check "doctor --fix: ...really (#357)" 0 "limits.disk.pool.default" cat "$DOCSTATE/edited"
 check "doctor --fix: ...or says why Incus does not take it (#357)" 0 "work has no size" docwall FAKE_NOEDIT=1
-docwall_locked() { local rc=0; rm "$DOCSTATE/edited"; exec 7<"$BOX_DISK_LOCK"; flock 7
-  FAKE_WALL="" FAKE_EDITED="$DOCSTATE/edited" rundoctor "$DFW" --fix 7<&- >/dev/null 2>&1 & rc=$!; sleep 3; kill "$rc"; wait "$rc"; exec 7<&-; test -e "$DOCSTATE/edited"; }
-check "doctor --fix: ...and not while another box command has the lock (#357)" 1 "" docwall_locked
+# The stand-in for flock says when doctor waits for it.
+mkfifo "$DOCSTATE/waits"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\n[ "$1" != -w ] || echo waits > "%s"\nexec %s "$@"\n' "$DOCSTATE/waits" "$(command -v flock)" > "$DOCSTATE/flock"; chmod +x "$DOCSTATE/flock"
+docwall_locked() {
+  local p said="" early=""; rm -f "$DOCSTATE/edited"; cp "$DOCSTATE/flock" "$DOCSHIM/flock"
+  exec 7<"$BOX_DISK_LOCK" 8<>"$DOCSTATE/waits"; flock 7
+  FAKE_WALL="" FAKE_EDITED="$DOCSTATE/edited" rundoctor "$DFW" --fix 7<&- 8<&- >/dev/null 2>&1 & p=$!
+  read -r -t 100 -u 8 said || true
+  [ ! -e "$DOCSTATE/edited" ] || early=1
+  exec 7<&- 8<&-; wait "$p" || true; rm "$DOCSHIM/flock"
+  echo "${said:-did not wait}${early:+, and wrote}, then $(grep -c "limits.disk.pool.default" "$DOCSTATE/edited")"
+}
+check "doctor --fix: ...and not while another box command has the lock, but after it (#357)" 0 "waits, then 1" docwall_locked
 # shellcheck disable=SC2086  # two assignments
 check "doctor: a pool's file that is reserved (#340)" 0 "OK    no pool has promised more" docdisk $PF FAKE_POOL_FILE="1073741824 2097152"
 # shellcheck disable=SC2086
@@ -12523,7 +12536,9 @@ case "${1:-}" in
       *user.box=1*)
         for b in ${FAKE_BOXES:-}; do
           printf '%s,%s,CONTAINER,0,%s\n' "$b" "$(state_of "$b")" "$([ "$b" != "${FAKE_CUT:-}" ] || echo new)"
-        done ;;
+        done
+        # The box of another project, for who asks beyond their own.
+        case "$*" in *--all-projects*|*--project*) echo "theirs,RUNNING,CONTAINER,0," ;; esac ;;
     esac
     exit 0 ;;
   file)   # FAKE_MUTE: names that never answer (#336)
@@ -12680,12 +12695,12 @@ check "all: run_fleet enumerates nothing else" 1 "" \
 # right. Same box, same verb; the only difference is what the daemon answers.
 check "all (restricted): acts on the caller's own box" 0 "stopped dev1-work" \
   fleetbox "dev1-work" "" down all
-check "all (restricted): touches no admin box" 1 "" \
-  grep -qE '^incus stop admin-' "$FLOG"
+check "all (restricted): touches no box of another project" 1 "" \
+  grep -qE '^incus stop .*theirs' "$FLOG"
 check "all (admin): acts on the admin's box" 0 "stopped admin-ci" \
   fleetbox "admin-ci" "" down all
-check "all (admin): touches nothing in a restricted project" 1 "" \
-  grep -qE '^incus stop dev1-' "$FLOG"
+check "all (admin): ...nor does theirs" 1 "" \
+  grep -qE '^incus stop .*theirs' "$FLOG"
 
 # --- D4: one failure does not abort the rest, and the status aggregates -----
 # All three are STOPPED here, so 'start' genuinely has work to do on each and
@@ -13113,8 +13128,8 @@ check "down all --force: the run still exits 0" 0 "stopped one" \
 # widen it: a forced 'all' reaches exactly the boxes a graceful one does.
 check "down all --force (restricted): acts on the caller's own box" 0 "stopped dev1-work" \
   fleetbox "dev1-work" "" down all --force
-check "down all --force: ...and touches no admin box" 1 "" \
-  grep -qE '^incus stop --force admin-' "$FLOG"
+check "down all --force: ...and touches no box of another project" 1 "" \
+  grep -qE '^incus stop .*theirs' "$FLOG"
 
 # --- the documentation names it where the operator will look ----------------
 check "down --force: the global --force line names 'down' (bin/box:195)" 0 \
@@ -14016,6 +14031,7 @@ dk_refuses "disk give: a VM's disk to a container" 1 "data is a disk for a VM, a
 dk_refuses "disk give: --size for one that is there" 1 "--size is for a new one" DISK_VOLS="default/data=7" -- disk give work data --size 9GiB
 dk_refuses "disk give: another box has it, and runs" 1 "web has data and is running; nothing was changed" DISK_VOLS="default/data=7=web" -- disk give work data
 check "disk give: a new one, marked as box's, at its own path (#340)" 0 "work has the disk data, at /mnt/data" dk -- disk give work data --size 5GiB
+check "disk give: ...which is on the pool before box says so (#361)" 0 "KEPT box: work has the disk data" noted_first dk -- disk give work data --size 5GiB
 check "disk give: ...made with its size (#340)" 0 "storage volume create default data --type=filesystem size=5368709120 user.box.disk=1" dk_did
 check "disk give: ...and given (#340)" 0 "config device add work data disk pool=default source=data path=/mnt/data" dk_did
 check "disk give: one that Incus does not attach is said so (#340)" 1 "The new disk was deleted again" dk DK_ADD_FAIL=1 -- disk give work data --size 5GiB
@@ -15331,7 +15347,9 @@ check "gpu unused: grant closes the cards all the same (#346)" 0 "none may be at
 check "gpu unused: ...really" 0 "user-1001=block" gpu_may
 check "gpu unused: revoke --purge asks nothing" 0 "went on" gpu_revoke user-1001
 : > "$GH/log"
-check "gpu unused: doctor says nothing of cards" 1 "" grep -iE 'graphics|gpu' <(gpu_env bash "$GT/drill/doctor.sh" 2>&1)
+gpu_env bash "$GT/drill/doctor.sh" > "$GH/doctor" 2>&1 || true
+check "gpu unused: doctor runs to its end" 0 "" grep -qE 'this host is (NOT )?fit to mint' "$GH/doctor"
+check "gpu unused: ...and says nothing of cards" 1 "" grep -iE 'graphics|gpu' "$GH/doctor"
 # shellcheck disable=SC2016  # expands in there
 check "gpu unused: ...and only for what the grant closes" 1 "" bash -c 'grep gpu "$1" | grep -v "project get user-1001 restricted.devices.gpu"' _ "$GH/log"
 mv "$GT/host/gpu.was" "$GT/host/gpu.sh"

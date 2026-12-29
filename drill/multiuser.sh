@@ -73,6 +73,8 @@ export INCUS_PROJECT=default INCUS_REMOTE=local
 . "$(dirname "$0")/interrupt.sh"
 # shellcheck source=SCRIPTDIR/ask-dns.sh
 . "$(dirname "$0")/ask-dns.sh"
+# shellcheck source=SCRIPTDIR/private-net.sh
+. "$(dirname "$0")/private-net.sh"
 runuser() { env -u INCUS_PROJECT runuser "$@"; }
 
 [ "$(id -u)" -eq 0 ] || { echo "multiuser.sh: root only (it creates users and grants tiers)." >&2; exit 1; }
@@ -217,6 +219,7 @@ fi
 cleanup() {
   no_interrupt
   rm -rf "$FILES"
+  private_net_off
   [ "$KEEP" = 1 ] && { echo "(--keep: users and boxes left for inspection)"; return; }
   echo
   echo "── cleanup"
@@ -556,7 +559,8 @@ as_u "$U1" timeout -k 5 20 incus exec mine -- getent hosts deb.debian.org >/dev/
 
 r="$(probe_from "$U1" mine "http://$(boxnet_gw):22")"
 [ "$r" = dropped ] && ok "(g) box → host is dropped (gateway :22: $r)" || no "(g) box can reach the HOST: $r"
-r="$(probe_from "$U1" mine "http://192.168.0.1")"
+private_net_on && r="$(probe_from "$U1" mine "http://$PRIVATE")" || r="unmeasured, the listener does not answer this host"
+private_net_off
 [ "$r" = dropped ] && ok "(g) box → RFC1918 is dropped ($r)" || no "(g) box reaches private space: $r"
 
 if [ -n "$ip2" ]; then
@@ -712,7 +716,8 @@ else
   else
     r="$(probe_up "$U1" esc2 https://1.1.1.1)"
     [ "$r" = reachable ] && ok "(m) raw NIC: public egress works ($r)" || no "(m) raw NIC: egress broken: $r"
-    r="$(probe_from "$U1" esc2 "http://192.168.0.1")"
+    private_net_on && r="$(probe_from "$U1" esc2 "http://$PRIVATE")" || r="unmeasured, the listener does not answer this host"
+    private_net_off
     [ "$r" = dropped ] && ok "(m) raw NIC: RFC1918 still dropped (the host firewall binds to boxnet, not the profile)" \
                        || no "(m) raw NIC: reaches private space ($r) — the host firewall did not cover a raw attach"
     if [ -n "$ip2" ]; then
@@ -785,7 +790,10 @@ locked_out "revoked"
 systemctl restart incus-user.socket; locked_out "...and the socket made anew"
 box grant "$U2" >/dev/null 2>&1; as_u "$U2" incus list >/dev/null 2>&1 \
   && ok "(l) box grant lets $U2 in again, at once" || no "(l) $U2 is still out after a new grant"
+cert2() { local c; c="$(incus config trust list --format csv --columns n)" && grep -qx "incus-user-$uid2" <<<"$c"; }
+cert2 || no "(l) $U2 has no certificate before the purge, so what follows proves nothing"
 BOX_YES=1 box revoke "$U2" --purge >/dev/null 2>&1 && ok "(l) box revoke $U2 --purge exits 0" || no "(l) revoke failed"
+cert2 && no "(l) Incus still trusts $U2's certificate after the purge" || ok "(l) $U2's certificate is gone"
 locked_out "purged"
 userdel -r boxdrillm >/dev/null 2>&1
 incus project show "$p2" >/dev/null 2>&1 \
@@ -1088,7 +1096,7 @@ else
   else
     no "(t) a group member could not 'box --as $US list':"; printf '%s\n' "$out" | tail -5 | sed 's/^/        /'
   fi
-  if out="$(runuser -u boxdrillm -- box --as "$US" new --name drill-shared "${MODE[@]}" --cpu 1 --memory 1GiB --disk 1GiB 2>&1)"; then
+  if out="$(runuser -u boxdrillm -- box --as "$US" new --name drill-shared "${MODE[@]}" --cpu 1 --memory 1GiB "${DISK[@]}" 2>&1)"; then
     incus --project "$ps_" list --format csv -c n 2>/dev/null | grep -qx drill-shared \
       && ok "(t) a member's box lands in the tenant's project $ps_" \
       || no "(t) the member's box is not in $ps_"
