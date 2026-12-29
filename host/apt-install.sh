@@ -28,6 +28,7 @@ if [ "${2:-}" != --work ]; then
     bash -c 'trap "rm -rf \"\$0\"" EXIT; trap : TERM; bash "$0/tree/usr/share/box/host/apt-install.sh" "$0/box.deb" --work' "$run" &
   tail -n +1 -f --pid="$!" <&7
   rc=0; wait "$!" || rc=$?
+  cat <&7   # what tail left: not every tail looks once more when the unit has ended
   rm -rf "$run"   # where the unit did not start
   exit "$rc"
 fi

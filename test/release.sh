@@ -250,6 +250,9 @@ nothing_left() { [ -z "$(find "$WORK/run" -name 'box-install.*' -type d)" ]; }
 check "install: ...and its files under /run are gone (#332)" 0 "" nothing_left
 inst APT_CUT=1 >/dev/null 2>&1; check "install: ...also when apt failed (#332)" 0 "" nothing_left
 fresh; check "install: what apt says reaches the terminal (#332)" 1 "from apt" again SAYS="from apt" APT_CUT=1
+mv "$B/tail" "$B/tail.real"; printf '#!/bin/sh\nexit 0\n' > "$B/tail"; chmod +x "$B/tail"
+fresh; check "install: ...also with a tail that ends too early, as Ubuntu's does (#332)" 1 "from apt" again SAYS="from apt" APT_CUT=1
+mv "$B/tail.real" "$B/tail"
 fresh; check "install: does not begin beside an uninstall (#332)" 1 "is at work on this host" again UNINSTALLS=1
 check "install: ...and changes nothing (#332)" 1 "" grep -E '^(apt|dpkg|box)' "$WORK/log"
 # Two at once: the second waits for the lock, which nothing that was started keeps.
