@@ -43,7 +43,7 @@ case "${1:-}" in
   use)
     install_box
     sudo box new --name one --container
-    sudo env BOX_YES=1 box grant tenant
+    sudo env BOX_YES=1 box grant tenant --disk 40GiB
     sudo -i -u tenant box new --name theirs --container
     # Not box's: named, and never deleted without a yes of its own.
     sudo incus storage volume create default photos

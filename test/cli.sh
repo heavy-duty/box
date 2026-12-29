@@ -14172,6 +14172,7 @@ check "pool: the file is reserved in full (#340)" 0 "fallocate -l 53687091200 /n
 no_fallocate() { ! grep fallocate <<<"$(pool_file "$@" 2>&1)"; }
 check "pool: not where the host would lose its reserve (#340)" 1 "needs 50.0 GiB more on the host, which can give 30.0 GiB" pool_file pool_reserve "53687091200 0" "500 80"
 check "pool: ...and df is asked before, so nothing was filled (#340)" 0 "" no_fallocate pool_reserve "53687091200 0" "500 80"
+check "pool: what Incus wrote since the size was chosen does not stop it (#340)" 0 "fallocate -l 53687091200" pool_file pool_reserve "53687091200 0" "500 99"
 check "pool: nothing to do for one that is (#340)" 0 "" no_fallocate pool_reserve "53687091200 104857600" "500 10"
 check "pool: a mount that would give the space back is changed (#340)" 0 "incus storage set p btrfs.mount_options=user_subvol_rm_allowed,nodiscard" env MOUNT=user_subvol_rm_allowed bash -c "$(declare -f pool_file); DK='$DK' ROOT='$ROOT'; pool_file pool_reserve '53687091200 104857600' '500 400'"
 

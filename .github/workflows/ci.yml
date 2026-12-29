@@ -383,7 +383,7 @@ jobs:
           # not '! sudo ...': bash -e never ends a run on a negated command
           gone() { if sudo "$@"; then echo "still there: $*"; exit 1; fi; }
           sudo useradd -m -s /bin/bash uninstdrill
-          sudo BOX_YES=1 /usr/local/bin/box grant uninstdrill
+          sudo BOX_YES=1 /usr/local/bin/box grant uninstdrill --disk 5GiB
           uid="$(id -u uninstdrill)"
           # refused while a tenant is here, which teardown reads off Incus's own output
           if out="$(sudo /usr/local/bin/box teardown-host --yes 2>&1)"; then exit 1; fi

@@ -310,7 +310,9 @@ pool_reserve() {   # pool_reserve <pool>
   fi
   if [ "$missing" -gt 0 ]; then
     room=$(($(host_room) + missing))   # host_room counts it as growth
-    if [ "$missing" -gt "$room" ]; then
+    # A pool may be made as large as all the room there is, and Incus writes a little on
+    # the host while it makes it. That much comes out of the reserve.
+    if [ "$missing" -gt $((room + GiB)) ]; then
       echo "the file of pool '$1' needs $(disk_human "$missing") more on the host, which can give $(disk_human $((room > 0 ? room : 0))) and keep its reserve" >&2
       return 1
     fi
