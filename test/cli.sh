@@ -3890,22 +3890,21 @@ cat > "$WRDIR/restore" <<'SHIM'
 case "$*" in
   "list ^work$ --format csv --columns s,l") echo "${FAKE_STATE:-RUNNING},2026/12/29 04:31 UTC"; exit ;;
   "config get work user.box.restoring") echo "${FAKE_NOTE:-}"; exit ;;
-  "snapshot restore "*) echo "$*" >> "$WRLOG"; exit "${FAKE_RESTORE_RC:-0}" ;;
-  "config get work user.box.id") echo mine; exit ;;
-  "config get work/s1 user.box.id") echo "${FAKE_THEIRS:-mine}"; exit ;;
-  "config get work volatile.eth0.hwaddr") echo 10:66:6a:00:00:01; exit ;;
-  "config get work volatile.uuid") echo u-1; exit ;;
-  "config get work volatile.vsock_id") echo 77; exit ;;
+  "snapshot restore "*) echo "$*" >> "$WRLOG"; [ -z "${FAKE_RESTORE_SAYS:-}" ] || echo "$FAKE_RESTORE_SAYS" >&2; exit "${FAKE_RESTORE_RC:-0}" ;;
+  "start work") [ -z "${FAKE_START_SAYS:-}" ] || { echo "$FAKE_START_SAYS" >&2; exit 1; } ;;
   "project get-current") echo user-1000; exit ;;
-  "project get user-1000 restricted") echo "${FAKE_RESTRICTED:-false}"; exit ;;
-  "config set "*volatile.uuid*) [ -z "${FAKE_RESTRICTED:-}" ] || { echo "Error: forbidden" >&2; exit 1; } ;;
-  "exec work -- sh -c"*systemd-machine-id-setup*) echo "new machine-id" >> "$WRLOG"; echo ok; exit ;;
+  "config show work/s1") printf 'config:\n  volatile.eth0.hwaddr: %s\ndevices:\n  eth0:\n    ipv4.address: %s\n    type: nic\n' "${FAKE_MAC:-10:66:6a:00:00:01}" "${FAKE_IP:-none}"; exit ;;
+  "list --all-projects "*)
+    [ "${FAKE_ALL:-}" != ERR ] || { echo "Error: no answer" >&2; exit 1; }
+    echo x >> "$WRLOG.lists"; echo "user-1000,work,10:66:6a:00:00:01,"; echo "${FAKE_ALL:-}"
+    [ "$(grep -c x "$WRLOG.lists")" -lt 2 ] || echo "${FAKE_ALL_LATER:-}"; exit ;;
+  "config set "*volatile*) echo "Error: forbidden" >&2; exit 1 ;;
 esac
 exec "$WRDIR/incus" "$@"
 SHIM
 mkdir "$WRDIR/again"; mv "$WRDIR/restore" "$WRDIR/again/incus"; chmod +x "$WRDIR/again/incus"
 # shellcheck disable=SC2317,SC2329  # check calls it
-again() { started PATH="$WRDIR/again:$WRDIR:$PATH" WRDIR="$WRDIR" "$@" -- restore work s1 --force; }
+again() { rm -f "$WRDIR/log.lists"; started PATH="$WRDIR/again:$WRDIR:$PATH" WRDIR="$WRDIR" "$@" -- restore work s1 --force; }
 check "restore: a running box notes when it was started (#349)" 0 "restored work" again
 check "restore: ...before Incus is asked (#349)" 0 "" awk '/^config set work user.box.restoring=2026\/12\/29 04:31 UTC/ { n = NR } /^snapshot restore/ { r = NR } END { exit !(n && r && n < r) }' "$WRDIR/log"
 check "restore: ...and is not started by box: Incus does that (#349)" 1 "" grep '^start ' "$WRDIR/log"
@@ -3915,21 +3914,29 @@ check "restore: a box that was started since, and stopped, stays so (#349)" 0 "b
 check "restore: ...really (#349)" 1 "" grep '^start ' "$WRDIR/log"
 check "restore: one that fails while the box runs on takes its note back (#349)" 1 "" again FAKE_RESTORE_RC=1
 check "restore: ...really (#349)" 0 "" grep -q '^config unset work user.box.restoring' "$WRDIR/log"
-# A snapshot that came with an import or a clone has the addresses of its source (#359).
-foreign() { grep -xE 'stop .*|start .*|restart .*|snapshot restore .*|new machine-id|config set work user.box.id=.*' "$WRDIR/log" | paste -sd'|'; }
-OWN_ID="config set work user.box.id=mine volatile.eth0.hwaddr=10:66:6a:00:00:01 volatile.vsock_id=77"
-check "restore: a snapshot of another box, on a running one (#359)" 0 "work is started to get its own identity again" again FAKE_THEIRS=src
-check "restore: ...is stopped first, and gets its own addresses before the start (#359)" 0 "" \
-  test "$(foreign)" = "stop -f work|snapshot restore work s1|$OWN_ID volatile.uuid=u-1 volatile.uuid.generation=u-1|start work|new machine-id|restart -f work"
-check "restore: ...for a granted user, without what Incus forbids them (#359)" 0 "restored work" again FAKE_THEIRS=src FAKE_RESTRICTED=true
-check "restore: ...with their address too (#359)" 0 "" \
-  test "$(foreign)" = "stop -f work|snapshot restore work s1|$OWN_ID|start work|new machine-id|restart -f work"
-check "restore: ...one that was stopped is stopped again (#359)" 0 "box: work is stopped. To start it: box start work" again FAKE_THEIRS=src FAKE_STATE=STOPPED FAKE_AGENT_AFTER=1
-check "restore: ...really (#359)" 0 "restart -f work|stop -f work" foreign
-check "restore: ...one that fails lets the box run on (#359)" 1 "" again FAKE_THEIRS=src FAKE_RESTORE_RC=1
-check "restore: ...really (#359)" 0 "" test "$(foreign)" = "stop -f work|snapshot restore work s1|start work"
-check "restore: a snapshot of its own changes no address (#359)" 0 "restored work" again
-check "restore: ...really (#359)" 0 "" test "$(foreign)" = "snapshot restore work s1"
+# A snapshot that came with an import or a clone has the address of its source (#359). The
+# stub refuses every volatile key, as Incus does some in a granted user's project.
+# shellcheck disable=SC2329  # check calls it
+acted() { grep -E '^(snapshot restore|start|stop|restart|config set|exec) ' "$WRDIR/log"; }
+SRC=10:66:6a:00:00:07
+check "restore: a snapshot with the address of another box is refused (#359)" 1 "src (project default) has the network address $SRC, and 's1' would bring it back to work." again FAKE_MAC=$SRC FAKE_ALL="default,src,$SRC,"
+check "restore: ...nothing is changed (#359)" 1 "" acted
+check "restore: ...and the way out is said (#359)" 1 "box new --name <new> --from work/s1" again FAKE_MAC=$SRC FAKE_ALL="user-1000,src,$SRC,"
+check "restore: ...so too with a fixed address (#359)" 1 "src (project default) has the network address 10.88.0.50" again FAKE_IP=10.88.0.50 FAKE_ALL="default,src,$SRC,10.88.0.50"
+check "restore: ...nothing is changed then (#359)" 1 "" acted
+check "restore: ...also when another box gets it while the question stands (#359)" 1 "src (project default) has the network address" again FAKE_MAC=$SRC FAKE_ALL="" FAKE_ALL_LATER="default,src,$SRC,"
+check "restore: ...nothing is changed there (#359)" 1 "" acted
+check "restore: nobody has that address: Incus restores, and box adds nothing (#359)" 0 "restored work" again FAKE_MAC=$SRC FAKE_ALL="default,src,10:66:6a:00:00:08,"
+check "restore: ...really (#359)" 0 "2" grep -cE '^(snapshot restore work s1|config set work user.box.restoring=.*)$' "$WRDIR/log"
+check "restore: ...no start, no stop (#359)" 1 "" grep -E '^(start|stop|restart|exec) |^config set .*volatile' "$WRDIR/log"
+check "restore: a box's own address is no other's (#359)" 0 "restored work" again FAKE_IP=10.88.0.50 FAKE_ALL="user-1000,work,10:66:6a:00:00:01,10.88.0.50"
+check "restore: a list that cannot be read is no 'nobody' (#359)" 1 "Nothing was changed" again FAKE_ALL=ERR
+check "restore: ...really (#359)" 1 "" acted
+NIC='Error: Failed start validation for device "eth0": MAC address "10:66:6a:00:00:07" already defined on another NIC'
+check "restore: a source that a granted user cannot see is named as the reason (#359)" 1 "a box that runs on this host has the same network address as work" again FAKE_MAC=$SRC FAKE_RESTORE_RC=1 FAKE_RESTORE_SAYS="$NIC"
+check "restore: ...with the way out (#359)" 1 "A new box gets an address of its own: box new --name <new> --from work/s1" again FAKE_MAC=$SRC FAKE_RESTORE_RC=1 FAKE_RESTORE_SAYS="$NIC"
+check "start: ...and at a later start (#359)" 1 "A new box gets an address of its own: box new --name <new> --from work" \
+  started PATH="$WRDIR/again:$WRDIR:$PATH" WRDIR="$WRDIR" FAKE_STATE=STOPPED FAKE_START_SAYS="$NIC" -- start work
 rm -rf "$WRDIR"
 
 # --- a stop that the guest can hear, and nobody else's stdin (#338) -----------
@@ -6337,8 +6344,8 @@ snapshot_leaves_id_alone() {
 }
 check "snapshot: leaves the id alone — a snapshot is the same box (#181)" 0 "" \
   snapshot_leaves_id_alone
-# 'restore' is a table row straight to 'incus snapshot restore'. It writes the id only
-# after a snapshot of another box, whose id Incus puts on this one (#359).
+# 'restore' is a table row straight to 'incus snapshot restore', so there is no
+# function to inspect: what proves it is that the row has no re-stamp in it.
 check "restore: is a passthrough row, so it cannot rewrite the id (#181)" 0 "" \
   bash -c 'grep -F "\"restore^" "'"$ROOT"'/bin/box" | grep -qv "user.box.id"'
 

@@ -723,9 +723,11 @@ card than the box now, or none, box refuses and says what to do.
 
 A box minted with --from has no 'pristine' of its own, because a clone has no
 pristine moment to capture. It may have inherited its source's. A snapshot that
-came with a clone or an import has the network identity of the other box. The
-box keeps its own over the restore: it is started to get its own machine-id
-again, also with --no-wait, and stopped after that if it was stopped before.
+came with a clone or an import has the network address and id of the other box,
+and a restore brings them back. So it is refused while a box that you can see has
+that address. Clone the snapshot instead, which gets its own:
+
+  box new --name fresh --from feature/pristine
 
 Refused when the box has other extra disks now than in the snapshot: Incus would
 change who has them. box says which to give or take first.
@@ -3135,9 +3137,9 @@ cmd_new() {
     # carries no snapshot list, so that clone starts with none. Both are
     # honest; neither is invented. But an inherited one is for cloning, not for
     # restoring here (#311): Incus restores the instance's whole config with the
-    # disk, so the clone would take its source's MAC, volatile.uuid and box id,
-    # and does not start while the source is there. Cloning the inherited
-    # snapshot gives the same disk with all of that new.
+    # disk, so the clone would take its source's MAC and box id. 'box restore'
+    # refuses that while the source is there. Cloning the inherited snapshot gives
+    # the same disk with all of that new.
     #
     # Say which of the two this clone got, rather than leaving the operator to
     # run 'box info' to find out.
@@ -3150,7 +3152,7 @@ cmd_new() {
     local snaps; snaps="$(bounded 60 incus snapshot list "$instance" --format csv 2>/dev/null || true)"
     if grep -q '^pristine,' <<<"$snaps"; then
       echo "box: it inherited the source's snapshots, 'pristine' among them. Clone one rather than"
-      echo "box: restoring it here, where it would bring the source's network identity along:"
+      echo "box: restoring it here, where it would bring the source's network address along:"
       echo "box:   box new --name <new> --from $name/pristine$at_remote"
     else
       echo "box: no 'pristine' mark here — a clone has no pristine moment to capture, and box"
@@ -5280,45 +5282,10 @@ restore_note() {
   if [[ "$row" != STOPPED,* ]]; then bounded 60 incus config set "$inst" user.box.restoring="${row#*,}" </dev/null || true
   elif [ "$(box_cfg "$inst" user.box.restoring)" = "${row#*,}" ]; then restore_again=1; fi
 }
-# A snapshot that came along with an import or a clone is of another box (#359): with its MAC
-# address Incus does not start this one beside it, and with its machine-id this one gets its
-# DHCP lease. So the box keeps what it has. The id tells: a box's own snapshots have it too.
-own=()   # what to set again after the restore; empty for a snapshot of its own
-restore_own_note() {
-  local theirs mac uuid vsock
-  made_id="$(bounded 60 incus config get "$inst" user.box.id </dev/null)" \
-    && theirs="$(bounded 60 incus config get "$inst/${args[1]}" user.box.id </dev/null)" || exit 1
-  [ "$made_id" != "$theirs" ] || return 0
-  mac="$(bounded 60 incus config get "$inst" volatile.eth0.hwaddr </dev/null)" || exit 1
-  own=(user.box.id="$made_id" volatile.eth0.hwaddr="$mac")
-  vsock="$(bounded 60 incus config get "$inst" volatile.vsock_id </dev/null)" || exit 1   # a VM's
-  [ -z "$vsock" ] || own+=(volatile.vsock_id="$vsock")
-  if ! in_restricted; then
-    uuid="$(bounded 60 incus config get "$inst" volatile.uuid </dev/null)" || exit 1
-    own+=(volatile.uuid="$uuid" volatile.uuid.generation="$uuid")
-  fi
-  # Incus would start a running one before it has them.
-  if instance_is_running "$inst"; then restore_again=1; bounded 600 incus stop -f "$inst" </dev/null || exit 1; fi
-}
-restore_own() {
-  bounded 60 incus config set "$inst" "${own[@]}" </dev/null \
-    || die "${args[0]} is restored, but still has the network address of the box that '${args[1]}' was made of. Make a new box of it instead: box new --name <new> --from ${args[0]}/${args[1]}$at_remote"
-  echo "box: '${args[1]}' was made of another box, so ${args[0]} is started to get its own identity again"
-  gpu_ready "$inst" || exit 1
-  bounded 600 incus start "$inst" </dev/null || exit 1
-  wait_agent "$inst"
-  reset_identity "$inst"
-  [ -z "$restore_again" ] || return 0
-  bounded 60 incus exec "$inst" -- sync </dev/null >/dev/null 2>&1 || true   # nobody has worked in it yet
-  bounded 600 incus stop -f "$inst" </dev/null || exit 1
-}
 restore_failed() {   # one that ended while the box runs on needs no note
   [ "$(exact_state "$inst")" != RUNNING ] || bounded 60 incus config unset "$inst" user.box.restoring </dev/null >/dev/null 2>&1 || true
-  # box stopped it, for a snapshot of another box.
-  if [ "${#own[@]}" -gt 0 ] && [ -n "$restore_again" ]; then bounded 600 incus start "$inst" </dev/null || true; fi
 }
 restore_start() {
-  if [ "${#own[@]}" -gt 0 ]; then restore_own; restore_again=""; fi
   if [ -n "$restore_again" ]; then
     echo "box: ${args[0]} ran before a restore that was cut off, so it is started"
     gpu_ready "$inst" || exit 1
@@ -5538,6 +5505,33 @@ extra_disks() {
     { split($2, a, "/") } a[1] != "expanded_devices" { next }
     { if (!(a[2] in seen)) { seen[a[2]] = 1; dev[++n] = a[2] }; v[a[2], a[3]] = $3 }
     END { for (i = 1; i <= n; i++) { d = dev[i]; if (v[d, "type"] == "disk" && v[d, "pool"] != "" && v[d, "source"] != "") print d, v[d, "pool"], v[d, "source"] } }' <<<"$raw"
+}
+
+# A snapshot that came with a clone or an import has the network address of its source, and
+# Incus puts that back, but does not start a box while another runs with it (#359). Only
+# where the source is gone may this box take its place. A granted user does not see
+# everybody's boxes: address_hint.
+refuse_taken_address() {   # $1 = the box, $2 = the snapshot
+  local config all has other
+  config="$(bounded 60 incus config show "$inst/$2" </dev/null)" || die "could not read snapshot '$2', incus said why above"
+  has="$(awk '
+    /^[^ ]/ { part = $1; next } /^  [^ ]/ { dev = $1 }
+    part == "config:" && /^  volatile\.eth0\.hwaddr: / { mac = $2 }
+    part == "devices:" && dev == "eth0:" && /^    ipv4\.address: / && $2 != "none" { ip = $2 }
+    END { gsub(/"/, "", mac); gsub(/"/, "", ip); print mac "," ip }' <<<"$config")"
+  all="$(bounded 60 incus list ${remote:+"$remote"} --all-projects --format csv --columns e,n,volatile.eth0.hwaddr,devices:eth0.ipv4.address </dev/null)" \
+    || die "could not read which addresses the boxes have, incus said why above. Nothing was changed"
+  other="$(awk -F, -v me="$(client_project),${inst#"$remote"}" -v has="$has" '
+    BEGIN { split(has, want) }
+    $1 "," $2 == me { for (i in want) if (want[i] == $(i + 2)) want[i] = ""; next }   # it has that one already
+    { row[++n] = $0 }
+    END { for (j = 1; j <= n; j++) { split(row[j], r); for (i = 1; i <= 2; i++) if (want[i] != "" && want[i] == r[i + 2]) {
+      print r[2] " (project " r[1] ") has the network address " want[i]; exit } } }' <<<"$all")"
+  [ -z "$other" ] || die "$other, and '$2' would bring it back to $1. The two could not run at once, so nothing was changed. Make a new box of the snapshot: box new --name <new> --from $1/$2$at_remote"
+}
+address_hint() {   # address_hint <box>[/<snapshot>] <what Incus said>
+  case "$2" in *"already defined on another NIC"*) ;; *) return 0 ;; esac
+  echo "box: a box that runs on this host has the same network address as ${1%%/*}, so ${1%%/*} does not start. One of the two was restored to a snapshot that came with a clone or an import. A new box gets an address of its own: box new --name <new> --from $1$at_remote" >&2
 }
 
 # Incus restores the devices with the box, so a disk given or taken since would change
@@ -6148,6 +6142,7 @@ if [ "$cmd" = restore ]; then
   rc=0; same_card "${args[0]}" "${args[1]}" || rc=1
   refuse_other_disks "${args[0]}" "${args[1]}"
   [ "$rc" -eq 0 ] || exit 1
+  refuse_taken_address "${args[0]}" "${args[1]}"
 fi
 # The prompt comes from the ROW, never from here. A shared string can only be
 # right for one verb, and it was rm's — which is why 'restore' could not be
@@ -6210,7 +6205,7 @@ case "$action" in
         # The question may have stood for long, and a disk gone to another box meanwhile (#357).
         disk_remote="$remote"; disk_lock || exit 1
         same_box "$([ -z "$asked_about" ] || exact_list "$inst" n,volatile.uuid)"
-        refuse_other_disks "${args[0]}" "${args[1]}"; restore_note; restore_own_note ;; esac
+        refuse_other_disks "${args[0]}" "${args[1]}"; refuse_taken_address "${args[0]}" "${args[1]}"; restore_note ;; esac
       case "$sub$force_flag" in stop|restart) wake_for_stop "$inst" ;; esac
       run="$(incus_run)" || run=""
       said="" rc=0
@@ -6218,12 +6213,13 @@ case "$action" in
       # and $force_flag is one word or the empty string (#236 D1)
       # shellcheck disable=SC2086
       case "$cmd" in
-        start|restart) { said="$(incus $sub "$inst" 2>&1 >&3)" || rc=$?; } 3>&1; [ -z "$said" ] || printf '%s\n' "$said" >&2 ;;
+        start|restart|restore) { said="$(incus $sub "$inst" "${args[@]:1}" 2>&1 >&3)" || rc=$?; } 3>&1; [ -z "$said" ] || printf '%s\n' "$said" >&2 ;;
         *) incus $sub $force_flag "$inst" "${args[@]:1}" || rc=$? ;;
       esac
       [ "$rc" -eq 0 ] || {
         case "$cmd" in start|restart) ! incus_stayed "$run" || disk_full_hint "${args[0]}" "$said" ;; esac
         case "$cmd" in down|start|restart) say_error "${args[0]}" ;; restore) restore_failed ;; esac
+        address_hint "${args[0]}${args[1]:+/${args[1]}}" "$said"
         exit "$rc"
       }
       disk_unlock
