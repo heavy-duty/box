@@ -3,8 +3,8 @@
 # The nightly service and 'now' run the same 'install', each in a unit of systemd: so no
 # lost ssh session cuts apt off halfway, and a stop waits for a running install (#332).
 #
-# 'now' exits 0 when Incus is up to date, 3 when open sessions made it wait (which
-# is no failure for the service), and anything else when the update failed.
+# 'now' exits 0 when Incus is up to date, 3 when open sessions or running tasks made it
+# wait (which is no failure for the service), and anything else when the update failed.
 set -euo pipefail
 export LC_ALL=C   # apt's and systemd's words are read below
 
@@ -72,22 +72,24 @@ show() {
   [ -n "$since" ] || return 0
   days=$(( ($(date +%s) - since) / 86400 ))
   if [ "$days" -ge 7 ]; then
-    echo "problem: Incus $version has waited $days days for a night without an open session"
-    echo "fix: box updates now   (it names the boxes; end their sessions first, or add --force)"
+    echo "problem: Incus $version has waited $days days for a night in which nothing runs in Incus"
+    echo "fix: box updates now   (it names what runs; let that end first, or add --force)"
   fi
 }
 
-# The boxes with an open 'box shell', 'box exec' or console, in every project, one a
-# line. No answer is a failure and not "none".
-sessions() {
+# What a restart of Incus would end, or wait for while no command works: the boxes with
+# an open 'box shell', 'box exec' or console, and the tasks, an export say (#350). In
+# every project, one a line. No answer is a failure and not "none".
+running() {
   local ops
   ops="$(timeout -k 5 60 incus operation list local: --all-projects --format yaml </dev/null)" || return 1
   # By indentation: what stands under metadata, the session's own command, is deeper.
   awk '
-    function done() { if (open && live) print name; open = live = 0; name = "a box that Incus does not name" }
+    function done() { if (live && !token) print open ? (name == "" ? "a box that Incus does not name" : name) : (name == "" ? "" : name ": ") what; open = live = token = 0; name = "" }
     /^- /                { done() }
     /^(- |  )[a-z_]+:/   { part = substr($0, 3); sub(/:.*/, "", part) }
-    /^(- |  )description: (Executing command|Showing console)$/ { open = 1 }
+    /^(- |  )class: token$/ { token = 1 }   # one to join with can wait for days
+    /^(- |  )description: /  { what = $0; sub(/^..description: /, "", what); open = what ~ /^(Executing command|Showing console)$/ }
     /^(- |  )status: (Running|Pending)$/ { live = 1 }
     part == "resources" && /- \/1.0\/instances\// {
       name = $0; sub(/.*\/instances\//, "", name)
@@ -164,27 +166,27 @@ install() {
     echo "Incus $new is the newest build."
   else
     new="$(sed -nE 's/^(Inst|Conf) incus (\[[^]]*\] )?\(([^ )]+).*/\3/p' <<<"$plan" | head -n 1)"
-    # Before the look at the sessions, so that little time is between that and the install.
+    # Before the look at what runs, so that little time is between that and the install.
     apt_incus --download-only
     if [ -z "$force" ]; then
       # Up to 20 seconds, for box's own short calls look the same as a session.
       for try in 1 2 3 4 5; do
         [ "$try" = 1 ] || sleep 5
-        open="$(sessions)" || die "Incus does not say which sessions are open, so $new was not installed. --force installs without asking"
+        open="$(running)" || die "Incus does not say what runs, so $new was not installed. --force installs without asking"
         [ -n "$open" ] || break
       done
       if [ -n "$open" ]; then
-        how="waited, a session was open"
-        [ "$source" -eq 0 ] || how="failed to read a package source (Incus $new waits, a session was open)"
-        { echo "box updates: Incus $new waits. Its install would end the open sessions of:"
+        how="waited, something ran in Incus"
+        [ "$source" -eq 0 ] || how="failed to read a package source (Incus $new waits, something ran in it)"
+        { echo "box updates: Incus $new waits. Its install would end these sessions and tasks:"
           echo "  ${open//$'\n'/$'\n'  }"
-          echo "The first night without a session installs it. At once, whatever is open: box updates now --force"; } >&2
+          echo "The first night without any installs it. At once, whatever runs: box updates now --force"; } >&2
         exit 3
       fi
     fi
     installing=1; apt_incus
     # The package's scripts do not say when the daemon stayed down.
-    [ -n "$stopping" ] || sessions >/dev/null || die "Incus $new is installed, but does not answer. See: journalctl -u incus"
+    [ -n "$stopping" ] || running >/dev/null || die "Incus $new is installed, but does not answer. See: journalctl -u incus"
     how="installed $new"; echo "Incus $new is installed."
   fi
   if [ "$source" -ne 0 ]; then

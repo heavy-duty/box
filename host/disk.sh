@@ -65,20 +65,31 @@ disk_uncounted() {
 # Everything the sums need, in disk_raw. 'all' reads every snapshot; without it only
 # those in projects with a limit, which the sums need too.
 disk_load() {   # disk_load [all]
-  local pools projects instances p l d want one
+  local pools projects instances p l d want one status why
   disk_raw=""
   pools="$(disk_get "/1.0/storage-pools?recursion=1" pool)" || return 1
   projects="$(disk_get "/1.0/projects?recursion=1" project)" || return 1
   instances="$(disk_get "/1.0/instances?recursion=1&all-projects=true" inst)" || return 1
   disk_raw="$pools"$'\n'"$projects"$'\n'"$instances"
   disk_admin=0; if grep -qE $'^project\t[0-9]+/name\tdefault$' <<<"$projects"; then disk_admin=1; fi
-  while IFS=$'\t' read -r _ _ p; do
+  # A pool without figures stops nothing on the others, and is noted with the reason.
+  while IFS=$'\t' read -r p status; do
     [ -n "$p" ] || continue
-    # One pool that does not answer, a disk that is gone say, stops nothing on the others.
-    one="$(disk_get "/1.0/storage-pools/$p/volumes?recursion=2&all-projects=true" "vol:$p" && disk_get "/1.0/storage-pools/$p/resources" "space:$p")" \
-      || { echo "box: pool '$p' does not answer, so it is left out" >&2; continue; }
+    why=""
+    # Incus answers for such a pool too, with the figures of the host's own disk.
+    if [ "$status" = Unavailable ]; then why="is not available: Incus does not find its file or its disk"
+    else
+      # Incus fails the whole list when a box in it is deleted meanwhile (#350). One in
+      # four did, with two deletions a second; nothing else is worth another try.
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if one="$({ disk_get "/1.0/storage-pools/$p/volumes?recursion=2&all-projects=true" "vol:$p" && disk_get "/1.0/storage-pools/$p/resources" "space:$p"; } 2>&1)"; then why=""; break; fi
+        one="${one##*$'\n'}"; why="gives no figures: ${one:-Incus does not answer}"
+        [[ "$one" == *"not found"* ]] || break
+      done
+    fi
+    if [ -n "$why" ]; then one="away"$'\t'"$p"$'\t'"${why//[$'\t\n']/ }"; fi
     disk_raw+=$'\n'"$one"
-  done < <(awk -F'\t' '$1 == "pool" && $2 ~ /^[0-9]+\/name$/' <<<"$disk_raw")
+  done < <(awk -F'\t' '$1 == "pool" { split($2, a, "/"); if (a[2] == "name") n[a[1]] = $3; if (a[2] == "status") s[a[1]] = $3 } END { for (i in n) print n[i] "\t" s[i] }' <<<"$disk_raw")
   while IFS= read -r l; do
     [ -z "$l" ] || disk_raw+=$'\n'"wrong"$'\t'"$l"$'\t1'
   done <<<"$(disk_uncounted)"
@@ -102,6 +113,7 @@ disk_load() {   # disk_load [all]
 #   snap  <pool> <project> <box> <name> <created> <only its own>
 #   grant <pool> <project> <limit> <what it may still take>
 #   pool  <pool> <driver> <total> <used> <free> <promised or ?> <reserve> <can> <shared> <disks without limit> <1: btrfs has lost count>
+#   away  <pool> <why there are no figures: it is in no other line then>
 #   left  <pool> <what disk_project may still take; below 0 when it is over>
 #   wall  <pool> <limit for the default project>
 # $1, '<project>/<box>', is about to be cloned, or with $2 a snapshot is made of it:
@@ -123,6 +135,7 @@ disk_sums() {
     }
     { split($2, a, "/"); i = a[1]; v = $3 }
     $1 == "wrong" { wrong[$2] = 1 }
+    $1 == "away" { away[$2] = v }
     $1 == "pool" { if (a[2] == "name") { pool[++np] = v; pi[i] = v }; if (a[2] == "driver") drv[i] = v }
     $1 == "project" {
       if (a[2] == "name") { proj[++ng] = v; gi[i] = v }
@@ -188,9 +201,10 @@ disk_sums() {
         }
       }
       for (n = 1; n <= np; n++) {
-        p = pool[n]; if (!((p, "total") in space)) continue
+        p = pool[n]
         # Closed to this user. Incus hides it only from a question that names a project.
         if (!admin && ((only != "" && index(only, "," p ",") == 0) || ((me, p) in pl && pl[me, p] == 0))) continue
+        if (!((p, "total") in space)) { print "away", p, p in away ? away[p] : "gives no figures"; continue }
         total = space[p, "total"]; used = space[p, "used"]
         # Images, metadata and what btrfs sets aside for it. A dir pool shares the file
         # system of the host, and so its reserve.
@@ -217,6 +231,9 @@ disk_sums() {
 }
 
 disk_of() { awk -F'\t' -v k="$1" -v p="$2" -v n="$3" '$1 == k && $2 == p { print $n; exit }' <<<"$disk_facts"; }
+
+# The reason, as a sentence, when a pool has no figures; false when it has.
+disk_away() { local why; why="$(disk_of away "$1" 3)"; [ -n "$why" ] && echo "pool '$1' $why"; }
 
 # --- what is said about it ----------------------------------------------------
 
@@ -251,6 +268,7 @@ disk_verdict() {
     [ "$open" -eq 0 ] || echo "note pool $p has $open disk(s) without a limit, so more can be used than is promised"
     [ "$lost" -eq 0 ] || echo "note $(disk_lost_count "$p")"
   done < <(grep '^pool' <<<"$disk_facts")
+  awk -F'\t' '$1 == "away" { print "bad pool " $2 " " $3 ". What is on it is not in these figures, and nothing new is made there" }' <<<"$disk_facts"
   awk -F'\t' '$1 == "disk" && $9 == "root" && $6 == "error" {
     print "note " $4 " is in state ERROR: the VM is paused after an error, most often because its pool or its host is full. Make room, then: " ($3 == "default" ? "box incus " $4 " -- resume {}" : "incus resume --project " $3 " " $4) }' <<<"$disk_facts"
   if [ "$disk_admin" -eq 1 ] && [ -z "$disk_remote" ]; then disk_host_short | sed 's/^/note /'; fi
@@ -286,22 +304,37 @@ disk_access() {
 # Two commands that make something at once, and plain incus, are Incus's to judge: it
 # checks the limits of a project in the transaction that makes the disk. The default
 # project's limits are set to what the sums allow, before anything is made. Not with a
-# value for limits.disk itself, which only has to be there: it counts images.
+# value for limits.disk itself, which only has to be there: it counts images. A pool
+# without figures keeps the limit that it has (#350).
 disk_wall() {   # with disk_facts; the reason on stderr when Incus does not take it
   local have want
   have="$(incus project show "${disk_remote}default" </dev/null)" || return 1
-  want="$(awk -F'\t' '$1 == "wall" { w = w "\n  limits.disk.pool." $2 ": \"" $3 "\"" } $1 == "pool" { t += $4 } END { printf "  limits.disk: \"%.0f\"%s", t, w }' <<<"$disk_facts")"
+  want="$({ printf '%s\n' "$disk_facts"; sed -n 's/^  limits\.disk\.pool\.\([^:]*\): "*\([^"]*\)"*$/has\t\1\t\2/p' <<<"$have"; } | awk -F'\t' '
+    $1 == "away" { away[$2] = 1 } $1 == "pool" { t += $4 }
+    $1 == "wall" || ($1 == "has" && $2 in away) { w = w "\n  limits.disk.pool." $2 ": \"" $3 "\"" } $1 == "has" && $2 in away { t += $3 }
+    END { printf "  limits.disk: \"%.0f\"%s", t, w }')"
   incus project edit "${disk_remote}default" <<<"$(W="$want" awk '/^  limits\.disk[.:]/ { next } { print } /^config:/ { print ENVIRON["W"] }' <<<"$have")"
 }
 
 # Held from the reading of the numbers to the change that rests on them, so that no
 # second box sets the wall from older ones. Only admins of this host can open the file;
-# the limit of a granted user is set by the grant and stays.
-disk_lock() {
+# the limit of a granted user is set by the grant and stays. The file has the process
+# that holds it: the kernel names only the 'flock' that took it, which is gone.
+disk_holder() {
+  local pid stat who args
+  read -r pid <"$DISK_LOCK" || true
+  read -r stat who args < <(ps -o stat=,user=,args= -p "${pid:-0}" 2>/dev/null) || { echo "it does not say which"; return 0; }
+  echo "process $pid, $who $args$(case "$stat" in T*) echo ". It is stopped (^Z): 'fg' in its terminal lets it go on, and sudo kill -9 $pid ends it" ;; esac)"
+}
+disk_lock() {   # false, with the reason, when it stays taken
   disk_fd=""
-  [ -z "$disk_remote" ] && [ -r "$DISK_LOCK" ] || return 0
-  exec {disk_fd}<"$DISK_LOCK"
-  flock -n "$disk_fd" || { echo "box: waiting for another box command that makes something" >&2; flock "$disk_fd"; }
+  [ -z "$disk_remote" ] && [ -w "$DISK_LOCK" ] || return 0
+  exec {disk_fd}<>"$DISK_LOCK"
+  if ! flock -n "$disk_fd"; then
+    echo "box: waiting for another box command that makes something, 10 minutes at most: $(disk_holder)" >&2
+    flock -w 600 "$disk_fd" || { disk_unlock; echo "box: it did not end in 10 minutes, so nothing was made: $(disk_holder)" >&2; return 1; }
+  fi
+  echo "$$" >"$DISK_LOCK"
 }
 disk_unlock() { [ -z "${disk_fd:-}" ] || { exec {disk_fd}<&-; disk_fd=""; }; }
 

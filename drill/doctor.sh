@@ -719,7 +719,11 @@ if [ -n "$POOL_SHOW" ]; then
     disk_facts="$(disk_sums "")"; disk_bad=$bad
     while read -r kind text; do
       case "$kind" in
-        bad) no "$text"; inf "new space is refused until that is less. Who holds it:  box disk" ;;
+        bad) no "$text"
+          case "$text" in
+            *"is promised") inf "new space is refused until that is less. Who holds it:  box disk" ;;
+            *"not available"*) inf "fix:  bring its file or its disk back. Incus looks for it once a minute" ;;
+          esac ;;
         note) inf "warning: $text. See:  box disk" ;;
       esac
     done <<<"$(disk_verdict)"
@@ -854,7 +858,8 @@ if [ -n "$grants" ]; then
         | awk -F'|' 'NF>3 && $2 ~ /[A-Z]/ { gsub(/^ +| +$/,"",$2); gsub(/^ +| +$/,"",$3); gsub(/^ +| +$/,"",$4); if ($2 != "RESOURCE") printf "%s: %s used of %s\n", tolower($2), $4, $3 }')
     fi
     if [ -n "$g_pool" ]; then
-      if pinfo="$(incus storage info "$g_pool" 2>/dev/null)"; then
+      if away="$(disk_away "$g_pool")"; then inf "  $away"
+      elif pinfo="$(incus storage info "$g_pool" 2>/dev/null)"; then
         used="$(awk -F': ' '/space used:/{print $2; exit}' <<<"$pinfo")"
         total="$(awk -F': ' '/total space:/{print $2; exit}' <<<"$pinfo")"
         inf "  pool: $g_pool — ${used:-?} of ${total:-?} used"

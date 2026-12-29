@@ -116,8 +116,9 @@ changes anything: box does not migrate a host, so recreate it.
 From then on the host updates Incus by itself. `box-incus-update.timer` runs
 once a day, between 05:00 and 06:00 (within an hour of the next boot if the host was off then), and installs the newest 7.0 build in backports,
 Incus's own packages and nothing else. Running boxes keep running through it, but
-an install restarts Incus, and that ends every open `box shell` and `box exec`. So
-a new build waits for the first night on which none is open, in any project
+an install restarts Incus, and that ends every open `box shell` and `box exec`, and
+waits minutes for a running export or copy. So a new build waits for the first night
+on which there is none of these, in any project
 ([#323](https://github.com/heavy-duty/box/issues/323)). For the half minute or so of
 the install box can change nothing, and a `box new` may fail.
 
@@ -125,8 +126,8 @@ the install box can change nothing, and a `box new` may fail.
 box updates               # on or off, the last run and how it ended, the build that waits
 box updates off           # no nightly update; stays off after the next box setup-host
 box updates on
-box updates now           # install at once; with a session open: refused, exit 3, the boxes named
-box updates now --force   # install at once and end the sessions
+box updates now           # install at once; with a session open or a task running: refused, exit 3, all named
+box updates now --force   # install at once, whatever runs
 ```
 
 `box doctor` reports an update that failed, and a build that has waited 7 days.

@@ -793,7 +793,7 @@ profile_update default "$(cat "$here/profiles/box-profile.yaml")"
 
 # The limits of the default project (#340). The lock is for all who are in incus-admin.
 # A new file would not be the one that a box command holds just now.
-[ -e "$DISK_LOCK" ] || install -D -m 640 -g incus-admin /dev/null "$DISK_LOCK"
+[ -e "$DISK_LOCK" ] || install -D -m 660 -g incus-admin /dev/null "$DISK_LOCK"
 disk_lock
 if disk_load "" && disk_facts="$(disk_sums "")" && err="$(disk_wall 2>&1)"; then echo "disk: Incus refuses what does not fit on the pools"
 else

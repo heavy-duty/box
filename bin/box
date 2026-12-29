@@ -180,7 +180,7 @@ CMDS=(
   "incus^<box> -- <args...>^box^Escape hatch: run any incus command against a box^fn:cmd_incus^"
   "doctor^[--fix | --pin-dns]^^Is this host fit to mint boxes? Diagnose the daemon, network, DNS, isolation^fn:cmd_doctor^"
   "setup-host^^^One-time host setup: Incus, the boxnet stack, the profile, the firewall^fn:cmd_setup_host^"
-  "updates^[show | on | off | now [--force]]^^Admin: this host's nightly updates of Incus, which wait for open sessions^fn:cmd_updates^"
+  "updates^[show | on | off | now [--force]]^^Admin: this host's nightly updates of Incus, which wait for open sessions and running tasks^fn:cmd_updates^"
   "grant^[--service [--share GROUP|--unshare]] [--disk SIZE] [--pool NAME --pool-size SIZE] [--memory SIZE] [--cpu N] [--instances N] <user>^^Admin: give a host user (or a service, --service) the restricted tier — their own boxes, on the hardened boxnet^fn:cmd_grant^"
   "revoke^<user> [--purge [--purge-pool]] [--force] [--yes]^^Admin: take the restricted tier back (--purge also deletes their boxes)^fn:cmd_revoke^"
   "teardown-host^[--yes]^^Remove the box host stack^fn:cmd_teardown_host^"
@@ -321,7 +321,7 @@ EXIT STATUS
   2  you asked wrong (unknown command, bad flag, destructive act without --force)
   3, 4  'box wait-ready', and the wait of start, restart and restore:
         not ready in time; stopped or failed
-  3     'box updates now' too: a session is open, so the build waits
+  3     'box updates now' too: a session or a task runs, so the build waits
   119   'box exec', 'shell' and 'root': Incus stopped or restarted meanwhile, so
         how the command ended is not known. Otherwise theirs is the command's own
 
@@ -1158,9 +1158,10 @@ EOF
       ;;
     updates) cat <<'EOF'
 This host updates Incus by itself, within 7.0, once a night. Boxes keep running
-through an update, but an install restarts Incus, and that ends every open
-'box shell' and 'box exec'. So a new build waits for the first night on which
-none is open, in any project. One that has waited 7 days is a problem in
+through an update, but an install restarts Incus. That ends every open
+'box shell' and 'box exec', and waits minutes for a running export, import or
+copy. So a new build waits for the first night on which there is none of these,
+in any project. One that has waited 7 days is a problem in
 'box doctor'.
 
   box updates               on or off, the last run and how it ended, and the
@@ -1168,17 +1169,17 @@ none is open, in any project. One that has waited 7 days is a problem in
   box updates off           no nightly update; 'box setup-host' leaves it off
   box updates on            nightly again; a night missed is made up for within
                             the hour
-  box updates now           install at once. With a session open it installs
-                            nothing, names the boxes and exits 3
-  box updates now --force   install at once and end the sessions
+  box updates now           install at once. With a session open or a task
+                            running it installs nothing, names them and exits 3
+  box updates now --force   install at once, whatever runs
 
 'now' goes on when the connection is lost, or after ^C: 'box updates' then says
 how it ended. box itself is not updated by this, nor by 'apt upgrade': run
 install.sh again for that.
 
 'on', 'off' and 'now' need root and ask sudo for it. 'now' also works while the
-nightly update is off. It exits 0 when Incus is up to date, 3 when a session is
-open, and with anything else the update failed.
+nightly update is off. It exits 0 when Incus is up to date, 3 when it waits
+for a session or a task, and with anything else the update failed.
 
 box does not know whether a session works or idles, so it ends none by itself.
 A program that knows stops handing out work, waits for its sessions to end, and
@@ -1193,7 +1194,6 @@ admin's — the full isolation contract (host firewall, DNS isolation, resolver
 pin, port isolation, the box-to-box drop), with no view of anyone else's boxes.
 
 What it converges, idempotently (safe to re-run, and re-run after upgrades):
-  · puts the user in the 'incus' group (not incus-admin — that is the point)
   · creates their user-<uid> project by touching incus-user for them
   · points the project at boxnet and ONLY boxnet — the private incusbr-<uid>
     bridge incus-user auto-creates carries none of box's hardening, so it is
@@ -1201,11 +1201,14 @@ What it converges, idempotently (safe to re-run, and re-run after upgrades):
   · allows snapshots and backups (incus-user blocks both; the clone workflow
     rides snapshots, 'box export' rides backups — #70)
   · installs the box-profile profile into their project
+  · puts the user in the 'incus' group (not incus-admin — that is the point),
+    last: a grant that ends before that gives no access, and the same command
+    finishes it
 
 An incus-admin member is provisioned too, not refused (#99): they are added
 to 'incus' like anyone else — not a new privilege, since incus-admin already
 opens the daemon, but the key to a FILE, because incus-user's socket is group
-'incus' mode 0660 and nothing below can provision them without it. Everything
+'incus' mode 0660. Everything
 else converges, so they finally have a project of their own. What it is not
 is a confinement:
 incus-admin wins at the socket, so the restrictions are a default placement
@@ -5093,7 +5096,7 @@ cmd_incus() {
   warn_isolation "${out[@]}"
   echo "box: incus ${out[*]}" >&2   # no magic: show what runs
   # Incus's limit is from the last time that box made something. Room that came free since counts too (#340).
-  case "${out[*]}" in *size=*) disk_lock; if disk_read 2>/dev/null; then disk_wall 2>/dev/null || true; fi; disk_unlock ;; esac
+  case "${out[*]}" in *size=*) if disk_lock && disk_read 2>/dev/null; then disk_wall 2>/dev/null || true; fi; disk_unlock ;; esac
   incus "${out[@]}"
 }
 
@@ -5113,9 +5116,10 @@ disk_read() {   # disk_read [all]: sets disk_facts
 disk_room() {   # disk_room <pool> <bytes> <what is asked> [<box that is copied or snapshotted> [snapshot]]
   local left err
   disk_remote="$remote"; disk_project="$(client_project)"
-  disk_lock
+  disk_lock || return 1
   disk_load || { echo "box: Incus does not say how much disk there is, so nothing was made — diagnose it: box doctor" >&2; return 1; }
   disk_facts="$(disk_sums "${4:+$disk_project/$4}" "${5:-}")"
+  if err="$(disk_away "$1")"; then echo "box: $err. Nothing was made (see: box disk$at_remote)" >&2; return 1; fi
   left="$(disk_of left "$1" 3)"
   [ -n "$left" ] || { echo "box: there is no pool '$1' here that says how large it is, so nothing was made (see: box disk$at_remote)" >&2; return 1; }
   if [ "$left" -lt "$2" ]; then
@@ -5143,6 +5147,19 @@ disk_room() {   # disk_room <pool> <bytes> <what is asked> [<box that is copied 
 }
 
 disk_root_pool() { local p; p="$(bounded 60 incus profile device get "${remote}box-profile" root pool </dev/null 2>/dev/null)" || p=""; echo "${p:-default}"; }
+# A box on a pool without figures is there, but in none of the sums. False, with the
+# reason (#350).
+disk_box_here() {   # disk_box_here <box>, after disk_read
+  local p why
+  p="$(awk -F'\t' -v g="$disk_project" -v b="$1" '
+    $1 != "inst" { next } { split($2, a, "/"); i = a[1] }
+    a[2] == "name" { name[i] = $3 } a[2] == "project" { proj[i] = $3 }
+    a[2] == "expanded_devices" { v[i, a[3], a[4]] = $3; if (a[4] == "path" && $3 == "/") root[i] = a[3] }
+    END { for (i in root) if (name[i] == b && proj[i] == g) print v[i, root[i], "pool"] }' <<<"$disk_raw")"
+  why="$(disk_away "$p")" || return 0
+  echo "box: $1 is out of reach: $why. Nothing was made (see: box disk$at_remote)" >&2
+  return 1
+}
 VM_STATE=524288000   # what Incus sets aside for a VM beside its disk, unless size.state says else
 
 disk_for_new() {   # disk_for_new <vm|container>
@@ -5154,17 +5171,22 @@ disk_for_new() {   # disk_for_new <vm|container>
 # A clone counts in full: it shares its source's data at first, but can write all of it.
 # From a live box the shared data counts too, until one of the two has rewritten it.
 disk_for_clone() {   # disk_for_clone <box> <snapshot or ''>
-  local want="" p size state
+  local want="" p size state type max from="$1${2:+/$2}"
   disk_read || die "Incus does not say how much disk there is, so nothing was made — diagnose it: box doctor"
-  IFS='|' read -r p size < <(awk -F'\t' -v g="$disk_project" -v b="$1" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" { print $2 "|" $11 }' <<<"$disk_facts") || true
+  disk_box_here "$1" || exit 1
+  IFS='|' read -r p type max < <(awk -F'\t' -v g="$disk_project" -v b="$1" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" { print $2 "|" $12 "|" $11 }' <<<"$disk_facts") || true
   [ -n "$p" ] || die "no such box: $1 (see 'box list$at_remote')"
-  if [ -n "$disk" ]; then
-    want="$(size_bytes "$disk")" || usage_error "not a size for a disk: '$disk' (say 20GiB)"
-    if [ "$(inst_type_of "$(iname_of "$1")")" != container ]; then
-      state="$(size_bytes "$(bounded 60 incus config device get "$(iname_of "$1")" root size.state </dev/null 2>/dev/null)")" || state=$VM_STATE
-      want=$((want + state))
-    fi
-  elif [ "$size" != - ]; then want="$size"
+  # Of the snapshot itself: the box can have another size today (#350).
+  size="$(disk_get "/1.0/instances/$1${2:+/snapshots/$2}?project=$disk_project" -)" || die "Incus does not show $from, and said why above. Nothing was made"
+  size="$(awk -F'\t' '
+    { split($2, a, "/") } a[1] == "expanded_devices" { v[a[2], a[3]] = $3; if (a[3] == "path" && $3 == "/") root = a[2] }
+    END { print v[root, "size"] "|" v[root, "size.state"] }' <<<"$size")"
+  state="${size#*|}"; size="${size%%|*}"
+  [ -z "$disk" ] || size="$disk"
+  if [ -z "$size" ] && [ "$type" = VM ]; then want="$max"   # Incus's own size for it
+  elif want="$(size_bytes "$size")"; then
+    [ "$type" != VM ] || want=$((want + $(size_bytes "$state" || echo "$VM_STATE")))
+  elif [ -n "$disk" ]; then usage_error "not a size for a disk: '$disk' (say 20GiB)"
   else die "$1 has no size, so box cannot say how much a clone may take. Give one: box incus $1$at_remote -- config device set {} root size=20GiB"
   fi
   disk_room "$p" "$want" "$name asks for $(disk_human "$want")" "$([ -n "$2" ] || echo "$1")" || exit 1
@@ -5190,6 +5212,7 @@ disk_for_import() {   # disk_for_import <the file's index.yaml>
 disk_snapshot() {   # disk_snapshot <instance> <label>: takes it, if the pool can hold what it keeps
   local box="${1#"$remote"}" p rc=0
   disk_read || { echo "box: Incus does not say how much disk there is, so no snapshot was made — diagnose it: box doctor" >&2; return 1; }
+  disk_box_here "$box" || return 1
   p="$(awk -F'\t' -v g="$disk_project" -v b="$box" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" { print $2 "\t" $10 }' <<<"$disk_facts")"
   disk_room "${p%%$'\t'*}" 0 "a snapshot keeps all that $box has now$(case "${p#*$'\t'}" in '?'|'') ;; *) echo ", $(disk_human "${p#*$'\t'}")" ;; esac), while $box can write its disk anew" "$box" snapshot || return 1
   bounded 600 incus snapshot create "$1" "$2" </dev/null || rc=$?
@@ -5365,6 +5388,7 @@ disk_give() {
   i="$(resolve_box "$box")"
   if [ -n "$size" ]; then { want="$(size_bytes "$size")" && [ "$want" -gt 0 ]; } || usage_error "not a size for a disk: '$size' (say 100GiB)"; fi
   disk_read || die "the incus daemon is not answering — diagnose it: box doctor"
+  disk_box_here "$box" || exit 1
   type="$(awk -F'\t' -v g="$disk_project" -v b="$box" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" { print $12 }' <<<"$disk_facts")"
   [ -n "$type" ] || die "Incus does not say where $box is. Nothing was changed"
   [ "$type" = VM ] || at=(path="/mnt/$d")
@@ -5415,7 +5439,7 @@ disk_give() {
 disk_take() {
   local d="${args[1]}"
   disk_read || die "the incus daemon is not answering — diagnose it: box doctor"
-  disk_find "$d" || die "there is no disk '$d' (see: box disk$at_remote)"
+  disk_find "$d" || die "there is no disk '$d'$(awk -F'\t' '$1 == "away" { printf ", but pool %s %s", $2, $3 }' <<<"$disk_facts") (see: box disk$at_remote)"
   if [ -z "$d_box" ]; then echo "box: $d is with nobody already"; return 0; fi
   disk_off "$d" "box disk take $d$at_remote"
   echo "box: $d is with nobody now, and keeps its data. To give it: box disk give <box> $d$at_remote. To delete it: box disk rm $d$at_remote"
@@ -5424,7 +5448,7 @@ disk_take() {
 disk_rm() {
   local d="${args[1]}"
   disk_read || die "the incus daemon is not answering — diagnose it: box doctor"
-  disk_find "$d" || die "there is no disk '$d' (see: box disk$at_remote)"
+  disk_find "$d" || die "there is no disk '$d'$(awk -F'\t' '$1 == "away" { printf ", but pool %s %s", $2, $3 }' <<<"$disk_facts") (see: box disk$at_remote)"
   [ -z "$d_box" ] || die "$d_box has $d. Nothing was deleted. First: box disk take $d$at_remote"
   confirm "delete the disk $d ($(disk_human "$d_max") on pool $d_pool) and all its data"
   bounded 600 incus storage volume delete "$remote$d_pool" "$d" </dev/null >/dev/null || die "Incus did not delete $d, and said why above"

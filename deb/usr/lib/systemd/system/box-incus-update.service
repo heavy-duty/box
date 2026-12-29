@@ -8,7 +8,7 @@ StartLimitBurst=4
 
 [Service]
 Type=oneshot
-# The same as 'box updates now' (#323). 3: a session is open, so the build waits
+# The same as 'box updates now' (#323). 3: a session is open or a task runs, so the build waits
 # for another night. That is no failure, and nothing to try again in ten minutes.
 ExecStart=/usr/share/box/host/box-incus-update.sh install
 SuccessExitStatus=3

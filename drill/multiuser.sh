@@ -29,7 +29,7 @@
 #   l. box revoke --purge removes the user's world and touches nobody else's
 #   m. a RAW attach to boxnet (no box-profile profile) keeps every network- and
 #      host-owned control — the scoped guarantee, measured (#75 review)
-#   n. a grant that fails is fail-closed: fresh user backed out (verified),
+#   n. a grant that fails is fail-closed: a fresh user gets no group,
 #      pre-existing member warned loudly, re-run converges (#75 review)
 #   o. an incus-admin-ONLY member is provisioned for real: the group step
 #      opens incus-user's socket, the lazy project appears, and dropping
@@ -748,8 +748,8 @@ U3=boxdrill3; U4=boxdrill4
 BOXROOT="$(dirname "$(dirname "$(readlink -f "$(command -v box)")")")"
 
 # Flavor 1: a FRESH user, fault injected at the LAST mutation (the profile
-# edit) — so the backout runs after every earlier mutation has landed. The
-# contract: nonzero exit, the group's absence VERIFIED, and a clean re-run
+# edit), after every earlier one has landed. The contract: nonzero exit, no
+# group, which comes last (#350), and a clean re-run
 # converges the partial state (which is what makes re-run-to-repair real).
 useradd -m -s /bin/bash "$U3" 2>/dev/null
 badroot="$(mktemp -d)"
@@ -758,14 +758,14 @@ echo 'devices: {' > "$badroot/profiles/box-profile.yaml"   # yaml that cannot lo
 out="$(bash "$badroot/host/grant-user.sh" "$U3" "${SHARE[@]}" 2>&1)"; rc=$?
 rm -rf "$badroot"
 if [ "$rc" -ne 0 ] && ! id -nG "$U3" | tr ' ' '\n' | grep -qx incus; then
-  ok "(n) fresh-user grant failed at the last mutation → backed out, group absence verified (rc=$rc)"
+  ok "(n) fresh-user grant failed at the last mutation → the user is not in the group (rc=$rc)"
 else
   no "(n) injected failure: rc=$rc, in-group=$(id -nG "$U3" | tr ' ' '\n' | grep -cx incus) — not fail-closed:"
   printf '%s\n' "$out" | tail -3 | sed 's/^/        /'
 fi
-printf '%s' "$out" | grep -q "verified against the group database" \
-  && ok "(n) the backout message claims only what it verified" \
-  || no "(n) the backout message is not the verified one"
+printf '%s' "$out" | grep -q "gave them no access" \
+  && ok "(n) ...and is told that this gave no access" \
+  || no "(n) the message does not say that this gave no access"
 box grant "$U3" "${SHARE[@]}" >/dev/null 2>&1 \
   && ok "(n) a clean re-run converges the partial state left by the failure" \
   || no "(n) re-run after injected failure did NOT converge"
@@ -805,7 +805,7 @@ else
   no "(n) could not stage the private-bridge blocker — the blocked-narrowing contract went unmeasured:"
   printf '%s\n' "$stage" | tail -3 | sed 's/^/        /'
 fi
-aud "n. fail-closed injections: fresh-user backout verified; pre-existing member warned, not stripped; re-runs converge"
+aud "n. fail-closed injections: a fresh user gets no group; pre-existing member warned, not stripped; re-runs converge"
 
 phase "o. an incus-admin-ONLY member — #99's canonical user, on real Incus"
 # The case the shim suite structurally cannot reach: the fake 'incus' in

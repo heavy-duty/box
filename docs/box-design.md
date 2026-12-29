@@ -374,9 +374,9 @@ command). `--purge` terminates those sessions *first* — a stale-group process
 could otherwise touch incus-user after the purge and lazily recreate the
 project with stock, unhardened defaults, undoing the grant's whole point —
 then deletes their world (boxes, images, project, private bridge, trust-store
-certificate) and asserts the absence afterwards. A failed `grant` backs its
-own group-add out on exit for the same reason: no half-granted user holding
-an un-narrowed socket.
+certificate) and asserts the absence afterwards. `grant` adds the
+group last for the same reason (#350): a run that ends anywhere before, by `kill -9`
+or a power cut too, leaves no user holding an un-narrowed socket.
 
 ## box is a Debian package (#332)
 

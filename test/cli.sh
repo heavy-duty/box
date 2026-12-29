@@ -57,6 +57,9 @@ BOX="$ROOT/bin/box"
 #   DISK_GRANTS  <project>=<its limits.disk> ...
 #   DISK_CONFIG  <project>=<key>=<value> ...: more of what a project has set
 #   DISK_DEAD    no answer
+#   DISK_AWAY    <pool>, which is not available
+#   DISK_FAILS   how often a list of volumes fails, as while a box is deleted
+#   DISK_OLD     like DISK_BOXES: what a snapshot says of the boxes
 export DISK_STUB; DISK_STUB="$(mktemp)"
 cat > "$DISK_STUB" <<'STUB'
 disk_stub() {   # 9: not a question about disks, so the stub's own
@@ -81,7 +84,7 @@ disk_stub() {   # 9: not a question about disks, so the stub's own
   }
   case "$at" in
     "/1.0/storage-pools?recursion=1") echo '['
-      for v in ${DISK_POOLS:-default=1000}; do printf '\t{\n\t\t"driver": "btrfs",\n\t\t"name": "%s"\n\t},\n' "$(field 1 "$v")"; done; echo ']' ;;
+      for v in ${DISK_POOLS:-default=1000}; do printf '\t{\n\t\t"driver": "btrfs",\n\t\t"name": "%s",\n\t\t"status": "%s"\n\t},\n' "$(field 1 "$v")" "$([ "$(field 1 "$v")" = "${DISK_AWAY:-}" ] && echo Unavailable || echo Created)"; done; echo ']' ;;
     "/1.0/projects?recursion=1") echo '['
       for v in ${DISK_USER:-default ${DISK_GRANTS:-}}; do
         printf '\t{\n\t\t"config": {\n'; [ -z "$(field 2 "$v")" ] || printf '\t\t\t"limits.disk": "%sGiB",\n' "$(field 2 "$v")"
@@ -92,12 +95,15 @@ disk_stub() {   # 9: not a question about disks, so the stub's own
         printf '\t{\n\t\t"expanded_config": {\n\t\t\t"user.box": "1"\n\t\t},\n'; devices "$(field 1 "$v")" $'\t\t'
         printf '\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"status": "%s"\n\t},\n' "$(field 1 "$v")" "$mine" "${DISK_STATE:-Running}"; done; echo ']' ;;
     /1.0/instances/*/snapshots\?*) echo '[]' ;;
-    /1.0/instances/*/snapshots/*\?project=*) echo '{'; v="${at#/1.0/instances/}"; devices "${v%%/*}" $'\t' "${DISK_SNAP:-}"; echo '}' ;;
+    /1.0/instances/*/snapshots/*\?project=*) echo '{'; v="${at#/1.0/instances/}"; DISK_BOXES="${DISK_OLD:-${DISK_BOXES-$some}}"; devices "${v%%/*}" $'\t' "${DISK_SNAP:-}"; echo '}' ;;
     /1.0/instances/*\?project=*) case "$at" in */logs/*|*recursion*) return 9 ;; esac
       echo '{'; v="${at#/1.0/instances/}"; devices "${v%%\?*}" $'\t'; echo '}' ;;
     /1.0/storage-pools/*/resources) p="${at#/1.0/storage-pools/}"; p="${p%%/*}"
       for v in ${DISK_POOLS:-default=1000}; do [ "$(field 1 "$v")" != "$p" ] || { u="$(field 3 "$v")"; printf '{\n\t"space": {\n\t\t"total": %s,\n\t\t"used": %s\n\t}\n}\n' "$(b "$(field 2 "$v")")" "$(b "${u:-1}")"; }; done ;;
-    /1.0/storage-pools/*/volumes?*) p="${at#/1.0/storage-pools/}"; p="${p%%/*}"; echo '['
+    /1.0/storage-pools/*/volumes?*) p="${at#/1.0/storage-pools/}"; p="${p%%/*}"
+      if [ -n "${DISK_FAILS:-}" ]; then echo >>"$DISK_STUB.n"
+        if [ "$(wc -l <"$DISK_STUB.n")" -le "$DISK_FAILS" ]; then rm -f "$DISK_STUB.$$"; echo "Error: ${DISK_ERROR:-Failed to fetch instance \"z\" in project \"default\": Instance not found}" >&2; exit 1; fi
+      fi; echo '['
       [ "$p" != default ] || for v in ${DISK_BOXES-$some}; do
         s=""; for n in $(seq "$(field 4 "$v" | grep . || echo 0)"); do s+=$'\n\t\t\t{\n\t\t\t\t"name": "s'"$n"$'"\n\t\t\t},'; done
         printf '\t{\n\t\t"content_type": "filesystem",\n\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"snapshots": [%s\n\t\t],\n\t\t"state": {\n\t\t\t"usage": {\n\t\t\t\t"used": %s\n\t\t\t}\n\t\t},\n\t\t"type": "%s"\n\t},\n' \
@@ -2201,16 +2207,16 @@ check "grant --service: marks the project a service grant" 0 "" \
 check "grant --service: refuses an incus-admin member" 0 "" \
   grep -qF 'which no grant can fence' "$ROOT/host/grant-user.sh"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "grant --service: user-side calls run with a throwaway HOME" 0 "" \
-  grep -qF 'env HOME="$svc_home" INCUS_CONF="$svc_home/incus"' "$ROOT/host/grant-user.sh"
+check "grant: user-side calls run with a throwaway HOME (#281)" 0 "" \
+  grep -qF 'HOME="$tmp_home" INCUS_CONF="$tmp_home/incus"' "$ROOT/host/grant-user.sh"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "grant: the touch's stderr is kept, not swallowed (#281)" 0 "" \
   grep -qF 'the touch as $user said' "$ROOT/host/grant-user.sh"
 check "grant: the old swallowing touch is gone" 1 "" \
   grep -qF 'incus project list >/dev/null 2>&1 || true' "$ROOT/host/grant-user.sh"
-check "grant --service: the throwaway home is removed on every exit" 0 "" \
-  grep -qF "trap 'trap \"\" INT; cleanup_svc_home || true; cleanup_share_tmp || true; backout' EXIT" "$ROOT/host/grant-user.sh"
-check "grant --service: the throwaway home lives under /tmp, never root's TMPDIR" 0 "" \
+check "grant: the throwaway home is removed on every exit" 0 "" \
+  grep -qF "trap 'trap \"\" INT; cleanup_home; cleanup_share_tmp; failed' EXIT" "$ROOT/host/grant-user.sh"
+check "grant: the throwaway home lives under /tmp, never root's TMPDIR" 0 "" \
   grep -qF 'mktemp -d /tmp/box-grant.XXXXXX' "$ROOT/host/grant-user.sh"
 
 # --- grant, driven (#282, #283): a stubbed host --------------------------------
@@ -2218,23 +2224,23 @@ check "grant --service: the throwaway home lives under /tmp, never root's TMPDIR
 # an incus whose storage and project config live in files under $GS/state. Every
 # mutating call lands in $GS/log, so the pool and caps logic is asserted on what
 # it DID, not on what the file says.
-GS="$(mktemp -d)"; mkdir -p "$GS/bin" "$GS/state"
+GS="$(mktemp -d)"; mkdir -p "$GS/bin" "$GS/state" "$GS/dir"; : >"$GS/dir/unix.socket.user"
+export INCUS_DIR="$GS/dir"
 gs_stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$GS/bin/$1"; chmod +x "$GS/bin/$1"; }
 # The stubs are single-quoted scripts: their $-expressions expand when they RUN.
 # shellcheck disable=SC2016
 {
 gs_stub id 'case "$*" in
-  "-u") echo 0 ;; "-u svc") echo 1500 ;; "-nG svc") cat "$GS/state/groups" 2>/dev/null || echo svc ;;
+  "-u") echo 0 ;; "-u svc"|"-g svc") echo 1500 ;; "-nG svc") cat "$GS/state/groups" 2>/dev/null || echo svc ;;
   *) echo "fake id: $*" >&2; exit 2 ;; esac'
 gs_stub getent '[ "$2" = svc ]'
 gs_stub usermod 'echo "usermod $*" >>"$GS/log"; echo "svc incus" >"$GS/state/groups"'
-gs_stub gpasswd 'echo "gpasswd $*" >>"$GS/log"; echo svc >"$GS/state/groups"'
 gs_stub systemctl 'exit 0'
 gs_stub pgrep 'exit 1'
 gs_stub chown 'exit 0'
 gs_stub timeout 'while [[ "$1" = -* || "$1" =~ ^[0-9]+$ ]]; do shift; done; exec "$@"'
 gs_stub sleep 'echo "sleep $*" >>"$GS/log"'
-gs_stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
+gs_stub setpriv 'echo "setpriv $*" >>"$GS/log"; while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 gs_stub incus '[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 st="$GS/state"; log() { echo "incus $*" >>"$GS/log"; }
 if [ "$1" = query ]; then
@@ -2293,16 +2299,28 @@ cp "$DISK_DF" "$GS/bin/df"
 gs_reset() { rm -rf "$GS/state" "$GS/log"; mkdir -p "$GS/state"; : >"$GS/log"; echo 300GiB >"$GS/state/proj.limits.disk"; }
 gs_grant() { env PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" "$@"; }
 gs_log() { cat "$GS/log"; }
-# ^C while a grant makes its pool, and again while the rollback takes the group (#312).
+# The group comes last (#350): what ends a grant before, a kill -9 too, leaves the user
+# with no access. Cut at an early call of incus, one in the middle, and the last.
 mkdir "$GS/int"
-# shellcheck disable=SC2016  # expands in the stubs
-{ printf '#!/bin/bash\n[[ "$*" != "storage create"* ]] || { kill -INT 0; exit 1; }\nexec "$GS/bin/incus" "$@"\n' > "$GS/int/incus"
-  printf '#!/bin/bash\nkill -INT 0\nexec "$GS/bin/gpasswd" "$@"\n' > "$GS/int/gpasswd"; }
-chmod +x "$GS/int"/*
-gs_int() { env --default-signal=INT setsid -w env PATH="$GS/int:$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 200GiB svc; }
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/bash\nn=$(($(cat "$GS/calls" 2>/dev/null || echo 0) + 1)); echo "$n" >"$GS/calls"\n[ "$n" != "$GS_CUT" ] || { kill -%s 0; exit 1; }\nexec "$GS/bin/incus" "$@"\n' '"$GS_SIG"' > "$GS/int/incus"
+chmod +x "$GS/int/incus"
+gs_cut() { rm -f "$GS/calls"; env --default-signal=INT setsid -w env PATH="$GS/int:$GS/bin:$PATH" GS="$GS" GS_SIG="$1" GS_CUT="$2" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 200GiB svc; }
 gs_reset
-check "grant: a second ^C does not end the rollback (#312)" 130 "removed svc from 'incus' again" gs_int
-check "grant: ...which took the group (#312)" 0 "" grep -qx "gpasswd -d svc incus" "$GS/log"
+check "grant: ^C half way says that it gave no access (#312, #350)" 130 "svc was not put in 'incus'" gs_cut INT 12
+gs_reset; gs_cut INT 0 >/dev/null 2>&1; gs_calls="$(cat "$GS/calls")"
+gs_killed() {   # the user is not in the group, and the same command finishes it
+  local n; [ "$gs_calls" -gt 30 ] || return 1
+  for n in 5 "$((gs_calls / 2))" "$gs_calls"; do
+    gs_reset; gs_cut KILL "$n" >/dev/null 2>&1
+    ! grep usermod "$GS/log" || { echo "call $n"; return 1; }
+  done
+  gs_grant --service --pool gig --pool-size 200GiB svc && grep -x "usermod -aG incus svc" "$GS/log"
+}
+check "grant: a kill leaves the user out of the group (#350)" 0 "usermod -aG incus svc" gs_killed
+gs_reset; gs_grant --service svc >/dev/null 2>&1
+check "grant: the group is the last thing that changes (#350)" 0 "usermod -aG incus svc" tail -n 1 "$GS/log"
+check "grant: ...so the first contact has it in its own process only (#350)" 0 "setpriv --reuid=1500 --regid=1500 --groups=incus -- env" gs_log
 
 # The scripts that change or delete act on this host's Incus, also where the client
 # has another default remote (#312). The stubs write what they are asked with.
@@ -2802,22 +2820,8 @@ check "revoke: bare revoke warns about held sessions" 0 "" \
   grep -qF 'live sessions' "$ROOT/host/revoke-user.sh"
 check "revoke: the purge asserts the certificate's absence too" 0 "" \
   bash -c 'awk "/Assert absence/,0" "'"$ROOT"'/host/revoke-user.sh" | grep -q "config trust list"'
-# A failed grant must not leave a half-granted user: if THIS run added the
-# group, the exit path takes it back (and the trap disarms only on success).
-check "grant: backs out its own group-add on failure" 0 "" \
-  grep -qE "^trap 'trap \"\" INT; ([a-z_]+( \|\| true)?; )*backout' EXIT" "$ROOT/host/grant-user.sh"
-check "grant: the back-out disarms on success" 0 "" \
-  grep -qF 'trap - EXIT' "$ROOT/host/grant-user.sh"
-# The backout must VERIFY the removal and scream when it cannot — an
-# unverified rollback printing a security guarantee is the review's A2.
-check "grant: the backout verifies against the group database" 0 "" \
-  bash -c 'awk "/^backout\(\) \{/,/^\}/" "'"$ROOT"'/host/grant-user.sh" | grep -q "id -nG"'
-check "grant: an unverifiable rollback screams" 0 "" \
-  grep -qF 'ROLLBACK INCOMPLETE' "$ROOT/host/grant-user.sh"
 check "grant: a failed re-grant warns the pre-existing member is untouched" 0 "" \
   grep -qF 'still holding socket access' "$ROOT/host/grant-user.sh"
-check "grant: the mid-grant login window is named" 0 "" \
-  bash -c 'awk "/^backout\(\) \{/,/^\}/" "'"$ROOT"'/host/grant-user.sh" | grep -q "loginctl terminate-user"'
 # The scoped guarantee (raw --network boxnet) is measured, not prose:
 check "rehearsal: measures the raw boxnet attach (criterion m)" 0 "" \
   grep -qF -- '--network boxnet' "$ROOT/drill/multiuser.sh"
@@ -2885,7 +2889,8 @@ cat > "$GSHIM/root" <<'SHIM'
 #!/bin/sh
 echo "$*" >> "$FAKE_ROOT_LOG"
 SHIM
-chmod +x "$GSHIM/root"; root_cmds "$GSHIM" usermod gpasswd runuser
+chmod +x "$GSHIM/root"; root_cmds "$GSHIM" usermod gpasswd setpriv runuser
+printf '#!/bin/sh\n' > "$GSHIM/chown"; chmod +x "$GSHIM/chown"
 printf '#!/usr/bin/env bash\nexit 0\n'                > "$GSHIM/getent"
 printf '#!/usr/bin/env bash\nexit 0\n'                > "$GSHIM/systemctl"
 printf '#!/usr/bin/env bash\nexit 1\n'                > "$GSHIM/pgrep"
@@ -2921,9 +2926,8 @@ check "grant: ...and names the group that has to go for it to bind" 0 "gpasswd -
 # #101's decision, pinned at the seam that broke: an incus-admin member IS
 # usermod'ed into 'incus'. It buys them no API privilege they lack — but
 # incus-user's socket is a FILE, group 'incus' mode 0660, and without the
-# membership the pinned touch below takes EACCES, the '|| true' eats it, and
-# the grant dies blaming a healthy incus-user. The shim cannot model that
-# EACCES (it ignores INCUS_SOCKET and permissions entirely), so the decision
+# membership their own client takes EACCES the day incus-admin goes. The shim
+# cannot model that EACCES (it ignores permissions entirely), so the decision
 # is pinned here and MEASURED on real Incus in drill/multiuser.sh criterion o.
 check "grant: the admin member IS added to 'incus' — the user socket's group (#101)" 0 "" \
   grep -qF 'usermod -aG incus dev1' "$A/root.log"
@@ -2946,37 +2950,24 @@ check "grant: the touch is pinned at incus-user's socket (the admin socket would
 check "grant: the user-side proof names their project (an unqualified show proves nothing)" 0 "" \
   grep -qF -- '--project user-1000 profile show box-profile' "$A/root.log"
 
-# --- the restricted user: unchanged, and unpinned ---------------------------
+# --- the restricted user ----------------------------------------------------
 R="$W99/restricted"
 check "grant: a plain user is still added to 'incus'" 0 "added dev1 to 'incus'" \
   rungrant "users" "$R"
 check "grant: ...via usermod (the log, not the prose)" 0 "" \
   grep -qF 'usermod -aG incus dev1' "$R/root.log"
-check "grant: ...and their client is left to its own socket fallback" 1 "" \
-  grep -qF 'INCUS_SOCKET' "$R/root.log"
 
-# --- the failure path: what this run added comes back, and says what didn't --
+# --- the failure path: the group comes last, so there is nothing to take back --
 F="$W99/failed"
 check "grant: a failed grant for an admin member exits 1" 1 "FAILED" \
   rungrant "users incus-admin" "$F" FAKE_FAIL_NARROW=1
-check "grant: ...says their admin socket was neither granted nor removed here" 1 "neither granted nor removed" \
+check "grant: ...and says what they keep all the same" 1 "keeps full access through that:  gpasswd -d dev1 incus-admin" \
   rungrant "users incus-admin" "$W99/f2" FAKE_FAIL_NARROW=1
-# The membership IS this run's now, so the backout IS its business (#101).
-check "grant: ...and DOES roll the 'incus' membership back (this run added it)" 0 "" \
-  grep -qF 'gpasswd -d dev1 incus' "$F/root.log"
-check "grant: ...while refusing to call that rollback a lockout" 1 "closed incus-user's socket, NOT" \
-  rungrant "users incus-admin" "$W99/f3" FAKE_FAIL_NARROW=1
-
-# An 'id' that gives no answer after the removal is not a removal seen.
-mkdir "$W99/noid"
-cat > "$W99/noid/id" <<'SHIM'
-#!/usr/bin/env bash
-case "$*" in -nG*) ! grep -qs 'gpasswd -d' "$FAKE_STATE/root.log" || exit 1 ;; esac
-exec "$SHIMDIR/id" "$@"
-SHIM
-chmod +x "$W99/noid/id"
-check "grant: a rollback that cannot be checked is not called done" 1 "ROLLBACK INCOMPLETE" \
-  rungrant "users" "$W99/f4" FAKE_FAIL_NARROW=1 SHIMDIR="$SHIMDIR" PATH="$W99/noid:$GSHIM:$SHIMDIR:$PATH"
+no_group() { ! grep -E 'usermod|gpasswd' "$1/root.log" 2>/dev/null; }
+check "grant: ...and never put them in 'incus' (#350)" 0 "" no_group "$F"
+check "grant: a member from before keeps the group when a grant fails, and is named" 1 "still holding socket access" \
+  rungrant "users incus" "$W99/f3" FAKE_FAIL_NARROW=1
+check "grant: ...really" 0 "" no_group "$W99/f3"
 
 # --- revoke, the mirror: it cannot take what it never gave ------------------
 # BOX_YES=1 throughout: --purge is destructive and refuses without a terminal
@@ -7932,10 +7923,19 @@ check "updates: ...and nothing waits any more (#323)" 1 "" grep -q waiting <(upd
 fresh323; { op "Executing command" Running web; op "Executing command" Running 'ci?project=lab'; op "Executing command" Running web; } > "$U/ops"
 check "updates: every box with a session is named, once (#323)" 0 "ci (project lab) web" bash -c 'grep "^  " | xargs' < <(upd NEW=7.0.3-1 now)
 fresh323; { op "Executing command" Success web; op "Snapshotting instance" Running web $'|-\n        x\n        description: Executing command\n        status: Running'; } > "$U/ops"
-check "updates: a session that ended, other work, or words in a command are none (#323)" 0 "is installed" upd NEW=7.0.3-1 now
+check "updates: a task makes it wait too, and its words are no session (#350)" 3 "  web: Snapshotting instance" upd NEW=7.0.3-1 now
+for o in "Backing up instance" "Restoring backup" "Creating instance"; do
+  fresh323; op "$o" Running 'ci?project=lab' | sed 's/websocket/task/' > "$U/ops"
+  check "updates: ...$o (#350)" 3 "ci (project lab): $o" upd NEW=7.0.3-1 now
+  check "updates: ...really (#350)" 0 "" kept
+done
+fresh323; op "Downloading image" Running x | sed 's/websocket/task/; /resources:/,/instances\/x/d' > "$U/ops"
+check "updates: ...also one of no box (#350)" 3 "  Downloading image" upd NEW=7.0.3-1 now
+fresh323; { op "Backing up instance" Success web; op "Executing command" Success web; op "Executing token" Running web | sed 's/websocket/token/'; } > "$U/ops"
+check "updates: what has ended, and a token that waits to be used, are none (#323, #350)" 0 "is installed" upd NEW=7.0.3-1 now
 fresh323; op "Executing command" Running web > "$U/ops"
 check "updates: a short call of box's own does not cost a night (#323)" 0 "is installed" upd NEW=7.0.3-1 SHORT=1 now
-fresh323; check "updates: an Incus that does not answer is not 'no sessions' (#323)" 1 "does not say which sessions are open" upd NEW=7.0.3-1 MUTE=1 now
+fresh323; check "updates: an Incus that does not answer is not 'no sessions' (#323)" 1 "does not say what runs" upd NEW=7.0.3-1 MUTE=1 now
 check "updates: ...nothing is installed (#323)" 0 "" kept
 check "updates: ...and that is a failure (#323)" 0 "problem: the last Incus update failed" upd
 fresh323; check "updates: a source that fails is a failure (#317)" 100 "could not read every package source" upd UPDATE=100 NEW=7.0.3-1 now
@@ -9254,6 +9254,9 @@ check "doctor: a pool's file that is reserved (#340)" 0 "OK    no pool has promi
 check "doctor: ...and one that is not, in full (#340)" 0 "DIRTY the file of pool default is not reserved in full: 0.5 GiB are missing" docdisk $PF FAKE_POOL_FILE="1073741824 1048576"
 # shellcheck disable=SC2086
 check "doctor: ...or would lose it (#340)" 0 "DIRTY pool default gives the space of deleted data back" docdisk $PF FAKE_POOL_FILE="1073741824 2097152" FAKE_POOL_MOUNT=user_subvol_rm_allowed
+check "doctor: a pool that is not available is a fault (#350)" 0 "DIRTY pool default is not available: Incus does not find its file or its disk" docdisk DISK_AWAY=default
+check "doctor: ...with what brings it back (#350)" 0 "fix:  bring its file or its disk back" docdisk DISK_AWAY=default
+check "doctor: ...and no OK beside it (#350)" 1 "" grep "OK    no pool" <(docdisk DISK_AWAY=default)
 check "doctor: no lock file (#340)" 0 "DIRTY /nonexistent/lock is missing" docdisk BOX_DISK_LOCK=/nonexistent/lock
 # Who may use which pool (#348).
 A348="DISK_GRANTS=user-4000000001=30 user-4000000002=30"; P348="DISK_POOLS=default=100=5 p2=50=5"
@@ -13325,7 +13328,7 @@ cat > "$DK/bin/incus" <<'SHIM'
 case "$*" in
   "--debug monitor "*) echo 'level=debug msg="Connected to the websocket: ws://unix.socket/1.0/events"'; exec sleep 30 ;;
   "project get-current") echo "${DISK_USER:-default}" | cut -d= -f1; exit ;;
-  "project show default") printf 'config:\n  features.images: "true"\n  limits.disk.pool.gone: "5"\ndescription: ""\n'; exit ;;
+  "project show default") printf 'config:\n  features.images: "true"\n  limits.disk.pool.gone: "5"\n  limits.disk.pool.p2: "42"\ndescription: ""\n'; exit ;;
   "project edit default") cat > "$DK/project"; exit "${DK_EDIT_RC:-0}" ;;
   "config get "*" user.box") echo 1; exit ;;
   "config device list "*) printf 'eth0\nroot\n'; exit ;;
@@ -13397,6 +13400,41 @@ check "new: a VM's state beside its disk counts (#340)" 1 "w asks for 41.5 GiB" 
 dk_refuses "new: something that is no size" 2 "not a size for a disk: '5XB'" -- new --name w --container --disk 5XB
 dk_refuses "new: figures that cannot be read" 1 "does not say how much disk there is, so nothing was made" DISK_DEAD=1 -- new --name w --container --disk 5GiB
 dk_refuses "new --from: a clone counts in full" 1 "w asks for 30.0 GiB, and 22.0 GiB can still be promised" DISK_POOLS="default=80=10" -- new --name w --from web/s1
+dk_refuses "new --from: a snapshot counts with its own size (#350)" 1 "w asks for 50.0 GiB, and 22.0 GiB can still be promised" DISK_POOLS="default=80=10" DISK_OLD="web=50" -- new --name w --from web/s1
+dk_old() { dk DISK_POOLS="default=80=10" DISK_OLD="web=5" -- new --name w --from web/s1; dk_did; }
+check "new --from: ...also when that is less than the box has today (#350)" 0 "copy web/s1 w" dk_old
+
+# A list of volumes that fails, and a pool that is not there (#350).
+dk_fails() { rm -f "$DISK_STUB.n"; dk DISK_FAILS="$2" DISK_ERROR="$1" -- snapshot work a; echo "asked $(wc -l <"$DISK_STUB.n")"; grep "snapshot create" "$DK/log" || echo "none made"; }
+check "disk: a list that fails while a box is deleted is asked for again (#350)" 0 "snapshot create work a" dk_fails "" 3
+check "disk: ...ten times, and then the reason is said (#350)" 0 "pool 'default' gives no figures: Error: Failed to fetch instance" dk_fails "" 999
+check "disk: ...and nothing is made (#350)" 0 "none made" dk_fails "" 999
+check "disk: ...any other failure is not asked again (#350)" 0 "asked 1" dk_fails "disk on fire" 999
+AWAY="is not available: Incus does not find its file or its disk"
+dk_refuses "new: a pool that is not available" 1 "pool 'default' $AWAY" DISK_AWAY=default -- new --name w --container --disk 5GiB
+dk_refuses "new --from: ...is the reason, and not that there is no such box" 1 "web is out of reach: pool 'default' $AWAY" DISK_AWAY=default -- new --name w --from web/s1
+dk_refuses "snapshot: ..." 1 "pool 'default' $AWAY" DISK_AWAY=default -- snapshot work a
+dk_refuses "disk give: ..." 1 "pool 'default' $AWAY" DISK_AWAY=default -- disk give work data --size 5GiB
+dk_refuses "disk rm: ..." 1 "there is no disk 'data', but pool p2 $AWAY" DISK_AWAY=p2 DISK_POOLS="default=100 p2=50" DISK_VOLS="p2/data=7" -- disk rm data --force
+check "disk: a pool that is not available is a problem (#350)" 0 "PROBLEM: pool default $AWAY" dk DISK_AWAY=default -- disk
+check "disk: ...and has no figures, which would be the host's (#350)" 1 "" dk_line ^default DISK_AWAY=default -- disk
+check "disk: ...the others have theirs (#350)" 0 "default 100.0 GiB" dk_line ^default DISK_AWAY=p2 DISK_POOLS="default=100=10 p2=50=5" -- disk
+dk_wall() { dk "$@" -- snapshot work a >/dev/null; grep limits "$DK/project"; }
+check "disk: Incus's limit on a pool without figures stays (#350)" 0 '  limits.disk.pool.p2: "42"' dk_wall DISK_AWAY=p2 DISK_POOLS="default=100=10 p2=50=5"
+check "disk: ...and one on a pool that is gone does not (#350)" 1 "" grep -E "p2|gone" <(dk_wall DISK_POOLS="default=100=10")
+# A command that holds the lock and does not go on. 'flock' says at once what it says in ten minutes.
+sleep 300 & held=$!; kill -STOP "$held"; mkdir "$DK/held"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\necho "flock $1 $2" >>"$DK/flocks"\nexit 1\n' >"$DK/held/flock"; chmod +x "$DK/held/flock"
+dk_held() { echo "$held" >"$BOX_DISK_LOCK"; dk PATH="$DK/held:$DK/bin:$PATH" -- new --name w --container --disk 5GiB; }
+check "lock: a wait names who holds it (#350)" 1 "10 minutes at most: process $held, $(id -un) " dk_held
+check "lock: ...and that it was stopped with ^Z (#350)" 1 "It is stopped (^Z)" dk_held
+check "lock: ...and ends (#350)" 1 "it did not end in 10 minutes, so nothing was made: process $held" dk_held
+check "lock: ...after ten minutes (#350)" 0 "flock -w 600" cat "$DK/flocks"
+check "lock: ...with nothing made (#350)" 0 "" dk_nothing
+kill -KILL "$held"; wait "$held" 2>/dev/null || true
+dk -- snapshot work a >/dev/null
+check "lock: the holder is the command itself (#350)" 1 "" grep -x "$held" "$BOX_DISK_LOCK"
 dk_refuses "new --from: a source without a size" 1 "work has no size" DISK_BOXES="work=-=4" -- new --name w --from work
 dk_art() {   # dk_art <snapshots>: an export of a box of 15GiB
   mkdir -p "$DK/art/backup"; { printf 'name: old\nbackend: btrfs\npool: default\nsnapshots:\n'; for n in $1; do echo "    - $n"; done

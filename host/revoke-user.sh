@@ -145,6 +145,7 @@ if [ "$purge" -eq 1 ]; then
   if has_project; then
     if disk_load ""; then
       disk_facts="$(disk_sums "")"
+      awk -F'\t' '$1 == "away" { print "pool " $2 " " $3 ". Disks on it are not named here" }' <<<"$disk_facts"
       while IFS=$'\t' read -r p_ name size; do
         [ "$size" != - ] || size=0
         [ -z "$name" ] || echo "this deletes the disk $name too: $(disk_human "$size"), on pool $p_"
