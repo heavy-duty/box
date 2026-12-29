@@ -70,6 +70,8 @@ done
 export INCUS_PROJECT=default INCUS_REMOTE=local
 # shellcheck source=SCRIPTDIR/interrupt.sh
 . "$(dirname "$0")/interrupt.sh"
+# shellcheck source=SCRIPTDIR/ask-dns.sh
+. "$(dirname "$0")/ask-dns.sh"
 runuser() { env -u INCUS_PROJECT runuser "$@"; }
 
 [ "$(id -u)" -eq 0 ] || { echo "multiuser.sh: root only (it creates users and grants tiers)." >&2; exit 1; }
@@ -554,10 +556,15 @@ fi
 # Enumeration is probed with a SIBLING's name, never the box's own — a box
 # always resolves itself from /etc/hosts (cloud-init writes it), and reading
 # that as a gateway leak was this rehearsal's first false FAIL. c1 (U1's
-# clone, still alive) is the distinctly-named instance; U2's box asks.
-as_u "$U2" timeout -k 5 20 incus exec mine -- getent hosts c1 >/dev/null 2>&1 \
-  && no "(g) a box can resolve a sibling's name through the gateway (dns.mode leak)" \
-  || ok "(g) a sibling's name does not resolve (dns.mode=none holds for the tier)"
+# clone, still alive) is the distinctly-named instance; U2's box asks, and asks the
+# gateway itself: its own resolver hid the leak (#347).
+ip_c1="$(incus --project "$p1" list c1 --format csv --columns 4 2>/dev/null | tr -d '"' | sed 's/ (.*//' | head -n1)"
+said="$(dns_tells c1 "$ip_c1" "$(boxnet_gw)" as_u "$U2" timeout -k 5 40 incus exec mine --)"
+case $? in
+  0) ok "(g) the gateway tells $U2's box neither the address nor the name of $U1's c1" ;;
+  1) no "(g) the gateway TELLS a box the names and addresses of its siblings: $said" ;;
+  *) no "(g) the gateway was not asked for a sibling's name, or answers nothing — UNMEASURED" ;;
+esac
 as_u "$U1" box rm c1 --force >/dev/null 2>&1 && ok "(b) box rm c1" || no "(b) rm failed"
 v6="$(as_u "$U1" timeout -k 5 20 incus exec mine -- sh -c 'ip -6 addr show dev eth0 scope global 2>/dev/null' 2>/dev/null)"
 [ -z "$v6" ] && ok "(g) no global IPv6 inside the box (the IPv4-only contract)" \
@@ -599,7 +606,7 @@ phase "m. a raw attach to boxnet — the scoped guarantee, measured"
 # work at all, and Incus has no allow-via-profile-only lever. What the raw
 # NIC loses is per-NIC security.port_isolation — the deliberately redundant
 # L2 twin of the host-owned nft bridge drop. Everything else binds to the
-# NETWORK (dns.mode=none, resolver pin) or the HOST (box's nft tables), so the
+# NETWORK (its DNS settings, resolver pin) or the HOST (box's nft tables), so the
 # contract's claim for raw attachments is "every control except the
 # redundant per-NIC layer" — and a claim is a measurement here, not prose.
 # Same image the blank template mints (the /cloud variant): the plain image
@@ -664,12 +671,15 @@ else
     r="$(probe_from "$U2" mine "http://$ip_raw:9")"
     [ "$r" = dropped ] && ok "(m) another user's box → raw is DROPPED (both directions hold)" \
                        || no "(m) a sibling reached the raw instance ($r)"
-    as_u "$U1" timeout -k 5 20 incus exec esc2 -- getent hosts mine >/dev/null 2>&1 \
-      && no "(m) raw NIC can enumerate instance names (dns.mode leak)" \
-      || ok "(m) raw NIC: name enumeration still blocked (dns.mode=none is the network's)"
+    said="$(dns_tells mine "${ip2:-$ip1}" "$(boxnet_gw)" as_u "$U1" timeout -k 5 40 incus exec esc2 --)"
+    case $? in
+      0) ok "(m) raw NIC: name enumeration still blocked (boxnet's DNS settings are the network's)" ;;
+      1) no "(m) raw NIC can enumerate instance names: $said" ;;
+      *) no "(m) raw NIC: the gateway was not asked for a name, or answers nothing — UNMEASURED" ;;
+    esac
   fi
   as_u "$U1" incus delete -f esc2 >/dev/null 2>&1
-  aud "m. raw boxnet attach keeps box's nft tables + dns.mode (measured); loses only per-NIC port_isolation — the scoped guarantee in box-design.md"
+  aud "m. raw boxnet attach keeps box's nft tables + boxnet's DNS settings (measured); loses only per-NIC port_isolation — the scoped guarantee in box-design.md"
 fi
 
 phase "e. a door to their own box, with no admin (#324)"

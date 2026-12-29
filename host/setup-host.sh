@@ -836,9 +836,12 @@ fi
 # ipv6.address=none: IPv6 is a path less to reason about. That is a contract, not a
 # default.
 #
-# dns.mode=none: a box must not be able to ENUMERATE its siblings, either. dnsmasq on
-# the gateway holds a record for every instance, so 'getent hosts <box>' from inside
-# one box resolved another's name and address. Public names are unaffected.
+# A box must not be able to ENUMERATE its siblings, either, and that takes two settings:
+# dns.mode=none keeps Incus from making a DNS name for each instance, and
+# dhcp-ignore-names keeps dnsmasq from making one of the name that each box sends with
+# its DHCP request (#347). Public names are unaffected. no-hosts: nothing of the host's
+# /etc/hosts, where names of its networks stand. no-ident: no answers about dnsmasq
+# itself, whose counters tell what the other boxes do.
 #
 # raw.dnsmasq: a box's resolver must not be a function of the host's VPN posture (#33).
 # The bridge's dnsmasq forwards to whatever sits in the HOST's /etc/resolv.conf
@@ -857,6 +860,9 @@ network_input="networks:
     dns.mode: none
     raw.dnsmasq: |-
       no-resolv
+      dhcp-ignore-names
+      no-hosts
+      no-ident
 $(# shellcheck disable=SC2086  # a word a server
   printf '      server=%s\n' ${BOX_DNS:-1.1.1.1 8.8.8.8})"
 network_try boxnet incus admin init --preseed

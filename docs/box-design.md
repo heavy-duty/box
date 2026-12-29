@@ -219,9 +219,14 @@ is spelled out here with the mechanism, and `drill/` tests it on every run.
   and nothing else: gateway traffic and routed egress are delivered locally, not
   forwarded. Dropping every forwarded frame therefore isolates the boxes and
   costs them nothing.
-- **Box → box by NAME:** `dns.mode=none`. dnsmasq on the gateway held a record
-  for every instance, so a box could enumerate its siblings even where it could
-  not reach them. Blocked connections with open reconnaissance is not isolation.
+- **Box → box by NAME:** `dns.mode=none` and dnsmasq's `dhcp-ignore-names`. dnsmasq
+  on the gateway held a record for every instance, so a box could enumerate its
+  siblings even where it could not reach them. Blocked connections with open
+  reconnaissance is not isolation. The first setting stops the records that Incus makes,
+  the second those that dnsmasq makes of the names in DHCP requests (#347). A box's
+  own resolver does not ask for a name without a dot, which hid the second kind, so
+  `box doctor` and the drill ask the gateway itself. `no-hosts` keeps the host's
+  `/etc/hosts` from boxes as well.
 - **IPv6:** off (`ipv6.address=none`), and that is a *contract*, not a default.
   `inet box` drops it from boxes as well.
 - **`security.ipv4_filtering`: deliberately NOT used.** It breaks the box's
@@ -290,14 +295,14 @@ certificate cannot widen its own project — both measured, not read.
 
 Cross-USER isolation is the same mechanism as cross-box isolation, on
 purpose: their instances share `boxnet` with everyone's, and the bridge-family
-drop + port isolation + `dns.mode=none` already make any two boxes strangers.
+drop + port isolation + boxnet's DNS settings already make any two boxes strangers.
 A restricted user CAN strip `security.port_isolation` from the profile copy
 in their own project — or skip the profile entirely and attach `boxnet` raw
 (`--network boxnet`); the network must be usable for the profile to work, and
 Incus has no allow-via-profile-only lever. So the guarantee is scoped, and
 said plainly: **per-NIC port isolation is guaranteed for box-minted
 instances; a raw attachment keeps every network-owned control
-(`dns.mode=none`, the resolver pin) and every host-owned one (box's nft
+(its DNS settings, the resolver pin) and every host-owned one (box's nft
 tables) — losing only the redundant per-NIC L2 layer.** Scoped, and measured:
 `drill/multiuser.sh` criterion (m) launches exactly that raw instance and
 probes egress, RFC1918, both sibling directions and name enumeration from

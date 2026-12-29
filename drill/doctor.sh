@@ -13,7 +13,7 @@
 #     interrupted multiuser.sh leaves its rehearsal users and their projects.
 #     This names them and how to remove them. It deletes no instance: a box
 #     with a name of the drill's may be somebody's work (#312).
-#   · THE HOST IS MISSING SHIPPED STACK PIECES. dns.mode=none, box's firewall,
+#   · THE HOST IS MISSING SHIPPED STACK PIECES. boxnet's DNS settings, box's firewall,
 #     security.port_isolation on the NIC, a dnsmasq actually serving boxnet.
 #     Their ABSENCE is the fault, never their presence, and --fix puts them
 #     back.
@@ -45,6 +45,8 @@ esac
 . "$(dirname "$0")/../host/disk.sh"
 # shellcheck source=SCRIPTDIR/interrupt.sh
 . "$(dirname "$0")/interrupt.sh"
+# shellcheck source=SCRIPTDIR/ask-dns.sh
+. "$(dirname "$0")/ask-dns.sh"
 
 bad=0
 # Colour resolved once, and dropped for NO_COLOR (set, any value, per the
@@ -97,6 +99,13 @@ gw_squat_signature() {
     }
     END { if (up != "" && cnt[up] > 1)
       print "duplicate connected routes for the uplink subnet " up " (" devs[up] ") — whichever link last gains carrier wins, and a nested bridge with carrier blackholes egress" }'
+}
+
+# The first running box on boxnet, as "<name> <address>".
+running_box() {   # running_box <gateway> [<incus list option or filter>...]
+  local pfx="${1%.*}."; shift
+  incus list "$@" user.box=1 status=running --format csv --columns n4 2>/dev/null </dev/null | tr -d '"' |
+    awk -F, -v p="$pfx" 'NF > 1 { n = $1; sub(/^[^,]*,/, "") } index($0, p) == 1 { split($0, a, " "); print n, a[1]; exit }'
 }
 
 # --- UFW: box's two rules in it ---------------------------------------------
@@ -382,6 +391,17 @@ if [ "$TIER" = restricted ]; then
     else
       no "CANNOT resolve deb.debian.org — an admin problem (the resolver pin lives on the host): box doctor as admin"
     fi
+    # The server tells all boxes the same, so one's own is enough to see it (#347). Incus
+    # shows boxnet's config to admins only, so the address comes from the bridge.
+    gw="$(ip -4 -o addr show dev boxnet 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }')"
+    read -r _ ip <<<"$(running_box "$gw" "name=$probe")"
+    said="$(dns_tells "$probe" "$ip" "$gw" timeout --foreground -k 5 40 incus exec "$probe" --)"
+    case $? in
+      0) ok "boxnet's DNS server does not tell the name or the address of '$probe'" ;;
+      1) no "boxnet's DNS server TELLS every box the names and addresses of the others: $said"
+         inf "an admin problem:  box doctor  as admin says why" ;;
+      *) no "boxnet's DNS server was NOT asked for the names of boxes: '$probe' has no address yet, or gets no answer for a public name either" ;;
+    esac
     probe_sig "$probe"
   else
     inf "no running box to probe with (mint one: box new --name work)"
@@ -408,11 +428,11 @@ export INCUS_PROJECT=default   # not in the restricted tier above, which has its
 
 head_ "Network — boxnet"
 if incus network show boxnet >/dev/null 2>&1; then
-  # dns.mode=none is SHIPPED — it is what stops a box enumerating its siblings
-  # through the gateway's dnsmasq. Its ABSENCE is the problem, not its presence.
+  # SHIPPED, so its ABSENCE is the problem, not its presence. It is only half of what
+  # keeps a box from enumerating its siblings: the server itself is asked below (#347).
   dns="$(incus network get boxnet dns.mode 2>/dev/null)"
   if [ "$dns" = none ]; then
-    ok "dns.mode = none — a box cannot enumerate its siblings by name"
+    ok "dns.mode = none — Incus makes no DNS names for boxes"
   else
     no "dns.mode = ${dns:-<unset>} — a box can RESOLVE its siblings' names and addresses"
     inf "fix:  re-run:  box setup-host"
@@ -481,6 +501,31 @@ if incus network show boxnet >/dev/null 2>&1; then
         && inf "reverted: dnsmasq is serving boxnet again" \
         || inf "STILL missing — run teardown-host.sh and let the drill rebuild the network"
     }
+  fi
+  # What the running server says, and not only what is set (#347). Any box of any user does.
+  raw="$(incus network get boxnet raw.dnsmasq 2>/dev/null)"
+  lacks=""; for o in dhcp-ignore-names no-hosts no-ident; do grep -qx "$o" <<<"$raw" || lacks="$lacks $o"; done
+  told=""; read -r t_name t_ip <<<"$(running_box "${live%/*}" --all-projects)"
+  if [ -n "$t_ip" ]; then
+    # shellcheck disable=SC2086  # SUDO is a word or none
+    said="$(dns_tells "$t_name" "$t_ip" "${live%/*}" timeout --foreground -k 5 40 $SUDO)"; told=$?
+  fi
+  if [ "$told" = 1 ]; then
+    no "boxnet's DNS server TELLS every box the names and addresses of the others: $said"
+    [[ "$lacks" == *dhcp-ignore-names* ]] || inf "dhcp-ignore-names is set, but a lease from before it keeps its name until it ends, also when it is renewed"
+  elif [ -n "$lacks" ]; then
+    no "raw.dnsmasq lacks$lacks — boxnet's DNS server can tell a box about other boxes or this host"
+  elif [ "$told" = 0 ]; then
+    ok "boxnet's DNS server does not tell the name or the address of a box (asked for $t_name, $t_ip)"
+  elif [ "$told" = 2 ]; then
+    no "boxnet's DNS server was NOT asked for the names of boxes: no answer for a public name either"
+  else
+    ok "raw.dnsmasq has dhcp-ignore-names, so boxnet's DNS server should tell no box's name"
+    inf "that is the configuration: no box is running, so the server was NOT asked"
+  fi
+  if [ -n "$lacks" ]; then
+    inf "fix:  re-run:  box setup-host"
+    [ "$FIX" = 1 ] && { network_set boxnet raw.dnsmasq="$raw${lacks// /$'\n'}" && inf "set in raw.dnsmasq:$lacks"; }
   fi
   # Unlike ipv4.address this one is unconditionally safe to write — it does not
   # depend on the operator's subnet choice and setting it strands no lease — so
@@ -803,7 +848,7 @@ head_ "Host resolver — a box's DNS is forwarded through this"
 hostns="$(grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
 inf "/etc/resolv.conf: ${hostns:-<none>}"
 raw="$(incus network get boxnet raw.dnsmasq 2>/dev/null | tr '\n' ';')"
-if [ -n "$raw" ]; then
+if [[ "$raw" == *no-resolv* ]]; then
   ok "boxnet has a pinned resolver (raw.dnsmasq: $raw)"
   inf "boxes do NOT inherit the host's resolver — good (issue #33)"
 elif [ "$FRESH" = 1 ]; then
@@ -831,7 +876,7 @@ fi
 
 if [ "$PIN" = 1 ]; then
   head_ "Pinning boxnet's resolver (issue #33)"
-  if err="$(network_set boxnet raw.dnsmasq "$(printf 'no-resolv\nserver=1.1.1.1\nserver=8.8.8.8\n')" 2>&1)"; then
+  if err="$(network_set boxnet raw.dnsmasq="$(printf 'no-resolv\ndhcp-ignore-names\nno-hosts\nno-ident\nserver=1.1.1.1\nserver=8.8.8.8\n')" 2>&1)"; then
     ok "set raw.dnsmasq: no-resolv + 1.1.1.1 + 8.8.8.8 — dnsmasq now ignores /etc/resolv.conf"
     inf "a box's DNS no longer depends on the host's VPN state, and MagicDNS is out of the path"
     inf "re-run the drill; if the cold mint now succeeds, issue #33 is confirmed and the fix belongs in setup-host.sh"

@@ -7822,6 +7822,9 @@ BOXNET_REST="    ipv4.nat: \"true\"
     dns.mode: none
     raw.dnsmasq: |-
       no-resolv
+      dhcp-ignore-names
+      no-hosts
+      no-ident
       server=1.1.1.1
       server=8.8.8.8"
 check "setup-host: ...every key of the contract, in one preseed (#33, #227, #330)" 0 "" test "$(boxnet_keys "$W227/drift.log")" = "- name: boxnet
@@ -7832,7 +7835,7 @@ $BOXNET_REST"
 if python3 -c 'import yaml' 2>/dev/null; then
   boxnet_dns() { boxnet_keys "$1" | python3 -c 'import sys, yaml; print(repr(yaml.safe_load(sys.stdin)[0]["config"]["raw.dnsmasq"]))'; }
   runsetup FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_IP4_BOXNET="$B_88" BOX_DNS="9.9.9.9 1.0.0.1" FAKE_INCUS_LOG="$W227/dns.log" >/dev/null 2>&1
-  check "setup-host: ...with the servers of BOX_DNS, as YAML has them (#33)" 0 "'no-resolv\nserver=9.9.9.9\nserver=1.0.0.1'" boxnet_dns "$W227/dns.log"
+  check "setup-host: ...with the servers of BOX_DNS, as YAML has them (#33)" 0 "'no-resolv\ndhcp-ignore-names\nno-hosts\nno-ident\nserver=9.9.9.9\nserver=1.0.0.1'" boxnet_dns "$W227/dns.log"
 fi
 check "setup-host: ...saying so, with the value it replaced" 0 "converges <unset> -> 10.88.0.1/24" \
   runsetup FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="$B_88" \
@@ -8763,6 +8766,35 @@ check "drill: derives the boxnet prefix from the network" 0 "" \
 check "multiuser: derives the boxnet prefix from the network" 0 "" \
   grep -qF 'network get boxnet ipv4.address' "$ROOT/drill/multiuser.sh"
 
+# Both ask the gateway itself for another box, and not the box's own resolver (#347).
+# The server here tells what FAKE_DNS lists, as '<question> <answer>' lines.
+DNT="$(mktemp -d)"
+printf '#!/bin/sh\nshift; exec "$@"\n' > "$DNT/unshare"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\n[ -z "${FAKE_NO_MOUNT:-}" ] || exit 32\ncat "$2" > "%s/conf"\n' "$DNT" > "$DNT/mount"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\n[ "$1 $2 $3" = "-s dns hosts" ] || { echo "10.88.0.9 $2"; exit; }\nprintf "%%s\\n" "$FAKE_DNS" | grep "^$4 " || exit 2\n' > "$DNT/getent"
+chmod +x "$DNT"/*
+# shellcheck disable=SC2016  # expands in the child shell
+tells() { env PATH="$DNT:$PATH" FAKE_DNS="$1" "${@:2}" bash -c '. "$1"; dns_tells peer 10.88.0.17 10.88.0.1 env A=1' _ "$ROOT/drill/ask-dns.sh"; }
+D_PUB=$'\ndeb.debian.org 151.101.2.132'
+check "dns_tells: a server that says nothing of the box (#347)" 0 "" tells "$D_PUB"
+check "dns_tells: ...is the gateway, and nothing is added to the names (#347)" 0 "nameserver 10.88.0.1 search ." paste -sd' ' "$DNT/conf"
+check "dns_tells: one that tells the address (#347)" 1 "peer 10.88.0.17" tells "peer 10.88.0.17$D_PUB"
+check "dns_tells: ...under .incus (#347)" 1 "peer.incus 10.88.0.17" tells "peer.incus 10.88.0.17$D_PUB"
+check "dns_tells: ...or only the name (#347)" 1 "10.88.0.17 peer" tells "10.88.0.17 peer$D_PUB"
+check "dns_tells: another address is not the box's (#347)" 0 "" tells "peer 10.88.0.176$D_PUB"
+check "dns_tells: silence proves nothing where a public name gets no answer either (#347)" 2 "" tells ""
+check "dns_tells: ...nor where the question cannot be asked (#347)" 2 "" tells "$D_PUB" FAKE_NO_MOUNT=1
+# shellcheck disable=SC2016  # expands in the child shell
+verdicts() { awk '/^ *said="\$\(dns_tells/ { p = 1 } p { print } /^ *esac$/ { p = 0 }' "$ROOT/drill/$1" > "$DNT/part"
+  RC="$2" bash -c 'ok() { echo PASS; }; no() { echo FAIL; }; aud() { :; }; boxnet_gw() { :; }; dns_tells() { return "$RC"; }; . "$1"' _ "$DNT/part" | paste -sd' '; }
+for v in "0 PASS" "1 FAIL" "2 FAIL"; do
+  check "drill: ...one verdict, for an answer of $v (#347)" 0 "" test "$(verdicts drill.sh "${v% *}")" = "${v#* }"
+  check "multiuser: ...one for each of its two probes, for $v (#347)" 0 "" test "$(verdicts multiuser.sh "${v% *}")" = "${v#* } ${v#* }"
+done
+rm -rf "$DNT"
+
 # #300: the skew trial runs inside the guest against its MONOTONIC clock, so no
 # agent read rides across the clock step. Driven here with a fake clock: 'date'
 # keeps an offset, 'sleep' advances uptime, and a fake chrony steps the offset
@@ -9168,6 +9200,7 @@ case "${FAKE_DOC_HOST:-} $*" in
 esac
 case "$1 $2" in
   "network get")
+    [ "${BOX_TIER:-}" != restricted ] || exit 0   # as Incus 7.0 does (#347)
     f="$(key_file "$4")"; [ -f "$f" ] && cat "$f"; exit 0 ;;
   "network set")
     [ -z "${FAKE_DOC_SET_FAIL:-}" ] || { printf '%b\n' "$FAKE_DOC_SET_FAIL" >&2; exit 1; }
@@ -9189,9 +9222,18 @@ case "$*" in
   "config show "*)        [[ " ${FAKE_DOC_LEFT:-} " == *" $3 "* ]] || exit 1 ;;   # instances with a name of the drill's
   "config get archive user.box") echo 1 ;;
   "delete "*)             echo "$*" >> "$FAKE_NET_STATE/deleted" ;;
+  # FAKE_DOC_BOX is a running box, as "<name>,<address> (eth0)" (#347).
+  "list "*"user.box=1 status=running --format csv --columns n4") printf '%s\n' "${FAKE_DOC_BOX:-}" ;;
+  "list user.box=1 --format csv --columns nsN") [ -z "${FAKE_DOC_BOX:-}" ] || echo "${FAKE_DOC_BOX%%,*},RUNNING,20" ;;
+  "exec "*" -- unshare -m "*) exec "$(dirname "$0")/dns" ;;
   "list"|"list "*)        ;;          # daemon answers; no instances to probe
 esac
 exit 0
+SHIM
+# The gateway's DNS server, asked about that box: FAKE_DOC_DNS=tells, or =dead.
+cat > "$DOCSHIM/dns" <<'SHIM'
+#!/bin/sh
+case "${FAKE_DOC_DNS:-}" in tells) echo '10.88.0.176     alpha' ;; dead) exit 2 ;; esac
 SHIM
 cat > "$DOCSHIM/pgrep" <<'SHIM'
 #!/usr/bin/env bash
@@ -9215,6 +9257,7 @@ fi
 # box's own tables: what box would load, and, in a namespace, what it is handed. The
 # live ones are the same, but for what FAKE_DOC_LIVE does to them: a sed script, or "gone".
 case "$*" in
+  "unshare -m sh -c "*) exec "$(dirname "$0")/dns" ;;
   "unshare -n sh -c nft -f - && nft list table bridge box && nft list table inet box") [ -z "${FAKE_DOC_NONS:-}" ] || { echo "unshare: refused" >&2; exit 1; }; cat ;;
   "sh -c nft list table bridge box && nft list table inet box")
     [ "${FAKE_DOC_LIVE:-}" != gone ] || exit 1
@@ -9237,7 +9280,7 @@ set -- "$1" "$2" ${FAKE_DOC_UNIT:-}
 if [ "$1 $2" = "${3:-} ${4:-}" ]; then echo "$5"; [ "$1" != show ] || exit 0; exit 3; fi
 case "$1" in is-enabled) echo enabled ;; is-active) echo active ;; show) echo success ;; esac
 SHIM
-chmod +x "$DOCSHIM/ufw" "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DOCSHIM/sudo" "$DOCSHIM/systemctl"
+chmod +x "$DOCSHIM/dns" "$DOCSHIM/ufw" "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DOCSHIM/sudo" "$DOCSHIM/systemctl"
 
 rundoctor() { # rundoctor <state-dir> [--fix] — the real doctor, under shims
   local state="$1"; shift
@@ -9250,7 +9293,7 @@ rundoctor() { # rundoctor <state-dir> [--fix] — the real doctor, under shims
 }
 drifted() { # drifted <dir> — the host measured on 2026-08-27, restored
   rm -rf "$1"; mkdir -p "$1"
-  printf 'no-resolv;server=1.1.1.1' > "$1/raw.dnsmasq"   # the resolver IS pinned
+  printf 'no-resolv\ndhcp-ignore-names\nno-hosts\nno-ident\nserver=1.1.1.1' > "$1/raw.dnsmasq"   # the resolver IS pinned
   printf '2001:db8::1/64'           > "$1/ipv6.address"  # …and these three are not
 }
 # The operator's own measurement: --fix, then look again. Every assertion about
@@ -9274,9 +9317,31 @@ check "doctor: ...and a bridge table without its rule is one more (#312)" 1 "4 p
   env FAKE_DOC_LIVE='/ibrname/d' bash -c "$(declare -f rundoctor); $(declare -p ROOT DOCSHIM SHIMDIR D_LAN A_HOSTSTACK DOC_SHOW); rundoctor '$D1'"
 # The rest of the firewall section, by what the doctor says and answers (#312).
 DFW="$DOCSTATE/fw"; mkdir -p "$DFW"; printf '10.88.0.1/24' > "$DFW/ipv4.address"
-printf 'none' > "$DFW/ipv6.address"; printf 'none' > "$DFW/dns.mode"; printf 'no-resolv;server=1.1.1.1' > "$DFW/raw.dnsmasq"
+printf 'none' > "$DFW/ipv6.address"; printf 'none' > "$DFW/dns.mode"; printf 'no-resolv\ndhcp-ignore-names\nno-hosts\nno-ident\nserver=1.1.1.1' > "$DFW/raw.dnsmasq"
 # shellcheck disable=SC2163  # the arguments are assignments
 docfw() { ( export "$@"; rundoctor "$DFW" ); }   # docfw VAR=val
+# The DNS server itself is asked about a running box (#347).
+D_BOX="FAKE_DOC_BOX=alpha,10.88.0.176 (eth0)"
+mkdir "$DOCSTATE/dns"; cp "$DFW"/* "$DOCSTATE/dns"; printf 'no-resolv\nserver=9.9.9.9' > "$DOCSTATE/dns/raw.dnsmasq"
+docdnsfix() { rundoctor "$DOCSTATE/dns" "$@"; }
+docdnsold() { ( export FAKE_DOC_BOX="${D_BOX#*=}" FAKE_DOC_DNS=tells; docdnsfix "$@" ); }
+check "doctor: a DNS server that tells no name of a running box is fine (#347)" 0 "OK    boxnet's DNS server does not tell the name or the address of a box (asked for alpha, 10.88.0.176)" docfw "$D_BOX"
+check "doctor: ...and one that tells is a problem, with the settings right (#347)" 1 "DIRTY boxnet's DNS server TELLS every box the names and addresses of the others: 10.88.0.176" docfw "$D_BOX" FAKE_DOC_DNS=tells
+check "doctor: ...saying why it can be (#347)" 1 "a lease from before it keeps its name until it ends" docfw "$D_BOX" FAKE_DOC_DNS=tells
+check "doctor: ...one (#347)" 1 "1 problem(s)" docfw "$D_BOX" FAKE_DOC_DNS=tells
+check "doctor: ...with the setting missing, box setup-host is the fix (#347)" 1 "fix:  re-run:  box setup-host" docdnsold
+check "doctor: ...on the restricted tier, an admin (#347)" 1 "an admin problem:  box doctor" docfw "$D_BOX" FAKE_DOC_DNS=tells BOX_TIER=restricted
+check "doctor: ...where silence is fine too (#347)" 0 "OK    boxnet's DNS server does not tell the name or the address of 'alpha'" docfw "$D_BOX" BOX_TIER=restricted
+for t in admin restricted; do
+  check "doctor: a DNS server that answers nothing proves nothing: $t (#347)" 1 "DIRTY boxnet's DNS server was NOT asked" docfw "$D_BOX" FAKE_DOC_DNS=dead BOX_TIER=$t
+done
+check "doctor: with no box running, it says that only the configuration was read (#347)" 0 "no box is running, so the server was NOT asked" docfw A=1
+check "doctor: a missing dhcp-ignore-names is a problem also with no box running (#347)" 1 "DIRTY raw.dnsmasq lacks dhcp-ignore-names no-hosts no-ident" docdnsfix
+docdnsfix --fix >/dev/null 2>&1
+check "doctor: ...which --fix repairs (#347)" 0 "clean" docdnsfix
+check "doctor: ...keeping the resolvers (#347)" 0 "" test "$(cat "$DOCSTATE/dns/raw.dnsmasq")" = $'no-resolv\nserver=9.9.9.9\ndhcp-ignore-names\nno-hosts\nno-ident'
+cp -r "$DFW" "$DOCSTATE/pin"; ( FAKE_DOC_UNIT="" rundoctor "$DOCSTATE/pin" --pin-dns ) >/dev/null 2>&1
+check "doctor: --pin-dns does not open it again (#347)" 0 "3" grep -cxE 'dhcp-ignore-names|no-hosts|no-ident' "$DOCSTATE/pin/raw.dnsmasq"
 PORT_ON='5: veth1: <UP> master boxnet state forwarding\n    hairpin off isolated on\n' PORT_OFF='6: tap2: <UP> master boxnet state forwarding\n    hairpin off isolated off\n'
 check "doctor: bridge ports that are all isolated pass" 0 "the bridge ports are ISOLATED" docfw FAKE_DOC_PORTS="$PORT_ON$PORT_ON"
 check "doctor: one that is not is a problem, beside one that is (#335)" 1 "not every bridge port is isolated" docfw FAKE_DOC_PORTS="$PORT_ON$PORT_OFF"

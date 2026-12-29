@@ -151,6 +151,8 @@ SELF="$(readlink -f "$0")"
 CHECKOUT="$(cd -- "$(dirname -- "$SELF")/.." && pwd)"
 # shellcheck source=SCRIPTDIR/interrupt.sh
 . "$CHECKOUT/drill/interrupt.sh"
+# shellcheck source=SCRIPTDIR/ask-dns.sh
+. "$CHECKOUT/drill/ask-dns.sh"
 # A full drill is an admin rehearsal of the host stack, and that stack lives in
 # the default project. INCUS_PROJECT overrides the client's saved project
 # without rewriting ~/.config/incus/config.yml, so an admin who was last using
@@ -1626,8 +1628,8 @@ fi
 # host is a clean-ish slate and setup-host is the no-op it should be.
 # A host still carrying a previous run's phase-D mutations mints boxes with no
 # DNS, and then reports the resulting breakage as a finding. Refuse to run.
-# NOTE: dns.mode=none is now part of the SHIPPED stack (it closes the sibling
-# DNS-enumeration leak), so it is no longer "dirt" from a rehearsal — do not
+# NOTE: dns.mode=none is now part of the SHIPPED stack (one half of what closes the
+# sibling DNS-enumeration leak, #347), so it is no longer "dirt" from a rehearsal — do not
 # revert it. Only the vetoed NIC filtering counts as leftover.
 dirty=""
 [ -n "$(incus profile device get box-profile eth0 security.ipv4_filtering 2>/dev/null)" ] && dirty="$dirty box-profile:ipv4_filtering"
@@ -2286,16 +2288,17 @@ else
 fi
 
 # C5 — DNS enumeration (#15 A4). Now a CONTRACT, not an observation: setup-host
-# sets dns.mode=none precisely so a box cannot enumerate its siblings.
-e1="$(in_box archive getent hosts peer)"
-e2="$(in_box archive getent hosts peer.incus)"
-if [ -n "$e1$e2" ]; then
-  no "a box can still RESOLVE its sibling ($(printf '%s' "$e1$e2" | head -1 | cut -c1-40)) — dns.mode=none is not holding"
-  aud "A4 dns enumeration: LEAKS — the fix is not in effect"
-else
-  ok "a box cannot resolve its sibling's name (no DNS enumeration)"
-  aud "A4 dns enumeration: blocked (dns.mode=none)"
-fi
+# sets dns.mode=none and dhcp-ignore-names precisely so a box cannot enumerate its
+# siblings. Until #347 this asked the box's own resolver, which hid the leak.
+said="$(dns_tells peer "$PEER_IP" "$gw" in_box archive)"
+case $? in
+  0) ok "the gateway tells a box neither its sibling's address nor its name (no DNS enumeration)"
+     aud "A4 dns enumeration: blocked — the gateway was asked for name and address" ;;
+  1) no "the gateway TELLS a box the names and addresses of its siblings ($said)"
+     aud "A4 dns enumeration: LEAKS — $said" ;;
+  *) no "the gateway was not asked for a sibling's name, or answers nothing — DNS enumeration is UNMEASURED"
+     aud "A4 dns enumeration: NOT PROBED" ;;
+esac
 
 # C6 — IPv6 off (#15 A6).
 [ "$(incus network get boxnet ipv6.address 2>/dev/null)" = none ] \
@@ -2439,12 +2442,13 @@ phase D "D. The isolation contract, stated"
 #   · the sibling drop is an nftables bridge-family rule. It has to be: an L3
 #     rule never sees frames switched between two ports of one bridge, which is
 #     why box→box was wide open while an ACL looked airtight.
-#   · dns.mode=none closes the enumeration leak and public egress survives it.
+#   · dns.mode=none and dhcp-ignore-names close the enumeration leak, and public
+#     egress survives them. Either one alone does not (#347).
 #   · security.ipv4_filtering BREAKS the box's networking (dockerd comes up but
 #     cannot pull or run a container). VETOED — it is not in the shipped stack.
 #
 inf "box → box: switched, never routed ⇒ the drop is an nft bridge rule"
-inf "dns.mode=none: shipped (closes DNS enumeration, egress unaffected)"
+inf "dns.mode=none + dhcp-ignore-names: shipped (close DNS enumeration, egress unaffected)"
 inf "security.ipv4_filtering: VETOED — it breaks the box. Not shipped."
 inf "the contract is now tested in phase C against the real stack, not rehearsed"
 

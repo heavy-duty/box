@@ -1041,10 +1041,12 @@ enforces it, layer by layer:
   never routed, so no L3 rule can separate them (learned the hard way; see
   below). `security.port_isolation` on every box NIC plus an nft
   bridge-family drop mean box A cannot exchange frames with box B at all.
-- **No name-level reconnaissance** — `dns.mode=none` stops the gateway
-  resolving sibling names, and the bridge's resolver is pinned to public
-  upstreams (`no-resolv`), so tailnet names and split-DNS zones from a
-  host-level VPN don't resolve inside a box either.
+- **No name-level reconnaissance** — the gateway's DNS server tells no box the
+  name or address of another: Incus makes no names for it (`dns.mode=none`), and
+  it takes none from DHCP requests (`dhcp-ignore-names`). The bridge's resolver is
+  pinned to public upstreams (`no-resolv`), so tailnet names and split-DNS zones
+  from a host-level VPN don't resolve inside a box either, nor does what stands in
+  the host's `/etc/hosts` (`no-hosts`).
 - **Host firewall: the host** — instance → host is dropped except DNS/DHCP at the
   gateway, including the host's public IPs. Entry is `incus exec` over the local socket only —
   **no inbound path exists**. `box expose` makes none: it goes in the same way,

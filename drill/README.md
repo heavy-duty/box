@@ -110,9 +110,9 @@ stack** and D only restates what the rehearsal established:
 - The sibling drop is an nftables bridge-family rule. It has to be: an L3 rule
   never sees frames switched between two ports of one bridge, which is why
   box→box was wide open while an ACL looked airtight.
-- `dns.mode=none` closes the enumeration leak and public egress survives it. It
-  is **shipped**, so it is part of the stack rather than a mutation a run
-  leaves behind.
+- `dns.mode=none` and `dhcp-ignore-names` together close the enumeration leak
+  (#347), and public egress survives them. They are **shipped**, so
+  they are part of the stack rather than a mutation a run leaves behind.
 - `security.ipv4_filtering` breaks the box (dockerd comes up but cannot pull or
   run a container). **Vetoed — not shipped.**
 
@@ -265,12 +265,12 @@ this project sells is ever actually measured.
 ## Something wrong with the host?
 
 `bash drill/doctor.sh` — it reports whether the host is fit to mint boxes and
-to drill (the nested-box trap of #80, the network, `dns.mode`, the profile's
+to drill (the nested-box trap of #80, the network, what its DNS server tells, the profile's
 NIC keys, the host firewall, the storage pool, the bridge ports as the
 *kernel* sees them, leftover boxes, the host resolver, and whether a box can
 still resolve DNS). `--fix` converges what an aborted run left behind:
-restoring `dns.mode=none` and `ipv6.address=none`, converging a drifted
-`ipv4.address` back to the address the bridge actually holds, unsetting the
+restoring `dns.mode=none`, `dhcp-ignore-names` and `ipv6.address=none`,
+converging a drifted `ipv4.address` back to the address the bridge actually holds, unsetting the
 vetoed NIC filtering keys. It deletes no
 instance: one with a name of the drill's is named, with the command to remove it. Users reach the same script as `box doctor`.
 
