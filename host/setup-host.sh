@@ -264,7 +264,7 @@ case "$have" in
 esac
 stack="${BOX_VAR:-/var}/lib/box/stack"   # settable for the tests
 if [ ! -e "$box_record" ] && [ ! -e "$stack" ]; then
-  echo "NOTE: install.sh did not install this, so there is no record of the host as it was," >&2
+  echo "NOTE: box's installer did not install this, so there is no record of the host as it was," >&2
   echo "      and 'box uninstall --everything' does not work here (#321)." >&2
 fi
 # While this is here the package does not let itself be removed (prerm).
@@ -278,30 +278,23 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [[ " $(id -nG "$SUDO_U
 fi
 
 # Storage pool + base config (safe to re-run: skipped once the pool exists).
-# NOT 'incus admin init --minimal': minimal picks the 'dir' backend, which has
-# no copy-on-write — every snapshot and clone is a FULL copy of the box's root,
-# several GB and minutes apiece once a box is provisioned, against a workflow
-# whose whole point is "log in once, snapshot, clone forever" (#29). btrfs on
-# a loop device gives CoW (near-instant, near-free clones) with no
-# partitioning. The preseed mirrors exactly what --minimal creates (pool,
-# incusbr0, default profile) with only the driver deliberate; dir remains the
-# fallback so a host that cannot do btrfs still works — just slowly, and it
-# says so.
+# btrfs, and not the 'dir' that 'incus admin init --minimal' picks: there every snapshot
+# and clone is a full copy (#29), and a box can write past its size (#351). So when
+# btrfs cannot be made, setup stops. The rest of the preseed is what --minimal makes.
 #
 # WHERE that pool lives is a second decision, independent of the driver (#180).
 # With no 'source:' key Incus creates the pool inside its own state directory,
 # /var/lib/incus/storage-pools/default — on the root filesystem. Every box's
 # root device then sits in that loop-backed image, so the disk a template asks
-# for (BOX_DISK, 60GiB by default) is charged against '/', and a whole fleet
+# for (20GiB by default) is charged against '/', and a whole fleet
 # competes with the operating system for one partition. BOX_STORAGE_SOURCE is
 # that placement and it is passed through to 'source:' VERBATIM: Incus reads a
 # block device (/dev/sdb — formatted and owned outright, the recommended form)
 # and a path on an already-mounted filesystem (/data/bulk/incus — shared with
 # whatever else is there) through the same key, and this script telling the two
 # apart would only be guessing at what Incus already knows. Unset emits no
-# 'source:' line at all, so an upgraded host keeps byte-for-byte the pool it
-# has. Placement is HOST state, decided once with the pool, which is why it is
-# a setup-host variable and not a 'box new' flag — box new owns no resize verb
+# 'source:' line at all. Placement is HOST state, decided once with the pool, which is
+# why it is a setup-host variable and not a 'box new' flag — box new owns no resize verb
 # for the same reason (docs/box-design.md).
 
 # Without BOX_STORAGE_SOURCE the pool is a file, as large as the host can give (#340):
@@ -328,9 +321,6 @@ fi
 # alternative — refusing such a value at the gate — would make this script the
 # thing standing between the operator and a placement Incus accepts, which is
 # the guessing the pass-through exists to avoid.
-#
-# Unset still emits no 'source:' line at all, so an upgraded host's preseed is
-# byte-for-byte the one it has always had.
 #
 # A pool in a file has a size, and 'nodiscard' keeps what is reserved for it (#340).
 pool_block() {
@@ -588,8 +578,7 @@ if incus storage show default >/dev/null 2>&1; then
     fi
   fi
 else
-  driver=btrfs
-  if [ "$driver" = btrfs ] && [ -z "$BOX_STORAGE_SOURCE" ]; then
+  if [ -z "$BOX_STORAGE_SOURCE" ]; then
     room="$(host_room)" || { echo "ERROR: could not read the free space of this host" >&2; exit 1; }
     [ -n "$pool_size" ] || pool_size=$((room / 1048576 * 1048576))
     if [ "$pool_size" -gt "$room" ] || [ "$pool_size" -lt $((5 * GiB)) ]; then
@@ -603,7 +592,7 @@ else
     incus profile device list default 2>/dev/null | grep -qx root || echo "incus-init profile"
     incus network show incusbr0 >/dev/null 2>&1 || echo "incus-init network"; } | record
   if ! incus admin init --preseed <<PRESEED
-$(pool_block "$driver" "$BOX_STORAGE_SOURCE" "$pool_size")
+$(pool_block btrfs "$BOX_STORAGE_SOURCE" "$pool_size")
 networks:
 - name: incusbr0
   type: bridge
@@ -621,26 +610,12 @@ profiles:
       type: nic
 PRESEED
   then
-    # --minimal cannot carry a source: it creates the pool under /var/lib/incus,
-    # on the root filesystem — the exact placement the operator asked to avoid.
-    # Falling back to it here would be the same silence as the skip above, one
-    # step further along, so a requested placement makes the preseed failure
-    # fatal instead. With nothing requested, the fallback is what it always was.
-    if [ -n "$BOX_STORAGE_SOURCE" ]; then
-      echo "ERROR: the storage preseed failed, and BOX_STORAGE_SOURCE=$BOX_STORAGE_SOURCE" >&2
-      echo "       cannot be honored by the '--minimal' fallback: minimal places the pool" >&2
-      echo "       under /var/lib/incus, on the root filesystem. Refusing rather than" >&2
-      echo "       building a host whose boxes live somewhere you did not name." >&2
-      echo "       incus said why above. Fix that, or re-run without BOX_STORAGE_SOURCE" >&2
-      echo "       to accept the root-filesystem pool." >&2
-      exit 1
-    fi
-    echo "storage: $driver preseed failed — falling back to --minimal (dir: every clone is a full disk copy)" >&2
-    incus admin init --minimal
+    echo "ERROR: Incus could not make its storage pool and network, and says why above. Mend" >&2
+    echo "       that, then run: box setup-host" >&2
+    exit 1
   fi
   # Report both halves: the driver decides whether a clone is near-free, the
-  # source decides which disk fills up (#180). Read back rather than echoed
-  # from the inputs — the fallback above can have changed both.
+  # source decides which disk fills up (#180).
   #
   # The driver comes off 'show' because it is not a config key and 'incus
   # storage get' would not answer for it; the source goes through pool_cfg,

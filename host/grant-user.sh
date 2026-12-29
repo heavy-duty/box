@@ -5,8 +5,8 @@
 # user-<uid> and can only ever see their own instances. What incus-user does
 # NOT do is put them on box's hardened network — it auto-creates a private
 # bridge incusbr-<uid> (a plain NAT bridge: no firewall, no DNS isolation, IPv6 on,
-# none of box's contract) and pins the project to it. Measured on Debian 13 /
-# Incus 6.0.4; the full write-up is in docs/plans/2026-07-18-restricted-tier.md.
+# none of box's contract) and pins the project to it. The full write-up is in
+# docs/plans/2026-07-18-restricted-tier.md.
 #
 # So granting is a per-user CONVERGENCE, and it must be run by an admin:
 #   1. touch incus-user AS the user, so the lazy project exists to converge. That
@@ -143,7 +143,7 @@ run_as_incus() {   # run_as_incus <seconds> <arguments of incus...>
 getent passwd "$user" >/dev/null || { echo "box grant: no such user: $user" >&2; exit 1; }
 if [ -n "$share_group" ]; then
   getent group "$share_group" >/dev/null || { echo "box grant --share: no such group: $share_group (box never creates host groups; groupadd it first)" >&2; exit 1; }
-  [ -x "$share_bin" ] || { echo "box grant --share: $share_bin is not there — sharing needs box installed globally (sudo install.sh), so every member runs the same path" >&2; exit 1; }
+  [ -x "$share_bin" ] || { echo "box grant --share: $share_bin is not there. Every member runs that one, so install box again ('box help updates' has the command)" >&2; exit 1; }
 fi
 uid="$(id -u "$user")"
 [ "$uid" -eq 0 ] && { echo "box grant: root does not need a tier — UID 0 owns the daemon socket outright." >&2; exit 1; }

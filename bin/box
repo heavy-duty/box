@@ -17,12 +17,6 @@ cpu=""; memory=""; disk=""; instance_only=0
 autostart=0; require_vm=0   # boot demands as flags (#288)
 pool=""; restart=0   # box disk --pool; --restart of box disk and box gpu (#340)
 inst=""   # the resolved Incus instance, set by the 'box' precondition
-# Labels snapshot_mark actually CREATED this run, space-separated. Every path
-# through snapshot_mark returns 0 on purpose — the never-fatal contract — so
-# the exit status cannot tell a mark that was taken from one that was skipped
-# (dir pool, knob=0) or refused (incus said no). Anything that offers the
-# operator a mark must ask this, not assume the call happened.
-marks=""
 
 die() { echo "box: $*" >&2; exit 1; }         # 1 = it went wrong
 usage_error() { echo "box: $*" >&2; echo "try 'box help'." >&2; exit 2; }  # 2 = you asked wrong
@@ -261,11 +255,10 @@ OPTIONS
   --user <user>         Enter as this user, which must exist  (shell, exec)
                           or copy as them: their home, their owner  (cp)
   --autostart           Start with the host after a reboot            (new)
-  --require-vm          VM mode only: refuse --container and fallback (new)
+  --require-vm          VM mode only: refuse --container              (new)
   --from <src>[/<snap>] Clone from box <src>, or from its snapshot    (new)
   --vm                  Force VM mode: the trust-less target          (new)
-  --container           Force container mode: weaker isolation,       (new)
-                          dev/test only. Default where /dev/kvm is absent.
+  --container           Container mode: isolates less, for tests      (new)
   --json                Emit Incus JSON instead of a table     (list, info)
                           or the figures in bytes                    (disk)
   --booted              Until its system has finished starting too  (wait-ready)
@@ -276,8 +269,7 @@ OPTIONS
   --restart             Stop the box for this, and start it again (disk, gpu)
   --force, -f           Destroy without asking (rm, restore, disk rm); pull the plug on
                           a box that will not stop gracefully (down); overwrite
-                          the file (export); skip the restricted tier's
-                          pre-flight refusal (import)
+                          the file (export)
   --remote <r>          Act on Incus remote <r>  (any but import and the
                         commands for the host itself, such as doctor)
   --help, -h            Help; after a command, help for that command
@@ -324,6 +316,7 @@ EXIT STATUS
   3     'box updates now' too: a session or a task runs, so the build waits
   119   'box exec', 'shell', 'root' and 'checkup': Incus stopped or restarted meanwhile, so
         how the command ended is not known. Otherwise theirs is the command's own
+  Other codes may be added. Take every code but 0 as failed.
 
 THE MODEL
   A box carries NO credentials — and a fresh box carries no tooling to hold
@@ -371,23 +364,16 @@ the four-step path verbatim.
   --size <size>          small, medium, or large. Default: small.
   --autostart            Stamp boot.autostart: the box comes back after a
                          host reboot with no operator (#288).
-  --require-vm           The HARD VM demand: refuses --container and any
-                         fallback to one. --vm below is the soft form. Two
-                         traits, two flags (#288).
+  --require-vm           Refuse --container (#288).
   --from <src>[/<snap>]  Clone src's live state, or its snapshot <snap>.
   --cpu <n>              CPUs for this mint (limits.cpu, verbatim to Incus).
   --memory <size>        RAM for this mint, e.g. 3GiB (limits.memory).
   --disk <size>          Root disk size, e.g. 20GiB. A container has one too.
                          Refused when the pool cannot promise it all
                          ('box help disk').
-  --vm | --container     Force the mode. VM is the trust boundary and the
-                         default wherever /dev/kvm exists; container mode
-                         (security.nesting=true) is the fallback for hosts
-                         without nested virt — weaker isolation, dev/test only.
-                         BOX_REQUIRE_VM refuses both fallback and an explicit
-                         --container. BOX_NO_CONTAINER_FALLBACK refuses only
-                         fallback; --container remains a deliberate weaker-
-                         isolation override.
+  --vm | --container     A box is a VM. On a host without /dev/kvm it is refused,
+                         unless you say --container: that isolates less, and is
+                         for tests.
 
 Resources resolve most-specific-first: --cpu/--memory/--disk, then BOX_CPU /
 BOX_MEMORY / BOX_DISK (the scripting form), then --size, then the selected
@@ -803,7 +789,8 @@ not occupy a name ANY existing instance holds, box or not.
 
 The pool needs room for the size of the box and as much again for each snapshot
 in the file, or twice the size without any. 'box export --instance-only' makes a
-file without snapshots.
+file without snapshots. With a grant that has its own pool ('box grant --pool') only
+files of boxes from that pool come in: Incus refuses the others.
 
 Everything 'incus import' restores is the artifact's truth (disk, config,
 snapshots). What box then re-stamps is THIS host's truth:
@@ -835,9 +822,9 @@ the host, whatever the file says, and 'box start' refuses it (see 'box help list
 Before the first start, box checks what the file configures on the host's side:
 settings, devices and snapshots. Only what box writes itself and what Incus
 stamps may be there: CPU, memory and disk size, --autostart, the host socket of
-'box socket', user.* keys. Anything else, such as a
-shared host folder, a raw.lxc key or a second NIC, is refused by name, and the
-import is removed again. There is no override: for a box of your own, take it off
+'box socket', user.* keys. Anything else, such as a shared
+host folder, a raw.lxc key or a second NIC, is refused by name, and the import is
+removed again. There is no override: for a box of your own, take it off
 before 'box export' ('box incus <box> -- config unset {} <key>') and add it again
 after the import.
 
@@ -850,28 +837,8 @@ Auth state rides along by design — the artifact carries the box's whole disk,
 logins included. That is the point (log in once, keep the file), and the same
 trust boundary as cloning an authed snapshot.
 
-ON THE RESTRICTED TIER, import is refused — before the transfer (#160). Your
-project is a restricted incus project, which is what the tier is made of, and
-a restricted project rejects the low-level 'volatile.*' config every artifact
-carries. Incus stamps those keys itself; nobody sets them, and there is no
-way to export without them. It applies an artifact's config through the same
-validation path as 'incus config set', so it rejects the restore as if you
-had typed them — and only after unpacking the whole disk. box reads the keys
-out of the artifact first and refuses up front, so the copy is never spent.
-Export still works: the artifact is good, it just takes the admin tier to
-land it. 'box export' is one-way from here until #160 says otherwise.
-
---force overrides that refusal and hands the artifact to incus anyway. It is
-here because the refusal is read off the ARTIFACT and not off your project:
-only the VM case has been measured, so a container artifact may well land
-where box declined to try. Priced honestly — if the project does refuse, you
-pay the whole transfer and then incus's error, which is the cost the refusal
-exists to save. Nothing else about the import changes: what the file configures
-is checked with --force too.
-
   box import work-20260718T120000Z.tar.gz
   box import work-20260718T120000Z.tar.gz --name work2
-  box import work-20260718T120000Z.tar.gz --force   # restricted tier: try anyway
 EOF
 ;;
     rename) cat <<'EOF'
@@ -1037,7 +1004,7 @@ cloud-init error that names none of them.
 
   --fix      also revert what a drill run may have left behind
   --pin-dns  pin boxnet's resolver to public upstreams and re-test
-             (setup-host.sh now pins by default; this is the quick test)
+             ('box setup-host' does that too)
 
   box doctor
   box doctor --fix
@@ -1052,7 +1019,7 @@ storage pool, the boxnet NAT bridge (resolver pinned) and the box-profile
 profile. box's package has brought Incus and the host firewall, which is loaded
 at every boot before Incus. Without it Incus starts no box: 'sudo systemctl
 restart box-firewall' repairs that. Idempotent — safe to re-run after a box
-upgrade to pick up stack changes; install.sh runs it for you, so this is for
+upgrade to pick up stack changes. The installer runs it for you, so this is for
 re-applying by hand, and for after an 'apt install' of the package.
 
 It becomes root once, at the start, through sudo; root needs no sudo installed. It
@@ -1131,7 +1098,7 @@ could take a pool past what it has. So the boxes can all fill up at once, and
 neither the host nor a box on another pool notices.
 
   box disk                                  # who uses what, and what is left
-  box disk --json                           # the same, in bytes
+  box disk --json                           # the same, in bytes, for programs
   box disk give work data --size 100GiB     # a new disk, for work
   box disk give work data --size 1TiB --pool bulk
   box disk give lab data --restart          # now for lab: restarts who has it
@@ -1171,6 +1138,15 @@ That sets Incus's own limit to what is free now. Plain incus is held to the limi
 the last box command that made something.
 
 A granted user sees their own boxes and disks, and does all of this without sudo.
+
+--json has the lists disks, snapshots, grants, pools, hosts and warnings. A figure
+that is not known is null. A pool that cannot be read has only its name and why:
+
+  {"pool": "bulk", "away": "is not available: ..."}
+
+A warning has a level: "bad" for what has to be mended, or "note".
+
+  {"level": "note", "text": "pool default is getting full: ..."}
 EOF
       ;;
     updates) cat <<'EOF'
@@ -1191,8 +1167,12 @@ in any project. One that has waited 7 days is a problem in
   box updates now --force   install at once, whatever runs
 
 'now' goes on when the connection is lost, or after ^C: 'box updates' then says
-how it ended. box itself is not updated by this, nor by 'apt upgrade': run
-install.sh again for that.
+how it ended. The nightly run also has btrfs count anew who uses what, where it
+lost count ('box disk' says so). While updates are off, that is yours to do.
+
+box itself is not updated by this, nor by 'apt upgrade'. Install it again for that:
+
+  curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | bash
 
 'on', 'off' and 'now' need root and ask sudo for it. 'now' also works while the
 nightly update is off. It exits 0 when Incus is up to date, 3 when it waits
@@ -1338,7 +1318,7 @@ with its data, the packages, accounts, group memberships and kernel settings
 box alone is a Debian package. Without boxes, and after 'box teardown-host', it
 goes with 'sudo apt purge box'; before that the package refuses to go.
 
-It goes by the record that install.sh begins (/etc/box/host-record),
+It goes by the record that the installer begins (/etc/box/host-record),
 so what was there before box stays. It prints the whole list, asks once, and
 works on when the connection is lost: the same command follows it again. It can
 be run again after it stopped halfway. Exits 1, with names, while anything is
@@ -2047,18 +2027,11 @@ confirm() {   # $1 = prompt. --force, or a TTY to ask on, or we refuse.
 host_has_kvm() { [ -e /dev/kvm ]; }
 
 pick_mode() {
+  [ "$mode" != container ] || [ "$T_REQUIRE_VM" != 1 ] || usage_error "--require-vm refuses container mode (drop --container)"
   if [ "$mode" != auto ]; then echo "$mode"; return; fi
-  if [ -n "$remote" ] || host_has_kvm; then echo vm; else
-    echo "box: no /dev/kvm — using container mode (weaker isolation, dev/test only)" >&2
-    echo container
-  fi
-}
-
-template_mode_allowed() {
-  local require_vm="$1" no_container_fallback="$2" effective="$3" requested="$4"
-  # The hard demand wins when a future template declares both (#175).
-  if [ "$require_vm" = 1 ]; then [ "$effective" = vm ]; return; fi
-  [ "$no_container_fallback" != 1 ] || [ "$effective" = vm ] || [ "$requested" = container ]
+  [ -n "$remote" ] || host_has_kvm ||
+    die "a box is a VM, and this host has no /dev/kvm. Turn on virtualization here, or use --remote$([ "$T_REQUIRE_VM" = 1 ] || echo ". Or take --container, which isolates less")"
+  echo vm
 }
 
 # One line of the bundle's index, and it never claims a file that holds nothing
@@ -2242,7 +2215,7 @@ agent_forensics() {   # $1 = instance, $2 = the one-line finding
   elif grep -qiE 'GNU GRUB|Press enter to boot|UEFI Firmware Settings' "$clog" 2>/dev/null; then
     echo "box: the VM is stuck at the GRUB/firmware menu — it never booted." >&2
     echo "box: this is the IMAGE, not box. Re-pull it (incus image delete …)," >&2
-    echo "box: or pin a known-good build in the seed's BOX_IMAGE (seed/box.env)." >&2
+    echo "box: or pin a known-good build in the seed's BOX_IMAGE ($root/seed/box.env)." >&2
   fi
   # A guest that is still booting looks just like this (#266): its kernel is quiet,
   # so nothing follows that line until the login prompt. One that stopped does too.
@@ -2573,19 +2546,15 @@ identity_took() {   # $1 = the clone, its agent answering
 # the HOST at mint time. And there is deliberately no key for a network or a
 # security flag — the shared box-profile profile is the placement contract, so no
 # template can weaken isolation. 'blank' is a box with nobody home, not a box
-# with the safety off. Three boot demands are available: BOX_REQUIRE_VM=1
-# refuses every container mint (the VM is the trust boundary, and a server-
-# class guest runs docker; #68); BOX_NO_CONTAINER_FALLBACK=1 refuses only an
-# automatic fallback while preserving an explicit weaker-isolation override
-# (#175); and BOX_AUTOSTART=1 stamps boot.autostart so the box survives a host
-# reboot without an operator.
+# with the safety off. Two boot demands are available: BOX_REQUIRE_VM=1 refuses
+# every container mint (#68), and BOX_AUTOSTART=1 stamps boot.autostart.
 # There is no convergence key (#214), and none for a user (#291).
 load_seed() {
   local dir line key val size_cpu="" size_memory="" size_disk=""
   dir="$root/seed"
-  [ -f "$dir/box.env" ] || die "box's seed is missing ($dir/box.env) — re-run install.sh"
+  [ -f "$dir/box.env" ] || die "box's seed is missing ($dir/box.env) — install box again ('box help updates' has the command)"
   T_DESC=""; T_IMAGE=""; T_CPU=""; T_MEMORY=""; T_DISK=""
-  T_REQUIRE_VM=""; T_NO_CONTAINER_FALLBACK=""; T_AUTOSTART=""
+  T_REQUIRE_VM=""; T_AUTOSTART=""
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in ''|\#*) continue ;; esac
     case "$line" in
@@ -2604,7 +2573,6 @@ load_seed() {
       BOX_MEMORY)      T_MEMORY="$val" ;;
       BOX_DISK)        T_DISK="$val" ;;
       BOX_REQUIRE_VM)  T_REQUIRE_VM="$val" ;;
-      BOX_NO_CONTAINER_FALLBACK) T_NO_CONTAINER_FALLBACK="$val" ;;
       BOX_AUTOSTART)   T_AUTOSTART="$val" ;;
       *) die "the seed: unknown key '$key' — it sets image, resources and boot demands, nothing else (there is no key for a network, and none for convergence, on purpose)" ;;
     esac
@@ -2625,8 +2593,7 @@ load_seed() {
   T_CPU="${cpu:-${BOX_CPU:-${size_cpu:-${T_CPU:-2}}}}"
   T_MEMORY="${memory:-${BOX_MEMORY:-${size_memory:-${T_MEMORY:-2GiB}}}}"
   T_DISK="${disk:-${BOX_DISK:-${size_disk:-${T_DISK:-20GiB}}}}"
-  # Boot demands as flags (#288). --require-vm is the HARD form (refuses
-  # --container and any fallback); --vm stays the soft one.
+  # Boot demands as flags (#288).
   [ "${autostart:-0}" != 1 ] || T_AUTOSTART=1
   [ "${require_vm:-0}" != 1 ] || T_REQUIRE_VM=1
 }
@@ -2694,7 +2661,7 @@ box_id() {
 # read back from the profile that actually placed the instance, and only falls
 # back to the name setup-host.sh creates. Two probes for the driver because
 # the tiers see storage differently: 'incus storage show' is the admin read
-# (the same line setup-host.sh:297 prints), 'incus storage list --format csv'
+# (as setup-host.sh reads it), 'incus storage list --format csv'
 # is the one a restricted user's incus-user proxy is likelier to answer.
 # Prints the driver, or nothing when neither probe answers.
 storage_driver() {
@@ -2735,9 +2702,8 @@ snapshot_mark() {
     return 0
   fi
   driver="$(storage_driver)"
-  # On btrfs (the deliberate default, host/setup-host.sh:261-298) this costs
-  # kilobytes until the guest diverges. On the documented 'dir' fallback
-  # (:294) there is no CoW at all: the snapshot is a full copy of the root,
+  # On btrfs, which setup-host makes, this costs kilobytes until the guest
+  # diverges. On a 'dir' pool of the admin's own the snapshot is a full copy of the root,
   # several GB and minutes, on EVERY mint. Skip it there — but loudly, and
   # naming the by-hand command, because a silent skip teaches an operator to
   # expect a mark that will not be there.
@@ -2764,14 +2730,8 @@ snapshot_mark() {
     echo "box: the box is fine; it just has no $label mark. The mint continues." >&2
     return 0
   fi
-  marks="$marks $label"
   echo "box: roll back to it any time with:  box restore $name $label$at_remote"
 }
-
-# Did THIS run actually create <label>? The only honest source for a message
-# that offers a rollback: see 'marks' above for why the return status cannot
-# answer it.
-mark_taken() { case " $marks " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # Take the 'pristine' snapshot, or say loudly why not. Default ON: the value
 # of this mark only exists if it is already there on the bad day, and nobody
@@ -2853,16 +2813,15 @@ src_has_local_root() {   # src_has_local_root <source-ref> → 0 local | 1 none 
 # merge but REPLACE.
 #
 # NO LINE OF THIS MESSAGE MAY BEGIN WITH 'incus ' OR 'box ', and test/cli.sh
-# asserts the absence anchored that way — the same discipline #160's wall
-# carries. The verb that would fix the source, 'incus config device override',
-# is triage's inference off the create.go/copy.go divergence and nobody has
-# watched it work here; this file already refuses to offer 'restore pristine'
-# where no mark exists, and printing an unwatched route would be that same lie
-# in a third place. Naming the mechanism mid-sentence is the mechanism being
-# explained; a line that starts with a command is a route being offered.
+# asserts the absence anchored that way. The verb that would fix the source,
+# 'incus config device override', is triage's inference off the
+# create.go/copy.go divergence and nobody has watched it work here; this file
+# already refuses to offer 'restore pristine' where no mark exists, and
+# printing an unwatched route would be that same lie in a third place. Naming
+# the mechanism mid-sentence is explaining it; a line that starts with a command is a route being offered.
 #
 # The two routes it DOES offer are the two box has watched: drop the flag, or
-# mint fresh — which is the path that sets 'root,size=' at bin/box:1794.
+# mint fresh — which sets 'root,size=' itself.
 #
 # The cause line is the ONE thing that varies, and it varies because
 # src_has_local_root answers three ways: box says 'a profile' only where it read
@@ -3013,9 +2972,7 @@ cmd_new() {
     # size when they asked for 20GiB, which is the silent wrong-sizing #171 opened on.
     # Containers are no exception any more: every box has a size (#340).
     #
-    # NOT FORCEABLE, and deliberately unlike #160's wall. There --force costs a
-    # transfer and then incus's error: a real price a user may choose to pay for
-    # their own file. Forcing here would write a device that is not a root disk
+    # NOT FORCEABLE: that would write a device that is not a root disk
     # onto a fresh clone — there is no version of that the caller wanted, so
     # there is no door through it to offer.
     #
@@ -3163,19 +3120,7 @@ cmd_new() {
     local m extra=()
     load_seed
     check_grant_caps
-    m="$(pick_mode)"
-    # A server-class template (BOX_REQUIRE_VM, #68) has no weaker mode: the VM
-    # is its trust boundary, and its guest runs docker. BOX_NO_CONTAINER_FALLBACK
-    # (#175) makes the weaker mode an explicit operator choice instead. The
-    # stronger requirement wins if a future template declares both. /dev/kvm
-    # is a HOST fact on both tiers, so a grant is never the remedy.
-    if ! template_mode_allowed "$T_REQUIRE_VM" "$T_NO_CONTAINER_FALLBACK" "$m" "$mode"; then
-      if [ "$T_REQUIRE_VM" = 1 ]; then
-        [ "$mode" != container ] || usage_error "--require-vm refuses container mode (drop --container)"
-        die "--require-vm needs VM mode and this host has no /dev/kvm — mint it on a KVM-capable host (or via --remote)"
-      fi
-      die "box's seed defaults to the VM boundary for untrusted code, but this host has no /dev/kvm — enable KVM, mint via --remote, or pass --container to override with weaker isolation"
-    fi
+    m="$(pick_mode)" || exit
     # shellcheck disable=SC2054 # "root,size=..." is a single incus argument
     # security.secureboot=false: Incus defaults VMs to secureboot ON, and a
     # Debian cloud image whose shim is signed with a key the host's OVMF does
@@ -3603,9 +3548,7 @@ cmd_info() {
   echo "Clone one:  box new --name <new> --from $box/${first:-<snapshot>}$at_remote"
 }
 
-# One call that returns when the box can be used (#310). It asks once a second:
-# the event that Incus has for an agent, 'instance-agent-started', is for VMs only
-# and is sent once.
+# One call that returns when the box can be used (#310).
 cmd_wait_ready() {
   need_name
   local limit="${wait_timeout:-300}"
@@ -3676,7 +3619,7 @@ last_line_of_list() {
 # read failure as unknown, never clean.
 cmd_checkup() {
   local script="$root/guest/checkup.sh" type seed swap_policy
-  [ -f "$script" ] || die "guest checkup script not found at $script — re-run install.sh"
+  [ -f "$script" ] || die "guest checkup script not found at $script — install box again ('box help updates' has the command)"
 
   type="$(inst_type_of "$inst")"
   case "$type" in
@@ -4258,54 +4201,6 @@ cmd_export() {
   } >&2
 }
 
-# The low-level config keys an artifact carries, read out of its own
-# backup/index.yaml — the same bytes cmd_import already holds for the instance
-# name, so this costs no second pass over a multi-GB tarball. Prints one key
-# per line, sorted, nothing when there are none.
-#
-# Why these keys matter is the restricted tier (#160, reported as #156). A
-# restricted incus project refuses low-level instance config — 'volatile.*'
-# and 'raw.*' — and the restricted tier IS a restricted project: incus-user
-# creates 'user-<uid>' with restricted=true, which is the mechanism the whole
-# tier rides on (host/grant-user.sh:4-9). Nobody sets these keys; incus stamps
-# them on every instance it mints. But incus applies an ARTIFACT's config
-# through the same validation path as a typed 'incus config set', so it
-# rejects the restore as if the operator had set them by hand.
-#
-# PROVENANCE — what is measured here and what is inferred, so that whoever
-# overturns this knows exactly what they are overturning (#160 D4).
-#   MEASURED: one virtual-machine artifact, incus 6.0.4, refused on
-#     'volatile.uuid.generation' in project 'user-1000' (#156).
-#   INFERRED: that a CONTAINER artifact is refused the same way — it carries
-#     'volatile.*' keys too, but no container import has been run; and the key
-#     list itself, 'volatile.*' plus 'raw.*', which is incus's low-level
-#     namespace pair rather than a list anyone has watched a project reject
-#     key by key.
-# Written against the KEYS the artifact carries and not against its instance
-# type, because the refusal incus raises names a key and the project's block is
-# per-key. The costs are asymmetric and that is the whole argument: a wrong
-# refusal costs an import that might have worked, names who to ask, and is
-# undone by one flag (--force, #160 D3); a wrong permit costs the entire
-# transfer and then incus's error, which is the failure this path exists to
-# move earlier.
-#
-# DELIBERATELY NOT DONE: asking the daemon what this project actually
-# restricts ('restricted.instances.lowlevel' and its neighbours). That is a
-# live read the restricted tier may not be permitted to make, and branching on
-# its failure would put unmeasured daemon behaviour back on the very path this
-# wall exists to make honest (#160 D1). The artifact's own bytes are the only
-# input.
-#
-# SILENT on an artifact whose index.yaml embeds no config at all — a
-# hand-rolled export, or a format that kept the config elsewhere. No keys read
-# is no evidence, and refusing on no evidence would refuse artifacts nothing is
-# known about; such an import takes the old path and fails the old way, which
-# is no worse than before this existed.
-artifact_lowlevel_keys() {
-  awk '{ k = $1 }
-       sub(/:$/, "", k) && k ~ /^(volatile|raw)\./ { print k }' | sort -u
-}
-
 # What an instance carries that box did not write and Incus did not stamp: one
 # line for each, from the JSON of 'incus query'. A list of what is allowed, as a
 # list of what is bad would miss the next key that Incus gets. Snapshots count
@@ -4377,7 +4272,7 @@ import_ended() {
 # Run between 'incus import' and everything that could start the instance. It
 # reads what Incus made, not the file's index.yaml: Incus takes the settings from
 # a second list inside the box's own directory, and the two can differ.
-refuse_foreign_config() {   # $1 = instance, $2 = the volatile.uuid that the file names
+refuse_foreign_config() {   # $1 = instance, $2 = the user.box.id that this run gave it
   local t="$1" found now left="It is still here, stopped, and does not start with this host"
   if ! found="$(brought_along "$t")"; then
     unchecked=""
@@ -4395,8 +4290,8 @@ refuse_foreign_config() {   # $1 = instance, $2 = the volatile.uuid that the fil
   if [[ "$found" == *" dependent="* ]]; then
     die "refused, and not started. $left. Deleting it also deletes the volumes of its 'dependent' disks: look whose they are first (incus config show $t)"
   fi
-  # Only what this run made: no --force, so nothing that runs, and Incus kept the file's uuid.
-  now="$(bounded 60 incus config get "$t" volatile.uuid </dev/null 2>/dev/null)" || now=""
+  # Only what this run made: no --force, so nothing that runs, and it has this run's id.
+  now="$(bounded 60 incus config get "$t" user.box.id </dev/null 2>/dev/null)" || now=""
   if [ -z "$2" ] || [ "$now" != "$2" ]; then
     die "refused, and not started. box cannot tell whether '$t' is what it imported, so it was not removed. $left. Look at it: incus config show $t"
   fi
@@ -4443,73 +4338,6 @@ cmd_import() {
   # The stack this lands on must exist first (a fresh host runs setup-host
   # before it re-imports) — same pre-flight as a mint, same tier-aware fix.
   require_stack
-  # The restricted tier's import wall (#160). It stands HERE — after every
-  # other pre-flight and immediately before the transfer — because the cost it
-  # exists to refuse is the transfer itself: incus rejects this restore AFTER
-  # the unpack reaches 100%, measured at 1.38GB on a real box (#156), and the
-  # key it names was never the operator's to set. Everything above still
-  # diagnoses itself: a name collision and a missing stack are their own
-  # errors, not this one.
-  #
-  # --force is the door through it (#160 D3), and it is tested FIRST so the
-  # flag skips the whole pre-flight rather than merely its die: an override
-  # that still read the artifact would still be an inference standing between
-  # a user of a supported tier and their own file. The flag's meaning across
-  # rm, restore and export is already "I know, do it anyway", and here it also
-  # happens to be how the container case gets measured on a real host without
-  # box having asserted anything about it first.
-  local blocked=""
-  if [ "$force" -ne 1 ] && [ "$(box_tier)" = restricted ]; then
-    blocked="$(artifact_lowlevel_keys <<<"$index" | strip_ansi)"
-  fi
-  if [ -n "$blocked" ]; then
-    local nkeys noun; nkeys="$(printf '%s\n' "$blocked" | wc -l)"
-    # '-ne 1 || noun=key' and never '-eq 1 && noun=key': under 'set -e' the
-    # && form exits the whole run on the common branch, where the test is the
-    # statement's last command and it failed. Same trap as #43's silent end.
-    noun=keys; [ "$nkeys" -ne 1 ] || noun=key
-    {
-      echo "box: ==================== REFUSED BEFORE THE TRANSFER ===================="
-      echo "box: your tier is 'restricted': your boxes live in the incus project"
-      echo "box: 'user-$(id -u)', and that project is RESTRICTED. It is what the tier is"
-      echo "box: made of, not a setting reachable from inside it, and a restricted"
-      echo "box: project refuses low-level instance config."
-      echo "box:"
-      echo "box: this artifact carries $nkeys such $noun — incus stamped them on the box"
-      echo "box: it was exported from, and nobody chose them:"
-      # ALL of them, never a head -N. The keys sort alphabetically and the one
-      # incus actually died on is 'volatile.uuid.generation' (#156), which is
-      # last in that order on a real VM artifact — so any truncation drops
-      # exactly the key this message exists to name. An instance carries a
-      # handful of these; the list is short and it is the evidence.
-      printf '%s\n' "$blocked" | sed 's/^/box:     /'
-      echo "box:"
-      # No line of this message may BEGIN with 'incus ' or 'box ' — a line
-      # that does reads as a command to run, and test/cli.sh asserts the
-      # absence anchored that way (#160 D2). Naming 'incus config set'
-      # mid-sentence is the mechanism being explained, not a route offered,
-      # and that distinction is exactly what the anchor draws.
-      echo "box: an artifact's config goes through the same validation path as a typed"
-      echo "box: 'incus config set', so incus refuses the restore as if you had set"
-      echo "box: those keys yourself — and refuses only after unpacking the entire"
-      echo "box: disk. That is the cost this message is here to save you (#156)."
-      echo "box:"
-      echo "box: THE WAY OUT: nothing was transferred and the artifact is untouched, so"
-      echo "box: it is still good anywhere. Landing it on THIS host takes the admin tier"
-      echo "box: (uid 0, or the 'incus-admin' group): ask whoever granted you your tier."
-      echo "box: No incantation is printed here on purpose — the admin-side route into"
-      echo "box: your project is itself unmeasured (#160)."
-      echo "box:"
-      echo "box: OR OVERRIDE ME: --force skips this check and hands the artifact"
-      echo "box: straight to incus anyway. This refusal is read off the ARTIFACT and"
-      echo "box: not off your project, and only the VM case has been measured — so it"
-      echo "box: may well go through. Priced honestly: if the project does refuse,"
-      echo "box: --force costs you the full transfer and then incus's error, which is"
-      echo "box: the cost this message just saved you."
-      echo "box: ===================================================================="
-    } >&2
-    die "the restricted tier cannot import this artifact — refused before the transfer, not after it (#160)"
-  fi
   disk_for_import "$index"
   disk_unlock
   echo "box: importing $file as $target..."
@@ -4521,17 +4349,20 @@ cmd_import() {
   # the file is the file's to say. If box ends before the check, it says so.
   unchecked="$target"
   trap import_ended EXIT
+  # A box's id is its own (#181), also beside the box that the file was made from. Given
+  # in the import itself, it tells too what this run made (#351).
+  local bid; bid="$(box_id || true)"
   # 1 is a refusal by Incus. A client that was killed may leave Incus unpacking,
   # and the instance is in no list before that is done.
   local rc=0 there
   # These win over what the file says (#349): from the first moment it is a box, not
   # finished, and nothing but box starts it.
-  incus import "${istore[@]}" "$file" "$target" -c user.box=1 -c user.box.unfinished=import -c boot.autostart=false || rc=$?
+  incus import "${istore[@]}" "$file" "$target" -c user.box=1 -c user.box.id="$bid" -c user.box.unfinished=import -c boot.autostart=false || rc=$?
   if [ "$rc" -ne 0 ]; then
     if [ "$rc" -eq 1 ] && there="$(exact_list "$target" n)" && [ -z "$there" ]; then unchecked=""; fi
     exit 1
   fi
-  refuse_foreign_config "$target" "$(awk '$1 == "volatile.uuid:" { print $2; exit }' <<<"$index")"
+  refuse_foreign_config "$target" "$bid"
   # The import EVENT (#131). Everything above either restores the ARTIFACT's
   # truth or re-establishes THIS host's boundary; none of it records that the
   # trip happened. The mint stamp (#103) rides inside the artifact verbatim —
@@ -4585,23 +4416,13 @@ cmd_import() {
   # carried by the artifact forever after, so a box on its third host still
   # names the trip that started it.
   [ -n "$first_at" ] || istamp+=(user.box.imported="$now" user.box.imported.by="$(box_version)")
-  # The identity is RE-MINTED, and it is the one stamp key this path rewrites
-  # (#181). Everything else here is the artifact's truth and stays; an id is
-  # not truth about the artifact but about a box on a host, and the box this
-  # one was exported from may still be running somewhere — quite possibly on
-  # this same host, since re-importing beside the original is what the MAC
-  # regeneration below already exists to survive. Two boxes wearing one id is
-  # the collision that makes the id worthless, so importing is minting here
-  # too. What the trip cost is the OLD id, deliberately not preserved: lineage
-  # is #131's question (user.box.id.from is the natural companion to
-  # origin.from) and this key only owes the identity itself.
-  local bid; bid="$(box_id || true)"
-  [ -z "$bid" ] || istamp+=(user.box.id="$bid")
   # And the instance's own uuid (#311): Incus keeps the artifact's, and a VM's
   # new machine-id is derived from it, so without this an import beside its
   # source would get the source's DHCP lease. Set, not unset: Incus draws a
   # missing one at the start, but only after it was needed for the vsock CID.
+  # A restricted project forbids it: there Incus has drawn it in the import (#351).
   local uuid; uuid="$(box_id || true)"
+  [ "$(bounded 60 incus project get "$(client_project)" restricted </dev/null 2>/dev/null)" != true ] || uuid=""
   [ -z "$uuid" ] || istamp+=(volatile.uuid="$uuid" volatile.uuid.generation="$uuid")
   # No 'user.box.schema' is written here, on either path: stamping schema=1 onto
   # an artifact that carries no mint stamp (#284) would claim a shape it does
@@ -4673,7 +4494,7 @@ cmd_import() {
 # hardened script, two audiences.
 cmd_doctor() {
   local script="$root/drill/doctor.sh"
-  [ -f "$script" ] || die "doctor script not found at $script — re-run install.sh"
+  [ -f "$script" ] || die "doctor script not found at $script — install box again ('box help updates' has the command)"
   # The doctor's verdict depends on who is asking: a restricted user cannot
   # see the nft tables or the kernel's bridge state, and telling them the
   # host is broken because THEY cannot read it would be a wrong diagnosis.
@@ -4687,7 +4508,7 @@ cmd_doctor() {
 # teardown's confirmation, revoke's --purge).
 host_script() {   # $1 = script basename under host/
   local script="$root/host/$1"
-  [ -f "$script" ] || die "$1 not found at $script — re-run install.sh"
+  [ -f "$script" ] || die "$1 not found at $script — install box again ('box help updates' has the command)"
   exec bash "$script" "${args[@]}"
 }
 cmd_setup_host()    { host_script setup-host.sh; }
@@ -5469,7 +5290,8 @@ disk_json() {
     $1 == "grant" { put("grants", "{\"project\": " str($3) ", \"pool\": " str($2) ", \"limit\": " num($4) ", \"left\": " num($5) "}") }
     $1 == "pool" { put("pools", "{\"pool\": " str($2) ", \"driver\": " str($3) ", \"total\": " num($4) ", \"used\": " num($5) ", \"free\": " num($6) ", \"promised\": " num($7) ", \"reserve\": " num($8) ", \"can_be_promised\": " num($9) ", \"shared\": " num($10) "}") }
     $1 == "host" { put("hosts", "{\"path\": " str($2) ", \"total\": " num($3) ", \"used\": " num($4) ", \"free\": " num($5) ", \"reserve\": " num($6) "}") }
-    $1 == "say" { t = $2; sub(/^[a-z]+ /, "", t); put("warnings", str(t)) }
+    $1 == "say" { t = $2; sub(/^[a-z]+ /, "", t); split($2, w, " "); put("warnings", "{\"level\": " str(w[1]) ", \"text\": " str(t) "}") }
+    $1 == "away" { gsub(/["\\]/, "\\\\&", $3); put("pools", "{\"pool\": " str($2) ", \"away\": " str($3) "}") }
     END { k = split("disks snapshots grants pools hosts warnings", o, " "); print "{"; for (i = 1; i <= k; i++) printf "  \"%s\": [%s]%s\n", o[i], l[o[i]] (l[o[i]] == "" ? "" : "\n  "), i < k ? "," : ""; print "}" }'
 }
 

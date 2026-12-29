@@ -307,9 +307,8 @@ if has_project; then
       incus --project "$project" profile delete "$prof" || stopped "profile $prof was not deleted"
     done <<<"$list"
   fi
-  # Pool by pool: a pool-less 'storage volume list' is not in every 6.0.x
-  # client, and a listing that errors into /dev/null deletes nothing — the
-  # rehearsal's purge then died on "Only empty projects can be removed".
+  # Pool by pool: a volume that is missed here ends the purge at "Only empty
+  # projects can be removed".
   pools="$(incus storage list --format csv -c n)" || stopped "Incus did not list its pools"
   for vpool in $pools; do
     list="$(incus --project "$project" storage volume list "$vpool" --format csv --columns tn)" || stopped "Incus did not list the volumes on $vpool"

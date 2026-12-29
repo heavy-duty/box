@@ -225,10 +225,8 @@ downstream of convergence that box does not perform. What the drill asserts is t
 seed's *own* payload (chrony, the `/tmp` cap, no tenant), which is what box can still be held
 to. Converging a box, and authenticating what you converged, are yours.
 
-If the host has no `/dev/kvm`, box falls back to container mode. The drill
-still runs, but it declares the VM probe it did not run and says loudly that
-**the VM trust boundary was not validated** rather than passing quietly on a
-weaker one.
+`drill.sh` needs `/dev/kvm`: a box is a VM, so without it the drill stops at its
+first box.
 
 **A graphics card.** `box gpu` moves the host's hardware, so no drill does it by
 itself. `test/cli.sh` drives it on a fake host. What the kernel, the card and
@@ -340,7 +338,8 @@ lifecycle works (b), no cross-user visibility (c), names don't collide (d), a
 door of `box expose` to their own box works and is theirs alone (e),
 `setup-host`/`doctor` answer honestly at the tier (f), the boxes
 ride `boxnet` under the full isolation contract including the cross-user
-sibling drop (g), the private-bridge escape hatches are closed (h), the grant
+sibling drop (g), a box goes out to a file and in again, and a file with a folder of
+the host is refused (x), the private-bridge escape hatches are closed (h), the grant
 survives an incus-user restart (k), `revoke --purge` erases one user
 without touching the other (l), and the fleet word `all` stops at the tier
 boundary (p) — one user's `box down all` acts on their own box and leaves the

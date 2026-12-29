@@ -38,7 +38,7 @@ case "${1:-}" in
   --fix)     FIX=1 ;;
   --pin-dns) PIN=1 ;;
   "")        ;;
-  *) echo "usage: doctor.sh [--fix | --pin-dns]"; exit 2 ;;
+  *) echo "usage: box doctor [--fix | --pin-dns]"; exit 2 ;;
 esac
 
 # shellcheck source=SCRIPTDIR/../host/disk.sh
@@ -67,7 +67,7 @@ head_() { printf '\n%s%s%s\n' "$C_B" "$*" "$C_0"; }
 # STATED refusal, never a silent pass — the same rule the drill's probe floor
 # and 'drill-recorded' hold: a check that cannot act says so. The verdict has
 # to be reachable, and it was not: a report saying "3 problem(s) — run
-# doctor.sh --fix" where --fix could only reach one sent the operator round a
+# box doctor --fix" where --fix could only reach one sent the operator round a
 # loop this tool already knew the end of (#227). Every refusal registers here
 # in BOTH modes — whether --fix can reach a key is a property of the host's
 # state, not of the flag — and the verdict names each one.
@@ -346,6 +346,20 @@ TIER="${BOX_TIER:-admin}"
 # below that the rules could not be read.
 SUDO="sudo"; [ "$(id -u)" -ne 0 ] || SUDO=""
 PATH="$PATH:/usr/sbin:/sbin"   # nft and ufw, for a root who came by a plain 'su'
+# Boxes that 'box new' or 'box import' did not finish (#349): one's own, for an admin all.
+# A note and no fault, as it may still be at work, and box starts none of them.
+unfinished() {
+  local rows p n mark as
+  rows="$(timeout --foreground -k 5 30 incus list user.box=1 --all-projects --format csv --columns en,user.box.unfinished 2>/dev/null </dev/null)" ||
+    { inf "Incus does not say which boxes are not finished"; return; }
+  while IFS=, read -r p n mark; do
+    [ -n "$mark" ] || continue
+    [ "$mark" = import ] || mark=new
+    as=""; [ "$TIER" = restricted ] || [ "$p" = default ] || { as="INCUS_PROJECT=$p "; n="$p/$n"; }
+    inf "$n is not finished: 'box $mark' is still making it, or was ended too early. If it was:  ${as}box rm ${n##*/}"
+  done <<<"$rows"
+}
+
 if [ "$TIER" = restricted ]; then
   head_ "Access tier — restricted (the incus group: your own boxes, nothing else)"
   inf "the host stack (network, firewall, kernel state) is admin-owned;"
@@ -371,6 +385,8 @@ if [ "$TIER" = restricted ]; then
   else
     no "boxnet is not visible from your project — ask an admin to re-run 'box grant $(id -un)'"
   fi
+
+  unfinished
 
   head_ "Can one of your boxes actually resolve DNS?"
   probe="$(incus list "user.box=1" --format csv --columns nsN 2>/dev/null \
@@ -493,13 +509,13 @@ if incus network show boxnet >/dev/null 2>&1; then
     no "NO dnsmasq is serving boxnet — the bridge is up and incus says 'Created', but nothing hands out leases"
     inf "every box minted now gets no address, no DNS, and dies in cloud-init"
     inf "fix:  sudo systemctl restart incus   (boxes keep running; open sessions of granted users end)"
-    inf "      (if it does not come back: teardown-host.sh, then re-run the drill)"
+    inf "      (if it does not come back:  box teardown-host, which deletes all boxes, then  box setup-host)"
     [ "$FIX" = 1 ] && {
       inf "restarting incus to respawn it…"
       $SUDO systemctl restart incus || true   # returns once Incus is ready
       pgrep -af 'dnsmasq.*--interface=boxnet' >/dev/null 2>&1 \
         && inf "reverted: dnsmasq is serving boxnet again" \
-        || inf "STILL missing — run teardown-host.sh and let the drill rebuild the network"
+        || inf "STILL missing — box teardown-host, which deletes all boxes, and then box setup-host make the network anew"
     }
   fi
   # What the running server says, and not only what is set (#347). Any box of any user does.
@@ -542,7 +558,7 @@ if incus network show boxnet >/dev/null 2>&1; then
   fi
 elif nets="$(incus network list -f csv 2>/dev/null)" && ! grep -q '^boxnet,' <<<"$nets"; then
   FRESH=1
-  inf "boxnet does not exist (a fresh host — setup-host.sh will create it)"
+  inf "boxnet does not exist (a fresh host — 'box setup-host' will create it)"
 else   # a failed read is not a fresh host (#312)
   no "cannot read boxnet, so it was NOT checked (see why: incus network show boxnet)"
 fi
@@ -555,7 +571,7 @@ FW_BIN="${BOX_FIREWALL_BIN:-/usr/sbin/box-firewall}"   # settable for the tests
 fw_err="$(mktemp)"
 own_tables='nft list table bridge box && nft list table inet box'
 if [ "$FRESH" = 1 ]; then
-  inf "not installed yet (a fresh host — setup-host.sh installs it)"
+  inf "not loaded yet (a fresh host — 'box setup-host' loads it)"
 elif ! rules="$($SUDO nft list ruleset 2>/dev/null)"; then
   no "cannot read the nft rules, so the firewall was NOT checked (run this as root, or where sudo works)"
 else
@@ -678,7 +694,7 @@ if [ -n "$PROFILES" ]; then
   done
   inf "resources are per-box (stamped at mint; BOX_CPU/BOX_MEMORY override)"
 elif [ "$FRESH" = 1 ]; then
-  inf "box-profile does not exist (a fresh host — setup-host.sh will create it)"
+  inf "box-profile does not exist (a fresh host — 'box setup-host' will create it)"
 else
   no "box-profile is missing or cannot be read, so it was NOT checked"
   inf "fix:  box setup-host"
@@ -707,7 +723,7 @@ if [ -n "$POOL_SHOW" ]; then
     inf "$(df -h "$src" 2>/dev/null | awk 'NR == 2 { print "df " $6 ": " $2 " total, " $3 " used, " $4 " free (" $5 ") on " $1 }')"
   fi
 elif [ "$FRESH" = 1 ]; then
-  inf "no pool yet (a fresh host — setup-host.sh creates it; BOX_STORAGE_SOURCE decides where)"
+  inf "no pool yet (a fresh host — 'box setup-host' creates it; BOX_STORAGE_SOURCE decides where)"
 else
   inf "cannot read the storage pool '$POOL' from here"
 fi
@@ -810,6 +826,7 @@ fi
 head_ "Instances"
 left="$(incus list --format csv --columns ns 2>/dev/null)"
 [ -z "$left" ] && inf "(none)" || printf '        %s\n' "$left"
+unfinished
 for b in drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut cbhost cbreach tpl codex grok; do
   incus config show "$b" >/dev/null 2>&1 || continue
   rm_b="box rm $b"; [ "$(incus config get "$b" user.box 2>/dev/null)" = 1 ] || rm_b="incus delete local:$b"
@@ -820,7 +837,7 @@ done
 # 'box revoke --purge + userdel'; say so rather than absorbing them silently.
 for u in boxdrill1 boxdrill2 boxdrill3 boxdrill4 boxdrill5 boxdrillsvc; do
   if getent passwd "$u" >/dev/null 2>&1; then
-    no "leftover rehearsal user: $u (an interrupted drill/multiuser.sh run)"
+    no "leftover rehearsal user: $u (an interrupted drill of box)"
     inf "fix:  sudo BOX_YES=1 box revoke $u --purge && sudo userdel -r $u"
   fi
 done
@@ -927,7 +944,7 @@ elif [ "$FRESH" = 1 ]; then
     inf "the host resolves via a CGNAT/Tailscale resolver ($hostns) — noted, not a fault:"
     inf "setup-host pins the box resolver to public upstreams, so boxes will not inherit it (issue #33)"
   else
-    inf "no boxnet yet — setup-host.sh pins its resolver at creation"
+    inf "no boxnet yet — 'box setup-host' pins its resolver at creation"
   fi
 else
   # 100.64.0.0/10 is CGNAT — which is exactly Tailscale's range.
@@ -936,9 +953,9 @@ else
     inf "· box DNS breaks whenever the tailnet's resolver does (this is what kills cold mints)"
     inf "· and tailnet names RESOLVE from inside a box, though box's firewall blocks connecting to them"
     inf "fix:  re-run:  box setup-host  (it pins the resolver)"
-    inf "      or quick-test the pin alone:  bash drill/doctor.sh --pin-dns"
+    inf "      or quick-test the pin alone:  box doctor --pin-dns"
   else
-    inf "boxes inherit the host's resolver (unpinned — setup-host.sh pins this now; re-run it)"
+    inf "boxes inherit the host's resolver (unpinned — 'box setup-host' pins it)"
   fi
 fi
 
@@ -947,11 +964,11 @@ if [ "$PIN" = 1 ]; then
   if err="$(network_set boxnet raw.dnsmasq="$(printf 'no-resolv\ndhcp-ignore-names\nno-hosts\nno-ident\nserver=1.1.1.1\nserver=8.8.8.8\n')" 2>&1)"; then
     ok "set raw.dnsmasq: no-resolv + 1.1.1.1 + 8.8.8.8 — dnsmasq now ignores /etc/resolv.conf"
     inf "a box's DNS no longer depends on the host's VPN state, and MagicDNS is out of the path"
-    inf "re-run the drill; if the cold mint now succeeds, issue #33 is confirmed and the fix belongs in setup-host.sh"
+    inf "now make a box. If it resolves names, this was the fault"
   else
     no "incus rejected raw.dnsmasq:"
     while IFS= read -r line; do inf "$line"; done <<<"$err"
-    inf "then raw.dnsmasq is the wrong lever and #33 needs a different mechanism — say so on the issue"
+    inf "please report this: https://github.com/heavy-duty/box/issues"
   fi
 fi
 
@@ -992,7 +1009,7 @@ if [ -n "$probe" ] && [ "$FIX" != 1 ]; then
     if [ "$routing" = 1 ]; then
       inf "…but it CAN reach 1.1.1.1 by address. So egress works and only NAME RESOLUTION is broken:"
       inf "the fault is the forwarder the box inherits from the host — issue #33."
-      inf "test the fix:  bash drill/doctor.sh --pin-dns   then re-run the drill"
+      inf "test the fix:  box doctor --pin-dns   then make a box"
     else
       inf "…and it cannot reach 1.1.1.1 by address either — so egress itself is broken, not just DNS."
     fi
@@ -1007,13 +1024,13 @@ head_ "Verdict"
 if [ "$bad" -eq 0 ]; then
   if [ "$FRESH" = 1 ]; then
     printf '  %sfresh%s — no box stack on this host yet, and nothing dirty either.\n' "$C_G" "$C_0"
-    printf '  run:  box setup-host   (or the drill — it sets the host up itself)\n\n'
+    printf '  run:  box setup-host\n\n'
   else
-    printf '  %sclean%s — this host is fit to mint boxes (and to drill).\n\n' "$C_G" "$C_0"
+    printf '  %sclean%s — this host is fit to mint boxes.\n\n' "$C_G" "$C_0"
   fi
   exit 0
 fi
-printf '  %s%s problem(s)%s — this host is NOT fit to mint boxes (or to drill).\n' "$C_R" "$bad" "$C_0"
+printf '  %s%s problem(s)%s — this host is NOT fit to mint boxes.\n' "$C_R" "$bad" "$C_0"
 # The verdict's advice has to be reachable (#227). Where --fix cannot reach a
 # finding, say which one and why here rather than offering a command that
 # leaves the count where it was: the two classes need different next moves —
@@ -1031,9 +1048,9 @@ if [ "$FIX" = 1 ]; then
   fi
 else
   if [ -n "$HELD" ]; then
-    printf '  the rest: most lines above name their fix. Some of them this does:  bash drill/doctor.sh --fix\n\n'
+    printf '  the rest: most lines above name their fix. Some of them this does:  box doctor --fix\n\n'
   else
-    printf '  most lines above name their fix. Some of them this does:  bash drill/doctor.sh --fix\n\n'
+    printf '  most lines above name their fix. Some of them this does:  box doctor --fix\n\n'
   fi
 fi
 exit 1

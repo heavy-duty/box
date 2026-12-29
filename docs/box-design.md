@@ -108,35 +108,11 @@ Resource shape is independent of all of this: `small=2/2GiB/20GiB`,
 `medium=4/8GiB/60GiB`, and `large=8/16GiB/120GiB`, resolved in the order
 explicit flag, `BOX_*` environment, named size, then seed/default.
 
-## The tenant is unprivileged in its own box (#177)
+## Root in the box (#177, #291)
 
-**The tenant is unprivileged inside its own box; the operator enters as root
-from the host.** The tenant seed creates its user with no sudoers
-entry, and `box root` — authorized by the host's Incus socket, needing nothing
-from the guest (#176) — is the root path.
-
-The argument is not confidentiality. The agent runs *as* that user, so its
-credentials, its repo and its egress were always reachable without root, and
-the VM is what contains the rest. What root cost is **in-guest mitigation**:
-an egress allowlist enforced in the guest, a read-only mount, `auditd`, a
-required proxy — each is one `sudo` away from being switched off while the
-tenant holds it, so none of them can be added at all, and a box cannot produce
-trustworthy evidence about its own contents when root can rewrite the record.
-The compensation is the seed: it ships what the tenant used to `apt install`
-(measured off a real box's apt history, not guessed), user-local installs
-still work unprivileged, and `box root` covers the rest. A partial sudoers
-allowlist is refused rather than tuned — `apt` alone installs a package that
-owns the box, so it keeps the risk and loses the property.
-
-`staging-box` keeps sudo, and that is a scoping rather than an
-oversight: it seeds a guest that converges *itself*, from the inside.
-**Tenants lose root; self-converging fleet guests keep it.** The contrast with #175's
-`BOX_REQUIRE_VM` is deliberate — the trust boundary is meant to be inherited
-by every future template, sudo is selected only for self-converging guests.
-Two traits, two answers. cloud-init is a
-first-boot one-shot, so this reaches **newly minted boxes only**; a running
-box keeps the entry it was minted with, and stripping it mid-task is
-the operator's call through `box root`.
+box makes no user: `box shell` and `box exec` enter as root. What keeps a box from this
+host is its VM and the host's firewall. Both are outside the box, so root in it cannot
+turn them off. A role that wants less inside makes a user without sudo.
 
 ## The box announces itself to the agent
 
@@ -326,9 +302,7 @@ is decided once, from the process's live credentials (`box_tier()`: UID 0 or
 `incus-admin` → admin; `incus` alone → restricted; neither → none), and every
 tier-aware verb reads that one function.
 
-What incus-user does *not* do is honor box's contract — measured on Debian 13
-/ Incus 6.0.4 (#74), after the design that assumed it (#72) was vetoed by its
-own Task-0 rehearsal:
+What incus-user does *not* do is honor box's contract (#74):
 
 - it pins each user's project to a private auto-created bridge
   (`incusbr-<uid>`) — a stock NAT bridge with **none** of the hardening: no

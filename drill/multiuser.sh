@@ -215,6 +215,7 @@ fi
 
 cleanup() {
   no_interrupt
+  rm -rf "$FILES"
   [ "$KEEP" = 1 ] && { echo "(--keep: users and boxes left for inspection)"; return; }
   echo
   echo "── cleanup"
@@ -243,6 +244,7 @@ cleanup() {
   # (r)'s grant pool, if the drill died before (r) purged it.
   incus storage delete boxdrillpool >/dev/null 2>&1 && echo "  removed the grant pool boxdrillpool (criterion r)"
 }
+FILES="$(mktemp -d)"; chmod 1777 "$FILES"   # the files of (x): from two users
 trap cleanup EXIT
 
 phase "G. the grant — box grant is the convergence, and it converges"
@@ -507,6 +509,11 @@ a2="$(incus --project "$p2" list mine --format csv --columns s 2>/dev/null | hea
 { [ "$a1" = RUNNING ] && [ "$ac1" = RUNNING ] && [ "$a2" = RUNNING ]; } \
   && ok "(p) ...and reached no restricted project" \
   || no "(p) the admin's 'all' crossed into a user project: $U1 mine=$a1 c1=$ac1, $U2 mine=$a2"
+# Two files for (x) while it is there: the box as it is, and with a folder of this host.
+box export "$ADMINBOX" "$FILES/admin" --instance-only >/dev/null 2>&1
+incus config device add "$ADMINBOX" hostdir disk source=/etc path=/host >/dev/null 2>&1
+box export "$ADMINBOX" "$FILES/hostdir" --instance-only >/dev/null 2>&1
+chmod a+r "$FILES"/* 2>/dev/null
 # Removed here rather than left to cleanup: later phases measure a host whose
 # 'default' project is empty, and this box is (p)'s scaffolding, not a fixture.
 # The trap keeps a copy of this removal for an early exit.
@@ -575,6 +582,35 @@ v6="$(as_u "$U1" timeout -k 5 20 incus exec mine -- sh -c 'ip -6 addr show dev e
 [ -z "$v6" ] && ok "(g) no global IPv6 inside the box (the IPv4-only contract)" \
              || no "(g) the box holds a global IPv6 address — an uncovered egress path"
 
+phase "x. a box out to a file and in again, as a granted user (#351)"
+# Every file has volatile.* keys, which a restricted project forbids. That Incus takes
+# them out by itself, and does not refuse the file, is what box relies on.
+as_u "$U1" box down mine >/dev/null 2>&1
+as_u "$U1" box export mine "$FILES/own" --instance-only >/dev/null 2>&1
+as_u "$U1" box start mine >/dev/null 2>&1
+uuid_in() { tar -xOf "$FILES/$1" backup/index.yaml 2>/dev/null | awk '$1 == "volatile.uuid:" { print $2; exit }'; }
+for f in own admin; do
+  was=""; now=""
+  if out="$(as_u "$U1" incus import "$FILES/$f" back 2>&1)" && was="$(uuid_in "$f")" && [ -n "$was" ] \
+     && now="$(incus --project "$p1" config get back volatile.uuid)" && [ "$now" != "$was" ]; then
+    ok "(x) Incus takes the file ($f), and not its volatile.uuid"
+  else
+    no "(x) Incus and the file ($f), uuid in it '${was:-none}', then '${now:-none}': $(tail -n 1 <<<"$out")"
+  fi
+  as_u "$U1" incus delete back >/dev/null 2>&1
+  if out="$(as_u "$U1" box import "$FILES/$f" --name back 2>&1)" && as_u "$U1" box exec back -- true >/dev/null 2>&1; then
+    ok "(x) box import brings it in ($f), and it runs"
+  else
+    no "(x) box import ($f): $(tail -n 2 <<<"$out" | tr '\n' ' ')"
+  fi
+  as_u "$U1" box rm back --force >/dev/null 2>&1
+done
+out="$(as_u "$U1" box import "$FILES/hostdir" --name back 2>&1)"; rc=$?
+[ "$rc" -ne 0 ] && grep -q hostdir <<<"$out" && [ -z "$(incus --project "$p1" list '^back$' --format csv --columns n)" ] \
+  && ok "(x) a file with a folder of this host is refused, and nothing is left" \
+  || no "(x) a file with a folder of this host: rc=$rc, $(tail -n 2 <<<"$out" | tr '\n' ' ')"
+aud "x. import as a restricted user: their own file, an admin's, and one with a host folder, which is refused"
+
 phase "h. the escape hatches, tried and refused"
 # Each probe asserts more than a nonzero exit — an image hiccup or a name
 # collision also exits nonzero, and reading that as "the escape is closed"
@@ -634,8 +670,8 @@ phase "m. a raw attach to boxnet — the scoped guarantee, measured"
 rawextra=(-c security.nesting=true)
 rawout="$(as_u "$U1" incus launch images:debian/13/cloud esc2 --network boxnet "${rawextra[@]}" 2>&1)"; rawrc=$?
 if [ "$rawrc" -ne 0 ]; then
-  # Incus 6.0.4 permits a restricted cert a raw --network reference to an
-  # allowed network, and by its source 7.0.2 does too. A refusal is not a
+  # Incus 7.0.2 permits a restricted cert a raw --network reference to an
+  # allowed network. A refusal is not a
   # broken probe — it is the STRONGEST of the three resolutions (prevention):
   # on such a daemon the bypass this criterion measures cannot be expressed at
   # all. Anything else (an image error, a name collision) is a broken probe and
@@ -643,7 +679,7 @@ if [ "$rawrc" -ne 0 ]; then
   if printf '%s' "$rawout" | grep -qiE 'permission|not allowed|restricted'; then
     ok "(m) raw attach to boxnet is REFUSED outright by this incus — prevention, the strongest resolution"
     inf "refusal: $(printf '%s\n' "$rawout" | grep -m1 -i 'error' || printf '%s\n' "$rawout" | tail -1)"
-    aud "m. this incus version refuses raw --network for restricted certs; where permitted (6.0.4, MU-5) the raw NIC keeps every network- and host-owned control — both worlds measured"
+    aud "m. this incus version refuses raw --network for restricted certs; where permitted (7.0.2) the raw NIC keeps every network- and host-owned control — both worlds measured"
   else
     no "(m) raw attach failed for a reason that is neither refusal nor success — unmeasured:"
     printf '%s\n' "$rawout" | tail -3 | sed 's/^/        /'

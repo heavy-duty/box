@@ -245,7 +245,7 @@ disk_pool_short() {   # disk_pool_short <pool> <total> <used>
 }
 disk_lost_count() {
   local at="${INCUS_DISKS%/disks}/storage-pools/$1"
-  echo "btrfs has lost count of who uses what on pool $1, and until it counts anew a container can write more than its size, and all that is used counts as shared. That happens at night, or now: sudo btrfs quota enable $at && sudo btrfs quota rescan -w $at"
+  echo "btrfs has lost count of who uses what on pool $1, and until it counts anew a container can write more than its size, and all that is used counts as shared. The nightly update has it count, if that is on (box updates). Or now: sudo btrfs quota enable $at && sudo btrfs quota rescan -w $at"
 }
 host_reserve() { echo $(($1 / 10 > 20 * GiB ? $1 / 10 : 20 * GiB)); }   # host_reserve <size of the file system>
 host_df() { df -B1 --output=size,used,avail,target "${1:-$INCUS_DISKS}" 2>/dev/null | tail -n +2; }

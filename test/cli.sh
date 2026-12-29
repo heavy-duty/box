@@ -548,9 +548,8 @@ tpl() {
   root="$1" autostart="${2:-0}" require_vm="${3:-0}" bash -c '
     die() { echo "box: $*" >&2; exit 1; }
     . "$0"; load_seed
-    printf "IMAGE=%s REQUIRE_VM=%s NO_FALLBACK=%s AUTOSTART=%s\n" \
-      "$T_IMAGE" "$T_REQUIRE_VM" "$T_NO_CONTAINER_FALLBACK" \
-      "$T_AUTOSTART"
+    printf "IMAGE=%s REQUIRE_VM=%s AUTOSTART=%s\n" \
+      "$T_IMAGE" "$T_REQUIRE_VM" "$T_AUTOSTART"
   ' "$TPLFN"
 }
 
@@ -566,15 +565,14 @@ printf 'BOX_DESCRIPTION="x"\n' > "$EVILROOT/seed/box.env"
 check "load_seed: a missing BOX_IMAGE dies" 1 "required" tpl "$EVILROOT"
 printf 'BOX_IMAGE="images:debian/13/cloud"\nBOX_USER="dev"\n' > "$EVILROOT/seed/box.env"
 check "load_seed: BOX_USER is refused by name — box creates no users (#291)" 1 "unknown key 'BOX_USER'" tpl "$EVILROOT"
-rm -rf "$EVILROOT/seed"; check "load_seed: a missing seed says to re-run install.sh" 1 "re-run install.sh" tpl "$EVILROOT"
+rm -rf "$EVILROOT/seed"; check "load_seed: a missing seed says to install box again" 1 "install box again ('box help updates'" tpl "$EVILROOT"
 mkdir -p "$EVILROOT/seed"
 # The boot demands as FLAGS (#288): --autostart and --require-vm.
-printf 'BOX_IMAGE="images:debian/13/cloud"\nBOX_NO_CONTAINER_FALLBACK="1"\n' \
-  > "$EVILROOT/seed/box.env"
+printf 'BOX_IMAGE="images:debian/13/cloud"\n' > "$EVILROOT/seed/box.env"
 check "load_seed: --autostart and --require-vm surface as the boot demands (#288)" \
-  0 "REQUIRE_VM=1 NO_FALLBACK=1 AUTOSTART=1" tpl "$EVILROOT" 1 1
-check "load_seed: without the flags the seed's own soft demand stands" \
-  0 "REQUIRE_VM= NO_FALLBACK=1 AUTOSTART=" tpl "$EVILROOT"
+  0 "REQUIRE_VM=1 AUTOSTART=1" tpl "$EVILROOT" 1 1
+check "load_seed: ...and only with the flags" \
+  0 "REQUIRE_VM= AUTOSTART=" tpl "$EVILROOT"
 # BOX_BOOTSTRAP_ROLE (#81) named the role box auto-ran after mint. #214 cut the
 # hook it fed, so the key is no longer in the allowlist and a box.env carrying
 # it now dies BY NAME at parse time.
@@ -1503,10 +1501,6 @@ for d in "$ROOT"/seed/; do
   check "template '$t': box.env parses against the real allowlist" 0 "IMAGE=images:" tpl "$ROOT"
   check "template '$t': box.env sets BOX_IMAGE" 0 "" grep -q '^BOX_IMAGE=' "$d/box.env"
   check "template '$t': box.env sets no BOX_USER (#291)"  1 "" grep -q '^BOX_USER='  "$d/box.env"
-  # #175: every shipped seed defaults to the VM trust boundary. Discovery is
-  # deliberate: a new template that forgets the pin must fail this same loop.
-  check "template '$t': declares one of the two no-fallback demands (#175)" \
-    0 "" grep -Eq '^BOX_(REQUIRE_VM|NO_CONTAINER_FALLBACK)="1"$' "$d/box.env"
   # cloud-init is passed to Incus verbatim (modulo @BOX_USER@, the one
   # substitution left after #214), so it must exist, declare itself, and be
   # well-formed — a mint is far too late to learn about a typo.
@@ -1674,8 +1668,6 @@ for d in "$ROOT"/seed/; do
     bash -c 'grep -v "^[[:space:]]*#" "$1" | grep -qiE "CLAUDE\.md|AGENTS\.md"' _ "$d/user-data.yaml"
 done
 
-check "tenant: permits only an explicit container override (BOX_NO_CONTAINER_FALLBACK=1)" \
-  0 "" grep -qx 'BOX_NO_CONTAINER_FALLBACK="1"' "$ROOT/seed/box.env"
 # box's one tenant seed carries the unprivileged tool floor unconditionally
 # (#214): there is no second shape and no role that could select one.
 for p in python3-venv shellcheck; do
@@ -1684,124 +1676,31 @@ for p in python3-venv shellcheck; do
 done
 rm -f "$TPLFN" "$SEEDLOG"
 
-# The keys' cmd_new half, grepped the way the expose guard is (line order —
-# a daemon-free run cannot mint). Both refusals must read the EFFECTIVE mode,
-# i.e. come after pick_mode: refusing on a template key alone would refuse
-# valid VM mints, and a guard deleted in a refactor must not ship green.
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "new: the REQUIRE_VM refusal orders after pick_mode" 0 "" bash -c '
-  fn="$(awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box")"
-  pick="$(printf "%s\n" "$fn" | grep -n "pick_mode"    | head -1 | cut -d: -f1)"
-  guard="$(printf "%s\n" "$fn" | grep -n "T_REQUIRE_VM" | head -1 | cut -d: -f1)"
-  [ -n "$pick" ] && [ -n "$guard" ] && [ "$pick" -lt "$guard" ]'
-# Order is necessary, not sufficient: the policy call must receive $m, the
-# effective pick_mode result, rather than the raw requested mode.
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "new: the template policy receives both demands and effective mode (\$m)" 0 "" bash -c '
-  awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
-    | grep "template_mode_allowed" \
-    | grep -qF "\"\$T_REQUIRE_VM\" \"\$T_NO_CONTAINER_FALLBACK\" \"\$m\" \"\$mode\""'
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "new: the soft KVM-less refusal names KVM and the explicit weaker override (#175)" \
-  0 "" bash -c '
-  line="$(awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" | grep "defaults to the VM boundary")"
-  printf "%s\n" "$line" | grep -q -- "--container" &&
-    printf "%s\n" "$line" | grep -q "weaker isolation"'
-# #68 is byte-for-byte behavior, not merely an equivalent refusal. Pin both
-# messages.
-check "new: --require-vm refuses --container, saying so (#68, #288)" 0 "" \
-  grep -Fq 'usage_error "--require-vm refuses container mode (drop --container)"' "$ROOT/bin/box"
-check "new: --require-vm keeps a KVM-less refusal (#68, #288)" 0 "" \
-  grep -Fq 'die "--require-vm needs VM mode and this host has no /dev/kvm' "$ROOT/bin/box"
 # shellcheck disable=SC2016  # bin/box's
 check "new: boot.autostart is stamped under the T_AUTOSTART guard" 0 "" bash -c '
   awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
     | grep -F "finished \"\$instance\"" | grep -q "T_AUTOSTART.*echo true"'
 
-# Drive mode selection with a stubbed host predicate: the suite must cover
-# both KVM answers regardless of the machine it happens to run on (#175).
+# What a box is made as, with KVM on the host and without, wherever this runs (#68, #175, #351).
 PICKFN="$(mktemp)"
-sed -n '/^pick_mode() {/,/^}/p' "$ROOT/bin/box" > "$PICKFN"
-pick_mode_case() {
-  bash -c '
-    . "$0"
-    mode="$1"; remote="$2"
-    if [ "$3" = yes ]; then
-      host_has_kvm() { return 0; }
-    else
-      host_has_kvm() { return 1; }
-    fi
-    pick_mode
-  ' "$PICKFN" "$@"
+sed -n '/^pick_mode() {/,/^}/p; /^die() {/p; /^usage_error() {/p' "$ROOT/bin/box" > "$PICKFN"
+# shellcheck disable=SC2016  # expands in the child shell
+mode_of() {   # mode_of <auto|vm|container> <remote> <has kvm: yes|no> [<--require-vm: 1>]
+  bash -c '. "$0"; mode="$1" remote="$2" kvm="$3" T_REQUIRE_VM="${4:-}"; host_has_kvm() { [ "$kvm" = yes ]; }; pick_mode' "$PICKFN" "$@" 2>&1
 }
-check "pick_mode: automatic mode chooses VM when KVM is present (#175)" \
-  0 "vm" pick_mode_case auto "" yes
-check "pick_mode: automatic mode falls back when KVM is absent (#175)" \
-  0 "container" pick_mode_case auto "" no
-check "pick_mode: explicit --container survives a KVM-less host (#175)" \
-  0 "container" pick_mode_case container "" no
-check "pick_mode: explicit --vm survives a KVM-less host (#175)" \
-  0 "vm" pick_mode_case vm "" no
-check "pick_mode: a remote mint remains VM mode without local KVM (#175)" \
-  0 "vm" pick_mode_case auto "remote:" no
+mode_lines() { mode_of "$@" | wc -l; }
+check "mode: a VM where there is KVM (#175)" 0 "vm" mode_of auto "" yes
+check "mode: ...and on a remote, whatever is here (#175)" 0 "vm" mode_of auto lab: no
+check "mode: no KVM is a refusal, with the ways out (#175, #351)" 1 "no /dev/kvm. Turn on virtualization here, or use --remote. Or take --container" mode_of auto "" no
+check "mode: ...and nothing is said beside it (#351)" 0 "1" mode_lines auto "" no
+check "mode: --container is taken without KVM (#175)" 0 "container" mode_of container "" no
+check "mode: --vm is Incus's to judge (#175)" 0 "vm" mode_of vm "" no
+check "mode: --require-vm refuses --container with KVM (#68, #288)" 2 "--require-vm refuses container mode" mode_of container "" yes 1
+check "mode: ...and without (#68, #288)" 2 "--require-vm refuses container mode" mode_of container "" no 1
+mode_hard() { mode_of auto "" no 1 | grep -- --container; }
+check "mode: --require-vm without KVM is not told of --container (#68, #351)" 1 "" mode_hard
+check "mode: ...and refused (#68)" 1 "no /dev/kvm" mode_of auto "" no 1
 rm -f "$PICKFN"
-
-# Drive the template policy separately from mode selection. Composed with the
-# discovery assertion above, this simulates the required KVM-less paths for
-# every shipped template without trusting the runner's hardware (#175).
-POLICYFN="$(mktemp)"
-sed -n '/^template_mode_allowed() {/,/^}/p' "$ROOT/bin/box" > "$POLICYFN"
-template_mode_case() { bash -c '. "$0"; template_mode_allowed "$@"' "$POLICYFN" "$@"; }
-check "template mode: REQUIRE_VM refuses an automatic container fallback (#68)" \
-  1 "" template_mode_case 1 "" container auto
-check "template mode: REQUIRE_VM permits a VM (#175)" \
-  0 "" template_mode_case 1 "" vm auto
-check "template mode: REQUIRE_VM refuses explicit --container on either host shape (#68)" \
-  1 "" template_mode_case 1 "" container container
-check "template mode: NO_CONTAINER_FALLBACK refuses an automatic fallback (#175)" \
-  1 "" template_mode_case "" 1 container auto
-check "template mode: NO_CONTAINER_FALLBACK permits a VM (#175)" \
-  0 "" template_mode_case "" 1 vm auto
-check "template mode: NO_CONTAINER_FALLBACK permits explicit --container (#175)" \
-  0 "" template_mode_case "" 1 container container
-check "template mode: REQUIRE_VM wins when both keys are set (#175)" \
-  1 "" template_mode_case 1 1 container container
-check "template mode: an unpinned template keeps the ordinary fallback" \
-  0 "" template_mode_case "" "" container auto
-rm -f "$POLICYFN"
-
-# Compose the real selector and policy for the host/request matrix. The two
-# explicit --require-vm cases look redundant only after the host fact is discarded;
-# keeping both pins criterion 8 to KVM-present and KVM-less hosts separately.
-MATRIXFN="$(mktemp)"
-sed -n '/^pick_mode() {/,/^}/p' "$ROOT/bin/box" > "$MATRIXFN"
-sed -n '/^template_mode_allowed() {/,/^}/p' "$ROOT/bin/box" >> "$MATRIXFN"
-template_request_case() { # require no-fallback requested remote has-kvm
-  bash -c '
-    . "$0"
-    require_vm="$1"; no_fallback="$2"; mode="$3"; remote="$4"
-    if [ "$5" = yes ]; then
-      host_has_kvm() { return 0; }
-    else
-      host_has_kvm() { return 1; }
-    fi
-    effective="$(pick_mode)"
-    template_mode_allowed "$require_vm" "$no_fallback" "$effective" "$mode"
-  ' "$MATRIXFN" "$@"
-}
-check "--require-vm policy: --container is refused on a KVM-capable host (#68, #175)" \
-  1 "" template_request_case 1 "" container "" yes
-check "--require-vm policy: --container is refused on a KVM-less host (#68, #175)" \
-  1 "" template_request_case 1 "" container "" no
-check "--require-vm policy: an automatic KVM-less mint is refused (#68, #175)" \
-  1 "" template_request_case 1 "" auto "" no
-check "agent policy: an automatic KVM-less mint is refused (#175)" \
-  1 "" template_request_case "" 1 auto "" no
-check "agent policy: explicit --container succeeds on a KVM-less host (#175)" \
-  0 "" template_request_case "" 1 container "" no
-check "agent policy: an automatic mint uses a VM when KVM exists (#175)" \
-  0 "" template_request_case "" 1 auto "" yes
-rm -f "$MATRIXFN"
 
 # The seed still reaches Incus through render_userdata and not through a raw
 # cat, and a mint emits no convergence exec at all (#214).
@@ -1911,7 +1810,7 @@ rm -f "$CLONEBR"
 # snapshot_pristine and run them against a stubbed incus, so every branch is
 # actually executed on a host with no daemon.
 PRISFN="$(mktemp)"
-awk '/^storage_driver\(\) \{/,/^\}/;/^snapshot_mark\(\) \{/,/^\}/;/^mark_taken\(\)/;/^snapshot_pristine\(\) \{/,/^\}/' "$ROOT/bin/box" > "$PRISFN"
+awk '/^storage_driver\(\) \{/,/^\}/;/^snapshot_mark\(\) \{/,/^\}/;/^snapshot_pristine\(\) \{/,/^\}/' "$ROOT/bin/box" > "$PRISFN"
 # Their 'incus' is a shell function below, which the real 'timeout' cannot run.
 # shellcheck disable=SC2016  # expands where the file is sourced
 echo 'bounded() { shift; "$@"; }' >> "$PRISFN"
@@ -2025,62 +1924,9 @@ check "pristine: 'box help new' documents the mark and the opt-out" 0 "BOX_SNAPS
 check "pristine: exactly one way to take a snapshot — 'incus snapshot create' once in bin/box (#340)" 0 "1" \
   bash -c 'grep -c "incus snapshot create" "'"$ROOT"'/bin/box"'
 
-# --- only offer a rollback that EXISTS -------------------------------------
-# The never-fatal contract means snapshot_mark returns 0 whether it took the
-# mark, skipped it, or was refused — so the exit status cannot answer "is
-# there something to restore?" and any message offering one must ask 'marks'.
-# Driven per path rather than asserted once: the three no-mark paths fail
-# differently and a single case would let the other two regress silently.
-took() { # took <driver> <label> [VAR=VAL...] — did THIS run create the mark?
-  local driver="$1" label="$2"; shift 2
-  # shellcheck disable=SC2016  # the body is the stub's source, expanded by the
-  # inner bash from the environment 'env' sets up — never by this shell.
-  env "$@" DRIVER="$driver" LABEL="$label" PRISFN="$PRISFN" bash -c '
-    incus() {
-      case "$*" in
-        "profile device get box-profile root pool") printf "boxpool\n" ;;
-        "storage show boxpool")
-          [ "$DRIVER" = none ] && return 1
-          printf "name: boxpool\ndriver: %s\n" "$DRIVER" ;;
-        "storage list --format csv")
-          [ "$DRIVER" = none ] && return 1
-          printf "boxpool,%s,,0,CREATED\n" "$DRIVER" ;;
-        "snapshot create fail-x "*) return 1 ;;
-        "snapshot create "*) printf "STUB: snapshot created\n" ;;
-        *) return 1 ;;
-      esac
-    }
-    marks=""
-    . "$PRISFN"
-    disk_snapshot() { incus snapshot create "$1" "$2"; }
-    snapshot_mark "$INSTANCE_X" boxname "$LABEL" "${ENABLED:-1}" "some state" >/dev/null 2>&1
-    mark_taken "$LABEL" && echo TAKEN || echo ABSENT
-  ' 2>&1
-}
-check "rollback: a mark that WAS created is remembered" 0 "TAKEN" \
-  took btrfs pristine INSTANCE_X=inst-x
-check "rollback: a 'dir' skip is NOT remembered (no CoW, no mark)" 0 "ABSENT" \
-  took dir pristine INSTANCE_X=inst-x
-check "rollback: the opt-out knob is NOT remembered" 0 "ABSENT" \
-  took btrfs pristine INSTANCE_X=inst-x ENABLED=0
-check "rollback: a REFUSED create is not remembered (incus said no)" 0 "ABSENT" \
-  took btrfs pristine INSTANCE_X=fail-x
-# One label's mark must not answer for another's.
-check "rollback: marks do not bleed between labels" 0 "ABSENT" \
-  bash -c 'marks=" manual "; . "'"$PRISFN"'"; mark_taken pristine && echo TAKEN || echo ABSENT'
-# The one CALLER of mark_taken was the convergence hook's failure message: on a
-# 'dir' host every hook failure reached that line with no pristine mark, so an
-# unconditional offer was a copy-pasteable command that errored at the one
-# moment the operator was standing there. #214 removed the hook and the message
-# with it, so cmd_new offers no restore at all — and the assertion inverts to
-# that absence, which is what keeps a future offer from shipping ungated.
-# mark_taken() itself stays: it is the honest reader of `marks` (the never-fatal
-# contract makes the exit status unusable), and the next caller needs it.
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "rollback: cmd_new offers no restore it cannot promise (#104, #214)" 1 "" bash -c '
   awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" | grep -q "box restore .* pristine. is still there"'
-check "rollback: mark_taken survives for the next caller (#104)" 0 "" \
-  grep -q '^mark_taken()' "$ROOT/bin/box"
 rm -f "$PRISFN"
 
 # ---------------------------------------------------------------------------
@@ -2492,7 +2338,7 @@ check "grant --share: a missing group is refused before anything changes (#318)"
 check "grant --share: ...and so is a missing global install (#318)" 0 "" gs_untouched \
   env BOX_SHARE_BIN="$GS/nope" BOX_SHARE_DIR="$GS/shares" BOX_SUDOERS_D="$GS/sudoers.d" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --share staging --cpu 2 svc
 check "grant --share with --unshare is refused" 2 "together make no sense" gs_share --service --share staging --unshare svc
-check "grant --share: refused without a global install" 1 "needs box installed globally" \
+check "grant --share: refused without a global install" 1 "is not there. Every member runs that one, so install box again" \
   env BOX_SHARE_BIN="$GS/nope" BOX_SHARE_DIR="$GS/shares" BOX_SUDOERS_D="$GS/sudoers.d" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --share staging svc
 
 # A grant that fails after the share was asked for (#318): what stood before the
@@ -6488,6 +6334,10 @@ case "$*" in
     printf '%s\n' "${FAKE_DEVICES-}" ;;
   "project get-current") echo "${FAKE_PROJECT:-default}" ;;
   "exec "*systemd-machine-id-setup*) [ -n "${FAKE_RESET_CUT:-}" ] || echo ok ;;
+  # What a restricted project does (#351).
+  "project get user-1000 restricted") echo true ;;
+  "config set "*volatile.*)
+    [[ "${FAKE_PROJECT:-}" != user-* ]] || { echo 'Error: Changing "volatile.uuid" on container "work" in project "user-1000" is forbidden' >&2; exit 1; } ;;
   # Nothing exists under that name: the collision guard passes. The same call
   # enumerates volatile hwaddrs later, where an empty answer is also correct.
   "config show "*)
@@ -6498,7 +6348,6 @@ case "$*" in
     if [ -n "${FAKE_TAKEN:-}" ] && [ "$(grep -c 'config get .* user.box.id' "$FAKE_INCUS_LOG")" -ge "$FAKE_TAKEN" ]; then
       echo 11111111-2222-4333-8444-555555555555
     else grep -o 'user\.box\.id=[0-9a-f-]*' "$FAKE_INCUS_LOG" | tail -n1 | cut -d= -f2; fi ;;
-  "config get "*" volatile.uuid") echo "${FAKE_UUID-8f4a1c22-0000-4000-8000-000000000000}" ;;
   "config get "*)
     [ -n "${FAKE_CFG:-}" ] || exit 0
     key="$*"; key="${key##* }"
@@ -6560,8 +6409,7 @@ PY
 export PLAIN_INSTANCE="$IWORK/plain.json"
 instance_json container "" > "$PLAIN_INSTANCE"
 
-# One realistic index writer drives the
-# #160 restricted-tier reader. Incus marshals the instance beneath config;
+# One realistic index writer. Incus marshals the instance beneath config;
 # profile definitions are a sibling of the instance-use list and deliberately
 # carry the same names so indentation-blind parsing fails visibly.
 write_import_index() {  # write_import_index <path> <container|instance> <used> [defined]
@@ -6669,7 +6517,7 @@ check "import: counts the trip — the first one is 1 (#131)" 0 "" \
 
 # --- cut off in the middle (#349) --------------------------------------------
 check "import: the call that makes the box marks it, and it does not start with the host (#349)" 0 "" \
-  grep -qE '^incus import .* work -c user\.box=1 -c user\.box\.unfinished=import -c boot\.autostart=false *$' "$ILOG"
+  grep -qE '^incus import .* work -c user\.box=1 -c user\.box\.id=[0-9a-f-]+ -c user\.box\.unfinished=import -c boot\.autostart=false *$' "$ILOG"
 check "import: ...until it is checked and has its own identity (#349)" 0 "" \
   awk '/^incus query .1.0.instances.work/ { q = NR } /^incus exec work .*machine-id-setup/ { m = NR } /config set work user.box.unfinished= boot.autostart= / { f = NR } END { exit !(q && m && f && q < m && m < f) }' "$ILOG"
 import_starts() {   # import_starts <line of the box> <line of its snapshot>
@@ -6699,9 +6547,9 @@ check "import: does NOT overwrite origin — an import is not a coming-into-bein
 # may still be running — quite possibly on this same host, which is what the
 # MAC regeneration already exists to survive. Importing is minting.
 check "import: re-mints the id — importing is minting (#181)" 0 "" \
-  import_set "$ILOG" 'user\.box\.id=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+  grep -qE '^incus import .* -c user\.box\.id=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}' "$ILOG"
 check "import: ...so the artifact's id does not survive the trip (#181)" 1 "" \
-  import_set "$ILOG" 'user\.box\.id=11111111-1111-4111-8111-111111111111'
+  grep -qE 'user\.box\.id=11111111-1111-4111-8111-111111111111' "$ILOG"
 # A VM's new machine-id is derived from volatile.uuid, which Incus restores as it
 # was (#311): without a new one, an import beside its source shares its lease.
 UUIDRE='[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
@@ -6735,11 +6583,11 @@ chmod +x "$IWORK/mute/incus"
 import_mute() { SHIM_PREFIX="$IWORK/mute" importbox "$IWORK/mute.log" "$MINTED_ART"; }
 check "import: a config that cannot be read ends it, with Incus's reason (#309)" 1 "Error: no config today" import_mute
 check "import: ...before the start (#309)" 1 "" grep '^incus start' "$IWORK/mute.log"
-# It rides the same pre-start 'config set' as the import record, so an imported
+# It is in the import itself (#351), so an imported
 # box is never observable wearing the identity of the box it came from.
 import_id_precedes_start() {
   local s t
-  s="$(grep -n 'config set .*user.box.id=' "$1" | head -1 | cut -d: -f1)"
+  s="$(grep -n '^incus import .*user.box.id=' "$1" | head -1 | cut -d: -f1)"
   t="$(grep -n '^incus start ' "$1" | head -1 | cut -d: -f1)"
   [ -n "$s" ] && [ -n "$t" ] && [ "$s" -lt "$t" ]
 }
@@ -6864,20 +6712,7 @@ check "import: ...but NO invented mint time (#131)" 1 "" \
 check "import: ...and no invented mint version either (#131)" 1 "" \
   import_set "$LLOG" 'user\.box\.version='
 
-# --- the restricted tier's import wall (#160, reported as #156) -------------
-# The measured failure: a box exported on the admin tier, imported by a
-# restricted user, unpacks to 100% — 1.38GB — and is THEN rejected on
-# "volatile.uuid.generation ... in project user-1000 is forbidden". The key is
-# incus's own, stamped on every instance it mints; the project is restricted
-# because that is what the tier IS. So the whole transfer is spent to learn a
-# fact box could read out of the artifact's index.yaml before starting.
-#
-# This is the round-trip the acceptance shape asks for, taken mocked: the
-# export half is already proven above and on the admin tier, and what has
-# never been exercised is the way back IN under a restricted identity. The
-# fake incus logs every call it receives, so "before the transfer" is asserted
-# as the ABSENCE of an 'incus import' line — the strongest form available
-# here, and the one that fails if the wall is ever moved below the transfer.
+# A granted user, and a file of any name.
 RESTRICTED="$(mktemp -d)"
 cat > "$RESTRICTED/id" <<'SHIM'
 #!/usr/bin/env bash
@@ -6892,15 +6727,6 @@ esac
 SHIM
 chmod +x "$RESTRICTED/id"
 
-# An artifact whose index.yaml embeds the instance config, which is where the
-# forbidden keys ride. The bare ARTIFACT above carries a name and nothing else
-# — deliberately kept, because it is also the no-evidence fixture below.
-VM_IDX="$IWORK/vm-index.yaml"
-write_import_index "$VM_IDX" instance box-profile
-VM_ART="$IWORK/vm-work.tar.gz"
-mkdir -p "$IWORK/vmart/backup" && cp "$VM_IDX" "$IWORK/vmart/backup/index.yaml"
-tar -czf "$VM_ART" -C "$IWORK/vmart" backup/index.yaml
-
 importfile() {  # importfile <logfile> <artifact> [flags...] — the real box, shimmed
   local log="$1" art="$2"; shift 2
   : > "$log"
@@ -6911,216 +6737,6 @@ importfile() {  # importfile <logfile> <artifact> [flags...] — the real box, s
   cat "$log.out"
   return "$rc"
 }
-# The transfer itself. Every incus call lands in the log, so its absence is
-# proof the multi-GB copy never began — not proof that a message was printed.
-import_transferred() { grep -qE '^incus import ' "$1"; }
-
-RESTLOG="$IWORK/restricted-import.log"
-export SHIM_PREFIX="$RESTRICTED"
-check "import: the restricted tier is refused, not left to incus (#160)" 1 \
-  "REFUSED BEFORE THE TRANSFER" importfile "$RESTLOG" "$VM_ART"
-# The six things D2 requires the refusal to name: the tier, the project, the
-# offending key, that nothing was transferred, who can land it, and --force
-# with its price. One check each, so a regression names which clause went.
-check "import: ...the refusal names the TIER (#160 D2)" 1 "your tier is 'restricted'" \
-  importfile "$RESTLOG" "$VM_ART"
-check "import: ...and the project the tier puts you in (#160 D2)" 1 "user-1000" \
-  importfile "$RESTLOG" "$VM_ART"
-check "import: ...the refusal names the KEY incus would have died on (#160 D2)" 1 \
-  "volatile.uuid.generation" importfile "$RESTLOG" "$VM_ART"
-# The sentence that distinguishes this failure from the reported one: there,
-# the whole 1.38GB had landed before incus spoke.
-check "import: ...that NOTHING was transferred (#160 D2)" 1 "nothing was transferred" \
-  importfile "$RESTLOG" "$VM_ART"
-check "import: ...and the WAY OUT — who can land it instead (#160 D2)" 1 "incus-admin" \
-  importfile "$RESTLOG" "$VM_ART"
-check "import: ...and --force, the override (#160 D2, D3)" 1 "--force" \
-  importfile "$RESTLOG" "$VM_ART"
-# Priced, not merely offered: --force costs the full transfer and then incus's
-# error if the project really does refuse. A message naming the escape hatch
-# without its price would sell the very transfer this wall exists to save.
-check "import: ...priced honestly rather than merely offered (#160 D2, D3)" 1 \
-  "full transfer" importfile "$RESTLOG" "$VM_ART"
-# Naming the way out is not the same as inventing one. The admin-side route
-# into a restricted project is unmeasured (#160 direction 4), so the message
-# says so and hands over no command nobody has run.
-check "import: ...and says that route is unmeasured rather than promising it (#160 D2)" 1 \
-  "unmeasured" importfile "$RESTLOG" "$VM_ART"
-# The absence assertion, ANCHORED. D2 forbids printing an 'incus'/'box'
-# command line asserting a route nobody has run, and the readable form of that
-# is: no line of the message may begin with a command. Anchoring is what lets
-# the message still say 'incus config set' mid-sentence — that names the
-# MECHANISM incus applies, and explaining a mechanism is not offering a route.
-# An unanchored grep would have to choose between the two, and it would choose
-# by banning the explanation, which is the honest half.
-check "import: ...offering no command line to run (#160 D2)" 1 "" \
-  grep -qE '^box: +(sudo )?(incus|box) ' "$RESTLOG.out"
-# And belt-and-braces on the specific incantations an admin-assist route would
-# have to be written with, wherever in a line they appear.
-check "import: ...naming no admin-assist incantation at all (#160 D2)" 1 "" \
-  grep -qE 'incus (import|move|copy|admin) |box (grant|import) |--project' "$RESTLOG.out"
-# The whole point of the issue, and the assertion that fails if the wall ever
-# drifts below the transfer: incus was never asked to import anything.
-check "import: ...BEFORE the transfer — incus import is never reached (#160)" 1 "" \
-  import_transferred "$RESTLOG"
-# And box never announced a transfer it was about to refuse.
-check "import: ...so it never announces an import it will not perform (#160)" 1 "" \
-  grep -qF 'box: importing' "$RESTLOG.out"
-# EVERY key, not a sample. The keys sort alphabetically and the one incus
-# actually died on sorts last of the six this artifact carries, so a head -N
-# drops precisely the key the message exists to name. Assert both ends.
-check "import: ...listing every key it carries, not a sample (#160)" 1 "volatile.base_image" \
-  importfile "$RESTLOG" "$VM_ART"
-check "import: ...and counting them (#160)" 1 "carries 6 such keys" \
-  importfile "$RESTLOG" "$VM_ART"
-# One key is not a special case of six, under 'set -euo pipefail': the
-# singular arm is where an '&& noun=key' would end the run on the plural
-# branch, silently and mid-message. Drive it, rather than reasoning about it.
-ONE_ART="$IWORK/one-key.tar.gz"
-mkdir -p "$IWORK/oneart/backup"
-printf 'name: work\nconfig:\n  instance:\n    config:\n      volatile.uuid: 8f4a\n' \
-  > "$IWORK/oneart/backup/index.yaml"
-tar -czf "$ONE_ART" -C "$IWORK/oneart" backup/index.yaml
-ONELOG="$IWORK/one-key.log"
-check "import: an artifact carrying ONE such key still refuses cleanly (#160)" 1 \
-  "carries 1 such key" importfile "$ONELOG" "$ONE_ART"
-check "import: ...reaching the end of the message, not dying inside it (#160)" 1 \
-  "THE WAY OUT" importfile "$ONELOG" "$ONE_ART"
-# No evidence is not evidence of trouble. An artifact whose index.yaml embeds
-# no config tells box nothing about what it carries, and refusing there would
-# refuse artifacts nothing is known about — so it takes the old path.
-BAREREST="$IWORK/bare-restricted.log"
-check "import: an artifact with no readable config is NOT refused (#160)" 0 \
-  "imported work" importfile "$BAREREST" "$ARTIFACT"
-check "import: ...it degrades to the old path rather than guessing (#160)" 0 "" \
-  import_transferred "$BAREREST"
-
-# Config that is READ and cleared, which is the stronger half of the same
-# point: the fixture above has no config at all, so it proves only that box
-# refuses to guess. This one embeds a config section box parses in full and
-# finds nothing low-level in — an artifact a restricted project has no reason
-# to reject — and it goes through. Without it, a reader that swept up every
-# key it saw would still pass every test above.
-CLEAN_IDX="$IWORK/clean/backup/index.yaml"
-mkdir -p "$IWORK/clean/backup"
-cat > "$CLEAN_IDX" <<'IDX'
-name: work
-backend: dir
-pool: default
-type: container
-config:
-  instance:
-    architecture: x86_64
-    config:
-      image.os: Debian
-      limits.cpu: "4"
-      limits.memory: 4GiB
-      user.box: "1"
-    devices:
-      root:
-        path: /
-        pool: default
-        type: disk
-IDX
-CLEAN_ART="$IWORK/clean-work.tar.gz"
-tar -czf "$CLEAN_ART" -C "$IWORK/clean" backup/index.yaml
-CLEANLOG="$IWORK/clean-import.log"
-check "import: restricted tier + an artifact with no low-level keys imports (#160)" 0 \
-  "imported work" importfile "$CLEANLOG" "$CLEAN_ART"
-check "import: ...reaching the transfer like any other (#160)" 0 "" \
-  import_transferred "$CLEANLOG"
-check "import: ...so the wall is the KEYS and not the tier alone (#160 D1)" 1 "" \
-  grep -qF 'REFUSED BEFORE THE TRANSFER' "$CLEANLOG.out"
-
-# --force is the door (#160 D3). It exists because the refusal is an
-# INFERENCE — read off the artifact's keys, with only the VM case measured —
-# and an inference must never be the last word on a supported tier's own
-# file. Same artifact, same tier, same keys as the refusal above: the only
-# difference is the flag, so what these assert is the flag and nothing else.
-FORCELOG="$IWORK/force-import.log"
-check "import: --force skips the pre-flight on the restricted tier (#160 D3)" 0 \
-  "imported work" importfile "$FORCELOG" "$VM_ART" --force
-check "import: ...and really does reach 'incus import' (#160 D3)" 0 "" \
-  import_transferred "$FORCELOG"
-check "import: ...printing no refusal it just overrode (#160 D3)" 1 "" \
-  grep -qF 'REFUSED BEFORE THE TRANSFER' "$FORCELOG.out"
-# -f is the same flag, and the OPTIONS block promises both spellings.
-check "import: ...under its short spelling too (#160 D3)" 0 "imported work" \
-  importfile "$IWORK/force-short.log" "$VM_ART" -f
-# The door swings one way. --force does not disable the wall for the next
-# import, and it is not a mode: re-run without it and the refusal is back.
-check "import: ...leaving the wall standing for the next import (#160 D3)" 1 \
-  "REFUSED BEFORE THE TRANSFER" importfile "$RESTLOG" "$VM_ART"
-unset SHIM_PREFIX
-
-# The wall is tier-scoped, and this is what stops it becoming an import ban:
-# the SAME artifact, same keys, on the admin tier, goes through.
-ADMINLOG="$IWORK/admin-import.log"
-check "import: the admin tier imports that same artifact (#160)" 0 "imported work" \
-  importfile "$ADMINLOG" "$VM_ART"
-check "import: ...and its transfer really does start (#160)" 0 "" \
-  import_transferred "$ADMINLOG"
-check "import: ...with no restricted-tier refusal anywhere in sight (#160)" 1 "" \
-  grep -qF 'REFUSED BEFORE THE TRANSFER' "$ADMINLOG.out"
-
-# Ordering, asserted against the source too: a runtime absence proves the wall
-# fired on THIS fixture, and this proves it cannot be reordered under one that
-# does not. Same shape as the collision guard's assertion above.
-# shellcheck disable=SC2016  # the $-strings are literals inside bash -c
-check "import: the wall precedes 'incus import' in cmd_import (#160)" 0 "" bash -c '
-  fn="$(awk "/^cmd_import\(\) \{/,/^\}/" "'"$ROOT"'/bin/box")"
-  wall="$(printf "%s\n" "$fn" | grep -n "artifact_lowlevel_keys" | head -1 | cut -d: -f1)"
-  run="$(printf "%s\n" "$fn" | grep -n "incus import" | head -1 | cut -d: -f1)"
-  [ -n "$wall" ] && [ -n "$run" ] && [ "$wall" -lt "$run" ]'
-
-# The key reader on its own. It decides what the wall refuses, so it is worth
-# proving it reads the artifact's keys and not merely something shaped like a
-# key: a restricted project blocks the low-level namespaces and nothing else,
-# and a reader that swept up ordinary config would refuse every artifact for
-# the wrong reason.
-LLKEYS="$(mktemp)"
-awk '/^artifact_lowlevel_keys\(\) \{/,/^\}/' "$BOX" > "$LLKEYS"
-check "import: the key reader was extracted (guards the awk)" 0 "volatile" cat "$LLKEYS"
-check "import: the extracted key reader is valid bash" 0 "" bash -n "$LLKEYS"
-lowlevel_keys() { bash -c '. "$0"; artifact_lowlevel_keys' "$LLKEYS" < "$1"; }
-lowlevel_has() { lowlevel_keys "$1" | grep -qE "$2"; }
-check "import: the key reader finds the key incus refused (#160)" 0 "" \
-  lowlevel_has "$VM_IDX" '^volatile\.uuid\.generation$'
-check "import: ...and the rest of the volatile set with it (#160)" 0 "" \
-  lowlevel_has "$VM_IDX" '^volatile\.eth0\.hwaddr$'
-check "import: ...but not config a restricted project allows (#160)" 1 "" \
-  lowlevel_has "$VM_IDX" '^image\.os$'
-check "import: ...nor the limits an operator legitimately sets (#160)" 1 "" \
-  lowlevel_has "$VM_IDX" '^limits\.'
-# 'raw.*' is the other low-level namespace a restricted project blocks. No box
-# artifact carries it today; a hand-rolled export can, and the wall should not
-# have to be rediscovered when one does.
-RAW_IDX="$IWORK/raw-index.yaml"
-printf 'name: work\nconfig:\n  instance:\n    config:\n      raw.qemu: -smbios foo\n' > "$RAW_IDX"
-check "import: the key reader also catches the raw.* namespace (#160)" 0 "" \
-  lowlevel_has "$RAW_IDX" '^raw\.qemu$'
-# An index with no config section yields nothing at all — the silent degrade
-# above, at the level of the reader rather than the command.
-check "import: an index with no config yields no keys (#160)" 1 "" \
-  lowlevel_has "$IWORK/backup/index.yaml" '.'
-rm -f "$LLKEYS"
-
-# The help says so before you spend the transfer to find out.
-check "help import warns the restricted tier off (#160)" 0 "ON THE RESTRICTED TIER" \
-  "$BOX" help import
-check "help import names the key class, not just the tier (#160)" 0 "volatile" \
-  "$BOX" help import
-check "help import keeps export one-way rather than implying parity (#160)" 0 "Export still works" \
-  "$BOX" help import
-# The override is documented where it is used and where it is listed, and in
-# both places with its price. A flag a user only ever meets in an error
-# message is a flag they meet at the worst possible moment.
-check "help import documents --force (#160 D3)" 0 "--force overrides that refusal" \
-  "$BOX" help import
-check "help import prices it there too, not just in the refusal (#160 D3)" 0 \
-  "pay the whole transfer" "$BOX" help import
-check "the OPTIONS block lists --force for import (#160 D3)" 0 \
-  "pre-flight refusal (import)" "$BOX" help
 
 # --- the read half: 'box info' must not let the mint be misread -------------
 # The whole hazard: MINTED carries a time that is deliberately NOT this host's,
@@ -7231,13 +6847,14 @@ check "import: ...one without snapshots or devices of its own" 0 "imported work"
 check "import: ...one whose root disk has no size of its own" 0 "imported work" carries "del devices['root']['size']"
 again="config.update({'user.box.imported': 'x', 'user.box.imported.count': '1', 'user.box.imported.last.by': '0.11.0'})"
 check "import: a box that was imported comes in again" 0 "imported work" carries "$again"
-# A granted user's, past the wall: judged in their own project.
+# A granted user's: judged in their own project.
 granted() { instance_json virtual-machine "$1" > "$IWORK/instance.json"
             SHIM_PREFIX="$RESTRICTED" FAKE_PROJECT=user-1000 FAKE_INSTANCE="$IWORK/instance.json" \
-              importbox "$CLOG" "" box-profile box-profile 1 --force; }
-check "import: a granted user's box comes in with --force" 0 "imported work" granted ""
+              importbox "$CLOG" ""; }
+check "import: a granted user's box comes in (#351)" 0 "imported work" granted ""
 check "import: ...read in their project" 0 "" grep -q '^incus query /1.0/instances/work?recursion=1&project=user-1000 ' "$CLOG"
 check "import: ...and is refused like any other" 1 "device data: " granted "devices['data'] = {'type': 'disk', 'source': '/', 'path': '/host'}"
+check "import: ...and removed, by the id that this run gave it (#351)" 0 "" grep -qx 'incus delete work ' "$CLOG"
 check "import: a setting that box does not write is refused by name" 1 "  config raw.lxc" \
   carries "config['raw.lxc'] = 'lxc.hook.pre-start=/x'; config['security.privileged'] = 'true'"
 check "import: ...all of them" 0 "  config security.privileged" cat "$CLOG.out"
@@ -7263,11 +6880,9 @@ check "import: control characters in a name are not printed" 1 "config oci.31mx"
 # shellcheck disable=SC2016  # $1 expands in the child shell
 check "import: ...no byte of them" 1 "" bash -c 'LC_ALL=C grep -v "—" "$1" | LC_ALL=C grep -q "[^[:print:]]"' _ "$CLOG.out"
 # Only what this run made is removed, and only when that costs nobody a disk.
-other_uuid() { FAKE_UUID=11111111-2222-4333-8444-555555555555 carries "config['raw.lxc'] = 'x'"; }
-check "import: a refused instance that is not the file's is left alone" 1 "cannot tell whether 'work' is what it imported" other_uuid
+other_id() { FAKE_TAKEN=1 carries "config['raw.lxc'] = 'x'"; }
+check "import: a refused instance that is not of this run is left alone" 1 "cannot tell whether 'work' is what it imported" other_id
 check "import: ...no delete" 0 "0" calls delete
-no_uuid() { FAKE_UUID="" carries "config['raw.lxc'] = 'x'"; }
-check "import: ...nor when Incus names no uuid" 1 "cannot tell" no_uuid
 check "import: a disk that goes with its instance is not deleted" 1 "'dependent' disks" \
   carries "devices['d'] = {'type': 'disk', 'pool': 'default', 'source': 'mine', 'path': '/d', 'dependent': 'true'}"
 check "import: ...no delete" 0 "0" calls delete
@@ -7314,14 +6929,12 @@ for c in import gpu doctor setup-host updates teardown-host grant revoke uninsta
     env PATH="$SHIMDIR:$PATH" "$RTREE/bin/box" "$c" --remote lab nothere
 done
 check "import: a file with a colon in its name" 0 "imported on" colon
-named_art 'name: work\nconfig:\n  volatile.a\033]0;x\007: 1\n'
-keys_shown() { SHIM_PREFIX="$RESTRICTED" importfile "$CLOG" "$IWORK/named.tar.gz" | od -An -c | grep -c 033; }
-check "import: the keys that the restricted tier is shown are printed harmlessly" 1 "0" keys_shown
-# Ended between the import and the check.
+# Ended between the import and the check. bash may see the end of the query before its
+# own signal, and then it is a check that failed (1). Either way box says what to do.
 cut_short() { FAKE_QUERY_HANGS=1 importbox "$CLOG" "" & local p=$! i
   for i in {1..50}; do grep -q '^incus query' "$CLOG" && break; sleep 0.1; done
-  pkill -TERM -f "$BOX import $PROFILE_ARTIFACT"; wait "$p"; }
-check "import: one that is ended before the check says what to do" 143 "ended before 'work' was checked" cut_short
+  pkill -TERM -f "$BOX import $PROFILE_ARTIFACT"; wait "$p"; case $? in 1|143) return 1 ;; esac; return 0; }
+check "import: one that is ended before the check says what to do" 1 "emove it: " cut_short
 import_whole() { importbox "$CLOG" "" | grep -c "ended before"; }
 check "import: ...one that went through does not" 1 "0" import_whole
 incus_refuses() { importbox "$CLOG" "" gone box-profile | grep -c "ended before"; }
@@ -8124,9 +7737,9 @@ check "pool_block: ...and the driver line is untouched beside it" 0 "  driver: b
 # shellcheck disable=SC2016  # the $() runs in the inner bash, not this one
 check "pool_block: ...in the config of the pool, where Incus takes it (#316)" 0 "" bash -c '
   . "'"$POOLFN"'"; [ "$(pool_block btrfs /dev/sdb | tail -2)" = "  config:"$'"'"'\n'"'"'"    source: '"'"'/dev/sdb'"'"'" ]'
-# AC6: the dir fallback is a DRIVER decision and placement is not — a host that
+# AC6: a dir pool is a DRIVER decision and placement is not — a host that
 # cannot do btrfs still places its pool where it was told to.
-check "pool_block: the dir fallback carries the source too" 0 "    source: '/data/bulk/incus'" \
+check "pool_block: a dir pool carries the source too" 0 "    source: '/data/bulk/incus'" \
   pblock dir /data/bulk/incus
 check "pool_block: ...and is still the dir driver" 0 "  driver: dir" pblock dir /data/bulk/incus
 
@@ -8621,19 +8234,12 @@ check "setup-host: a tab is the same class and refused the same way" 1 "control 
 check "setup-host: a space, a quote and a ' #' still pass the gate untouched" 0 "Host ready" \
   runsetup "BOX_STORAGE_SOURCE=/data/o'brien/a #archive b" BOX_SUBNET=10.89.0.0/24 \
            FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST"
-# The --minimal fallback creates the pool under /var/lib/incus and cannot carry
-# a source, so honouring one is impossible there: refuse rather than build a
-# host whose boxes live somewhere the operator did not name.
-check "setup-host: a failed preseed with a placement requested refuses" 1 "cannot be honored" \
-  runsetup BOX_STORAGE_SOURCE=/dev/sdb FAKE_PRESEED_FAIL=1 BOX_SUBNET=10.89.0.0/24 \
-           FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" FAKE_INCUS_LOG="$W180/p6.log"
-check "setup-host: ...never falling back to --minimal" 1 "" \
-  grep -q 'admin init --minimal' "$W180/p6.log"
-check "setup-host: a failed preseed with NO placement still falls back" 0 "falling back to --minimal" \
-  runsetup FAKE_PRESEED_FAIL=1 BOX_SUBNET=10.89.0.0/24 \
-           FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" FAKE_INCUS_LOG="$W180/p7.log"
-check "setup-host: ...and reaches --minimal to do it" 0 "" \
-  grep -q 'admin init --minimal' "$W180/p7.log"
+# A pool that cannot be made ends the setup: a 'dir' pool holds no box to its size (#351).
+preseed_fails() { runsetup FAKE_PRESEED_FAIL=1 BOX_SUBNET=10.89.0.0/24 \
+  FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" FAKE_INCUS_LOG="$W180/$1.log" "${@:2}"; }
+check "setup-host: a pool that Incus cannot make ends it (#351)" 1 "Incus could not make its storage pool and network, and says why above" preseed_fails p7
+check "setup-host: ...so does one with BOX_STORAGE_SOURCE (#180)" 1 "could not make its storage pool" preseed_fails p6 BOX_STORAGE_SOURCE=/dev/sdb
+check "setup-host: ...no other pool is made instead (#351)" 1 "" grep -q 'admin init --minimal' "$W180/p6.log" "$W180/p7.log"
 rm -f "$POOLFN" "$PLACEDFN"
 rm -rf "$W180"
 
@@ -9066,7 +8672,7 @@ check "doctor: the #16 incident survives the re-attribution" 0 "" \
   grep -qF 'Temporary failure resolving deb.debian.org' "$ROOT/drill/doctor.sh"
 # D6: doctor has no --help and gained none. A bad argument is still one line
 # and exit 2, resolved before any daemon call — so this runs anywhere.
-check "doctor: a bad argument still exits 2 with the one-line usage" 2 "usage: doctor.sh" \
+check "doctor: a bad argument still exits 2 with the one-line usage" 2 "usage: box doctor" \
   bash "$ROOT/drill/doctor.sh" --nonsense
 
 # ---------------------------------------------------------------------------
@@ -9120,6 +8726,7 @@ case "$*" in
   "delete "*)             echo "$*" >> "$FAKE_NET_STATE/deleted" ;;
   # FAKE_DOC_BOX is a running box, as "<name>,<address> (eth0)" (#347).
   "list "*"user.box=1 status=running --format csv --columns n4") printf '%s\n' "${FAKE_DOC_BOX:-}" ;;
+  "list user.box=1 --all-projects --format csv --columns en,user.box.unfinished") printf '%s\n' "${FAKE_DOC_HALF:-}" ;;
   "list user.box=1 --format csv --columns nsN") [ -z "${FAKE_DOC_BOX:-}" ] || echo "${FAKE_DOC_BOX%%,*},RUNNING,20" ;;
   "exec "*" -- unshare -m "*) exec "$(dirname "$0")/dns" ;;
   "list"|"list "*)        ;;          # daemon answers; no instances to probe
@@ -9254,6 +8861,15 @@ for a in "" --fix; do
   check "doctor $a: ...and so is one that box did not make (#312)" 0 "If the drill left it: incus delete local:payroll" docleft
   check "doctor $a: ...and none is deleted (#312)" 1 "" test -e "$DFW/deleted"
 done
+# What 'box new' and 'box import' did not finish (#349).
+half() { docfw FAKE_DOC_HALF=$'default,web,clone\nuser-1000,web,import\ndefault,done,' "$@"; }
+check "doctor: a box that is not finished is named, with how to remove it (#351)" 0 "web is not finished: 'box new' is still making it, or was ended too early. If it was:  box rm web" half
+check "doctor: ...one of another project too (#351)" 0 "user-1000/web is not finished: 'box import' is still making it, or was ended too early. If it was:  INCUS_PROJECT=user-1000 box rm web" half
+check "doctor: ...and is no fault (#351)" 0 "clean" half
+half_own() { half FAKE_DOC_HALF=user-1000,web,import BOX_TIER=restricted; }
+check "doctor: ...a granted user sees their own (#351)" 0 "If it was:  box rm web" half_own
+half_done() { half | grep -c "is not finished"; }
+check "doctor: ...and a finished one is not named (#351)" 0 "2" half_done
 check "doctor: with both units up and Incus's rules loaded, the host is clean (#312)" 0 "clean" docfw FAKE_DOC_UNIT=
 check "doctor: ...and says that Incus's rules are (#312)" 0 "OK    Incus's NAT rules for boxnet are loaded" docfw FAKE_DOC_UNIT=
 check "doctor: ...and that box's own are, all of them (#330)" 0 "OK    box's rules are loaded, all of them" docfw FAKE_DOC_UNIT=
@@ -9343,7 +8959,7 @@ check "doctor: ...ipv4.address is JUDGED now, not just printed" 1 "DIRTY ipv4.ad
 check "doctor: ...naming what an unrecorded address costs" 1 "silently passes" rundoctor "$D1"
 check "doctor: ...ipv6 is still caught" 1 "IPv6 is on, and the isolation contract says off" rundoctor "$D1"
 check "doctor: ...and with nothing held, --fix is offered for some of the lines" 1 \
-  "Some of them this does:  bash drill/doctor.sh --fix" rundoctor "$D1"
+  "Some of them this does:  box doctor --fix" rundoctor "$D1"
 check "doctor: ...no line claims --fix cannot reach a key" 0 "" docnohold "$D1"
 # The acceptance criterion in one line: --fix on that state, then a fresh run.
 drifted "$D1"
@@ -13576,9 +13192,15 @@ dk_own() { ! dk_line ^p2 DK_GROUPS=users DISK_USER="user-1500=30" DISK_POOLS="de
 check "disk: ...nor a pool that their grant does not name (#348)" 0 "" dk_own DISK_CONFIG=user-1500=restricted.storage-pools.access=default
 check "disk: ...which is there without the list (#348)" 1 "" dk_own
 check "disk: ...nor the host (#340)" 1 "" dk_line ^HOST DK_GROUPS=users DISK_USER="user-1500=30" -- disk
-dk_json() { dk "$@" -- disk --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d["pools"][0]; print(p["can_be_promised"], p["promised"], len(d["disks"]), len(d["warnings"]))'; }
-check "disk --json: bytes (#340)" 0 "44023414784 57982058496 2 0" dk_json
-check "disk --json: is valid with a warning too, and null for what is not known (#340)" 0 "None 1 1" dk_json DK_GROUPS=users DISK_USER="user-1500=30" DISK_BOXES="work=20=4" DISK_POOLS="default=100=90"
+dk_json() { dk "$@" -- disk --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d["pools"][0]; print(p.get("can_be_promised"), p.get("promised"), len(d["disks"]), *[w["level"] for w in d["warnings"]], p.get("away", ""))'; }
+check "disk --json: bytes (#340)" 0 "44023414784 57982058496 2" dk_json
+check "disk --json: is valid with a warning too, and null for what is not known (#340)" 0 "None 1 note" dk_json DK_GROUPS=users DISK_USER="user-1500=30" DISK_BOXES="work=20=4" DISK_POOLS="default=100=90"
+# What a program gets of a pool that cannot be read (#351).
+dk_away() { dk DISK_POOLS="default=100=10 p2=50=5" DISK_AWAY=p2 -- disk --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print([p for p in d["pools"] if "away" in p], [w["level"] for w in d["warnings"]], [p["pool"] for p in d["pools"] if "total" in p])'; }
+check "disk --json: a pool without figures is there, with the reason (#351)" 0 "[{'pool': 'p2', 'away': 'is not available: Incus does not find its file or its disk'}] ['bad'] ['default']" dk_away
+# shellcheck disable=SC2016  # expands in the child shell
+check "disk --json: ...whatever Incus says of it (#351)" 0 'no "x" \y' bash -c 'eval "$(sed -n "/^disk_json() {/,/^}/p" "$1")"; disk_hosts() { :; }; disk_verdict() { :; }
+  disk_facts="$2"; disk_json | python3 -c "import json,sys; print(json.load(sys.stdin)[\"pools\"][0][\"away\"])"' _ "$BOX" $'away\tp2\tno "x" \\y'
 mkdir -p "$DK/sys/u/qgroups"; echo default > "$DK/sys/u/label"; echo 1 > "$DK/sys/u/qgroups/inconsistent"
 check "disk: where btrfs lost count nothing is made up (#340)" 0 "work root default running unknown 20.0 GiB" dk_line ^work BOX_BTRFS_SYS="$DK/sys" -- disk
 check "disk: ...all of it counts as shared, the safe side (#340)" 0 "60.0 GiB 5.0 GiB 35.0 GiB" dk_line ^default BOX_BTRFS_SYS="$DK/sys" -- disk

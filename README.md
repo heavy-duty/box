@@ -5,9 +5,9 @@
 **Headless, trust-less, throwaway dev VMs.** One command mints a fresh,
 network-isolated Incus box. **box provisions and manages VMs, and it does not
 converge them** ([#214](https://github.com/heavy-duty/box/issues/214)): every
-box comes up blank — one thin tenant seed, an unprivileged user, nobody home —
-and what it becomes is installed inside it, by you, afterwards. The box is the
-product — you log in and work; destroying it loses nothing you didn't push.
+box comes up blank — one thin seed and no user but root — and what it becomes is
+installed inside it, by you, afterwards. The box is the product — you log in and
+work; destroying it loses nothing you didn't push.
 
 **Strictly creds-free.** A box ships with a thin seed and **no** credentials —
 no agent token, no git PAT, nothing. What converges it is yours to run, and you
@@ -274,8 +274,7 @@ box revoke dev1 --purge     # ...or end their sessions and delete everything the
 ```
 
 `grant` is an idempotent convergence, not a flag flip, because incus-user's
-defaults miss box's contract four ways (measured on Debian 13 / Incus 6.0.4, with
-the same defaults in 7.0; see [the plan
+defaults miss box's contract four ways (see [the plan
 doc](docs/plans/2026-07-18-restricted-tier.md)): it pins each user to a private
 _unhardened_ NAT bridge, it blocks snapshots, it cannot see the `box-profile`
 profile, and it lets each user attach every graphics card of the host. Granting
@@ -645,7 +644,7 @@ and move the file like the secret it is.
 ## Who uses how much disk: `box disk`
 
 ```
-box disk                                # per pool, box and extra disk; --json: bytes
+box disk                                # per pool, box and extra disk; --json: for programs
 box disk give work data --size 100GiB   # an extra disk for work; --pool: on which pool
 box disk give lab data --restart        # now for lab, with its data
 box disk take data --restart            # nobody has it
@@ -680,8 +679,9 @@ empty disk that you format (`box help disk` has its path):
 box then says how to make it larger. After several snapshots were deleted or
 restored btrfs can lose count, and then a container can write more than its size
 until it is counted anew. Meanwhile box counts too much rather than too little, and
-may refuse what would fit. It says so, with the command, and counts anew each night.
-VMs are not affected, and a reserved pool still cannot fill the host.
+may refuse what would fit. It says so, with the command. The nightly update has it
+count anew, unless you turned that off. VMs are not affected, and a reserved pool
+still cannot fill the host.
 
 ## See a dev server: `box expose`
 
@@ -895,7 +895,8 @@ box help [<command>]         # full help, or one command's page
 
 Every command takes `--help`, and options come after the command
 (`box list --json`). Exit status: `0` ok, `1` it went wrong, `2` you asked
-wrong. `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed
+wrong. Other codes may be added, so take every code but `0` as failed.
+`box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed
 for 30 seconds, and so do `box start`, `restart` and `restore`, which wait up to 300
 seconds for a box that they started (`--no-wait`: not at all); `setup-host` and `install.sh` use `3` for a host that is not ready yet;
 `uninstall --everything` uses `3` for something in Incus that box did not make.
@@ -938,10 +939,8 @@ reported as the successes they are, untouched.
 
 `new` fresh-launches a small blank box by default, or with `--from` clones an
 existing box or snapshot.
-VM mode (`--vm`, the default where
-`/dev/kvm` exists) is the trust-less target; container mode (auto-fallback,
-`security.nesting=true`) is for hosts without nested virt — weaker isolation,
-dev/test only.
+A box is a VM. On a host without `/dev/kvm` it is refused, unless you say
+`--container`: that isolates less (`security.nesting=true`), and is for tests.
 
 ## What minted this box: `box info`
 

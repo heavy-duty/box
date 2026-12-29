@@ -1529,7 +1529,7 @@ export BOX_DISK=20GiB
 
 KVM=0; [ -e /dev/kvm ] && KVM=1
 [ "$KVM" = 1 ] && inf "/dev/kvm present — boxes will be VMs (the real trust boundary)" \
-               || note "NO /dev/kvm on this host — box will fall back to CONTAINER mode, so this run does NOT validate the VM trust boundary"
+               || note "NO /dev/kvm on this host — box makes no VM here, so the drill will stop at its first box"
 
 # ===========================================================================
 phase A "A. Incus semantics — the assumptions box is built on"

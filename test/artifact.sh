@@ -76,6 +76,25 @@ check "package: every other file has its checksum, for dpkg --verify" 0 "" bash 
 # shellcheck disable=SC2016
 check "package: what runs is executable, and all can read it" 1 "" bash -c 'find "$1" ! -type l ! -perm -o=r | grep .; grep -rlE "^#!" "$1" | xargs stat -c "%a %n" | grep -v ^755' _ "$T"
 
+# --- what box tells its user to run or read is there (#351) ---
+verbs="$("$S/bin/box" help | sed -n '/^COMMANDS/,/^OPTIONS/s/^  \([a-z-]*\) .*/\1/p')"
+# And what the scripts print, without their comments and calls.
+# shellcheck disable=SC2016  # not to be expanded
+{ for c in help $verbs; do "$S/bin/box" help "$c"; done
+  find "$S"/{bin,host,guest,drill} "$T"/DEBIAN/{pre,post}* -type f -exec sed -E 's/^[[:space:]]*#.*//; s/  # .*//; /^cmd_[a-z_]*\(\) *\{ host_script/d; /gpu\.sh (\$1|list\|)/d' {} +
+} > "$WORK/said"
+absent() {   # absent <text>...: the commands and files of box in it that a host with box does not have
+  local x; while read -r x; do grep -qxF "$x" <<<"$verbs" || echo "box $x"; done \
+    < <(grep -ohE "(['\`]|sudo |[a-z]:  |&& )box [a-z][a-z-]*" "$@" | sed 's/.*box //' | sort -u)
+  while read -r x; do [ -e "$T$x" ] || [ -L "$T$x" ] || echo "$x"; done \
+    < <(grep -ohE '/usr/(share|s?bin|lib)/[a-z/.-]*box[A-Za-z0-9/.-]*[A-Za-z0-9]' "$@" | sort -u)
+}
+check "said: commands were found, so this looks at something" 0 "" grep -q "box setup-host" "$WORK/said"
+check "said: every command and file of box in its help and messages is there" 0 "" test -z "$(absent "$WORK/said")"
+check "said: ...and in the README" 0 "" test -z "$(absent "$ROOT/README.md")"
+bare='(^|[^]/A-Za-z0-9_.$*-])([a-z-]+/)?[a-z][a-z-]*\.(sh|env)\b'
+check "said: no script by a name that only a checkout has" 1 "" grep -nE "$bare" "$WORK/said"
+
 # --- its scripts ---
 B="$WORK/bin"; mkdir "$B"
 for c in deb-systemd-helper deb-systemd-invoke systemctl nft; do

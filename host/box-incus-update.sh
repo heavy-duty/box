@@ -200,7 +200,7 @@ install() {
 
 [ "$verb" != show ] || { show; exit 0; }
 [ "$(id -u)" -eq 0 ] || exec sudo -- bash "$0" "$verb" ${force:+--force}
-[ "$(unit_is enabled)" != not-found ] || die "$timer is not there. Install box again, with install.sh"
+[ "$(unit_is enabled)" != not-found ] || die "$timer is not there. Install box again ('box help updates' has the command)"
 case "$verb" in
   on) systemctl enable --now "$timer"; echo "Incus updates are on." ;;
   off)
