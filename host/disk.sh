@@ -245,6 +245,7 @@ disk_sums() {
         total = space[p, "total"]; used = space[p, "used"]
         # Images, metadata and what btrfs sets aside for it. A dir pool shares the file
         # system of the host, and so its reserve.
+        hidden = 0
         reserve = driver[p] == "dir" ? max(total / 10, 20 * G) : max(total / 20, G)
         shared = max(0, used - sumown[p]); promised = sum[p] + shared; left[p] = ""
         for (q = 1; q <= ng; q++) {
@@ -253,14 +254,15 @@ disk_sums() {
           keep = max(0, L - psum[p, g] - (home[g] == p ? shared : snapown[p, g]))
           if (admin) { promised += keep; if (L > 0) print "grant", p, g, num(L), num(keep) }
           # Its own user cannot see what its snapshots hold: at most all that is
-          # shared here, and at most the full size of each.
-          if (g == me) left[p] = L - psum[p, g] - (home[g] == p ? shared : min(shared, full[p, g]))
+          # shared here, and at most the full size of each. So LEFT is a lower bound (#360).
+          if (g == me && home[g] != p) hidden = min(shared, full[p, g])
+          if (g == me) left[p] = L - psum[p, g] - (home[g] == p ? shared : hidden)
         }
         room = total - reserve - used; can = min(total - reserve - promised, room)
         if (left[p] == "") left[p] = admin ? can : room; else left[p] = min(left[p], room)
-        if (!admin && me in limit) print "grant", p, me, num(limit[me]), num(max(0, left[p]))
+        if (!admin && me in limit) print "grant", p, me, num(limit[me]), num(max(0, left[p])), (hidden > 0) + 0
         print "pool", p, driver[p], num(total), num(used), num(total - used), admin ? num(promised) : "?", num(reserve), num(max(0, admin ? can : left[p])), num(shared), open[p] + 0, (p in wrong) + 0
-        print "left", p, num(left[p])
+        print "left", p, num(left[p]), (hidden > 0) + 0
         # Incus adds up the maximums, whatever is used. Not 0: it hides such a pool.
         if (admin) print "wall", p, num(max(1, said[p, "default"] + max(0, can)))
       }

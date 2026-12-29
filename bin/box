@@ -787,10 +787,12 @@ box stack ('box setup-host' builds it). The name inside the tarball is used
 unless --name picks another; either way the name must be free: import will
 not occupy a name ANY existing instance holds, box or not.
 
-The pool needs room for the size of the box and as much again for each snapshot
-in the file, or twice the size without any. 'box export --instance-only' makes a
-file without snapshots. With a grant that has its own pool ('box grant --pool') only
-files of boxes from that pool come in: Incus refuses the others.
+The pool needs room for the size of the box and for what the snapshots in the file
+hold, and at least for twice the size. On the pool that a box came from, its snapshots
+shared most of their data; after an import each has a full copy, so it can need more
+room than before. 'box export --instance-only' makes a file without snapshots.
+With a grant that has its own pool ('box grant --pool') only files of boxes from that
+pool come in: Incus refuses the others.
 
 Everything 'incus import' restores is the artifact's truth (disk, config,
 snapshots). What box then re-stamps is THIS host's truth:
@@ -1154,6 +1156,8 @@ That sets Incus's own limit to what is free now. Plain incus is held to the limi
 the last box command that made something.
 
 A granted user sees their own boxes and disks, and does all of this without sudo.
+Where their grant shares a pool, LEFT can say "at least": Incus does not show them how
+much of it their snapshots hold, so box counts the most that these can.
 
 --json has the lists disks, snapshots, grants, pools, hosts and warnings. A figure
 that is not known is null. A pool that cannot be read has only its name and why:
@@ -1371,6 +1375,12 @@ strip_ansi() {   # stdin -> stdout: printable ASCII, tab and newline. Nothing el
     2>/dev/null | tr -cd '\11\12\40-\176'
 }
 
+# Before box says "done" and somebody deletes the source: the kernel may keep what was written
+# in memory for half a minute, and a power cut until then leaves the file cut short (#360).
+on_disk() {   # on_disk <path>: what is no file that can be opened, with its whole file system
+  if [ -r "$1" ] && { [ -f "$1" ] || [ "${2:-}" = names ]; }; then sync -- "$1"; else sync -f -- "$tmp"; fi
+}
+
 # The way out of a box for every copy: <command...> writes a tar stream, and one
 # entry of it lands as $final. What sends the stream is the box, and a box is
 # untrusted, so it is unpacked and judged in a private directory first (#334).
@@ -1439,8 +1449,9 @@ cp_land() {   # cp_land <the name it must have, or ''> <final> <command...>
   if [ -d "$tmp/x/$top" ] && [ ! -w "$tmp/x/$top" ]; then
     mode="$(stat -c %a -- "$tmp/x/$top")" && chmod u+w -- "$tmp/x/$top" || return 1
   fi
-  mv -fT -- "$tmp/x/$top" "$final" || return 1
+  on_disk "$tmp/x/$top" && mv -fT -- "$tmp/x/$top" "$final" || return 1
   [ -z "$mode" ] || chmod "$mode" -- "$final" || return 1
+  on_disk "$parent" names || return 1
 }
 
 # Whether a symlink stays in its tree, judged by its text alone: what it leads to
@@ -3822,6 +3833,12 @@ cp_incus_stdin() {
   incus_stayed "$run" || { echo "box: $INCUS_LEFT $cut_off" >&2; return 1; }   # its 0 says nothing then (#349)
 }
 
+# What went into the box is on its disk too, before the original is deleted (#360).
+cp_kept() {   # cp_kept <box> <path in it>
+  bounded 600 incus exec "$inst" -- sync -f -- "$(dirname -- "$2")" </dev/null \
+    || die "it is not certain that $1:$2 is on the disk of the box, so keep the original"
+}
+
 # cp_remote_kind <inst> <box> <abs> — prints d (a directory), f (anything
 # else, or nothing there). Answered on stdout, not by exit code: incus exec
 # exits 1 both for 'test' failing and for a box it cannot reach.
@@ -3904,6 +3921,7 @@ cmd_cp() {
     # Streamed: a copy in /tmp would be in RAM (#328).
     cp_incus_stdin file push -p --uid "$uid" --gid "$gid" --mode 0644 -- - "$inst$abs" \
       || die "the copy did not complete: $box:$abs may be missing or cut short"
+    cp_kept "$box" "$abs"
     echo "box: copied stdin → $box:$abs" >&2
     return 0
   fi
@@ -3955,6 +3973,7 @@ cmd_cp() {
       fi
       cp_incus file push -p --uid "$uid" --gid "$gid" -- "$hpath" "$inst$target" || exit 1
     fi
+    cp_kept "$box" "$target"
     echo "box: copied $hpath → $box:$target"
     return 0
   fi
@@ -4041,6 +4060,7 @@ cp_stream_mode() {
     mv -f "$tmp/$n" "$dst"
     chown -R -h "$uid:$gid" "$dst"
     [ -z "${made:-}" ] || chown -R -h "$uid:$gid" "$made"
+    sync -f -- "$(dirname "$dst")"
     echo "$dst"
   ' sh "$abs" "$uid" "$gid" >/dev/null || exit 1
 }
@@ -4260,7 +4280,8 @@ cmd_export() {
     chmod 600 -- "$to" || exit 1   # it holds the box's logins (#358)
     # Whoever could not read the old one cannot read this one.
     if [ -e "$final" ]; then chown --reference="$final" -- "$to" 2>/dev/null || true; chmod --reference="$final" -- "$to" || exit 1; fi
-    mv -fT -- "$to" "$final" || exit 1
+    { on_disk "$to" && mv -fT -- "$to" "$final" && on_disk "$(dirname -- "$final")" names; } \
+      || die "it is not certain that $file is on the disk, so keep $box, and export it again"
   fi
   echo "box: exported $box → $file"
   [ "$instance_only" -eq 1 ] || echo "box: (snapshots included — 'box import' brings them back too)"
@@ -4456,7 +4477,7 @@ hold_to_size() {   # hold_to_size <instance> <the id that this run gave it> <its
 # shellcheck disable=SC2016  # perl's variables
 EXPORT_READ='
 use strict;
-my ($file, $state) = @ARGV;
+my ($file, $state, $only) = @ARGV;
 sub bad { my $s = join "", @_; $s =~ s/[^ -~]/?/g; print "no $s\n"; exit 0 }
 open(my $t, "<", $file) or bad("it cannot be opened: $!");
 binmode $t; binmode STDOUT;
@@ -4484,7 +4505,24 @@ sub skip {
 }
 sub text { my $s = shift; $s =~ s/\0.*//s; $s }
 sub number { shift =~ /^([0-7]{1,12})[ \0]*\z/ ? oct $1 : bad("a number in it is not written as Incus does") }
-my ($index, %pax, %img, %snap, %sum);
+my ($index, %pax, %img, %snap, %sum, %holds);
+# What an image takes on the disk: Incus leaves blocks of zeros out, 4 KiB each, counted from
+# where its read began. So a piece that is not empty counts whole, with a block on each side.
+my $piece = 1 << 16; my $zeros = "\0" x $piece;
+sub image {
+  my ($n, $held) = (shift, 0);
+  while ($n > 0) {
+    my $k = $n < $piece ? $n : $piece;
+    more() while length $buf < $k;
+    # Piece by piece from where it is, as cutting the front off each time would be slow.
+    my $o = 0;
+    for (; $n > 0 && $o + $k <= length $buf; $o += $k, $n -= $k, $k = $n < $piece ? $n : $piece) {
+      $held += $k + 8192 if substr($buf, $o, $k) ne ($k == $piece ? $zeros : "\0" x $k);
+    }
+    substr($buf, 0, $o, ""); $at += $o;
+  }
+  $held;
+}
 while (1) {
   my $h = take(512);
   if ($h !~ /[^\0]/) { bad("an entry is empty") if take(512) =~ /[^\0]/ || %pax; last }
@@ -4508,6 +4546,7 @@ while (1) {
     next;
   }
   $name = $pax{path} if exists $pax{path}; $to = $pax{linkpath} if exists $pax{linkpath}; $size = $pax{size} + 0 if exists $pax{size};
+  my $extra = 0; $extra += length for values %pax;
   %pax = ();
   $name =~ s{/\z}{} if $type eq "5";
   bad("it holds \"$name\", which Incus does not write") if $type !~ /^[0-6]\z/ || $size && $type ne "0" || $name =~ m{(?:^|/)\.{0,2}(?:/|\z)};
@@ -4516,6 +4555,7 @@ while (1) {
   if ($name eq "backup/index.yaml") {
     bad("$name is in it twice, or is no plain file, or is very large") if defined $index || $type ne "0" || $size > 1 << 24;
     $index = take($size); skip(-$size % 512);
+    if ($only) { print "export\n\n$index"; exit 0 }
     next;
   }
   bad("it is in the storage pool\x27s own form (incus export --optimized-storage)") if $name =~ m{^backup/(?:[^/]+\.bin|optimized_header\.yaml)\z};
@@ -4523,9 +4563,12 @@ while (1) {
     my $s = defined $1 ? $1 : "";
     bad("$name is in it twice") if exists $img{$s};
     $img{$s} = $size; $snap{$s} = 1 if $s ne "";
+    if ($s ne "") { $holds{$s} += image($size); skip(-$size % 512); next }
   } else {
     my ($vol, $vm, $in) = $name =~ m{^(backup/(?:container|snapshots/[^/]+|(virtual-machine)(?:-snapshots/[^/]+)?))(?:/(.*))?\z}s ? ($1, $2, $3) : bad($what);
-    $snap{$1} = 1 if $vol =~ m{snapshots/(.*)}s;
+    my $s = $vol =~ m{snapshots/(.*)}s ? $1 : "";
+    $snap{$s} = 1 if $s ne "";
+    $holds{$s} += 4096 + $size + -$size % 4096 + $extra;   # an entry takes room without data too
     if (!defined $in || $in eq "rootfs") { bad($what) if $type ne "5" }
     elsif (!$vm && $in =~ m{^rootfs/}) { bad($what) if $type eq "1" && ($to !~ m{^\Q$vol\E/rootfs/} || $to =~ m{(?:^|/)\.{0,2}(?:/|\z)}) }
     else {
@@ -4540,10 +4583,14 @@ bad("there is no backup/index.yaml in it") unless defined $index;
 /[\0-\x1f\x7f]/ and bad("a snapshot has a name that is none") for keys %snap;
 print "export\n";
 print "img\t$img{$_}\t$_\n" for sort keys %img;
-print "snap\t$_\n" for sort keys %snap;
+print "snap\t$holds{$_}\t$_\n" for sort keys %snap;
 print "\n$index";
 exit 0;
 '
+read_export() {   # read_export <file> <descriptor> [index]: sets held, or ends box
+  held="$(perl -e "$EXPORT_READ" "/dev/fd/$2" "$VM_STATE" "${3:-}" | tr -d '\000')" || die "could not read $1 to its end, so nothing was imported"
+  case "$held" in "no "*) die "$1 is not an incus/box export that box takes: ${held#no }. Nothing was imported. Export the box again: box export <box>, or incus export <instance> <file>" ;; esac
+}
 
 in_restricted() { [ "$(bounded 60 incus project get "$(client_project)" restricted </dev/null 2>/dev/null)" = true ]; }
 
@@ -4563,9 +4610,10 @@ cmd_import() {
   # taken its name meanwhile.
   local embedded index held art
   exec {art}<"$file" || die "cannot read $file"
-  held="$(perl -e "$EXPORT_READ" "/dev/fd/$art" "$VM_STATE" | tr -d '\000')" || die "could not read $file to its end, so nothing was imported"
-  case "$held" in "no "*) die "$file is not an incus/box export that box takes: ${held#no }. Nothing was imported. Export the box again: box export <box>, or incus export <instance> <file>" ;; esac
-  index="${held#*$'\n\n'}"; held="${held%%$'\n\n'*}"
+  # The index is the first thing in it: the name and the kind are looked at before the
+  # rest is read, which takes minutes for a large file (#360).
+  read_export "$file" "$art" index
+  index="${held#*$'\n\n'}"
   embedded="$(sed -n 's/^name: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' <<<"$index" | head -n1)"
   [ -n "$embedded" ] || die "$file is not an incus/box export (its backup/index.yaml has no name)"
   local target="${name:-$embedded}"
@@ -4595,6 +4643,10 @@ cmd_import() {
   # The stack this lands on must exist first (a fresh host runs setup-host
   # before it re-imports) — same pre-flight as a mint, same tier-aware fix.
   require_stack
+  echo "box: reading $file ..."
+  read_export "$file" "$art"
+  [ "${held#*$'\n\n'}" = "$index" ] || die "$file changed while it was read, so nothing was imported"
+  held="${held%%$'\n\n'*}"
   local counted; disk_for_import "$index" "$held"
   disk_unlock
   echo "box: importing $file as $target..."
@@ -5360,6 +5412,8 @@ disk_room() {   # disk_room <pool> <bytes> <what is asked> [<box that is copied 
     [ -z "${5:-}" ] || { disk_facts="$(disk_sums)"; left="$(disk_of left "$1" 3)"; }
     {
       echo "box: not enough disk on pool '$1': $3, and $(disk_human $((left > 0 ? left : 0))) can still be promised. Nothing was made."
+      # What a granted user is not shown (#360).
+      [ "$(disk_of left "$1" 4)" != 1 ] || echo "box: It can be more: Incus does not show you how much of the pool your snapshots hold, so box counts the most that they can. The admin's 'box disk' has the exact figure"
       awk -F'\t' -v p="$1" -v me="$disk_project" '
         $1 == "disk" && $2 == p { b = ($3 == me ? "" : $3 "/") ($4 == "" ? $8 " (with nobody)" : $4); m[b] += $11 == "-" || ($10 != "?" && $10 + 0 > $11 + 0) ? $10 : $11 }
         $1 == "grant" && $2 == p && $5 > 0 && $3 != me { m["kept for " $3] = $5 }
@@ -5426,9 +5480,10 @@ disk_for_clone() {   # disk_for_clone <box> <snapshot or ''>
   disk_room "$p" "$want" "$name asks for $(disk_human "$want")" "$([ -n "$2" ] || echo "$1")" || exit 1
 }
 
-# The file does not say how much data its snapshots hold, so each counts as a full disk.
+# Incus unpacks each snapshot anew, so they share nothing after an import, and nothing
+# writes to one later: each counts with what the file holds of it (#360).
 disk_for_import() {   # disk_for_import <the file's index.yaml> <what EXPORT_READ says>: sets counted
-  local size n want p say large
+  local size n want p say large snaps need
   # The first 'root:' that has a size: the box's own device, or its profile's.
   size="$(awk '$1 == "root:" { r = 1; next } r && /^ *[a-z.]+: / { if ($1 == "size:") { gsub(/"/, "", $2); print $2; exit } next } { r = 0 }' <<<"$1")"
   [ -n "$size" ] || die "this file does not say how large its disk may be, and Incus refuses that here. Give the instance a size, and export it again: incus config device set <instance> root size=20GiB"
@@ -5440,12 +5495,14 @@ disk_for_import() {   # disk_for_import <the file's index.yaml> <what EXPORT_REA
   n="$(awk '/^snapshots:/ { on = 1; next } on && /^ *- / { n++; next } on && /^[^ ]/ { on = 0 } END { print n + 0 }' <<<"$1")"
   p="$(grep -c '^snap' <<<"$2" || true)"; [ "$n" -ge "$p" ] || n="$p"
   p="$(box_grant_pool)"
+  snaps="$(awk -F'\t' '$1 == "snap" { s += $2 } END { printf "%.0f", s }' <<<"$2")"
   # Incus counts an imported instance twice against its limits: on record already, and
   # as the one that it asks for (instances_post.go of 7.0.2, "late project restriction").
-  if [ "$n" -eq 0 ]; then say="the file asks for $(disk_human "$want"), and Incus wants twice that free while it imports"; n=1
-  else say="the file asks for $(disk_human "$want"), and each of its $n snapshot(s) can hold as much, $(disk_human $((want * (n + 1)))) together (an export with --instance-only has none)"
+  # Snapshots it does not count.
+  if [ "$snaps" -le "$want" ]; then need=$((want * 2)); say="the file asks for $(disk_human "$want"), and Incus wants twice that free while it imports"
+  else need=$((want + snaps)); say="the file asks for $(disk_human "$want"), and its $n snapshot(s) hold $(disk_human "$snaps"), $(disk_human "$need") together (an export with --instance-only has none)"
   fi
-  disk_room "${p:-$(disk_root_pool)}" $((want * (n + 1))) "$say" || exit 1
+  disk_room "${p:-$(disk_root_pool)}" "$need" "$say" || exit 1
 }
 
 disk_snapshot() {   # disk_snapshot <instance> <label>: takes it, if the pool can hold what it keeps
@@ -5577,7 +5634,7 @@ disk_table() {   # disk_table [<box>]
       printf("%d\t%s\t%s\t%s\t%s\n", age, ($3 == me ? "" : $3 "/") $4 "/" $5, $2, age >= 172800 ? int(age / 86400) " days" : age >= 7200 ? int(age / 3600) " hours" : int(age / 60) " min", $7 == "?" ? "unknown" : sprintf("%.1f GiB", $7 / 1073741824)) }' <<<"$disk_facts" \
     | sort -rn | cut -f2- | disk_columns "SNAPSHOT,POOL,AGE,ITS OWN" 4 sep
   [ -z "${1:-}" ] || return 0
-  awk -F'\t' '$1 == "grant" { printf "%s\t%s\t%.1f GiB\t%.1f GiB\n", $3, $2, $4 / 1073741824, $5 / 1073741824 }' <<<"$disk_facts" | disk_columns "GRANT,POOL,LIMIT,LEFT" 3 sep
+  awk -F'\t' '$1 == "grant" { printf "%s\t%s\t%.1f GiB\t%s%.1f GiB\n", $3, $2, $4 / 1073741824, $6 == 1 ? "at least " : "", $5 / 1073741824 }' <<<"$disk_facts" | disk_columns "GRANT,POOL,LIMIT,LEFT" 3 sep
   awk -F'\t' 'function gib(n) { return n == "?" ? "not visible to you" : sprintf("%.1f GiB", n / 1073741824) }
     $1 == "pool" { print $2 "\t" gib($4) "\t" gib($5) "\t" gib($6) "\t" gib($7) "\t" gib($8) "\t" gib($9) }' <<<"$disk_facts" | disk_columns "POOL,TOTAL,USED,FREE,PROMISED,RESERVE,CAN BE PROMISED" 2 sep
   disk_hosts | awk -F'\t' '{ printf "%s\t%.1f GiB\t%.1f GiB\t%.1f GiB\t%.1f GiB\n", $1, $2 / 1073741824, $3 / 1073741824, $4 / 1073741824, $5 / 1073741824 }' | disk_columns "HOST,TOTAL,USED,FREE,RESERVE" 2 sep

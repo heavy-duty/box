@@ -627,6 +627,12 @@ says why. Import also
 refuses a name any existing instance already holds.
 `--instance-only` exports the live state without the snapshots.
 
+`box export` ends when the file is on the disk, so `box rm` may follow at once. An import
+needs room for the size of the box and for what its snapshots hold, at least twice the
+size. Each snapshot comes back as a full copy, where before they shared most of their
+data: on a pool that is nearly full, look at `box disk` before `box rm`
+([#360](https://github.com/heavy-duty/box/issues/360)).
+
 An export is written in a folder `<file>.part.XXXXXXXX` beside the file and takes its
 name only when it is whole, so `--force` needs room for the old file and the new one. A
 box that `box import` or `box new` did not finish, because it was killed say, is marked:

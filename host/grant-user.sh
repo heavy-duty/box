@@ -263,6 +263,18 @@ project="user-$uid"
 # 1. The project is created LAZILY, on the user's first contact with
 # incus-user — an admin cannot pre-create it (incus-user would fight over
 # it), so make that first contact happen now, as the user.
+#
+# A power cut soon after that contact can leave their certificate or key empty, and
+# incus-user never makes them anew while the folder is there (#360). It keeps what it
+# knows of them in memory, so it is stopped first; the next connection starts it.
+state="${INCUS_DISKS%/disks}/users/$uid"
+healed=0
+if [ -d "$state" ] && { [ ! -s "$state/client.crt" ] || [ ! -s "$state/client.key" ]; }; then
+  echo "certificate: that of $user is empty, so it is made anew. incus-user restarts for it: open 'box shell' and 'box exec' of other restricted users end"
+  systemctl stop incus-user.service || { echo "box grant: incus-user did not stop, so $user's certificate was not made anew" >&2; exit 1; }
+  rm -rf -- "$state"
+  healed=1
+fi
 preexisting=0
 if ! incus project show "$project" >/dev/null 2>&1 </dev/null; then
   echo "project: touching incus-user as $user to create $project..."
@@ -296,7 +308,11 @@ if ! incus project show "$project" >/dev/null 2>&1 </dev/null; then
 else
   preexisting=1
   echo "project: $project already exists"
+  [ "$healed" -eq 0 ] || run_as_incus 60 project list >/dev/null \
+    || { echo "box grant: incus-user made no new certificate for $user (journalctl -u incus-user)" >&2; exit 1; }
 fi
+# Theirs is on the disk before anything builds on it.
+[ ! -d "$state" ] || sync -f -- "$state"
 
 # 2. Unpin the private bridge. incus-user's default profile carries an eth0
 # on incusbr-<uid>; while ANY profile references that bridge, the narrowing

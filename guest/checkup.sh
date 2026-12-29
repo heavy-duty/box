@@ -35,8 +35,10 @@ if [ "$disk_rc" -ne 0 ] \
   printf '%-9s%s\n' DISK "could not determine disk headroom${disk_row:+ — $disk_row}"
   problems=$((problems + 1))
 else
-  printf '%-9s%s available of %s (%s used)\n' DISK \
-    "$(gib "$disk_available")" "$(gib "$disk_total")" "$disk_used"
+  # In a container df has the figures of the pool, not of the box (#360).
+  printf '%-9s%s available of %s (%s used)%s\n' DISK \
+    "$(gib "$disk_available")" "$(gib "$disk_total")" "$disk_used" \
+    "$([ "$kind" = vm ] || echo ", on the whole pool. What this box may use: box disk")"
 fi
 
 free_rc=0

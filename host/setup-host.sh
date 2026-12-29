@@ -521,6 +521,10 @@ pool_placed_at() {
 if [ -n "$pool_size" ]; then
   have="$(incus storage get default size 2>/dev/null </dev/null || true)"
   if incus storage show default >/dev/null 2>&1 </dev/null && [ "$(size_bytes "$have")" != "$pool_size" ]; then
+    if [ "$pool_size" -lt "$(size_bytes "$have" || echo 0)" ]; then
+      echo "ERROR: the pool 'default' is there already, with $have, and a pool cannot be made smaller. Nothing was changed. Run this again without BOX_STORAGE_SIZE" >&2
+      exit 1
+    fi
     echo "ERROR: the pool 'default' is there already, with ${have:-no size of its own}. It was not changed. To enlarge it:" >&2
     echo "       incus storage set default size=$BOX_STORAGE_SIZE, and then run this again without BOX_STORAGE_SIZE" >&2
     exit 1

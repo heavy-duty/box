@@ -284,6 +284,7 @@ check "checkup: a VM of an unknown seed is told to remint" 1 "" \
   run_checkup vm unknown
 check "checkup: reports disk headroom as numbers" 1 "8.0 GiB available of 40.0 GiB" \
   run_checkup vm unknown
+check "checkup: in a container that is the pool's figure, and said to be (#360)" 1 "40.0 GiB (80% used), on the whole pool" run_checkup container unknown
 check "checkup: reports memory headroom as numbers" 1 "2.0 GiB available of 4.0 GiB" \
   run_checkup vm unknown
 check "checkup: an empty readable kernel journal is explicitly clean" 1 "no OOM kill logged" \
@@ -2223,6 +2224,25 @@ gs_reset
 check "grant: with another default remote, asks this host (#312)" 0 "" here_only gs_grant --service svc
 # shellcheck disable=SC2016  # expands in the child shell
 check "grant: ...in the default project, but not as the user, whose own Incus picks (#312)" 0 "2" bash -c 'sort -u "$1" | grep -c .' _ "$LABLOG"
+# A power cut soon after the first grant leaves the certificate empty (#360).
+# shellcheck disable=SC2016  # expands in the stub
+gs_stub systemctl 'echo "systemctl $*" >>"$GS/log"; [ "$*" != "is-active --quiet box-uninstall" ]'
+# shellcheck disable=SC2016
+gs_stub sync 'echo "sync $*" >>"$GS/log"'
+gs_users="$GS/users/1500"
+gs_cert() {   # gs_cert <certificate> <key>: a grant with these
+  gs_reset; mkdir -p "$gs_users"; printf %s "$1" >"$gs_users/client.crt"; printf %s "$2" >"$gs_users/client.key"
+  BOX_INCUS_DISKS="$GS/disks" gs_grant --service svc 2>&1
+}
+check "grant: an empty certificate is made anew (#360)" 0 "that of svc is empty, so it is made anew" gs_cert "" k
+gs_healed() { grep -E '^systemctl stop|^setpriv.* project list|PATCH' "$GS/log" | sed 's/ .*project list/ contact/; s/ -X.*//' | paste -sd,; [ ! -e "$gs_users" ]; }
+check "grant: ...with the old one gone, incus-user stopped, and its project opened after (#360)" 0 "systemctl stop incus-user.service,setpriv contact,incus query" gs_healed
+check "grant: ...so is one with an empty key (#360)" 0 "so it is made anew" gs_cert c ""
+gs_kept() { gs_cert c k | grep -c anew; [ -e "$gs_users/client.crt" ] && ! grep '^systemctl stop' "$GS/log" && grep '^sync' "$GS/log"; }
+check "grant: a good one stays, and is on the disk before the grant ends (#360)" 0 "sync -f -- $gs_users" gs_kept
+rm -rf "$GS/users" "$GS/bin/sync"
+# shellcheck disable=SC2016
+gs_stub systemctl '[ "$*" != "is-active --quiet box-uninstall" ] || [ -n "${GS_UNINSTALLS:-}" ]'
 gs_reset
 check "grant --pool: creates the btrfs pool, marks it, confines and roots the project" 0 "pool: created gig (200GiB btrfs loop file) for svc" \
   gs_grant --service --pool gig --pool-size 200GiB svc
@@ -3075,6 +3095,7 @@ check "cp: listed in box help" 0 "" bash -c '"$1" help | grep -qE "^  cp +Copy"'
 check "cp: host → box, a file into root's home (#291 root default)" 0 "copied notes.md → work:/root/notes.md" cpbox "$CPL" cp notes.md work:
 check "cp: ...through incus file push, owned root:root, parents created" 0 "" \
   grep -qFx 'incus [file] [push] [-p] [--uid] [0] [--gid] [0] [--] [notes.md] [work/root/notes.md]' "$CPL"
+check "cp: ...and is on the disk of the box before box says so (#360)" 0 "" grep -qFx 'incus [exec] [work] [--] [sync] [-f] [--] [/root]' "$CPL"
 check "cp: ...and no SSH, no exec cat" 1 "" grep -qE 'ssh|\[cat\]' "$CPL"
 # '-' is stdin/stdout for one file (#278), and the ONLY host side a shared
 # tenant's member gets (#287): their own shell opens the file, as them.
@@ -3325,6 +3346,16 @@ check "cp: ...also into a directory that is there" 1 "could point outside" pcp w
 check "cp: ...and nothing of it landed" 1 "" bash -c "ls -A '$AC/host' '$AC/host/back' | grep -E 'plain1|evil|box-cp'"
 check "cp: links that stay in the folder arrive, with .. in them too" 0 "copied work:/root/app" pcp work:app app1
 check "cp: ...and lead where they led" 0 "run" cat "$AC/host/app1/bin/run"
+# Before "copied", as what it came from may be deleted then (#360).
+mkdir "$AC/sync"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\necho "$(ls -A "$AC/host" | grep -c "^syn") $*" >> "$AC/synced"\n[ -z "${FAKE_SYNC_FAIL:-}" ] || exit 1\n' > "$AC/sync/sync"; chmod +x "$AC/sync/sync"
+cp_sync() { rm -f "$AC/synced"; (cd "$AC/host" && env AC="$AC" PATH="$AC/sync:$AC/plain:$PATH" "$BOX" cp "$@" >/dev/null 2>&1); echo "$?"; sed -E 's/cp\.[^/]+/cp.X/' "$AC/synced" | paste -sd,; }
+check "cp: a file is on the disk before it lands, and its name after (#360)" 0 "0 -- ./.box-cp.X/x/notes.md,1 -- ." cp_sync work:notes.md syn1
+check "cp: ...a folder with all that is in it (#360)" 0 "1 -f -- ./.box-cp.X,2 -- ." cp_sync work:app syn2
+check "cp: ...and one that does not get there is a failure (#360)" 0 "rc 1" env FAKE_SYNC_FAIL=1 bash -c "$(declare -f cp_sync); AC='$AC' BOX='$BOX'; echo \"rc \$(cp_sync work:notes.md syn3 2>&1 | head -1)\""
+check "cp: ...with nothing in its place (#360)" 1 "" test -e "$AC/host/syn3"
+rm -rf "$AC/host"/syn*
 check "cp: a symlink by itself is refused, and box says what to name" 1 "is a symlink in the box" pcp work:link got2
 check "cp: ...and no link is left on the host" 1 "" bash -c "ls -A '$AC/host' | grep -xE 'got2|link'"
 check "cp: a read-only folder arrives" 0 "copied work:/root/ro" pcp work:ro ro1
@@ -4347,6 +4378,19 @@ export FAKE_HALF=1; echo old > "$EXDIR/a.tar.gz"; chmod 600 "$EXDIR/a.tar.gz"
 check "export --force: one that breaks off is a failure (#349)" 1 "" exwork "$EXDIR/a.tar.gz" --force
 check "export --force: ...and the old file is whole (#349)" 0 "old" cat "$EXDIR/a.tar.gz"
 check "export: ...a new one does not get its name (#349)" 1 "" exwork "$EXDIR/b.tar.gz"
+# A power cut right after 'exported' finds the file whole (#360).
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\necho "$(cat "$EXDIR/s" 2>/dev/null || echo none): $*" >> "$EXDIR/synced"\ncase "$*" in $FAKE_SYNC_FAIL) echo "sync: error: No space left on device" >&2; exit 1 ;; esac\n' > "$EXDIR/sync"; chmod +x "$EXDIR/sync"
+exsync() { rm -f "$EXDIR/synced"; env -u FAKE_HALF PATH="$EXDIR:$PATH" "$BOX" export work "$EXDIR/s" --force </dev/null 2>&1; }
+check "export: is on the disk before box says so (#360)" 0 "exported work" exsync
+# shellcheck disable=SC2016  # expands in the child shell
+check "export: ...the file before it has its name, and then the name (#360)" 0 "" bash -c 'sed -E "s/part\.[^/]+/part.X/" "$1/synced" | diff - <(printf "none: -- %s/s.part.X/s\nnew: -- %s\n" "$1" "$1")' _ "$EXDIR"
+echo old > "$EXDIR/s"; export FAKE_SYNC_FAIL='*part*'
+check "export: a file that does not get to the disk is a failure (#360)" 1 "so keep work, and export it again" exsync
+check "export: ...and the old one stays (#360)" 0 "old" cat "$EXDIR/s"
+export FAKE_SYNC_FAIL='*'; exfolder() { FAKE_SYNC_FAIL="-- $EXDIR" exsync; }
+check "export: ...so is a name that does not (#360)" 1 "so keep work, and export it again" exfolder
+unset FAKE_SYNC_FAIL; rm -f "$EXDIR/sync" "$EXDIR/s"
 ex_left() { find "$EXDIR" -name 'b.tar.gz*' -o -name '*.part.*' | grep .; }
 check "export: ...and leaves nothing (#349)" 1 "" ex_left
 ex_signal() {   # ex_signal <signal>: it comes when half of the file is there
@@ -7315,6 +7359,7 @@ case "$*" in
   # The live pool's placement (#180): FAKE_POOL_SOURCE unset answers the way a
   # pool whose source was never recorded does — an empty line, not a refusal.
   "storage get default source")   printf '%s\n' "${FAKE_POOL_SOURCE:-}" ;;
+  "storage get default size")     printf '%s\n' "${FAKE_POOL_SIZE:-}" ;;
   # ...and the source Incus was HANDED, which for a block device is not the one
   # above: btrfs formats the device and overwrites 'source' with the new
   # filesystem's UUID. Unset answers as a 'dir' pool does — this key absent.
@@ -8452,6 +8497,8 @@ check "setup-host: ...also with Incus there and no pool in it yet (#332)" 1 "Not
 check "setup-host: BOX_STORAGE_SIZE with BOX_STORAGE_SOURCE (#340)" 1 "so take one. Nothing was changed" sized BOX_STORAGE_SIZE=60GiB BOX_STORAGE_SOURCE=/dev/sdb
 check "setup-host: a BOX_STORAGE_SIZE that is no size (#340)" 1 "must be a size such as 200GiB" sized BOX_STORAGE_SIZE=lots
 check "setup-host: ...or for a pool that is there with another (#340)" 1 "is there already" sized BOX_STORAGE_SIZE=60GiB FAKE_HAVE_STORAGE=1
+check "setup-host: a smaller one is not called larger (#360)" 1 "with 90GiB, and a pool cannot be made smaller" sized BOX_STORAGE_SIZE=60GiB FAKE_HAVE_STORAGE=1 FAKE_POOL_SIZE=90GiB
+check "setup-host: ...and a larger one has its command (#360)" 1 "To enlarge it:" sized BOX_STORAGE_SIZE=60GiB FAKE_HAVE_STORAGE=1 FAKE_POOL_SIZE=50GiB
 # The value dies at the gate, before anything is touched: a relative path would
 # be resolved by the DAEMON, somewhere nobody named.
 check "setup-host: a relative BOX_STORAGE_SOURCE is refused by name" 1 "must be an absolute path" \
@@ -13603,6 +13650,9 @@ check "disk: an extra disk with nobody (#340)" 0 "(nobody) data default 0.0 GiB 
 check "disk: a box with an extra disk has a line for both (#340)" 0 "work running 4.0 GiB 27.0 GiB" dk_line ^work DISK_VOLS="default/data=7=work" -- disk
 check "disk: a volume that box did not make is said to be by hand (#340)" 0 "x (by hand)" dk DISK_VOLS="default/x=7==hand" -- disk
 check "disk: a granted user sees their own, and not what is promised (#340)" 0 "default 100.0 GiB 10.0 GiB 90.0 GiB not visible to you 5.0 GiB 10.0 GiB" dk_line ^default DK_GROUPS=users DISK_USER="user-1500=30" DISK_BOXES="work=20=4" -- disk
+check "disk: ...what is left to them is exact without a snapshot (#360)" 0 "user-1500 default 30.0 GiB 10.0 GiB" dk_line ^user- DK_GROUPS=users DISK_USER="user-1500=30" DISK_BOXES="work=20=4" -- disk
+check "disk: ...and a lower bound with one, as Incus hides what it holds (#360)" 0 "user-1500 default 30.0 GiB at least 4.0 GiB" dk_line ^user- DK_GROUPS=users DISK_USER="user-1500=30" DISK_BOXES="work=20=4=1" -- disk
+check "disk: ...a refusal says so too (#360)" 1 "It can be more: Incus does not show you" dk DK_GROUPS="users incus" DISK_USER="user-1500=30" DISK_BOXES="work=20=4=1" -- new --name w --container --disk 9GiB
 dk_own() { ! dk_line ^p2 DK_GROUPS=users DISK_USER="user-1500=30" DISK_POOLS="default=100=10 p2=50=5" "$@" -- disk; }
 check "disk: ...nor a pool that their grant does not name (#348)" 0 "" dk_own DISK_CONFIG=user-1500=restricted.storage-pools.access=default
 check "disk: ...which is there without the list (#348)" 1 "" dk_own
@@ -13701,11 +13751,23 @@ with open(d + "/bad.tar", "wb") as f:
 PY
 }
 dk_holds() { dk DISK_POOLS="default=80=10" -- import "$DK/bad.tar"; }
+dk_counts() { bash -c "$(awk '/^EXPORT_READ=/ { on = 1 } on; on && $0 == "\047" { exit }' "$BOX")"'; perl -e "$EXPORT_READ" "$1" 700000000' _ "$DK/bad.tar" | awk -F'\t' '$1 == "snap" { print $2; exit }'; }
 # The one that is as it should be gets as far as the room on the pool.
 dk_tar ""
-check "import: a VM as Incus writes it is read, with its snapshot (#356)" 1 "each of its 1 snapshot(s) can hold as much" dk_holds
+check "import: a VM as Incus writes it is read, with its snapshot (#356)" 1 "the file asks for 15.5 GiB, and Incus wants twice that free" dk_holds
 dk_tar "F[1:3] = [('backup/virtual-machine-snapshots/' + 'é' * 60, dict(type='5')), ('backup/virtual-machine-snapshots/' + 'é' * 60 + '.img', dict(size=G))]"
-check "import: ...with a long name (#356)" 1 "each of its 1 snapshot(s) can hold as much" dk_holds
+check "import: ...with a long name (#356)" 1 "and Incus wants twice that free" dk_holds
+# A snapshot counts with what the file holds of it (#360): of an image what is not zeros, of a
+# container each file. 100 - 5 - 9 - 30 is 56 GiB, and four times the size would be 60.
+dk_three() { dk_tar "$1"; dk DISK_POOLS="default=100=10" DISK_BOXES="web=30=1" -- import "$DK/bad.tar" "${@:2}" >/dev/null; dk_did; }
+check "import: three snapshots of a VM with little in them fit (#360)" 0 "import /dev/fd/" dk_three "F[2:3] = [('backup/virtual-machine-snapshots/' + n + '.img', dict(size=G >> 3, data=b'x')) for n in 'stu']"
+dk_tar "F[2][1].update(size=G >> 3, data=b'x' * (G >> 3)); F[3:3] = [('backup/virtual-machine-snapshots/' + n, dict(size=0, type='5')) for n in 'tu']"
+check "import: what a snapshot's image holds is counted (#360)" 0 "150999040" dk_counts
+CT="CT = open(d + '/art/backup/index.yaml').read().replace('virtual-machine', 'container').encode(); F[:] = [('backup/index.yaml', dict(data=CT)), ('backup/snapshots/s', dict(type='5')), ('backup/snapshots/s/rootfs', dict(type='5'))]"
+dk_tar "$CT; more('backup/snapshots/s/rootfs/x', size=5 * G); more('backup/snapshots/s/rootfs/y', size=1); more('backup/container', type='5'); more('backup/container/rootfs', type='5'); more('backup/container/rootfs/z', size=G)"
+check "import: ...of a container's its files, and not those of the box (#360)" 0 "$((5 * 1073741824 + 5 * 4096))" dk_counts
+dk_tar "$CT; more('backup/snapshots/s/rootfs/x', size=20 * G)"
+check "import: snapshots that hold more than the box may are asked for in full (#360)" 1 "and its 1 snapshot(s) hold 20.0 GiB, 35.0 GiB together (an export with --instance-only has none)" dk DISK_POOLS="default=80=10" -- import "$DK/bad.tar" --container
 bad() {   # bad <description> <what box says> <python>
   dk_tar "$3"; check "import: $1 is refused (#356)" 1 "$2" dk_holds; check "import: $1: nothing was changed (#356)" 0 "" dk_nothing
 }
@@ -13740,7 +13802,12 @@ dk_refuses "import: a container has to be asked for" 1 "box import $DK/art.tar.g
 dk_index 's/^type: container/type: virtual-machine/'
 dk_refuses "import: ...and a VM does not become one" 2 "holds a VM, and stays one" -- import "$DK/art.tar.gz" --container
 dk_art "pristine a"
-dk_refuses "import: with its snapshots" 1 "each of its 2 snapshot(s) can hold as much, 45.0 GiB together" -- import "$DK/art.tar.gz" --container
+# The name and the kind before the rest is read, which takes minutes (#360): this one breaks off.
+dk_early() { tar -H ustar -cf - -C "$DK/art" backup/index.yaml | head -c 1024 > "$DK/early.tar"; dk -- import "$DK/early.tar" "$@"; }
+check "import: the kind is judged before the file is read (#360)" 1 "holds a container" dk_early
+check "import: ...so is the name (#360)" 1 "is not a name for a box" dk_early --name -x- --container
+check "import: ...but the whole of it before anything is made (#360)" 1 "cut short, or damaged" dk_early --container
+check "import: ...and then box says that it reads (#360)" 1 "reading $DK/art.tar.gz ..." dk DISK_POOLS="default=60=10" -- import "$DK/art.tar.gz" --container
 dk_refuses "snapshot: what it keeps, and what the box can write anew" 1 "a snapshot keeps all that work has now, 15.0 GiB" DISK_POOLS="default=60=20" DISK_BOXES="work=20=15 web=20" -- snapshot work a
 check "snapshot: one that fits is made (#340)" 0 "snapshot create work a" bash -c "$(declare -f dk dk_did); DK='$DK' BOX='$BOX'; dk -- snapshot work a >/dev/null; dk_did"
 check "snapshot: ...with Incus's own limit set before (#340)" 0 'limits.disk.pool.default: "93415538688"' cat "$DK/project"
