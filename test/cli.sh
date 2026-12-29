@@ -2326,6 +2326,8 @@ check "grant --disk: ...on the pool default (#340)" 0 "confined to default" gs_g
 check "grant: a plain re-run keeps it (#340)" 0 "214748364800" cat "$GS/state/proj.limits.disk"
 echo 200GiB >"$GS/state/proj.limits.disk"
 check "grant --disk: what the user has already counts as theirs (#340)" 0 "may take 900GiB" gs_grant --disk 900GiB svc
+gs_over() { DISK_USER=user-1500=900 DISK_BOXES="w=20=45" gs_grant --disk 30GiB svc; }
+check "grant --disk: a disk that uses more than its maximum counts with that (#356)" 1 "may take 45.0 GiB already" gs_over
 echo 900GiB >"$GS/state/proj.limits.disk"; echo gig >"$GS/state/proj.user.box.pool"
 check "grant --disk: not for one with a pool of its own (#340)" 1 "has a pool of its own, 'gig'" gs_grant --disk 5GiB svc
 # --share / --unshare (#287): sudoers drop-in validated before it lands, the
@@ -6442,9 +6444,9 @@ socket = {"type": "proxy", "bind": "instance", "connect": "unix:/run/crew/work.s
           "mode": "0666", "security.uid": "1000", "security.gid": "1000"}
 if kind == "container": devices["host-socket"] = socket
 s1, s2 = ({"name": n, "config": dict(config), "devices": copy.deepcopy(devices), "profiles": ["box-profile"],
-           "expanded_config": {"raw.lxc": "of a profile"}, "stateful": False, "size": 0} for n in ("pristine", "authed"))
+           "expanded_config": {"raw.lxc": "of a profile"}, "expanded_devices": {"root": dict(devices["root"])}, "stateful": False, "size": 0} for n in ("pristine", "authed"))
 i = {"architecture": "x86_64", "backups": None, "config": config, "devices": devices, "ephemeral": False,
-     "expanded_config": {"raw.lxc": "of a profile"}, "expanded_devices": {"x": {"type": "disk", "source": "/"}},
+     "expanded_config": {"raw.lxc": "of a profile"}, "expanded_devices": {"root": dict(devices["root"]), "x": {"type": "disk", "source": "/"}},
      "name": "work", "profiles": ["box-profile"], "snapshots": [s1, s2],
      "state": {"disk": None, "network": {"lo": {"config": {"raw.lxc": "no"}}}}, "status": "Stopped", "type": kind}
 exec(change)
@@ -6496,8 +6498,18 @@ write_import_index() {  # write_import_index <path> <container|instance> <used> 
 # Keep this name-only artifact untouched: #160 uses it to prove that no
 # readable config degrades to the old path instead of guessing.
 ARTIFACT="$IWORK/work-20260718T120000Z.tar.gz"
+# art_pack <directory> <file>: its backup/index.yaml as an export, in the form that Go
+# writes a tar. One of a VM gets the images of its disk and of both snapshots.
+art_pack() {
+  local with=(backup/index.yaml) n
+  if grep -q '^type: virtual-machine' "$1/backup/index.yaml"; then
+    mkdir -p "$1/backup/virtual-machine-snapshots"
+    for n in -snapshots/pristine -snapshots/authed ''; do truncate -s "${ART_IMG:-4096}" "$1/backup/virtual-machine$n.img"; with+=("backup/virtual-machine$n.img"); done
+  fi
+  tar -H ustar -czf "$2" -C "$1" "${with[@]}"
+}
 mkdir -p "$IWORK/backup" && printf 'name: work\n' > "$IWORK/backup/index.yaml"
-tar -czf "$ARTIFACT" -C "$IWORK" backup/index.yaml
+art_pack "$IWORK" "$ARTIFACT"
 
 # Profile cases mutate only this independent realistic artifact.
 PROFILE_ARTIFACT="$IWORK/profile-work.tar.gz"
@@ -6518,7 +6530,7 @@ importbox() {  # the real box, shimmed
   : > "$log"
   write_import_index "$PROFILE_INDEX" container "$art"
   cp "$PROFILE_INDEX" "$IWORK/profile-art/backup/index.yaml"
-  tar -czf "$PROFILE_ARTIFACT" -C "$IWORK/profile-art" backup/index.yaml
+  art_pack "$IWORK/profile-art" "$PROFILE_ARTIFACT"
   env FAKE_INCUS_LOG="$log" FAKE_CFG="$cfg" \
     FAKE_ART_PROFILES="$art" FAKE_HOST_PROFILES="$host" \
     FAKE_STACK_PRESENT="$stack" \
@@ -6572,7 +6584,7 @@ import_starts() {   # import_starts <line of the box> <line of its snapshot>
   local d="$IWORK/starts"; mkdir -p "$d/backup"
   write_import_index "$d/all" container box-profile
   { sed "/^      image.os/i\\      $1" "$d/all" | sed "/^    profiles:/i\\    expanded_config:\n      $2"; printf '  snapshots:\n  - name: s\n    config:\n      %s\n' "$2"; } > "$d/backup/index.yaml"
-  tar -czf "$d/a.tar.gz" -C "$d" backup/index.yaml; : > "$d/log"
+  art_pack "$d" "$d/a.tar.gz"; : > "$d/log"
   env FAKE_INCUS_LOG="$d/log" PATH="$ISHIM:$PATH" "$BOX" import "$d/a.tar.gz" --container </dev/null >/dev/null 2>&1
   grep -o 'unfinished= .*' "$d/log"
 }
@@ -6957,6 +6969,17 @@ check "import: a VM with a larger disk than the file says is refused (#356)" 1 "
 # shellcheck disable=SC2016  # expands in the child shell
 check "import: ...not started, and removed again (#356)" 0 "" bash -c '! grep "^incus start" "$1" && grep -qx "incus delete work " "$1"' _ "$CLOG"
 check "import: ...one of the right size keeps it as written (#356)" 0 "" sized
+# What Incus made of the file, which may read the index in another way than box.
+made() { ART_IMG=8M carries "i['snapshots'][0]['name'] = 'pristine'; $1" virtual-machine; }
+check "import: images of the right size (#356)" 0 "imported work" made ""
+check "import: a disk larger than the size that Incus has for it is refused (#356)" 1 "not of the size that the file says: 1MiB" made "i['expanded_devices']['root']['size'] = '1MiB'"
+check "import: ...so is that of a snapshot (#356)" 1 "not of the size that the file says: snapshot pristine, 1MiB" made "s1['expanded_devices']['root']['size'] = '1MiB'"
+check "import: ...and a size that Incus has and box did not count (#356)" 1 "not of the size that the file says: 30GiB" made "i['expanded_devices']['root']['size'] = '30GiB'"
+# shellcheck disable=SC2016  # expands in the child shell
+check "import: ...not started, and removed again (#356)" 0 "" bash -c '! grep "^incus start" "$1" && grep -qx "incus delete work " "$1"' _ "$CLOG"
+check "import: a share of the host is no limit (#356)" 1 "  limits.memory: 100%" carries "config['limits.memory'] = '100%'"
+check "import: ...nor in a snapshot (#356)" 1 "snapshot authed: limits.memory: 50%" carries "s2['config']['limits.memory'] = '50%'"
+check "import: the limits that a file brings are said (#356)" 0 "work has the limits of the file: limits.cpu=64 limits.memory=8GiB" carries "config['limits.cpu'] = '64'"
 check "import: a box that goes when it stops is refused" 1 "  ephemeral: true" carries "i['ephemeral'] = True"
 check "import: ...and one that would start from saved memory" 1 "snapshot authed: stateful: true" carries "s2['stateful'] = True"
 # What 'box import' would refuse, 'box export' says before it writes a file (#358).
@@ -6977,13 +7000,13 @@ check "export: ...and limits that the import adds are no reason (#358)" 0 "expor
 FAKE_MUTE=1 check "export: ...an Incus that does not say is one (#358)" 1 "so nothing was exported" exports ""
 rm "$IWORK/incus"
 # The name in the file. Incus reads the one at the top level.
-named_art() { printf '%b' "$1"'optimized: false\ntype: container\nconfig:\n  container:\n    devices:\n      root:\n        size: 20GiB\n' > "$IWORK/profile-art/backup/index.yaml"; tar -czf "$IWORK/named.tar.gz" -C "$IWORK/profile-art" backup/index.yaml; }
+named_art() { printf '%b' "$1"'optimized: false\ntype: container\nconfig:\n  container:\n    devices:\n      root:\n        size: 20GiB\n' > "$IWORK/profile-art/backup/index.yaml"; art_pack "$IWORK/profile-art" "$IWORK/named.tar.gz"; }
 decoy() { named_art 'x-note:\n  name: decoy\nname: evil\npool: default\n'
           instance_json container "config['raw.lxc'] = 'x'" > "$IWORK/instance.json"
           FAKE_INSTANCE="$IWORK/instance.json" importfile "$CLOG" "$IWORK/named.tar.gz"; }
 check "import: a second 'name:' in the file does not lead box to another box" 1 "config raw.lxc" decoy
 check "import: ...the one that Incus makes is the one that is read" 0 "" grep -q '^incus query /1.0/instances/evil?' "$CLOG"
-check "import: ...and box names it to Incus itself" 0 "" grep -q '^incus import .*named.tar.gz evil ' "$CLOG"
+check "import: ...and box names it to Incus itself" 0 "" grep -qE '^incus import /dev/fd/[0-9]+ evil ' "$CLOG"
 for n in 'a\033]0;x\007' '-x' '../x' 'a b' "$(printf 'a%.0s' {1..64})"; do
   named_art "name: $n\n"
   check "import: a name that is none is refused (${n:0:12})" 1 "is not a name for a box" importfile "$CLOG" "$IWORK/named.tar.gz"
@@ -12611,7 +12634,7 @@ check "a name merely CONTAINING the word is not refused" 1 "" \
 # since the artifact's OWN name is a door too when no --name overrides it.
 FART="$FWORK/work-20260820T120000Z.tar.gz"
 mkdir -p "$FWORK/backup" && printf 'name: work\n' > "$FWORK/backup/index.yaml"
-tar -czf "$FART" -C "$FWORK" backup/index.yaml
+tar -H ustar -czf "$FART" -C "$FWORK" backup/index.yaml
 import_says_reserved() {   # extra args, e.g. --name all
   env FAKE_INCUS_LOG="$FLOG" FAKE_BOXES="" FAKE_FAIL="" PATH="$FSHIM:$PATH" \
     "$BOX" import "$FART" "$@" </dev/null 2>&1 | grep -q reserved
@@ -13430,6 +13453,11 @@ cat > "$DK/bin/incus" <<'SHIM'
 #!/usr/bin/env bash
 [ ! -e "$DK/gave" ] || . "$DK/gave"   # what 'config device add' did
 . "$DISK_STUB"
+when() { [ -z "${DK_WHEN:-}" ] || if flock -n "$BOX_DISK_LOCK" true; then echo "free at $1"; else echo "held at $1"; fi >> "$DK/when"; }
+holder() {   # holder <box> <disk> [<other>]: of <box>, it is with the other now, or with nobody
+  local v left=""; for v in ${DISK_VOLS:-}; do case "$v" in */"$2"=*) v="${v%"=$1"}${3:+=$3}" ;; esac; left+=" $v"; done
+  printf 'DISK_VOLS=%q\n' "$left" >> "$DK/gave"
+}
 case "$*" in
   "--debug monitor "*) echo 'level=debug msg="Connected to the websocket: ws://unix.socket/1.0/events"'; exec sleep 30 ;;
   "project get-current") echo "${DISK_USER:-default}" | cut -d= -f1; exit ;;
@@ -13446,9 +13474,12 @@ case "$*" in
   "list "*"-c s"*|"list "*"columns s"*) echo "${DISK_STATE:-RUNNING}" | tr a-z A-Z; exit ;;
   "list "*"-c n"*|"list "*"columns n"*) for b in ${DISK_BOXES:-}; do echo "${b%%=*}"; done; exit ;;
   "list "*"-c t"*|"list "*"columns t"*) echo CONTAINER; exit ;;
-  "start "*) [ -z "${DK_GONE:-}" ] || ln -sfn two "$DK/run"
+  "stop "*) when stop; [ -z "${DK_STOP_CUT:-}" ] || { echo "$*" >> "$DK/log"; kill -TERM "$(cat "$BOX_DISK_LOCK")"; exit; }; echo DISK_STATE=Stopped >> "$DK/gave"; [ -z "${DK_STOP_GIVES:-}" ] || holder "$2" data "$DK_STOP_GIVES" ;;
+  "config device remove "*) when remove; holder "$4" "$5" ;;
+  "start "*) when start; ! grep -qs STATE "$DK/gave" || echo DISK_STATE=Running >> "$DK/gave"; [ -z "${DK_START_GIVES:-}" ] || holder "" data "$DK_START_GIVES"
+             [ -z "${DK_GONE:-}" ] || ln -sfn two "$DK/run"
              [ -z "${DK_START_FAIL:-}" ] || { echo "Error: $DK_START_FAIL" >&2; exit 1; } ;;
-  "config device add"*) [ -z "${DK_ADD_FAIL:-}" ] || { echo "$*" >> "$DK/log"; echo "Error: no" >&2; exit 1; }
+  "config device add"*) when add; [ -z "${DK_ADD_FAIL:-}" ] || { echo "$*" >> "$DK/log"; echo "Error: no" >&2; exit 1; }
     left=""; for v in ${DISK_VOLS:-}; do [ "${v%%=*}" = "${7#pool=}/${8#source=}" ] || left+=" $v"; done
     printf 'DISK_VOLS=%q\n' "$left ${7#pool=}/${8#source=}=5=$4${DK_RACE:+,$DK_RACE}" > "$DK/gave" ;;
   "config "*" get "*|"config get "*|"list "*|"info "*|"storage show "*|"storage list"*|"profile show "*|"network show "*|"snapshot list"*|"exec "*) exit 0 ;;
@@ -13564,14 +13595,67 @@ dk_refuses "new --from: a source without a size" 1 "work has no size" DISK_BOXES
 dk_art() {   # dk_art <snapshots>: an export of a box of 15GiB
   mkdir -p "$DK/art/backup"; { printf 'name: old\nbackend: btrfs\npool: default\nsnapshots:\n'; for n in $1; do echo "    - $n"; done
     printf 'optimized: false\ntype: container\nconfig:\n  container:\n    devices:\n      root:\n        path: /\n        size: 15GiB\n        type: disk\n'; } > "$DK/art/backup/index.yaml"
-  tar -czf "$DK/art.tar.gz" -C "$DK/art" backup/index.yaml; }
+  art_pack "$DK/art" "$DK/art.tar.gz"; }
 dk_art ""
 dk_refuses "import: more than is left, twice as Incus counts it" 1 "the file asks for 15.0 GiB, and Incus wants twice that free" DISK_POOLS="default=80=10" -- import "$DK/art.tar.gz" --container
-dk_index() { dk_art ""; sed -i "$1" "$DK/art/backup/index.yaml"; tar -czf "$DK/art.tar.gz" -C "$DK/art" backup/index.yaml; }
-for e in 's/^optimized: false/optimized: true/' '/^optimized:/d' 's/^optimized: false/&\noptimized: true/' 's/^optimized: false/&\n---\noptimized: true/'; do
-  dk_index "$e"
-  dk_refuses "import: a file in the pool's own form ($e)" 1 "without --optimized-storage" -- import "$DK/art.tar.gz" --container
+dk_index() { dk_art ""; sed -i "$1" "$DK/art/backup/index.yaml"; art_pack "$DK/art" "$DK/art.tar.gz"; }
+# What the file itself holds, which does not depend on how somebody reads its YAML (#356).
+dk_index 's/^type: container/type: virtual-machine/'
+dk_tar() {   # dk_tar <python>: a VM of 15GiB with the snapshot s in $DK/bad.tar, changed by that
+  python3 -I - "$DK" "$1" <<'PY'
+import sys, tarfile
+d, change = sys.argv[1:]; G = 1 << 30; end = b"\0" * 1024
+F = [("backup/index.yaml", dict(data=open(d + "/art/backup/index.yaml", "rb").read())), ("backup/virtual-machine-snapshots/s", dict(type="5")),
+     ("backup/virtual-machine-snapshots/s.img", dict(size=G)), ("backup/virtual-machine", dict(type="5")),
+     ("backup/virtual-machine/qemu.nvram", dict(type="2", link="OVMF_VARS.fd")), ("backup/virtual-machine/config/lxd-agent", dict(type="2", link="incus-agent")),
+     ("backup/virtual-machine.img", dict(size=15 * G))]
+def more(name, **k): F.append((name, k))
+exec(change)
+with open(d + "/bad.tar", "wb") as f:
+    for name, k in F:
+        if "raw" in k: f.write(k["raw"]); continue
+        t = tarfile.TarInfo(name); data = k.get("data", b""); t.type = k.get("type", "0").encode(); t.linkname = k.get("link", "")
+        t.size = k.get("size", len(data)); t.pax_headers = k.get("pax", {})
+        pax = t.pax_headers or t.size >= 8 * G or len(name.encode()) > 99
+        f.write(t.tobuf(k.get("form", tarfile.PAX_FORMAT if pax else tarfile.USTAR_FORMAT))); f.write(data)
+        n = t.size - len(data) if t.type == b"0" else 0
+        f.seek(n + -(len(data) + n) % 512, 1)
+    f.write(end); f.truncate(f.tell())
+PY
+}
+dk_holds() { dk DISK_POOLS="default=80=10" -- import "$DK/bad.tar"; }
+# The one that is as it should be gets as far as the room on the pool.
+dk_tar ""
+check "import: a VM as Incus writes it is read, with its snapshot (#356)" 1 "each of its 1 snapshot(s) can hold as much" dk_holds
+dk_tar "F[1:3] = [('backup/virtual-machine-snapshots/' + 'é' * 60, dict(type='5')), ('backup/virtual-machine-snapshots/' + 'é' * 60 + '.img', dict(size=G))]"
+check "import: ...with a long name (#356)" 1 "each of its 1 snapshot(s) can hold as much" dk_holds
+bad() {   # bad <description> <what box says> <python>
+  dk_tar "$3"; check "import: $1 is refused (#356)" 1 "$2" dk_holds; check "import: $1: nothing was changed (#356)" 0 "" dk_nothing
+}
+bad "a disk larger than the file says" "not of the size that the file says, 15GiB: it holds one of 16.0 GiB" "F[-1][1]['size'] = 16 * G"
+bad "a snapshot larger than the file says" "it holds one of 20.0 GiB" "F[2][1]['size'] = 20 * G"
+bad "a file in the pool's own form" "in the storage pool's own form" "F[-1] = ('backup/virtual-machine.bin', dict(data=b'x'))"
+bad "the header of one" "in the storage pool's own form" "more('backup/optimized_header.yaml')"
+bad "a second index" "index.yaml is in it twice" "more('backup/index.yaml', data=b'name: x')"
+bad "an index that is not first" "index.yaml is not the first thing" "F.reverse()"
+bad "a second image" "virtual-machine.img is in it twice" "more('backup/virtual-machine.img', size=1)"
+for n in ./backup/virtual-machine.img backup//virtual-machine.img backup/virtual-machine/../virtual-machine.img /backup/virtual-machine.img; do
+  bad "the name $n" "which Incus does not write" "more('$n', size=20 * G)"
 done
+bad "a thing that box does not know" 'holds "backup/data/volume.img"' "more('backup/data/volume.img', size=1)"
+bad "a disk that is a link" 'holds "backup/virtual-machine.img"' "F[-1] = ('backup/virtual-machine.img', dict(type='2', link='/dev/sda'))"
+bad "a disk among the VM's own files" 'holds "backup/virtual-machine/root.img"' "more('backup/virtual-machine/root.img', type='2', link='/etc/passwd')"
+bad "a link among the VM's own files" 'holds "backup/virtual-machine/config"' "more('backup/virtual-machine/config', type='2', link='/etc')"
+bad "a firmware file that is a link to elsewhere" 'holds "backup/virtual-machine/qemu.nvram"' "F[4][1]['link'] = '/etc/passwd'"
+bad "a link outside of a container's rootfs" 'holds "backup/container/backup.yaml"' "more('backup/container/backup.yaml', type='2', link='/etc/passwd')"
+bad "a hard link out of it" 'holds "backup/container/rootfs/x"' "more('backup/container/rootfs/x', type='1', link='backup/container/rootfs/../../../etc/passwd')"
+bad "a VM with much beside its disk" "more beside the disk than a VM needs" "more('backup/virtual-machine/x', size=2 * G)"
+bad "a sparse entry" "not as Incus writes it" "more('backup/x', data=b'1\n0\n1\n', pax={'GNU.sparse.major': '1', 'GNU.sparse.minor': '0', 'GNU.sparse.name': 'backup/virtual-machine.img', 'GNU.sparse.realsize': str(20 * G)})"
+bad "a header for all that follows" "which Incus does not write" "F.insert(1, ('', dict(raw=tarfile.TarInfo.create_pax_global_header({'path': 'backup/x'}))))"
+bad "a tar in GNU's form" "no tar as Incus writes it" "F[-1][1]['form'] = tarfile.GNU_FORMAT"
+bad "a tar that goes on after an empty entry" "an entry is empty" "F.insert(3, ('', dict(raw=b'\0' * 512)))"
+bad "a tar that is cut short" "cut short, or damaged" "end = b''"
+rm -f "$DK/bad.tar"
 dk_index '/size:/d'
 dk_refuses "import: a file that gives its disk no size" 1 "does not say how large its disk may be" -- import "$DK/art.tar.gz" --container
 dk_art ""
@@ -13591,6 +13675,10 @@ dk_refuses "restore: ...also when its label has a '#'" 1 "In 's1#2' it had: data
 dk_refuses "restore: a snapshot that cannot be read is not taken for one without disks" 1 "work was not restored" DISK_MUTE=1 -- restore work s1 --force
 dk_refuses "new --from: ...nor for a clone" 1 "it is not known which extra disks work/s1 has" DISK_MUTE=1 -- new --name w --from work/s1
 dk_refuses "new --from: an instance that is no box" 1 "no such box: plain" DISK_BOXES="work=20 plain=20" -- new --name w --from plain
+dk_refuses "restore: a label that Incus takes for another" 1 "Incus takes the label 'b%42x' for another one" -- restore work b%42x --force
+dk_refuses "new --from: ...no clone of it" 1 "snapshots/p%2525q?project=default" -- new --name w --from work/p%q
+dk_refuses "snapshot rm: ...nor is the other one deleted" 1 "Incus takes the label 'b%42x' for another one" -- snapshot rm work b%42x
+dk_refuses "snapshot: ...and none is made with one" 2 "no '%' in a label" -- snapshot work 50%
 in_url_of() { (. "$ROOT/host/disk.sh"; in_url "$1"); }
 check "a label goes into an API path as a URL has it (#356)" 0 "v1%232%25a%2Fb%C3%A9_~.-" in_url_of 'v1#2%a/bé_~.-'
 # shellcheck disable=SC2016  # the text that is looked for
@@ -13632,6 +13720,9 @@ check "warning: figures that cannot be read stop nothing (#340)" 0 "" no_warning
 
 check "incus: a new size is judged by what is free now (#340)" 0 "config device set work root size=60GiB" dk -- incus work -- config device set {} root size=60GiB
 check "incus: ...so Incus's limit is set before (#340)" 0 'limits.disk.pool.default: "97710505984"' cat "$DK/project"
+dk_touched() { dk "$@" >/dev/null; [ -e "$DK/project" ]; }
+check "incus: ...not for what an exec runs in the box (#356)" 1 "" dk_touched -- incus work -- exec {} -- dd count=1 size=5
+check "incus: ...also with a project before it (#356)" 1 "" dk_touched -- incus work -- --project p exec {} -- x size=5
 
 # --- extra disks ---
 dk_refuses "disk give: a new one needs a size" 2 "say how large: box disk give work data --size 100GiB" -- disk give work data
@@ -13658,6 +13749,15 @@ check "disk give: ...then it stays (#340)" 1 "" grep "volume delete" "$DK/log"
 check "disk give --restart: from the box that has it (#340)" 0 "work has the disk data" dk DISK_VOLS="default/data=7=web" -- disk give work data --restart
 # shellcheck disable=SC2016  # $1 expands in the child shell
 check "disk give --restart: ...stopped, without it, started, then given (#340)" 0 "stop web --timeout 300 config device remove web data start web config device add work data disk pool=default source=data path=/mnt/data" bash -c 'paste -sd" " "$1"' _ "$DK/log"
+# Nobody waits for a stop and a start (#356): the lock is free then, and taken again.
+dk_when() { rm -f "$DK/when"; dk DK_WHEN=1 "$@" >/dev/null; paste -sd' ' "$DK/when"; }
+check "lock: a give is free for others while it stops and starts a box (#356)" 0 "free at stop held at remove free at start held at add" dk_when DISK_VOLS="default/data=7=web" -- disk give work data --restart
+check "lock: ...a take too (#356)" 0 "free at stop held at remove free at start" dk_when DISK_VOLS="default/data=7=web" -- disk take data --restart
+check "disk give --restart: given to a third box during the stop: left there (#356)" 1 "another command changed who has data" dk DK_STOP_GIVES=third DISK_BOXES="work=20=4 web=30 third=5" DISK_VOLS="default/data=7=web" -- disk give work data --restart
+check "disk give --restart: ...it keeps it, and work gets nothing (#356)" 1 "" grep "config device" "$DK/log"
+check "disk give --restart: ...during the start (#356)" 1 "another command gave data to third at the same time" dk DK_START_GIVES=third DISK_BOXES="work=20=4 web=30 third=5" DISK_VOLS="default/data=7=web" -- disk give work data --restart
+check "disk give --restart: ...so work does not get it (#356)" 1 "" grep "config device add" "$DK/log"
+check "disk take --restart: cut off during the stop, it does not say that web is stopped (#356)" 1 "web was being stopped, and may still stop" dk DK_STOP_CUT=1 DISK_VOLS="default/data=7=web" -- disk take data --restart
 check "disk give: from a box that is stopped, without --restart (#340)" 0 "work has the disk data" dk DISK_STATE=Stopped DISK_VOLS="default/data=7=web" -- disk give work data
 check "disk give: another gives it at the same time: taken off again (#356)" 1 "so work does not get it" dk DK_RACE=web DISK_VOLS="default/data=7" -- disk give work data
 check "disk give: ...off this box alone (#356)" 0 "config device remove work data" dk_did

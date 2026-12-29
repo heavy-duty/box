@@ -157,7 +157,7 @@ grant_disk() {   # grant_disk <pool> <bytes>: false, with the reason, when the p
   disk_project="user-$uid"
   { disk_load "" && disk_facts="$(disk_sums "")"; } || { echo "box grant: Incus does not say how much disk there is" >&2; return 1; }
   if used="$(disk_away "$1")"; then echo "box grant: $used" >&2; return 1; fi
-  used="$(awk -F'\t' -v p="$1" -v g="$disk_project" '$1 == "disk" && $2 == p && $3 == g { n += $11 == "-" ? $10 : $11 } END { printf "%.0f", n }' <<<"$disk_facts")"
+  used="$(awk -F'\t' -v p="$1" -v g="$disk_project" '$1 == "disk" && $2 == p && $3 == g { n += $11 == "-" || ($10 != "?" && $10 + 0 > $11 + 0) ? $10 : $11 } END { printf "%.0f", n }' <<<"$disk_facts")"
   # What is left for others, and what this grant holds already.
   free="$(awk -F'\t' -v p="$1" -v g="$disk_project" -v u="$used" '$1 == "grant" && $2 == p && $3 == g { n += $5 } $1 == "pool" && $2 == p { n += $9 } END { printf "%.0f", n + u }' <<<"$disk_facts")"
   if [ "$2" -gt "$free" ]; then

@@ -229,7 +229,11 @@ reserve is never more than the pool. `host/disk.sh` computes that once; `box dis
   size than its `devices`; custom volumes have the same import. A disk of 30 GiB came in
   as one of 4 and could be filled. No project setting stops an import
   (`restricted.backups` is about making them), and a btrfs limit set again is that of the
-  image as it is. So `box import` refuses the first, and has Incus compare the size with
+  image as it is. So `box import` reads the file itself before Incus gets it, entry by
+  entry, and takes only what an export of Incus holds, each thing once, with no image
+  larger than the size it goes by. Whatever Incus reads out of the YAML, there is nothing
+  else to unpack. Then it compares with the sizes that Incus has, of the box and of each
+  snapshot, whose size comes back with a restore; and it has Incus compare the size with
   the image before the first start. For plain `incus import` there is no wall. The sums
   take what a disk uses where that is more than its maximum, and `box disk` and
   `box doctor` name it. The limit that box gives Incus still adds up maximums, as

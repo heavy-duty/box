@@ -2990,7 +2990,7 @@ cmd_new() {
     local src="${from%%/*}" snap="" srcref
     case "$from" in */*) snap="${from#*/}" ;; esac
     srcref="$(resolve_box "$src")" || exit 1   # only a box: Incus would copy anything (#356)
-    [ -z "$snap" ] || srcref="$srcref/$snap"
+    [ -z "$snap" ] || { label_ok "$src" "$snap"; srcref="$srcref/$snap"; }
     # The size flags RIDE THE COPY (#171). #57 made them a non-goal here on the
     # premise that honouring them would mean a post-hoc resize — "changing them
     # post-hoc is the escape hatch's job" — and that premise is wrong: 'incus
@@ -4039,6 +4039,15 @@ cp_stream_mode() {
   ' sh "$abs" "$uid" "$gid" >/dev/null || exit 1
 }
 
+# Incus decodes the name of a snapshot in a path twice (instance_snapshot.go of 7.0.2), and
+# its client encodes it once: 'b%42x' would be the snapshot bBx, and 'p%q' is an error (#356).
+label_ok() {   # label_ok <box> <label>
+  case "$2" in *%*) ;; *) return 0 ;; esac
+  [ "$cmd${snap_rm:-0}" != snapshot0 ] || usage_error "no '%' in a label: Incus would take it for another one"
+  local q; q="?project=$(in_url "$(client_project)")"
+  die "Incus takes the label '$(plain "$2")' for another one, because of the '%' in it, so nothing was done. To delete that snapshot: incus query --wait -X DELETE '$remote/1.0/instances/$(in_url "$1")/snapshots/$(in_url "$(in_url "$2")")$q'"
+}
+
 # One snapshot, deleted (#308). The list is read first because Incus's own "not
 # found" would have to be told from every other failure by its words, and an
 # unreadable list must never pass for "already gone" under --force.
@@ -4046,6 +4055,7 @@ snapshot_rm() {
   local box="${args[0]}" label="${args[1]}" cell snaps
   [ "${#args[@]}" -eq 2 ] || usage_error "usage: box snapshot rm <box> <label> [--force]"
   case "$label" in ''|*/*) usage_error "not a snapshot label: '$label'" ;; esac
+  label_ok "$box" "$label"
   snaps="$(bounded 30 incus snapshot list "$inst" --format csv --columns n </dev/null)" \
     || die "could not read $box's snapshots, incus said why above"
   # CSV puts some labels in quotes (a comma, a space in front), and doubles their own.
@@ -4065,6 +4075,7 @@ snapshot_rm() {
 cmd_snapshot() {
   if [ "$snap_rm" -eq 1 ]; then snapshot_rm; return; fi
   local label="${args[1]:-manual-$(date +%s)}"
+  label_ok "${args[0]}" "$label"
   disk_snapshot "$inst" "$label" || exit 1
   echo "$label"
   local d; d="$(extra_disks "$inst" | cut -f1 | paste -sd' ')" || d=""   # the snapshot is made
@@ -4191,7 +4202,7 @@ cmd_export() {
   # Now, and not when the file is all that is left of the box (#358).
   local found
   found="$(brought_along "$inst")" || die "could not read what $box is made of, so nothing was exported"
-  found="$(sed '/^lacks /d' <<<"$found")"   # that, the import adds
+  found="$(sed '/^lacks /d; /^has /d' <<<"$found")"   # limits: the import adds them, or says them
   [ "$instance_only" -ne 1 ] || found="$(sed '/^snapshot /d' <<<"$found")"
   if [ -n "$found" ]; then
     {
@@ -4265,13 +4276,19 @@ cmd_export() {
 #
 # must() is the other half, what has to be there: without it a box has all of the host's
 # memory and processors (#356). What the box itself lacks is printed as "lacks <key>", and
-# gets what 'box new' gives; a snapshot cannot be changed. $1 is the type that the file
-# says, if known.
+# gets what 'box new' gives; a snapshot cannot be changed. What the box does bring is
+# printed as "has <key>=<value>". $1 is the type that the file says, if known.
 foreign_config() {
   LC_ALL=C awk -v kind="${1:-}" '
     function must(n) {
-      if (has[n, "limits.cpu"] !~ /[1-9]/) lack(n, "limits.cpu")
-      if (has[n, "limits.memory"] !~ /[1-9]/) lack(n, "limits.memory")
+      limit(n, "limits.cpu"); limit(n, "limits.memory")
+    }
+    # "0-3" is four processors. A share of the host is no limit that box can judge.
+    function limit(n, k,  v) {
+      v = has[n, k]
+      if (v ~ /%/) { of[++m] = n; text[m] = k ": " v }
+      else if (v !~ (k == "limits.cpu" ? "[1-9]|^0[-,]" : "[1-9]")) lack(n, k)
+      else if (!n) print "has " k "=" v
     }
     function lack(n, k) { if (n) { of[++m] = n; text[m] = "no " k } else print "lacks " k }
     # The id map of the file does no harm: Incus writes its own on an import.
@@ -4338,7 +4355,7 @@ import_ended() {
 # Run between 'incus import' and everything that could start the instance. It
 # reads what Incus made, not the file's index.yaml: Incus takes the settings from
 # a second list inside the box's own directory, and the two can differ.
-refuse_foreign_config() {   # $1 = instance, $2 = the user.box.id that this run gave it, $3 = its type: sets lacking
+refuse_foreign_config() {   # $1 = instance, $2 = the user.box.id that this run gave it, $3 = its type: sets lacking and brought
   local t="$1" found left="It is still here, stopped, and does not start with this host"
   if ! found="$(brought_along "$t" "$3")"; then
     unchecked=""
@@ -4346,7 +4363,8 @@ refuse_foreign_config() {   # $1 = instance, $2 = the user.box.id that this run 
   fi
   unchecked=""
   lacking="$(sed -n 's/^lacks //p' <<<"$found")"
-  found="$(sed '/^lacks /d' <<<"$found")"
+  brought="$(sed -n 's/^has //p' <<<"$found" | paste -sd' ')"
+  found="$(sed '/^lacks /d; /^has /d' <<<"$found")"
   [ -n "$found" ] || return 0
   {
     echo "box: this file configures more than box does, and it could reach this host:"
@@ -4373,22 +4391,141 @@ remove_import() {   # remove_import <instance> <the id that this run gave it> <w
   die "refused, and '$t' was removed again. The file is untouched"
 }
 
-# The limit of a VM is the size of the image on its disk, and Incus takes that as it comes
-# out of the file. It compares the two when the size is set, and refuses one that is
-# smaller than the image; so set it, written in another way, and back (#356).
-hold_to_size() {   # hold_to_size <instance> <the id that this run gave it>
-  local t="$1" of size bytes verb=set left="It is still here, stopped, and does not start with this host"
-  # "<its size> <1 when the device is its own, and not of box-profile>"
-  of="$(disk_get "/1.0/instances/$(in_url "$t")?project=$(in_url "$(client_project)")" - | awk -F'\t' '
-    $2 == "expanded_devices/root/size" { s = $3 } $2 == "devices/root/path" { own = 1 } END { print s, own + 0 }')" || of=""
-  size="${of% *}"
-  bytes="$(size_bytes "$size")" || die "could not read how large the disk of '$t' may be, so it was not started. $left. Remove it: incus delete $t"
+# What Incus made, against what the file held and what was counted (#356): the sizes come
+# from Incus here, not from the index, which it may read in another way than box. The
+# limit of a VM is the size of its image, and that of a snapshot comes back with a restore.
+hold_to_size() {   # hold_to_size <instance> <the id that this run gave it> <its type> <bytes counted for a disk> <what EXPORT_READ says>
+  local t="$1" raw rows size bytes own verb=set of says left="It is still here, stopped, and does not start with this host"
+  raw="$(disk_get "/1.0/instances/$(in_url "$t")?recursion=1&project=$(in_url "$(client_project)")" -)" \
+    || die "could not read how large the disk of '$t' may be, so it was not started. $left. Remove it: incus delete $t"
+  # "<bytes of the image, or -> <size> <snapshot>": a line for the box, first, and for each snapshot
+  rows="$( { printf '%s\n' "$5"; echo; printf '%s\n' "$raw"; } | LC_ALL=C awk -F'\t' -v OFS='\t' '
+    !body { if ($0 == "") body = 1; else if ($1 == "img") img[$3] = $2; next }
+    { v = $3; gsub(/\\\\/, "\001", v); gsub(/\\"/, "\"", v); gsub(/\\u0026/, "\\&", v); gsub(/\\u003c/, "<", v); gsub(/\\u003e/, ">", v); gsub(/\001/, "\\", v) }
+    $2 == "expanded_devices/root/size" { size[0] = v }
+    $2 ~ /^snapshots\/[0-9]+\// { split($2, a, "/"); if (a[2] > n) n = a[2] + 0 }
+    $2 ~ /^snapshots\/[0-9]+\/name$/ { name[a[2] + 0] = v }
+    $2 ~ /^snapshots\/[0-9]+\/expanded_devices\/root\/size$/ { size[a[2] + 0] = v }
+    END { for (i = 0; i <= n; i++) print (name[i] in img ? img[name[i]] : "-"), (size[i] == "" ? "-" : size[i]), name[i] }')"
+  while IFS=$'\t' read -r bytes size of; do
+    says="$(size_bytes "$size")" || says=0
+    [ -n "$of" ] || own="$size"
+    if [ "$3" = virtual-machine ] && { [ "$bytes" = - ] || [ "$says" -eq 0 ] || [ "$bytes" -gt $((says + IMG_ROUND)) ]; } || { [ -z "$of" ] && [ "$says" -gt "$4" ]; }; then
+      echo "box: the disk in this file is not of the size that the file says: $(plain "${of:+snapshot $of, }$size")." >&2
+      remove_import "$t" "$2" "$left"
+    fi
+  done <<<"$rows"
+  [ "$3" = virtual-machine ] || return 0   # btrfs holds a container to it
+  # Incus compares the two when the size is set, and refuses one that is smaller than
+  # the image; so set it, written in another way, and back.
+  size="$own"; bytes="$(size_bytes "$size")"
   [ "$size" != "$bytes" ] || bytes="${bytes}B"
-  [ "${of##* }" = 1 ] || verb=override
+  grep -q $'^-\tdevices/root/path\t' <<<"$raw" || verb=override
   if bounded 60 incus config device "$verb" "$t" root size="$bytes" </dev/null >/dev/null && bounded 60 incus config device set "$t" root size="$size" </dev/null; then return 0; fi
   echo "box: the disk in this file is not of the size that the file says, $size, and Incus said why above." >&2
   remove_import "$t" "$2" "$left"
 }
+
+# Reads an export once, entry by entry, before Incus gets it (#356). It says how large each
+# disk image is and which snapshots there are: a line "export", then "img <bytes> <snapshot>"
+# and "snap <name>" with tabs between, an empty line, and the index. Or "no <why>".
+#
+# This is a reader of its own because Incus reads the file with two, GNU tar and Go's,
+# and they do not agree about everything that a tar can hold. So only what Incus writes
+# itself passes, where there is one way to read it: no sparse entries, no global headers,
+# no field twice. The names are an allow list. Outside of a container's rootfs, Incus
+# opens files by name as root, so there is no link there; a VM has some, to a file beside them.
+# shellcheck disable=SC2016  # perl's variables
+EXPORT_READ='
+use strict;
+my ($file, $state) = @ARGV;
+sub bad { my $s = join "", @_; $s =~ s/[^ -~]/?/g; print "no $s\n"; exit 0 }
+open(my $t, "<", $file) or bad("it cannot be opened: $!");
+binmode $t; binmode STDOUT;
+my $m = ""; sysread($t, $m, 263); sysseek($t, 0, 0);
+# As Incus tells them apart, and the same programs.
+my @by = $m =~ /^BZ/ ? "bzip2" : $m =~ /^\x1f\x8b/ ? ((grep { -x "$_/pigz" } split /:/, $ENV{PATH}) ? "pigz" : "gzip")
+  : $m =~ /^\xfd7zXZ/ ? "xz" : $m =~ /^\x5d\0\0/ ? "lzma" : $m =~ /^\x28\xb5\x2f\xfd/ ? "zstd" : $m =~ /^\x04\x22\x4d\x18/ ? "lz4" : ();
+my $end = -s $t;
+if (@by) {
+  open(STDIN, "<&", $t) or bad("it cannot be read: $!");
+  no warnings "exec";
+  open($t, "-|", @by, "-dc") or bad("it is packed with $by[0], which is not on this machine");
+  binmode $t;
+}
+my ($buf, $at) = ("", 0);
+sub more { my $r; do { $r = sysread($t, $buf, 1 << 20, length $buf) } while !defined $r && $!{EINTR}; bad("it is cut short, or damaged") unless $r }
+sub take { my $n = shift; more() while length $buf < $n; $at += $n; substr($buf, 0, $n, "") }
+sub skip {
+  my $n = shift; $at += $n;
+  while ($n > length $buf) {
+    $n -= length $buf; $buf = "";
+    if (@by) { more() } else { bad("it is cut short, or damaged") if $at > $end; sysseek($t, $n, 1); $n = 0 }
+  }
+  substr($buf, 0, $n, "");
+}
+sub text { my $s = shift; $s =~ s/\0.*//s; $s }
+sub number { shift =~ /^([0-7]{1,12})[ \0]*\z/ ? oct $1 : bad("a number in it is not written as Incus does") }
+my ($index, %pax, %img, %snap, %sum);
+while (1) {
+  my $h = take(512);
+  if ($h !~ /[^\0]/) { bad("an entry is empty") if take(512) =~ /[^\0]/ || %pax; last }
+  my $sum = $h; substr($sum, 148, 8) = " " x 8;
+  bad("it is no tar as Incus writes it") unless substr($h, 257, 8) eq "ustar\00000" && substr($h, 508, 4) ne "tar\0"
+    && number(substr($h, 148, 8)) == unpack("%32C*", $sum);
+  my ($type, $size, $name, $to) = (substr($h, 156, 1), number(substr($h, 124, 12)), text(substr($h, 0, 100)), text(substr($h, 157, 100)));
+  my $dir = text(substr($h, 345, 155)); $name = "$dir/$name" if $dir ne "";
+  if ($type eq "x") {
+    bad("an entry has two headers, or a large one") if %pax || !$size || $size > 1 << 20;
+    my $x = take($size); skip(-$size % 512);
+    while ($x ne "") {
+      my ($n, $k) = $x =~ /^([1-9][0-9]{0,6}) ([^=\0]+)=/ or bad("a header is not as Incus writes it");
+      my $r = substr($x, 0, $n, "");
+      my $v = substr($r, length("$n $k="));
+      bad("a header is not as Incus writes it") unless length $r == $n && length $r > length "$n $k=" && $v =~ s/\n\z// && !exists $pax{$k}
+        && $k =~ /^(?:path|linkpath|size|[ugi]id|[ug]name|[amc]time|SCHILY\.xattr\..+)\z/s;
+      bad("a header is not as Incus writes it") if $k =~ /^(?:path|linkpath|size)\z/ && ($v eq "" || $v =~ /\0/ || $k eq "size" && $v !~ /^[0-9]{1,15}\z/);
+      $pax{$k} = $v;
+    }
+    next;
+  }
+  $name = $pax{path} if exists $pax{path}; $to = $pax{linkpath} if exists $pax{linkpath}; $size = $pax{size} + 0 if exists $pax{size};
+  %pax = ();
+  $name =~ s{/\z}{} if $type eq "5";
+  bad("it holds \"$name\", which Incus does not write") if $type !~ /^[0-6]\z/ || $size && $type ne "0" || $name =~ m{(?:^|/)\.{0,2}(?:/|\z)};
+  bad("backup/index.yaml is not the first thing in it") if !defined $index && $name ne "backup/index.yaml";
+  my $what = "it holds \"$name\", and box export makes no such thing";
+  if ($name eq "backup/index.yaml") {
+    bad("$name is in it twice, or is no plain file, or is very large") if defined $index || $type ne "0" || $size > 1 << 24;
+    $index = take($size); skip(-$size % 512);
+    next;
+  }
+  bad("it is in the storage pool\x27s own form (incus export --optimized-storage)") if $name =~ m{^backup/(?:[^/]+\.bin|optimized_header\.yaml)\z};
+  if ($type eq "0" && $name =~ m{^backup/virtual-machine(?:-snapshots/([^/]+))?\.img\z}s) {
+    my $s = defined $1 ? $1 : "";
+    bad("$name is in it twice") if exists $img{$s};
+    $img{$s} = $size; $snap{$s} = 1 if $s ne "";
+  } else {
+    my ($vol, $vm, $in) = $name =~ m{^(backup/(?:container|snapshots/[^/]+|(virtual-machine)(?:-snapshots/[^/]+)?))(?:/(.*))?\z}s ? ($1, $2, $3) : bad($what);
+    $snap{$1} = 1 if $vol =~ m{snapshots/(.*)}s;
+    if (!defined $in || $in eq "rootfs") { bad($what) if $type ne "5" }
+    elsif (!$vm && $in =~ m{^rootfs/}) { bad($what) if $type eq "1" && ($to !~ m{^\Q$vol\E/rootfs/} || $to =~ m{(?:^|/)\.{0,2}(?:/|\z)}) }
+    else {
+      bad($what) unless $type eq "0" || $type eq "5" || $vm && $type eq "2" && $to =~ m{^[^/]+\z} && $to !~ /^\.\.?\z/;
+      bad($what) if $in =~ m{^root\.img(?:/|\z)};
+      bad("$vol holds more beside the disk than a VM needs") if $vm && ($sum{$vol} += $size + 16384) > $state;   # an empty file is not free
+    }
+  }
+  skip($size + -$size % 512);
+}
+bad("there is no backup/index.yaml in it") unless defined $index;
+/[\0-\x1f\x7f]/ and bad("a snapshot has a name that is none") for keys %snap;
+print "export\n";
+print "img\t$img{$_}\t$_\n" for sort keys %img;
+print "snap\t$_\n" for sort keys %snap;
+print "\n$index";
+exit 0;
+'
 
 # The way back in. Everything 'incus import' restores is the ARTIFACT's truth
 # (disk, config, devices, snapshots); everything box then re-stamps is THIS
@@ -4401,14 +4538,15 @@ cmd_import() {
   [ -f "$file" ] || die "no such file: $file"
   # The artifact names its instance in backup/index.yaml — read it up front:
   # the collision check and the re-stamping both need the final name BEFORE
-  # incus acts. GNU tar auto-detects the compression on read. '|| true'
-  # because pipefail would otherwise kill the script on a non-tarball with
-  # tar's status instead of reaching the die below that names the problem.
-  local embedded index
-  # --force-local: a ':' in the path is no host's name.
-  index="$(tar --force-local -xOf "$file" backup/index.yaml 2>/dev/null || true)"
+  # incus acts. Open from here on, so that Incus gets this file and no other that has
+  # taken its name meanwhile.
+  local embedded index held art
+  exec {art}<"$file" || die "cannot read $file"
+  held="$(perl -e "$EXPORT_READ" "/dev/fd/$art" "$VM_STATE" | tr -d '\000')" || die "could not read $file to its end, so nothing was imported"
+  case "$held" in "no "*) die "$file is not an incus/box export that box takes: ${held#no }. Nothing was imported. Export the box again: box export <box>, or incus export <instance> <file>" ;; esac
+  index="${held#*$'\n\n'}"; held="${held%%$'\n\n'*}"
   embedded="$(sed -n 's/^name: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' <<<"$index" | head -n1)"
-  [ -n "$embedded" ] || die "$file is not an incus/box export (no backup/index.yaml inside)"
+  [ -n "$embedded" ] || die "$file is not an incus/box export (its backup/index.yaml has no name)"
   local target="${name:-$embedded}"
   # What Incus allows in a name, asked before it is used or printed: the file may
   # be a stranger's.
@@ -4425,12 +4563,6 @@ cmd_import() {
     name_taken "$target"
     die "an instance named '$target' already exists — import under another name: box import $file --name <new>"
   fi
-  # An optimized file holds the pool's own data, and Incus takes what it says about sizes
-  # on trust: a disk of 30GiB came in as one of 4 (#356). Without the line, Incus guesses
-  # from what else is in the file.
-  if [ "$(grep -c '^optimized:' <<<"$index")" != 1 ] || ! grep -qx 'optimized: false' <<<"$index" || grep -qE '^(---|\.\.\.)' <<<"$index"; then
-    die "$file was not made by box export: it is in the storage pool's own form (incus export --optimized-storage), or does not say. Nothing holds such a disk to its size, so box does not take it. Export the box again: box export <box>, or incus export <instance> <file> without --optimized-storage"
-  fi
   local kind; kind="$(sed -n 's/^type: *"\{0,1\}\([a-z-]*\)"\{0,1\}$/\1/p' <<<"$index")"
   case "$kind" in
     virtual-machine) [ "$mode" != container ] || usage_error "$file holds a VM, and stays one (drop --container)" ;;
@@ -4442,7 +4574,7 @@ cmd_import() {
   # The stack this lands on must exist first (a fresh host runs setup-host
   # before it re-imports) — same pre-flight as a mint, same tier-aware fix.
   require_stack
-  disk_for_import "$index"
+  local counted; disk_for_import "$index" "$held"
   disk_unlock
   echo "box: importing $file as $target..."
   # A grant confined to its own pool (#282) must land there: the artifact's
@@ -4461,12 +4593,13 @@ cmd_import() {
   local rc=0 there
   # These win over what the file says (#349): from the first moment it is a box, not
   # finished, and nothing but box starts it.
-  incus import "${istore[@]}" "$file" "$target" -c user.box=1 -c user.box.id="$bid" -c user.box.unfinished=import -c boot.autostart=false || rc=$?
+  incus import "${istore[@]}" "/dev/fd/$art" "$target" -c user.box=1 -c user.box.id="$bid" -c user.box.unfinished=import -c boot.autostart=false || rc=$?
   if [ "$rc" -ne 0 ]; then
     if [ "$rc" -eq 1 ] && there="$(exact_list "$target" n)" && [ -z "$there" ]; then unchecked=""; fi
     exit 1
   fi
-  local lacking=""
+  exec {art}<&-
+  local lacking="" brought=""
   refuse_foreign_config "$target" "$bid" "$kind"
   if [ -n "$lacking" ]; then
     load_seed
@@ -4477,6 +4610,7 @@ cmd_import() {
     bounded 60 incus config set "$target" "${limits[@]}" </dev/null || exit 1
     echo "box: the file sets no limit for this, so $target gets what box new gives: ${limits[*]}. To change it: box incus $target -- config set {} <key>=<value>"
   fi
+  [ -z "$brought" ] || echo "box: $target has the limits of the file: $brought"
   # The import EVENT (#131). Everything above either restores the ARTIFACT's
   # truth or re-establishes THIS host's boundary; none of it records that the
   # trip happened. The mint stamp (#103) rides inside the artifact verbatim —
@@ -4571,7 +4705,7 @@ cmd_import() {
     bounded 60 incus profile assign "$target" box-profile || exit 1
     echo "box: re-homed onto the box-profile profile (the artifact said '${profs:-none}')"
   fi
-  [ "$kind" != virtual-machine ] || hold_to_size "$target" "$bid"   # btrfs holds a container to it
+  hold_to_size "$target" "$bid" "$kind" "$counted" "$held"
   # The artifact's volatile.* config comes back verbatim too — including the
   # NIC's MAC address. Importing an artifact twice, or beside the box it was
   # exported from, then collides at start: "MAC address already defined on
@@ -5163,7 +5297,13 @@ cmd_incus() {
   warn_isolation "${out[@]}"
   echo "box: incus ${out[*]}" >&2   # no magic: show what runs
   # Incus's limit is from the last time that box made something. Room that came free since counts too (#340).
-  case "${out[*]}" in *size=*)
+  # What an 'exec' runs in the box is not Incus's.
+  local verb="" skip=0
+  for a in "${out[@]}"; do
+    if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    case "$a" in --project) skip=1 ;; -*) ;; *) verb="$a"; break ;; esac
+  done
+  case "$verb ${out[*]}" in exec\ *) ;; *size=*)
     disk_remote="$remote"
     disk_lock || exit 1
     if disk_read 2>/dev/null; then disk_wall 2>/dev/null || true; fi
@@ -5232,6 +5372,7 @@ disk_box_here() {   # disk_box_here <box>, after disk_read
   echo "box: $1 is out of reach: $why. Nothing was made (see: box disk$at_remote)" >&2
   return 1
 }
+IMG_ROUND=4194304   # pools round a disk up: btrfs to 8 KiB, LVM to 4 MiB
 VM_STATE=524288000   # what Incus sets aside for a VM beside its disk, unless size.state says else
 
 disk_for_new() {   # disk_for_new <vm|container>
@@ -5249,7 +5390,7 @@ disk_for_clone() {   # disk_for_clone <box> <snapshot or ''>
   IFS='|' read -r p type max < <(awk -F'\t' -v g="$disk_project" -v b="$1" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" { print $2 "|" $12 "|" $11 }' <<<"$disk_facts") || true
   [ -n "$p" ] || die "no such box: $1 (see 'box list$at_remote')"
   # Of the snapshot itself: the box can have another size today (#350).
-  size="$(disk_get "/1.0/instances/$(in_url "$1")${2:+/snapshots/$(in_url "$2")}?project=$(in_url "$disk_project")" -)" || die "Incus does not show $from, and said why above. Nothing was made"
+  size="$(disk_get "/1.0/instances/$(in_url "$1")${2:+/snapshots/$(in_url "$(in_url "$2")")}?project=$(in_url "$disk_project")" -)" || die "Incus does not show $from, and said why above. Nothing was made"
   size="$(awk -F'\t' '
     { split($2, a, "/") } a[1] == "expanded_devices" { v[a[2], a[3]] = $3; if (a[3] == "path" && $3 == "/") root = a[2] }
     END { print v[root, "size"] "|" v[root, "size.state"] }' <<<"$size")"
@@ -5265,14 +5406,18 @@ disk_for_clone() {   # disk_for_clone <box> <snapshot or ''>
 }
 
 # The file does not say how much data its snapshots hold, so each counts as a full disk.
-disk_for_import() {   # disk_for_import <the file's index.yaml>
-  local size n want p say
+disk_for_import() {   # disk_for_import <the file's index.yaml> <what EXPORT_READ says>: sets counted
+  local size n want p say large
   # The first 'root:' that has a size: the box's own device, or its profile's.
   size="$(awk '$1 == "root:" { r = 1; next } r && /^ *[a-z.]+: / { if ($1 == "size:") { gsub(/"/, "", $2); print $2; exit } next } { r = 0 }' <<<"$1")"
   [ -n "$size" ] || die "this file does not say how large its disk may be, and Incus refuses that here. Give the instance a size, and export it again: incus config device set <instance> root size=20GiB"
   want="$(size_bytes "$size")" || die "this file asks for a disk of '$size', which is no size"
+  large="$(awk -F'\t' '$1 == "img" && $2 + 0 > m { m = $2 + 0 } END { printf "%.0f", m }' <<<"$2")"
+  [ "$large" -le $((want + IMG_ROUND)) ] || die "the disk in this file is not of the size that the file says, $size: it holds one of $(disk_human "$large"). Nothing was imported"
+  counted="$want"
   ! grep -qE '^type: "?virtual-machine' <<<"$1" || want=$((want + VM_STATE))
   n="$(awk '/^snapshots:/ { on = 1; next } on && /^ *- / { n++; next } on && /^[^ ]/ { on = 0 } END { print n + 0 }' <<<"$1")"
+  p="$(grep -c '^snap' <<<"$2" || true)"; [ "$n" -ge "$p" ] || n="$p"
   p="$(box_grant_pool)"
   # Incus counts an imported instance twice against its limits: on record already, and
   # as the one that it asks for (instances_post.go of 7.0.2, "late project restriction").
@@ -5331,7 +5476,7 @@ disk_full_hint() {   # disk_full_hint <box> <what Incus said>
 # when Incus does not show it: that is not "none" (#356).
 extra_disks() {
   local of="${1#"$remote"}" at="" raw
-  case "$of" in */*) at="/snapshots/$(in_url "${of#*/}")" ;; esac
+  case "$of" in */*) at="/snapshots/$(in_url "$(in_url "${of#*/}")")" ;; esac
   at="/1.0/instances/$(in_url "${of%%/*}")$at"
   disk_remote="$remote"
   raw="$(disk_get "$at?project=$(in_url "$(client_project)")" -)" || { echo "box: so it is not known which extra disks $of has" >&2; return 1; }
@@ -5435,7 +5580,8 @@ disk_find() {
 kind_of() { case "$1" in VM) echo "a VM" ;; *) echo "a container" ;; esac; }
 
 disk_stopped=""   # what this run stopped, for the message when it fails
-disk_die() { [ -z "$disk_stopped" ] || echo "box: $disk_stopped was stopped and not started again: box start $disk_stopped$at_remote" >&2; die "$*"; }
+disk_was="stopped and not started again"   # or how far that is: cut off, Incus may go on with it
+disk_die() { [ -z "$disk_stopped" ] || echo "box: $disk_stopped was $disk_was: box start $disk_stopped$at_remote" >&2; die "$*"; }
 # Off the box that has it, which is stopped for that: box cannot know whether something
 # in it still writes to the disk.
 disk_off() {   # disk_off <disk> <the command, for the message>
@@ -5447,12 +5593,20 @@ disk_off() {   # disk_off <disk> <the command, for the message>
     trap 'disk_die "interrupted. What is now: box disk"' INT TERM
     echo "box: stopping $d_box"
     wake_for_stop "$i"
-    disk_stopped="$d_box"
+    # A stop and a start can take many minutes, and nobody has to wait for that.
+    disk_unlock
+    disk_stopped="$d_box" disk_was="being stopped, and may still stop. Then"
     bounded 330 incus stop "$i" --timeout 300 </dev/null || { disk_stopped=""; die "$d_box did not stop, so it keeps $1. Shut it down from inside, then run this again"; }
+    disk_was="stopped and not started again"
+    disk_lock || disk_die "nothing was changed"
+    { disk_read && disk_find "$1"; } || disk_die "Incus does not say who has $1 now. Nothing was changed: box disk$at_remote"
+    [ "$d_box $d_state" = "$disk_stopped stopped" ] || disk_die "another command changed who has $1, or started $disk_stopped, at the same time. Nothing was changed: box disk$at_remote"
   fi
   bounded 60 incus config device remove "$i" "$1" </dev/null >/dev/null || disk_die "$d_box keeps $1: Incus did not take it off"
   [ -n "$disk_stopped" ] || return 0
+  disk_unlock
   echo "box: starting $d_box"
+  disk_was="being started, and may not be up. Then"
   bounded 600 incus start "$i" </dev/null || disk_die "$d_box has $1 no more, but it did not start"
   disk_stopped=""; trap 'exit 130' INT; trap - TERM
 }
@@ -5469,7 +5623,7 @@ disk_give() {
   i="$(resolve_box "$box")"
   refuse_half_made "$i" "$box"
   if [ -n "$size" ]; then { want="$(size_bytes "$size")" && [ "$want" -gt 0 ]; } || usage_error "not a size for a disk: '$size' (say 100GiB)"; fi
-  # From here to the attach, so that two gives at once do not both find it free (#356).
+  # From here to the attach, but for a stop and start, so that two gives at once do not both find it free (#356).
   disk_remote="$remote"; disk_lock || exit 1
   disk_read || no_answer
   disk_box_here "$box" || exit 1
@@ -5483,7 +5637,13 @@ disk_give() {
     if [ "$d_box" = "$box" ]; then echo "box: $box has $d already"; return 0; fi
     [ "$d_type" = "$type" ] || die "$d is a disk for $(kind_of "$d_type"), and $box is $(kind_of "$type"). That is fixed when a disk is made. Nothing was changed"
     ! grep -qx "$d" <<<"$(bounded 60 incus config device list "$i" </dev/null)" || die "$box has another device named '$d'. Nothing was changed"
-    [ -z "$d_box" ] || disk_off "$d" "$again"
+    if [ -n "$d_box" ]; then
+      disk_off "$d" "$again"
+      # The lock may have been free meanwhile.
+      disk_lock || die "$d is with nobody now, and keeps its data: $again"
+      { disk_read && disk_find "$d"; } || die "Incus does not say who has $d now, so $box did not get it: box disk$at_remote"
+      [ -z "$d_box" ] || die "another command gave $d to $d_box at the same time, so $box does not get it: box disk$at_remote"
+    fi
   else
     [ -n "$size" ] || usage_error "there is no disk '$d'$([ "$disk_project" = default ] || echo " in your project"). To make one, say how large: $again --size 100GiB"
     ! grep -qx "$d" <<<"$(bounded 60 incus config device list "$i" </dev/null)" || die "$box has another device named '$d'. Nothing was changed"
@@ -5922,6 +6082,7 @@ case ",$pre," in *,arg2,*)    need_arg2 ;; esac
 case "$cmd,$fleet" in start,0|restart,0|restore,0|snapshot,0|export,0) refuse_half_made "$inst" "${args[0]}" ;; esac
 case ",$pre," in *,stopped,*) require_stopped "$inst" "${args[0]}" ;; esac
 if [ "$cmd" = restore ]; then
+  label_ok "${args[0]}" "${args[1]}"
   refuse_old_socket "${args[0]}" "${args[1]}"
   rc=0; same_card "${args[0]}" "${args[1]}" || rc=1
   refuse_other_disks "${args[0]}" "${args[1]}"
