@@ -1551,16 +1551,16 @@ t="$(incus config get cbprobe user.box 2>&1)"
                || no "config get user.box → '$t' (expected '1'; every box command would fail closed)"
 
 # A2 — the list filter, and that it EXCLUDES an instance we didn't mint
-f="$(incus list user.box=1 --format csv --columns nstS 2>&1)"
+f="$(incus list user.box=1 --format csv --columns nstS,user.box.unfinished 2>&1)"
 if echo "$f" | grep -q '^cbprobe,' && ! echo "$f" | grep -q '^cbnotours,'; then
   ok "list filter user.box=1 selects ours, excludes theirs"
 else
   no "list filter user.box=1 is wrong — got: $(echo "$f" | tr '\n' ' ')"
 fi
 
-# A3 — four fields, no commas/newlines to mangle the awk table
+# A3 — five fields, the last one empty, no commas/newlines to mangle the awk table
 n="$(echo "$f" | grep '^cbprobe,' | awk -F, '{print NF}')"
-[ "$n" = 4 ] && ok "--columns nstS → 4 clean CSV fields" || no "--columns nstS → $n fields (the list table would garble)"
+[ "$n" = 5 ] && ok "--columns nstS,user.box.unfinished → 5 clean CSV fields" || no "--columns nstS,user.box.unfinished → $n fields (the list table would garble)"
 
 # A4 — the state string require_stopped compares against
 s="$(incus list cbprobe --format csv --columns s 2>&1 | head -1)"

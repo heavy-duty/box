@@ -448,6 +448,9 @@ case "$*" in
   "config get --expanded "*) echo 1 ;;
   "exec lab:work -- true") [ ! -e "$IR/stopping" ] || { echo "Error: Incus is shutting down" >&2; exit 1; } ;;
   "exec "*"getent passwd"*) echo "ann:x:1000:1000::/home/ann:/bin/bash" ;;
+  "exec "*"echo d; else echo f"*) echo "${FAKE_KIND:-f}" ;;
+  "list "*"--columns t") echo CONTAINER ;;
+  "config get "*|"file push "*) ;;
   "exec "*)
     case "${FAKE_MEANWHILE:-}" in
       restart) ln -sfn two "$IR/run"; echo 2 > "$IR/pid" ;;
@@ -462,7 +465,7 @@ SHIM
 # shellcheck disable=SC2016  # expands in the stub
 printf '#!/bin/sh\necho "$*" >> "$IR/asked"\nif [ -e "$IR/stopping" ]; then cat "$IR/stopping"; exit 3; fi\nprintf "active\\nactive\\n"\n' > "$IR/systemctl"
 chmod +x "$IR/incus" "$IR/systemctl"
-sed "s|^INCUS_RUN=.*|INCUS_RUN=$IR/run|; s|^\. \"\$root/host/disk.sh\"|. \"$ROOT/host/disk.sh\"|" "$BOX" > "$IR/box"; chmod +x "$IR/box"
+sed "s|^INCUS_RUN=.*|INCUS_RUN=$IR/run|; s|\$root/guest|$ROOT/guest|; s|^\. \"\$root/host/disk.sh\"|. \"$ROOT/host/disk.sh\"|" "$BOX" > "$IR/box"; chmod +x "$IR/box"
 under() {   # under [VAR=val ...] -- <box args...>
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   rm -f "$IR/stopping" "$IR/asked"; ln -sfn one "$IR/run"; echo 1 > "$IR/pid"
@@ -488,6 +491,19 @@ check "box exec: another status costs no question (#337)" 1 "" test -e "$IR/aske
 exec_bytes() { head -c 300000 /dev/urandom > "$IR/in"; under FAKE_CAT=1 -- exec work -- job < "$IR/in" > "$IR/out"; cmp "$IR/in" "$IR/out"; }
 check "box exec: stdin and stdout stay the command's, byte for byte (#337)" 0 "" exec_bytes
 check "help: names 119 (#337)" 0 "119 " "$BOX" help
+# The same for what box itself runs in a box (#349). tar's stream can end between two
+# files, and is a whole one then.
+mkdir "$IR/src" "$IR/dst"; echo a > "$IR/src/f"; tar -C "$IR" -cf "$IR/whole.tar" src
+for how in restart stop shutdown; do
+  check "box cp: a $how of Incus under a copy out is no success (#349)" 1 "nothing was copied" \
+    under FAKE_MEANWHILE=$how FAKE_KIND=d FAKE_CAT=1 -- cp work:src "$IR/dst/new" < "$IR/whole.tar"
+  check "box cp: ...nothing is there (#349)" 1 "" test -e "$IR/dst/new"
+  check "box cp: ...nor under a copy in (#349)" 1 "The copy may not be whole." under FAKE_MEANWHILE=$how FAKE_KIND=d -- cp "$IR/src" work:/srv
+  check "box cp --tar-in: ...nor under the half of box --as (#349)" 1 "What arrived in work is not known" under FAKE_MEANWHILE=$how -- cp --tar-in work:/srv/x
+  check "box checkup: a $how of Incus is no clean report (#349)" 119 "How the command ended is not known" under FAKE_MEANWHILE=$how -- checkup work
+done
+check "box cp: an Incus that stays changes nothing (#349)" 0 "copied $IR/src → work:/srv/src" under FAKE_KIND=d -- cp "$IR/src" work:/srv
+check "box checkup: ...nor there (#349)" 0 "" quiet -- checkup work
 rm -rf "$IR"
 
 # ---------------------------------------------------------------------------
@@ -1697,9 +1713,10 @@ check "new: --require-vm refuses --container, saying so (#68, #288)" 0 "" \
   grep -Fq 'usage_error "--require-vm refuses container mode (drop --container)"' "$ROOT/bin/box"
 check "new: --require-vm keeps a KVM-less refusal (#68, #288)" 0 "" \
   grep -Fq 'die "--require-vm needs VM mode and this host has no /dev/kvm' "$ROOT/bin/box"
+# shellcheck disable=SC2016  # bin/box's
 check "new: boot.autostart is stamped under the T_AUTOSTART guard" 0 "" bash -c '
   awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" \
-    | grep -F "boot.autostart=true" | grep -q "T_AUTOSTART"'
+    | grep -F "finished \"\$instance\"" | grep -q "T_AUTOSTART.*echo true"'
 
 # Drive mode selection with a stubbed host predicate: the suite must cover
 # both KVM answers regardless of the machine it happens to run on (#175).
@@ -3056,6 +3073,7 @@ cat > "$CSHIM/incus" <<'SHIM'
 # one probe resolve_box makes so a box called 'work' exists and is ours.
 [ -n "${FAKE_INCUS_LOG:-}" ] && printf 'incus %s\n' "$*" >> "$FAKE_INCUS_LOG"
 case "$*" in
+  "config get "*" user.box.unfinished") echo "${FAKE_MARK:-}"; exit 0 ;;
   "config get work user.box"|"config get --expanded work user.box") echo 1 ;;
   "--debug monitor "*) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
   "list "*"--columns s,user.box,user.box.id") echo RUNNING,1, ;;
@@ -3739,6 +3757,7 @@ cat > "$WRDIR/incus" <<'SHIM'
 . "$DISK_STUB"
 printf '%s\n' "$*" >> "$WRLOG"
 case "$*" in
+  "config get "*" user.box.unfinished") echo "${FAKE_MARK:-}"; exit 0 ;;
   "config get --expanded work user.box")
     if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
     [ -z "${FAKE_REFUSED:-}" ] || exit 1
@@ -3840,6 +3859,7 @@ check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310
 mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
 #!/bin/sh
 case "$*" in
+  "config get "*" user.box.unfinished") echo "${FAKE_MARK:-}"; exit 0 ;;
   '--debug monitor lab: '*) echo "Connected to the websocket"; exec sleep 30 ;;
   'list lab: ^work$ '*) echo STOPPED,1, ;;
   "exec "*) exit 1 ;;
@@ -3947,11 +3967,12 @@ started() {   # started [VAR=val ...] -- <box args...>
 }
 asked() { grep -c 'user.box.id$' "$WRDIR/log"; }
 for c in "start work" "restart work" "restore work s1 --force"; do
+  was=RUNNING; [ "$c" != "start work" ] || was=STOPPED
   # shellcheck disable=SC2086  # words of a command line
-  check "$c: returns when box exec works (#336)" 0 "ready: work" started FAKE_AGENT_AFTER=2 -- $c
+  check "$c: returns when box exec works (#336)" 0 "ready: work" started FAKE_AGENT_AFTER=2 FAKE_STATE=$was -- $c
   check "$c: ...asked until then (#336)" 0 "2" asked
   # shellcheck disable=SC2086
-  check "$c --no-wait: returns at once (#336)" 0 "ed work" started FAKE_AGENT_AFTER=99 -- $c --no-wait
+  check "$c --no-wait: returns at once (#336)" 0 "ed work" started FAKE_AGENT_AFTER=99 FAKE_STATE=$was -- $c --no-wait
   check "$c --no-wait: ...and asks nothing (#336)" 1 "0" asked
 done
 check "start: a box that stops again is exit 4 (#336)" 4 "the start itself worked, and work is left as it is. To wait again: box wait-ready work" \
@@ -3965,13 +3986,47 @@ check "--no-wait is refused elsewhere (#336)" 2 "--no-wait is for" "$BOX" down w
 check "help: ...and is named (#336)" 0 "--no-wait" "$BOX" help
 start_ctrl_c() {   # ^C while box waits: the group is stopped, as a terminal does it
   local p rc=0; : > "$WRDIR/log"; : > "$WRDIR/log.pids"
-  setsid env --default-signal=INT PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_HANGS=1 \
+  setsid env --default-signal=INT PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_HANGS=1 FAKE_STATE=STOPPED \
     "$WRDIR/box" start work </dev/null >"$WRDIR/out" 2>&1 & p=$!
   for _ in {1..100}; do [ ! -s "$WRDIR/log.pids" ] || break; /bin/sleep 0.1; done
   kill -s INT -- "-$p"; wait "$p" || rc=$?
   cat "$WRDIR/out"; return "$rc"
 }
 check "start: ^C ends the wait, and it was said before that the box is started (#336)" 130 "box: started work" start_ctrl_c
+
+# --- what was cut off (#349) ------------------------------------------------
+check "start: a box that runs already is a success, and waited for (#349)" 0 "box: work is already running." started -- start work
+check "start: ...Incus is not asked to start it (#349)" 1 "" grep '^start ' "$WRDIR/log"
+for c in "start work" "restart work" "restore work s1 --force" "snapshot work a" "snapshot rm work a" "export work $WRDIR/x"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "$c: a box that is not finished is refused, with the way out (#349)" 1 "work is not finished: 'box import' is still making it, or was ended too early. If it was, remove it: box rm work" \
+    started FAKE_MARK=import FAKE_STATE=STOPPED -- $c
+  check "$c: ...and nothing is done to it (#349)" 1 "" grep -E '^(start|restart|snapshot|export) ' "$WRDIR/log"
+done
+check "start --remote: ...and there too (#349)" 1 "'box new' is still making it, or was ended too early. If it was, remove it: box rm work --remote lab" \
+  env FAKE_MARK=clone PATH="$WRDIR/r:$PATH" "$WRDIR/box" start work --remote lab
+# A restore that was cut off left the box stopped, with a note of its last start.
+cat > "$WRDIR/restore" <<'SHIM'
+#!/usr/bin/env bash
+case "$*" in
+  "list ^work$ --format csv --columns s,l") echo "${FAKE_STATE:-RUNNING},2026/12/29 04:31 UTC"; exit ;;
+  "config get work user.box.restoring") echo "${FAKE_NOTE:-}"; exit ;;
+  "snapshot restore "*) echo "$*" >> "$WRLOG"; exit "${FAKE_RESTORE_RC:-0}" ;;
+esac
+exec "$WRDIR/incus" "$@"
+SHIM
+mkdir "$WRDIR/again"; mv "$WRDIR/restore" "$WRDIR/again/incus"; chmod +x "$WRDIR/again/incus"
+# shellcheck disable=SC2317  # check calls it
+again() { started PATH="$WRDIR/again:$WRDIR:$PATH" WRDIR="$WRDIR" "$@" -- restore work s1 --force; }
+check "restore: a running box notes when it was started (#349)" 0 "restored work" again
+check "restore: ...before Incus is asked (#349)" 0 "" awk '/^config set work user.box.restoring=2026\/12\/29 04:31 UTC/ { n = NR } /^snapshot restore/ { r = NR } END { exit !(n && r && n < r) }' "$WRDIR/log"
+check "restore: ...and is not started by box: Incus does that (#349)" 1 "" grep '^start ' "$WRDIR/log"
+check "restore: the one after a cut starts the box again (#349)" 0 "ran before a restore that was cut off, so it is started" again FAKE_STATE=STOPPED FAKE_NOTE="2026/12/29 04:31 UTC"
+check "restore: ...really (#349)" 0 "start work" grep '^start ' "$WRDIR/log"
+check "restore: a box that was started since, and stopped, stays so (#349)" 0 "box: work is stopped. To start it: box start work" again FAKE_STATE=STOPPED FAKE_NOTE="2026/12/28 10:00 UTC"
+check "restore: ...really (#349)" 1 "" grep '^start ' "$WRDIR/log"
+check "restore: one that fails while the box runs on takes its note back (#349)" 1 "" again FAKE_RESTORE_RC=1
+check "restore: ...really (#349)" 0 "" grep -q '^config unset work user.box.restoring' "$WRDIR/log"
 rm -rf "$WRDIR"
 
 # --- a stop that the guest can hear, and nobody else's stdin (#338) -----------
@@ -3989,11 +4044,12 @@ case "$*" in
   "list "*"--columns s,user.box,user.box.id") echo "RUNNING,1," ;;
   "list "*"--columns t") echo "${FAKE_TYPE:-VIRTUAL-MACHINE}" ;;
   "list "*"--columns s") echo "${FAKE_STATE:-RUNNING}" ;;
-  "list "*"--columns nstS") printf 'one,RUNNING,VIRTUAL-MACHINE,0\ntwo,RUNNING,VIRTUAL-MACHINE,0\n' ;;
+  "list "*"--columns nstS,user.box.unfinished") printf 'one,RUNNING,VIRTUAL-MACHINE,0\ntwo,RUNNING,VIRTUAL-MACHINE,0\n' ;;
   "list "*volatile.uuid) echo "work,u1" ;;
   "exec "*"getent passwd"*) echo "ann:x:1000:1000::/home/ann:/bin/bash" ;;
   "exec "*"echo d; else echo f"*) echo f ;;
   "exec "*mktemp*) echo /root/.box-cp.x ;;
+  "exec "*"cloud-init status --wait"*) echo 0 ;;
 esac
 SHIM
 chmod +x "$HS/incus"
@@ -4254,7 +4310,7 @@ case "$*" in
   "config show "*/dead) echo "Error: no such snapshot" >&2; exit 1 ;;
   "config show "*/*) echo devices:; dev "${FAKE_SNAP:-}"; echo 'name: s' ;;
   "config show "*) printf 'config:\n  connect: no\ndevices:\n  other:\n    connect: tcp:x\n'; dev "${FAKE_HAS:-}"; echo 'name: work' ;;
-  "exec work -- sh -c "*) exit "${FAKE_TAKEN:-0}" ;;
+  "exec work -- sh -c "*) [ -n "${FAKE_TAKEN:-}" ] || echo free; exit "${FAKE_CUT_RC:-0}" ;;
   "list --all-projects "*) [ -z "${FAKE_LIST_FAILS:-}" ] || exit 1; printf 'idle,default,\n%s\n' "${FAKE_OTHERS:-}" ;;
   "--debug monitor "*) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
   "list "*"--columns s,user.box,user.box.id") echo RUNNING,1, ;;
@@ -4352,14 +4408,15 @@ check "exact_list: a name on a remote (#317)" 0 '[list][lab:][^work$][--format][
 rm -rf "$LODIR"
 
 # --- Incus 7: an export onto a file that is there needs Incus's --force (#317)
-EXDIR="$(mktemp -d)"
+EXDIR="$(mktemp -d)"; export EXDIR
 cat > "$EXDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
 case "$*" in
   "config get --expanded work user.box") echo 1 ;;
   "list "*) echo STOPPED ;;
   "export "*) if [ -e "$3" ] && [[ " $* " != *" --force "* ]]; then echo "Error: Target path \"$3\" already exists" >&2; exit 1; fi
-              echo new > "$3" ;;
+              if [ -n "${FAKE_HALF:-}" ]; then echo half > "$3"; : > "$EXDIR/half"; [ -z "${FAKE_HANGS:-}" ] || exec sleep 30; exit 1; fi
+              echo "$3 new" > "$EXDIR/target"; echo new > "$3" ;;
 esac
 SHIM
 chmod +x "$EXDIR/incus"; echo old > "$EXDIR/a.tar.gz"
@@ -4367,6 +4424,38 @@ exwork() { env PATH="$EXDIR:$PATH" "$BOX" export work "$@"; }
 check "export: a file that is there is refused (#317)" 1 "already exists" exwork "$EXDIR/a.tar.gz"
 check "export --force: replaces it (#317)" 0 "exported work" exwork "$EXDIR/a.tar.gz" --force
 check "export --force: ...really (#317)" 0 "new" cat "$EXDIR/a.tar.gz"
+# An export that fails, or is ended, halfway (#349).
+export FAKE_HALF=1; echo old > "$EXDIR/a.tar.gz"; chmod 600 "$EXDIR/a.tar.gz"
+check "export --force: one that breaks off is a failure (#349)" 1 "" exwork "$EXDIR/a.tar.gz" --force
+check "export --force: ...and the old file is whole (#349)" 0 "old" cat "$EXDIR/a.tar.gz"
+check "export: ...a new one does not get its name (#349)" 1 "" exwork "$EXDIR/b.tar.gz"
+ex_left() { find "$EXDIR" -name 'b.tar.gz*' -o -name '*.part.*' | grep .; }
+check "export: ...and leaves nothing (#349)" 1 "" ex_left
+ex_signal() {   # ex_signal <signal>: it comes when half of the file is there
+  local p rc=0; rm -f "$EXDIR/half"
+  setsid env --default-signal=INT FAKE_HANGS=1 PATH="$EXDIR:$PATH" "$BOX" export work "$EXDIR/a.tar.gz" --force </dev/null >/dev/null 2>&1 & p=$!
+  for _ in {1..100}; do [ ! -e "$EXDIR/half" ] || break; sleep 0.1; done
+  [ "$1" != KILL ] || cat "$EXDIR"/a.tar.gz.part.*/a.tar.gz
+  kill -s "$1" -- "-$p"; wait "$p" 2>/dev/null || rc=$?; cat "$EXDIR/a.tar.gz"; return "$rc"
+}
+check "export: ^C keeps the old file (#349)" 130 "old" ex_signal INT
+check "export: ...so does a lost connection (#349)" 129 "old" ex_signal HUP
+check "export: ...and both leave nothing (#349)" 1 "" ex_left
+check "export: kill -9 leaves a folder that says what it is (#349)" 137 "half" ex_signal KILL
+check "export: ...and the old file (#349)" 0 "old" cat "$EXDIR/a.tar.gz"
+rm -rf "$EXDIR"/*.part.*; unset FAKE_HALF
+ex_then() { env PATH="$EXDIR:$PATH" "$BOX" export work "$1" --force </dev/null >/dev/null 2>&1; "${@:2}"; }   # ex_then <file> <command...>
+check "export --force: the new file is as closed as the old one (#349)" 0 "600" ex_then "$EXDIR/a.tar.gz" stat -c %a "$EXDIR/a.tar.gz"
+ln -s a.tar.gz "$EXDIR/link"
+check "export --force: a symlink stays one (#349)" 0 "symbolic link" ex_then "$EXDIR/link" stat -c %F "$EXDIR/link"
+check "export --force: what is no file is written to as it is (#349)" 0 "/dev/null new" ex_then /dev/null cat "$EXDIR/target"
+# An Incus that takes the call and never answers (#349).
+printf '#!/bin/sh\ncase "$*" in *user.box.unfinished*|*"--format json") exec sleep 30 ;; "config get --expanded "*) echo 1 ;; esac\n' > "$EXDIR/incus"
+sed "s/bounded 30 incus list/bounded 1 incus list/; s|^\\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$EXDIR/box"; chmod +x "$EXDIR/box"
+for c in "list" "list --json" "info work" "info work --json" "start all" "down all"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "$c: ends when Incus hangs (#349)" 1 "the incus daemon is not answering" timeout -k 1 9 env PATH="$EXDIR:$PATH" "$EXDIR/box" $c
+done
 rm -rf "$EXDIR"
 
 # --- drill/parallel-new.sh: several at once, and all of them (#317) ---------
@@ -4652,7 +4741,7 @@ cat > "$MSHIM/incus" <<'SHIM'
 #   FAKE_BASE_IMAGE  what 'config get <i> volatile.base_image' resolves to;
 #                    empty = incus does not know it (the degraded mint)
 #   FAKE_CFG         a file of "<key> <value>" lines answering 'config get'
-#   FAKE_ROW         the csv row 'list --columns nstS' returns
+#   FAKE_ROW         the csv row 'list --columns nstS,user.box.unfinished' returns
 #   FAKE_TYPE        what 'list --columns t' returns — the instance type the
 #                    #171 disk refusal branches on; empty = incus did not say
 #   FAKE_SHOW        what 'config show <ref>' returns — the source's devices,
@@ -4704,16 +4793,20 @@ case "$*" in
   "config metadata show "*)    [ -z "${FAKE_IDSTATE:-}" ] || echo 'templates: {}' ;;
   "config metadata edit "*)    cat >/dev/null ;;   # unread, box's printf dies of SIGPIPE
   "config template create "*)  [ -z "${FAKE_IDSTATE:-}" ] || cat > "$FAKE_IDSTATE" ;;
+  # A wait that is cut off brings no word (#349): so the first FAKE_CUTS times.
+  "exec "*"cloud-init status --wait"*)
+    [ "$(grep -c 'cloud-init status --wait' "$FAKE_INCUS_LOG")" -le "${FAKE_CUTS:-0}" ] || echo "${FAKE_CLOUD_RC:-0}" ;;
+  "exec "*systemd-machine-id-setup*) [ -n "${FAKE_RESET_CUT:-}" ] || echo ok ;;
   "exec "*" /run/box-identity-not-booted")
     [ -z "${FAKE_ID_HANGS:-}" ] || /bin/sleep 6
-    [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] ;
+    [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] && echo ok ;
     exit ;;
   "config device list "*)
     [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
     printf '%s\n' "${FAKE_DEVICES-}" ;;
   "config device get "*) printf '%s\n' "${FAKE_ROOT_SIZE-}" ;;
   "config show "*)       printf '%s\n' "${FAKE_SHOW-}"; exit "${FAKE_SHOW_RC:-0}" ;;
-  *"--columns nstS") printf '%s\n' "${FAKE_ROW-}" ;;
+  *"--columns nstS,user.box.unfinished") printf '%s\n' "${FAKE_ROW-}" ;;
   "--debug monitor "*) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
   *"--columns s,user.box,user.box.id") echo RUNNING,1, ;;
   *"--columns t")    printf '%s\n' "${FAKE_TYPE-}" ;;
@@ -4762,7 +4855,7 @@ launchline() { grep -m1 '^incus launch ' "$1"; }
 # assertions (a key that must not be stamped) are a plain non-zero exit rather
 # than a nest of quoting.
 launch_has()  { launchline "$1" | grep -qE "$2"; }
-restamp_has() { grep -F 'config set' "$1" | grep -qE "$2"; }
+restamp_has() { grep '^incus copy ' "$1" | grep -qE "$2"; }
 
 # --- a launch that overruns its budget: whose instance is that? (#93, #307) --
 # The launch hangs. FAKE_THERE says what Incus has under the name by then: ours
@@ -4814,6 +4907,44 @@ check "mint: a fresh mint creates exactly one snapshot (#213)" 0 "1" \
   bash -c 'grep -c "^incus snapshot create " "$1"' _ "$MLOG"
 check "mint: that sole automatic snapshot is pristine (#213)" 0 "" \
   grep -qE '^incus snapshot create w1 pristine *$' "$MLOG"
+
+# --- cut off in the middle (#349) --------------------------------------------
+CUTLOG="$MWORK/cut.log"
+# shellcheck disable=SC2317  # check calls it
+order() {   # order <log> <ere>...: a line for each, in this order
+  local log="$1" at=0 n; shift
+  for p; do n="$(grep -nE -e "$p" "$log" | cut -d: -f1 | awk -v at="$at" '$1 > at { print; exit }')"; [ -n "$n" ] || { echo "missing: $p"; return 1; }; at="$n"; done
+}
+check "mint: the box is marked, and does not start with the host, from its first moment (#349)" 0 "" \
+  launch_has "$MLOG" ' --config user\.box\.unfinished=new --config boot\.autostart=false'
+check "mint: ...until cloud-init is done, and before the snapshot, which would bring the mark back (#349)" 0 "" \
+  order "$MLOG" 'cloud-init status --wait' '^incus config set w1 user\.box\.unfinished= boot\.autostart= $' '^incus snapshot create w1 pristine'
+mint_starts() { mintbox "$CUTLOG" new --name w1 --container --autostart >/dev/null; order "$CUTLOG" 'config set w1 user\.box\.unfinished= boot\.autostart=true $' '^incus snapshot create'; }
+check "mint: --autostart comes then (#349)" 0 "" mint_starts
+mint_cut() { FAKE_CUTS=1 mintbox "$CUTLOG" new --name w1 --container; }
+check "mint: a wait for cloud-init that is cut off is no success, and is made again (#349)" 0 "was cut off, as when Incus restarts. Asking again" mint_cut
+check "mint: ...and the box is handed over only then (#349)" 0 "" \
+  order "$CUTLOG" 'cloud-init status --wait' 'cloud-init status --wait' 'user\.box\.unfinished= ' '^incus snapshot create'
+mkdir "$MWORK/quick"
+# shellcheck disable=SC2016  # bin/box's
+sed 's/ events_open 15 || next_event "$instance" 30/ :/; '"s|^\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|; s|\$root/seed|$ROOT/seed|" "$BOX" > "$MWORK/quick/box"; chmod +x "$MWORK/quick/box"
+mint_mute() { FAKE_CUTS=99 BOX="$MWORK/quick/box" mintbox "$CUTLOG" new --name w1 --container; }
+check "mint: one that never brings an answer ends, and says that (#349)" 1 "could not see whether cloud-init is done in w1, so refusing to hand it over. Remove it: box rm w1" mint_mute
+check "mint: ...with no snapshot, and the mark stays (#349)" 1 "" grep -E 'snapshot create|unfinished= ' "$CUTLOG"
+mint_fails() { FAKE_CLOUD_RC=1 mintbox "$CUTLOG" new --name w1 --container; }
+check "mint: a cloud-init that failed is that, and not a cut (#349)" 1 "cloud-init FAILED in w1" mint_fails
+check "mint: ...it is asked once (#349)" 0 "1" grep -c 'cloud-init status --wait' "$CUTLOG"
+check "mint: ...with no snapshot, and the mark stays (#349)" 1 "" grep -E 'snapshot create|unfinished= ' "$CUTLOG"
+echo 'user.box.unfinished clone' > "$MWORK/taken.cfg"
+mkdir "$MWORK/taken"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\ncase "$1" in copy|launch) echo "Error: Instance already exists" >&2; exit 1 ;; esac\nexec "%s/incus" "$@"\n' "$MSHIM" > "$MWORK/taken/incus"; chmod +x "$MWORK/taken/incus"
+# shellcheck disable=SC2317  # check calls it
+cut_taken() { FAKE_CFG="$MWORK/taken.cfg" SHIM_PREFIX="$MWORK/taken" mintbox "$CUTLOG" new --name w1 "$@"; }
+check "mint: a name that such a box has is said to be that (#349)" 1 "w1 is not finished: 'box new' is still making it, or was ended too early. If it was, remove it: box rm w1" cut_taken --container
+mint_from() { cut_taken --from work; }
+check "clone: a source that is not finished is refused (#349)" 1 "work is not finished" mint_from
+check "clone: ...before the copy (#349)" 1 "" grep '^incus copy' "$CUTLOG"
 
 PRISTINE_OFF_LOG="$MWORK/pristine-off.log"
 BOX_SNAPSHOT_PRISTINE=0 \
@@ -4875,7 +5006,7 @@ check "mint: ...and nothing was launched" 1 "" grep -q 'incus launch' "$RVLOG"
 STAGINGLOG="$MWORK/staging.log"
 mintbox "$STAGINGLOG" new --name staging --size medium --autostart --require-vm >/dev/null 2>&1
 check "mint staging: --autostart stamps the server autostart demand (#68, #288)" 0 "" \
-  launch_has "$STAGINGLOG" 'boot\.autostart=true'
+  grep -qE '^incus config set staging .*boot\.autostart=true' "$STAGINGLOG"
 check "mint staging: --require-vm launches as a VM (#68, #288)" 0 "" \
   launch_has "$STAGINGLOG" ' --vm '
 check "mint staging: --size medium keeps its 60GiB VM root device (#68, #288)" 0 "" \
@@ -5025,8 +5156,8 @@ check "mint: ...and it is a SECOND call, not something the launch could know" 1 
   launch_has "$MLOG" 'image\.fingerprint'
 # shellcheck disable=SC2016  # expands in the child shell
 check "mint: the stream of events is closed while cloud-init runs (#339)" 0 "" bash -c '
-  c="$(grep -nxE " +events_close .*" "$1" | cut -d: -f1)"; w="$(grep -n "cloud-init status --wait </dev/null" "$1" | cut -d: -f1)"
-  [ -n "$c" ] && [ "$c" -lt "$w" ] && [ "$w" -lt $((c + 20)) ]' _ "$BOX"
+  c="$(grep -nxE " +events_close .*" "$1" | cut -d: -f1)"; w="$(grep -n "cloud-init status --wait >&2" "$1" | cut -d: -f1)"
+  for c in $c; do [ "$c" -ge "$w" ] || [ "$w" -ge $((c + 40)) ] || exit 0; done; exit 1' _ "$BOX"
 # The load-bearing half of that design: a box that exists and boots must never
 # be failed over a provenance field. With no fingerprint to be had, the mint
 # still succeeds and the alias stands alone as the honest partial answer.
@@ -5137,9 +5268,9 @@ on_group() {   # on_group <signal> <the call that hangs> <args of new...>
 if command -v script >/dev/null 2>&1 && script --version 2>/dev/null | grep -q util-linux; then
   check "^C ends box new and the launch (#307)" 0 "exit 130, left 0" on_pty launch --container
   check "^C ...a start (#307)" 0 "exit 130, left 0" on_pty "start w2" --from work/authed
-  check "^C ...a call whose failure box would shrug off (#307)" 0 "exit 130, left 0" on_pty "config unset w2" --from work/authed
+  check "^C ...a call whose failure box would shrug off (#307)" 0 "exit 130, left 0" on_pty "exec w2 -- sh -c PYTHONUNBUFFERED=1" --container
   cc_own() { FAKE_OWN=1 on_pty "$@"; }
-  check "^C ...also where the client takes it for itself (#307)" 0 "exit 130, left 0" cc_own "config unset w2" --from work/authed
+  check "^C ...also where the client takes it for itself (#307)" 0 "exit 130, left 0" cc_own "exec w2 -- sh -c PYTHONUNBUFFERED=1" --container
 fi
 check "INT to the group ends box new and its call (#307)" 0 "exit 130, left 0" on_group INT "start w2" --from work/authed
 check "TERM ...too (#307)" 0 "exit 143, left 0" on_group TERM "start w2" --from work/authed
@@ -5154,7 +5285,7 @@ unlimited() {
        on && !/^ *#/ && !/(echo|die|agent_forensics) .*incus/ && /(^|[ (])incus [a-z]/ && !/bounded [^ ]+ incus / { sub(/^ +/, ""); print }' "$BOX"
 }
 unlimited_count() { unlimited | wc -l; }
-limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |incus import |if ! incus exec .*cloud-init status --wait)'; }
+limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |incus import |\{ said="\$\(incus exec .*cloud-init status --wait )'; }
 check "new, import: every other call on the way to the handover has a limit (#307)" 1 "" limits_missing
 check "new, import: ...and those four are the ones the source has (#307)" 0 "4" unlimited_count
 # A fixed address stays with the source (#311).
@@ -5190,7 +5321,7 @@ case "${a/lab:/}" in
   "list ^w5$ "*"--columns s") if up; then echo RUNNING; else echo STOPPED; fi; exit ;;
   "list ^w5$ "*"--columns s,user"*) if up; then echo RUNNING,1,; else echo STOPPED,1,; fi; exit ;;
   "file pull w5/etc/passwd "*) up; exit ;;
-  "exec w5 -- env "*" cloud-init "*) [ -z "${FAKE_CLOUD_FAILS:-}" ] || exit 1 ;;
+  "exec w5 -- "*"cloud-init status --wait"*) echo "${FAKE_CLOUD_RC:-0}"; exit ;;
   "exec w5 -- sh -c "*nocloud-net*)
     printf 'seed looked for\n' >> "$FAKE_INCUS_LOG"
     [ "$(grep -c '^seed looked for' "$FAKE_INCUS_LOG")" -gt "${FAKE_MUTE:-0}" ] || exit 1
@@ -5233,7 +5364,7 @@ check "clone --remote: the hint to wait names the remote (#311)" 0 "box wait-rea
 check "clone --remote: ...so does the one to clone the snapshot (#311)" 0 "box new --name <new> --from w5/pristine --remote lab" lost_far w5
 check "clone --remote: ...and the one to remove a box that is refused (#307)" 1 "(box rm w5 --remote lab)" lost_far work
 mint_far() { lost 1 w5 --container --remote lab; }
-mint_far_fails() { FAKE_CLOUD_FAILS=1 mint_far; }
+mint_far_fails() { FAKE_CLOUD_RC=1 mint_far; }
 check "mint --remote: so does the hint to enter it" 0 "box shell w5 --remote lab" mint_far
 check "mint --remote: ...the one to restore it" 0 "box restore w5 pristine --remote lab" mint_far
 check "mint --remote: ...the one to look at it when it is incomplete" 1 "box incus w5 --remote lab -- exec {}" mint_far_fails
@@ -5265,34 +5396,20 @@ check "clone: does NOT re-stamp the image — the disk really came from it (#103
 # operator, and a clone refuses --vm/--container, so nobody was asked anything
 # here. It is CLEARED — there is no true value to give it.
 check "clone: clears the inherited mode.asked — nobody asked THIS box (#103)" 0 "" \
-  grep -qF 'config unset w2 user.box.mode.asked' "$CLONELOG"
-check "clone: ...and does not re-stamp it with a fabricated answer (#103)" 1 "" \
-  restamp_has "$CLONELOG" 'user\.box\.mode\.asked'
-# Cleared, never set-to-empty: an empty value is still a key on the instance.
-check "clone: clears it rather than setting it empty (#103)" 1 "" \
-  grep -qE 'config set .*user\.box\.mode\.asked=($|[[:space:]])' "$CLONELOG"
-# Order: the re-stamp lands on the copied instance BEFORE it is started, so a
-# clone is never observable wearing its source's provenance. Fail-closed — an
-# absent line makes the arithmetic fail, not pass.
-restamp_precedes_start() {
-  local set start
-  set="$(grep -n 'config set .* user.box.origin=clone' "$1" | head -1 | cut -d: -f1)"
-  start="$(grep -n '^incus start ' "$1" | head -1 | cut -d: -f1)"
-  [ -n "$set" ] && [ -n "$start" ] && [ "$set" -lt "$start" ]
-}
-check "clone: the re-stamp precedes the start (#103)" 0 "" \
-  restamp_precedes_start "$CLONELOG"
-# The clear rides the same rule for the same reason: a clone must never be
-# observable — not for one moment, not to 'box info' — wearing an 'asked' its
-# operator never gave. Fail-closed the same way.
-clear_precedes_start() {
-  local unset_ln start
-  unset_ln="$(grep -n 'config unset .* user.box.mode.asked' "$1" | head -1 | cut -d: -f1)"
-  start="$(grep -n '^incus start ' "$1" | head -1 | cut -d: -f1)"
-  [ -n "$unset_ln" ] && [ -n "$start" ] && [ "$unset_ln" -lt "$start" ]
-}
-check "clone: the mode.asked clear precedes the start too (#103)" 0 "" \
-  clear_precedes_start "$CLONELOG"
+  restamp_has "$CLONELOG" ' -c user\.box\.mode\.asked= '
+# In the copy itself: a clone is never observable, however box ends, wearing its
+# source's provenance (#103, #349).
+check "clone: ...and nothing of the stamp comes after the copy (#349)" 1 "" \
+  grep -E 'config (set|unset) .*user\.box\.(id|origin|created|version|mode)' "$CLONELOG"
+
+check "clone: is marked, and does not start with the host, in the copy itself (#349)" 0 "" \
+  restamp_has "$CLONELOG" ' -c user\.box\.unfinished=clone -c boot\.autostart=false '
+clone_starts() { FAKE_CFG="$MWORK/starts.cfg" mintbox "$CUTLOG" new --name w2 --from work/authed >/dev/null; order "$CUTLOG" '^incus copy ' '^incus start w2' 'config set w2 user\.box\.unfinished= boot\.autostart=true '; }
+echo 'boot.autostart true' > "$MWORK/starts.cfg"
+check "clone: at the end it takes that from its source, and the mark goes (#349)" 0 "" clone_starts
+clone_unreset() { FAKE_RESET_CUT=1 FAKE_OLD_ID=1 mintbox "$CUTLOG" new --name w2 --from work/authed; }
+check "clone: a new identity that the guest did not confirm is none (#349)" 1 "could not reset the clone's machine-id" clone_unreset
+check "clone: ...the mark stays (#349)" 1 "" grep 'unfinished= ' "$CUTLOG"
 
 # The identity is the sharpest case of the sharpest edge (#181). Every OTHER
 # inherited key is either lineage that stays true or a fact box re-stamps;
@@ -5300,18 +5417,13 @@ check "clone: the mode.asked clear precedes the start too (#103)" 0 "" \
 # trusts the id to mean one box.
 check "clone: re-stamps a fresh id — a clone is a different box (#181)" 0 "" \
   restamp_has "$CLONELOG" 'user\.box\.id=[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
-restamp_id() { grep -F 'config set' "$1" | grep -oE 'user\.box\.id=[0-9a-f-]+' | head -1 | cut -d= -f2; }
+restamp_id() { grep '^incus copy ' "$1" | grep -oE 'user\.box\.id=[0-9a-f-]+' | head -1 | cut -d= -f2; }
 clone_id_is_its_own() {
   local c m; c="$(restamp_id "$CLONELOG")"; m="$(stamped_id "$MLOG")"
   [ -n "$c" ] && [ "$c" != "$m" ]
 }
 check "clone: ...and not a constant this build hands every box (#181)" 0 "" \
   clone_id_is_its_own
-# It rides the SAME 'config set' as origin=clone, so the ordering assertion
-# above covers it: the clone is never observable, not for a moment, wearing
-# its source's identity.
-check "clone: the id lands on the same pre-start re-stamp as the origin (#181)" 0 "" \
-  restamp_precedes_start "$CLONELOG"
 # The degraded clone is the one case where doing nothing is wrong. No id can be
 # drawn, and 'incus copy' has already carried the source's in — so it is UNSET,
 # the same call mode.asked gets, for a stronger reason: a false identity is
@@ -5321,26 +5433,10 @@ NOIDCLONE="$MWORK/noid-clone.log"
 check "clone: a host with no UUID source still clones (#181)" 0 "cloned" \
   mintbox "$NOIDCLONE" new --name w8 --from work/authed
 check "clone: ...and UNSETS the id it inherited from the source (#181)" 0 "" \
-  grep -qF 'config unset w8 user.box.id' "$NOIDCLONE"
-check "clone: ...rather than letting it claim to BE its source (#181)" 1 "" \
-  restamp_has "$NOIDCLONE" 'user\.box\.id'
+  restamp_has "$NOIDCLONE" ' -c user\.box\.id= '
 check "clone: ...and says out loud that this clone has no stable id (#181)" 0 "no stable id" \
   mintbox "$NOIDCLONE" new --name w8 --from work/authed
-# Before the start, like every other identity write on this path. Fail-closed:
-# an absent line makes the arithmetic fail, not pass.
-id_unset_precedes_start() {
-  local u s
-  u="$(grep -n 'config unset .* user.box.id' "$1" | head -1 | cut -d: -f1)"
-  s="$(grep -n '^incus start ' "$1" | head -1 | cut -d: -f1)"
-  [ -n "$u" ] && [ -n "$s" ] && [ "$u" -lt "$s" ]
-}
-check "clone: the inherited-id clear precedes the start (#181)" 0 "" \
-  id_unset_precedes_start "$NOIDCLONE"
 unset SHIM_PREFIX
-# ...and the ordinary clone does NOT unset it: it was re-stamped, and an unset
-# landing after the set would leave the clone with no identity at all.
-check "clone: an ordinary clone never unsets the id it just re-stamped (#181)" 1 "" \
-  grep -qE 'config unset .* user\.box\.id' "$CLONELOG"
 
 # --- a clone's SIZING: the flags that ride the copy, and the silent case ----
 # Two halves of one defect (#171). The flags were refused on --from on #57's
@@ -5403,7 +5499,7 @@ check "clone sizing: the root size rides it as a DEVICE override (#171 D1)" \
 check "clone sizing: ...in ONE copy call, not a copy and a fix-up (#171 D1)" 0 "1" \
   bash -c 'grep -c "^incus copy " "$1"' _ "$SIZELOG"
 check "clone sizing: ...and nothing resizes it afterwards (#57, #171 D1)" 1 "" \
-  restamp_has "$SIZELOG" 'limits\.'
+  grep -qE '^incus config (device )?set w[0-9]* .*(limits\.|size)' "$SIZELOG"
 # -s beside -d root,size= silently DROPS the sizing: applyStoragePool's
 # fallback rebuilds the root device as {type, path, pool} and discards the
 # size. box passes no pool flag today and this is what stops one arriving.
@@ -5428,7 +5524,7 @@ check "clone sizing: a flagless clone passes no sizes at all (#171 D1)" 1 "" \
   bash -c 'grep -m1 "^incus copy " "$1" | grep -qE " (-c limits|-d )"' _ "$CLONELOG"
 # The clone's own seed (#320): on the copy, so the first start has it. The log has
 # spaces for its line ends.
-clone_seed() { copyline "$1" | sed 's/.*cloud-init\.user-data=//; s/ *$//'; }
+clone_seed() { copyline "$1" | sed 's/.*cloud-init\.user-data=//; s/ -c .*//; s/ *$//'; }
 check "clone: gets a seed that only says that there are no users (#320)" 0 "" \
   test "$(clone_seed "$CLONELOG")" = '#cloud-config users: []'
 check "clone: ...also with the size flags (#320)" 0 "" \
@@ -5696,7 +5792,7 @@ check "clone paths: the snapshot path stamps the snapshot it used (#266)" 0 "" \
   restamp_has "$SNAPCLONE" 'user\.box\.origin\.from=work/authed'
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
 check "clone paths: the instance path stamps the instance, with no '/' (#266)" 0 "" \
-  bash -c 'grep -F "config set" "$1" | grep -qE "user\.box\.origin\.from=work([[:space:]]|$)"' _ "$INSTCLONE"
+  bash -c 'grep "^incus copy " "$1" | grep -qE "user\.box\.origin\.from=work([[:space:]]|$)"' _ "$INSTCLONE"
 # Both paths reach the same 'incus start' and the same wait — the boundary the
 # drill lost both clones at. If one path ever stops passing through it, the
 # forensics this issue bought stop covering half the surface they were built for.
@@ -6391,6 +6487,7 @@ case "$*" in
     [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
     printf '%s\n' "${FAKE_DEVICES-}" ;;
   "project get-current") echo "${FAKE_PROJECT:-default}" ;;
+  "exec "*systemd-machine-id-setup*) [ -n "${FAKE_RESET_CUT:-}" ] || echo ok ;;
   # Nothing exists under that name: the collision guard passes. The same call
   # enumerates volatile hwaddrs later, where an empty answer is also correct.
   "config show "*)
@@ -6570,6 +6667,26 @@ check "import: ...with the box version that made it (#131)" 0 "" \
 check "import: counts the trip — the first one is 1 (#131)" 0 "" \
   import_set "$ILOG" 'user\.box\.imported\.count=1'
 
+# --- cut off in the middle (#349) --------------------------------------------
+check "import: the call that makes the box marks it, and it does not start with the host (#349)" 0 "" \
+  grep -qE '^incus import .* work -c user\.box=1 -c user\.box\.unfinished=import -c boot\.autostart=false *$' "$ILOG"
+check "import: ...until it is checked and has its own identity (#349)" 0 "" \
+  awk '/^incus query .1.0.instances.work/ { q = NR } /^incus exec work .*machine-id-setup/ { m = NR } /config set work user.box.unfinished= boot.autostart= / { f = NR } END { exit !(q && m && f && q < m && m < f) }' "$ILOG"
+import_starts() {   # import_starts <line of the box> <line of its snapshot>
+  local d="$IWORK/starts"; mkdir -p "$d/backup"
+  write_import_index "$d/all" container box-profile
+  { sed "/^      image.os/i\\      $1" "$d/all" | sed "/^    profiles:/i\\    expanded_config:\n      $2"; printf '  snapshots:\n  - name: s\n    config:\n      %s\n' "$2"; } > "$d/backup/index.yaml"
+  tar -czf "$d/a.tar.gz" -C "$d" backup/index.yaml; : > "$d/log"
+  env FAKE_INCUS_LOG="$d/log" PATH="$ISHIM:$PATH" "$BOX" import "$d/a.tar.gz" </dev/null >/dev/null 2>&1
+  grep -o 'unfinished= .*' "$d/log"
+}
+check "import: what the file says about autostart comes then (#349)" 0 "boot.autostart=true" import_starts 'boot.autostart: "true"' 'boot.autostart: "false"'
+import_quiet() { echo "[$(import_starts 'limits.memory: 1GiB' 'boot.autostart: "true"')]"; }
+check "import: ...of the box, not of a snapshot or a profile (#349)" 0 "[unfinished= boot.autostart= ]" import_quiet
+import_unreset() { FAKE_RESET_CUT=1 importbox "$IWORK/unreset.log" "$MINTED_ART"; }
+check "import: a new identity that the guest did not confirm is none (#349)" 1 "could not reset" import_unreset
+check "import: ...the mark stays (#349)" 1 "" grep 'unfinished= ' "$IWORK/unreset.log"
+
 # --- the absence assertions: this is the whole point of the issue -----------
 # 'origin=import' is the road not taken. 'origin' says how the instance came
 # into BEING — mint or clone — and the import is a third, orthogonal fact.
@@ -6739,7 +6856,7 @@ LLOG="$IWORK/stampless-import.log"
 check "import: an artifact with NO stamp imports cleanly (#131)" 0 "imported work" \
   importbox "$LLOG" /dev/null
 check "import: ...it still gets the boundary tag (importing is minting) (#131)" 0 "" \
-  grep -qF 'config set work user.box=1' "$LLOG"
+  grep -qE '^incus import .* -c user\.box=1 ' "$LLOG"
 check "import: ...and the import record (#131)" 0 "" \
   import_set "$LLOG" 'user\.box\.imported\.last='
 check "import: ...but NO invented mint time (#131)" 1 "" \
@@ -7213,14 +7330,14 @@ check "import: ...nor one that Incus refused" 1 "0" incus_refuses
 # the client was killed while Incus still unpacks.
 import_left() { FAKE_IMPORT_ENDS="$1" FAKE_LEFT="$2" FAKE_LIST_DEAD="${3:-}" importbox "$CLOG" ""; }
 check "import: a failed one that left a 'work' says so" 1 "ended before 'work' was checked" import_left 1 work
-check "import: ...and to look whose it is before it is removed" 1 "somebody else's: incus config show work" import_left 1 work
+check "import: ...and how to see whether it is this one, before it is removed" 1 "If 'box list' says that work is not finished, remove it: box rm work" import_left 1 work
 check "import: ...so does one where Incus does not answer" 1 "ended before 'work' was checked" import_left 1 "" 1
 check "import: ...and one whose client was killed" 1 "ended before 'work' was checked" import_left 137 ""
 check "import: --force does not skip this" 1 "config raw.lxc" forced
 escapes() { printf 'user.box.origin mint\033]0;x\007\n' > "$IWORK/esc.cfg"; box_cfg_of "$IWORK/esc.cfg"; }
-box_cfg_of() { (eval "$(sed -n '/^strip_ansi()/,/^}/p;/^box_cfg()/p' "$BOX")"; FAKE_INCUS_LOG=/dev/null FAKE_CFG="$1" PATH="$ISHIM:$PATH" box_cfg work user.box.origin | od -An -c); }
+box_cfg_of() { (eval "$(sed -n '/^strip_ansi()/,/^}/p;/^box_cfg()/p;/^bounded()/,/^}/p' "$BOX")"; FAKE_INCUS_LOG=/dev/null FAKE_CFG="$1" PATH="$ISHIM:$PATH" box_cfg work user.box.origin | od -An -c); }
 # shellcheck disable=SC2016  # $1 expands in the child shell
-check "info: a value from a file is shown without control characters" 1 "" bash -c 'grep -q "033" <<<"$1"' _ "$(escapes)"
+check "info: a value from a file is shown without control characters" 0 "" bash -c 'grep -q "m   i   n   t" <<<"$1" && ! grep -q "033" <<<"$1"' _ "$(escapes)"
 rm -rf "$ISHIM" "$IWORK"
 
 rm -rf "$MSHIM" "$MWORK"
@@ -12164,7 +12281,7 @@ case "${1:-}" in
         done ;;
       *user.box=1*)
         for b in ${FAKE_BOXES:-}; do
-          printf '%s,%s,CONTAINER,0\n' "$b" "$(state_of "$b")"
+          printf '%s,%s,CONTAINER,0,%s\n' "$b" "$(state_of "$b")" "$([ "$b" != "${FAKE_CUT:-}" ] || echo new)"
         done ;;
     esac
     exit 0 ;;
@@ -12178,6 +12295,7 @@ case "${1:-}" in
       shift 2; [ "${1:-}" != --expanded ] || shift
       for b in ${FAKE_BOXES:-}; do
         if [ "$b" = "${1:-}" ] && [ "${2:-}" = user.box ]; then echo 1; exit 0; fi
+        if [ "$b" = "${FAKE_CUT:-}" ] && [ "$b" = "${1:-}" ] && [ "${2:-}" = user.box.unfinished ]; then echo new; exit 0; fi
       done
     fi
     exit 0 ;;
@@ -12261,6 +12379,23 @@ newname_precedes_resolve() {
   r="$(grep -n 'fleet.*inst=.*resolve_box' "$ROOT/bin/box" | head -1 | cut -d: -f1)"
   [ -n "$g" ] && [ -n "$r" ] && [ "$g" -lt "$r" ]
 }
+
+# --- a box that is not finished (#349), and one in state ERROR ---------------
+cutbox() { env FAKE_CUT=two FAKE_INCUS_LOG="$FLOG" FAKE_BOXES="one two" FAKE_STATES="one=STOPPED two=STOPPED" PATH="$FSHIM:$PATH" "$BOX" "$@" </dev/null 2>&1; }
+check "list: a box that is not finished is named, with the way out (#349)" 0 "two is not finished: 'box new' is still making it, or was ended too early. If it was, remove it: box rm two" cutbox list
+check "list: ...beside the table, which stays as it was (#349)" 0 "two   STOPPED  CT    0" cutbox list
+check "info: ...there too (#349)" 0 "UNFINISHED two is not finished" cutbox info two
+: > "$FLOG"
+check "start all: it is left out, and that is no failure (#349)" 0 "left out: two is not finished" cutbox start all --no-wait
+check "start all: ...the other is started (#349)" 0 "1" acted_on one
+check "start all: ...and it is not (#349)" 1 "0" acted_on two
+for c in down restart; do
+  check "$c: a VM in state ERROR, and the way out of it (#349)" 1 "box incus work -- resume {}" mixedbox "work=ERROR" "work" "work" $c work
+  check "$c all: ...there too (#349)" 1 "box incus work -- resume {}" mixedbox "work=ERROR" "work" "work" $c all
+done
+check "down: ...or without its plug (#349)" 1 "box down work --force" mixedbox "work=ERROR" "work" "work" down work
+down_quiet() { fleetbox work work down work | grep resume; }
+check "down: another failure has nothing about that (#349)" 1 "" down_quiet
 
 # --- D1: restart is one incus call, not down-then-start ---------------------
 check "restart: one box restarts" 0 "restarted work" \
@@ -13339,7 +13474,8 @@ case "$*" in
   "list "*"-c s"*|"list "*"columns s"*) echo "${DISK_STATE:-RUNNING}" | tr a-z A-Z; exit ;;
   "list "*"-c n"*|"list "*"columns n"*) for b in ${DISK_BOXES:-}; do echo "${b%%=*}"; done; exit ;;
   "list "*"-c t"*|"list "*"columns t"*) echo CONTAINER; exit ;;
-  "start "*) [ -z "${DK_START_FAIL:-}" ] || { echo "Error: no" >&2; exit 1; } ;;
+  "start "*) [ -z "${DK_GONE:-}" ] || ln -sfn two "$DK/run"
+             [ -z "${DK_START_FAIL:-}" ] || { echo "Error: no" >&2; exit 1; } ;;
   "config device add"*) [ -z "${DK_ADD_FAIL:-}" ] || { echo "$*" >> "$DK/log"; echo "Error: no" >&2; exit 1; } ;;
   "config "*" get "*|"config get "*|"list "*|"info "*|"storage show "*|"storage list"*|"profile show "*|"network show "*|"snapshot list"*|"exec "*) exit 0 ;;
 esac
@@ -13456,11 +13592,18 @@ dk_refuses "export: a box with an extra disk" 1 "First: box disk take data" DISK
 check "rm: names the extra disks that are left (#340)" 0 "with nobody now, and keep their data: data" dk DISK_VOLS="default/data=7=work" -- rm work --force
 
 # --- the warning ---
-check "warning: from 85% on (#340)" 0 "box: warning: pool default is getting full: 85.0 GiB of 100.0 GiB used" dk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20 web=30=60" -- start work --no-wait
+check "warning: from 85% on (#340)" 0 "box: warning: pool default is getting full: 85.0 GiB of 100.0 GiB used" dk DISK_STATE=Stopped DISK_POOLS="default=100=85" DISK_BOXES="work=20=20 web=30=60" -- start work --no-wait
 check "warning: ...the command has done its work (#340)" 0 "start work" dk_did
 no_warning() { ! grep "warning" <<<"$(dk "$@")"; }
 check "warning: not below (#340)" 0 "" no_warning DISK_POOLS="default=100=84" DISK_BOXES="work=20=20 web=30=60" -- start work --no-wait
+dk_no_hint() {
+  local o rc=0
+  sed "s|^INCUS_RUN=.*|INCUS_RUN=$DK/run|; s|^\\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$DK/gone"; chmod +x "$DK/gone"; ln -sfn one "$DK/run"
+  o="$(BOX="$DK/gone" dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL=1 DK_GONE=1 -- start work --no-wait)" || rc=$?
+  echo "$rc $o"; [ "$rc" -eq 1 ] && [[ "$o" != *"may be full"* ]]
+}
 check "start: a container that is full does not start, and box says why (#340)" 1 "the disk of work may be full" dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL=1 -- start work --no-wait
+check "start: ...but not when it was Incus that went away (#349)" 0 "Error: no" dk_no_hint
 # shellcheck disable=SC2016  # bin/box's
 sed 's/rest=$((30 - /rest=$((1 - /; '"s|^\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$DK/box"; chmod +x "$DK/box"
 dk_error() { BOX="$DK/box" dk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20 web=30=60" DISK_STATE="ERROR,1," -- start work; }
@@ -14008,6 +14151,7 @@ case "$*" in
     ! closed || no_gpu "profile update" "$5" "profile \"$4\""
     n="$R${own:+/proj/$own}/profiles/$4"; mkdir -p "$n"; t="$6"; n="$n/$5"; shift 6; { printf '%s\n' "$@"; echo "type=$t"; } | sort > "$n" ;;
   "rename "*) stopped "$2"; mv "$I/$2" "$I/$3" ;;
+  "export "*) : > "$3" ;;
   "config device add "*)
     [ -e "$I/$4" ] || { echo "Error: Instance not found" >&2; exit 1; }
     [ ! -e "$I/$4/devices/$5" ] || { echo "Error: The device already exists" >&2; exit 1; }

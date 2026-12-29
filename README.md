@@ -619,6 +619,12 @@ exported from, unless you restore a snapshot that came with it. Import also
 refuses a name any existing instance already holds.
 `--instance-only` exports the live state without the snapshots.
 
+An export is written in a folder `<file>.part.XXXXXXXX` beside the file and takes its
+name only when it is whole, so `--force` needs room for the old file and the new one. A
+box that `box import` or `box new` did not finish, because it was killed say, is marked:
+`box list` names it, it does not start with the host, `box start` refuses it, and
+`box rm` removes it ([#349](https://github.com/heavy-duty/box/issues/349)).
+
 **What an import trusts.** Before the first start, box checks what the file
 configures on the host's side, in the box and in each of its snapshots. Only
 what box writes itself and what Incus stamps may be there. A shared host folder,
@@ -892,7 +898,7 @@ wrong. `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed
 for 30 seconds, and so do `box start`, `restart` and `restore`, which wait up to 300
 seconds for a box that they started (`--no-wait`: not at all); `setup-host` and `install.sh` use `3` for a host that is not ready yet;
 `uninstall --everything` uses `3` for something in Incus that box did not make.
-`box exec` and `box shell` give the command's own status, or `119` when Incus stopped
+`box exec`, `box shell` and `box checkup` give the command's own status, or `119` when Incus stopped
 or restarted meanwhile: then nobody knows how the command ended, and it may still be
 running in the box. A command that ends in the same moment gives `119` too. Not seen
 is an admin who ends the session with `incus operation delete` or
@@ -913,7 +919,8 @@ carrying the word.
 
 A fleet is usually mixed, so a box already in the state you asked for counts
 as a success: `box down all` reports the ones that were already down and
-`box restart all` starts a stopped box instead of erroring on it. That keeps
+`box restart all` starts a stopped box instead of erroring on it. `box start <box>` of
+one that runs is a success too. That keeps
 the exit status meaningful — non-zero means something went wrong, not that a
 box had nothing to do.
 
