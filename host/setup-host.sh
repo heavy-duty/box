@@ -34,6 +34,20 @@ no_uninstall
 [ -n "${BOX_LOCKED:-}" ] || BOX_LOCKED=1 exec flock -o "${BOX_RUN:-/run}/box-setup.lock" bash "$self" "$@"
 # This host's Incus, in its default project, whatever the client has saved (#312).
 export INCUS_PROJECT=default INCUS_REMOTE=local
+# Never for ever: the next setup, grant and uninstall wait for this one's lock (#359). No
+# answer is not a "no" either, so it ends the run, or the $(…) it stands in.
+exec {say}>&2
+incus() {
+  local rc=0 limit=120
+  [ "$1" != admin ] || limit=900   # it may format a disk
+  timeout --foreground -k 5 "$limit" incus "$@" || rc=$?
+  case "$rc" in 124|137)
+    echo "ERROR: Incus did not answer 'incus $1 ${2:-}' in $limit seconds." >&"$say"
+    echo "       If this ends here, see: sudo journalctl -u incus -n 50 ; then: box setup-host" >&"$say"
+    exit 1 ;;
+  esac
+  return "$rc"
+}
 
 # --- The subnet: never build on one something already owns ------------------
 # (#80.) The stack's subnet was hardcoded, and running setup-host INSIDE a box
@@ -734,8 +748,7 @@ fi
 # of its own for that. BOX_DNS="ip ip…" names others, and a later run without it keeps
 # what is there, as with the subnet and the pool (#355).
 if [ "${#dns[@]}" -eq 0 ] && incus network show boxnet >/dev/null 2>&1; then
-  # dnsmasq allows spaces around the '=', and a comment behind the value.
-  have="$(incus network get boxnet raw.dnsmasq | sed -nE 's/^[[:space:]]*server[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1/p')"
+  have="$(incus network get boxnet raw.dnsmasq | dns_servers)"
   mapfile -t dns < <(printf '%s' "$have")
   have="${dns[*]}"
   case "$have" in ""|"1.1.1.1 8.8.8.8") ;; *) echo "boxnet: keeps its DNS servers: $have (the defaults: BOX_DNS=\"1.1.1.1 8.8.8.8\" box setup-host)" ;; esac

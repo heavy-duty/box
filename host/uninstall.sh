@@ -601,7 +601,7 @@ revoke_users() {
       [ -z "$units" ] || { echo "stopping ${units//$'\n'/ }"; systemctl stop $units; }
     fi
     [ -z "$(incus project get "$p" user.box.pool)" ] || opts+=(--purge-pool)
-    BOX_YES=1 bash "$here/revoke-user.sh" "$user" "${opts[@]}" || stuck "$user still has what 'box grant' made."
+    BOX_YES=1 BOX_EVERYTHING=1 bash "$here/revoke-user.sh" "$user" "${opts[@]}" || stuck "$user still has what 'box grant' made."
   done
   # A pool whose project went in a run that was cut short.
   list="$(ask "storage-pools?recursion=1" name config/user.box.grant)"

@@ -582,10 +582,9 @@ Three things it deliberately does not do:
   box will not label a source's worked-in state as one. Cloning a _box_
   inherits the source's snapshots (a real `pristine` among them, if the
   source had one); cloning a _snapshot_ starts with none. `box new` says
-  which of the two you got. Do not `box restore` an inherited snapshot: Incus
-  puts the source's network identity and box id back with it, and refuses to
-  start the clone while the source exists. Clone it instead:
-  `box new --name fresh --from feature/pristine`.
+  which of the two you got. After a `box restore` to an inherited snapshot the
+  clone keeps its own network identity and box id, and is started for a moment to
+  get its own machine-id again.
 
 On a host whose storage pool uses the `dir` driver, a snapshot is a full
 multi-GB copy rather than a near-free copy-on-write mark, so the mint
@@ -620,7 +619,7 @@ on this host, and a fresh machine identity, the same move a clone gets. The
 host socket of `box socket` stays behind, and import names it. If the
 artifact names a profile this host lacks, Incus refuses it before box is
 consulted. An imported box can therefore never collide with the box it was
-exported from, unless you restore a snapshot that came with it. Import also
+exported from, also not after a restore to a snapshot that came with it. Import also
 refuses a name any existing instance already holds.
 `--instance-only` exports the live state without the snapshots.
 

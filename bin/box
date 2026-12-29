@@ -722,14 +722,10 @@ A box with a graphics card has to be stopped first. Where the snapshot has anoth
 card than the box now, or none, box refuses and says what to do.
 
 A box minted with --from has no 'pristine' of its own, because a clone has no
-pristine moment to capture. It may have inherited its source's. Do not restore
-a snapshot that a clone inherited: Incus puts the source's network identity and
-box id back with it, and while the source exists it refuses to start the clone.
-box does not repair that. The same holds for a snapshot that came with an
-import, while the box it was exported from is on this host. Clone the snapshot
-instead:
-
-  box new --name fresh --from feature/pristine
+pristine moment to capture. It may have inherited its source's. A snapshot that
+came with a clone or an import has the network identity of the other box. The
+box keeps its own over the restore: it is started to get its own machine-id
+again, also with --no-wait, and stopped after that if it was stopped before.
 
 Refused when the box has other extra disks now than in the snapshot: Incus would
 change who has them. box says which to give or take first.
@@ -1015,7 +1011,7 @@ cloud-init error that names none of them.
 
   --fix      also put back what is missing or wrong in box's network, profile and
              disk limits, and what a drill run may have left; the rest names its fix
-  --pin-dns  pin boxnet's resolver to public upstreams and re-test
+  --pin-dns  pin boxnet's resolver to the servers it has, or to public ones, and re-test
              ('box setup-host' does that too)
 
   box doctor
@@ -2574,6 +2570,12 @@ identity_took() {   # $1 = the clone, its agent answering
   ' _ "$new_machine_id" "$IDENTITY_MARK" </dev/null 2>/dev/null)" = ok ]
 }
 
+# Incus takes a share of the host too, which is no figure to add up or to judge. 'box
+# import' refuses it, so box does not set it (#359).
+no_share() {   # no_share <cpu> <memory>
+  case "$1$2" in *%*) usage_error "a share of the host ('$(grep -m1 % <<<"$1"$'\n'"$2")') is no limit of a box: give a number of CPUs and a size, e.g. --cpu 4 --memory 8GiB" ;; esac
+}
+
 # Templates set image, user, resources, boot demands and
 # cloud-init — NOTHING else. The box.env file is parsed against this allowlist,
 # never sourced: sourcing would hand every template arbitrary bash execution on
@@ -2627,6 +2629,7 @@ load_seed() {
   T_CPU="${cpu:-${BOX_CPU:-${size_cpu:-${T_CPU:-2}}}}"
   T_MEMORY="${memory:-${BOX_MEMORY:-${size_memory:-${T_MEMORY:-2GiB}}}}"
   T_DISK="${disk:-${BOX_DISK:-${size_disk:-${T_DISK:-20GiB}}}}"
+  no_share "$T_CPU" "$T_MEMORY"
   # Boot demands as flags (#288).
   [ "${autostart:-0}" != 1 ] || T_AUTOSTART=1
   [ "${require_vm:-0}" != 1 ] || T_REQUIRE_VM=1
@@ -3016,6 +3019,7 @@ cmd_new() {
     # and DISCARDS the size, so a pool flag beside -d root,size= would silently
     # drop the sizing. test/cli.sh asserts the copy argv never carries one.
     local copyargs=()
+    no_share "$cpu" "$memory"
     [ -z "$cpu" ]    || copyargs+=(-c "limits.cpu=$cpu")
     [ -z "$memory" ] || copyargs+=(-c "limits.memory=$memory")
     if [ -n "$disk" ]; then
@@ -4083,6 +4087,14 @@ cmd_snapshot() {
   disk_warn "$inst"
 }
 
+# A question may stand for long, and the name be another box's by then (#359): every
+# instance has a volatile.uuid of its own, and it changes only in 'box import', before
+# the first start.
+asked_about=""   # name and volatile.uuid before the question
+same_box() {   # same_box <the same now>
+  [ -z "$asked_about" ] || [ "$1" = "$asked_about" ] || die "box cannot see that '${args[0]}' is still the box it asked about: that one may have been removed or renamed meanwhile. Nothing was changed"
+}
+
 # Incus refuses to delete an instance that is starting (#307), so a refused
 # delete is tried again for as long as a start may need. After 30 seconds there is
 # one last try; one under way is left to finish, because a large box on a pool
@@ -4090,13 +4102,13 @@ cmd_snapshot() {
 #
 # Before a new try the name is looked up again: another program may have deleted
 # the box meanwhile and made a new one of that name, which is not ours to
-# delete. volatile.uuid tells them apart: every instance has one, and it changes
-# only in 'box import', before the first start.
+# delete.
 cmd_rm() {
   local err first now said="" last="" why="" end=$((SECONDS + 30)) d hardware how=(-f)
   first="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
   # An absence counts only for a box that was seen.
   [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list$at_remote')"
+  same_box "$first"
   local disks; disks="$(extra_disks "$inst" | cut -f1 | paste -sd' ')" || die "nothing was removed"
   # Incus deletes a disk marked 'dependent' with its box, and the file of an import
   # that nobody checked may name one of this host's.
@@ -4189,6 +4201,7 @@ card_in_export() {   # card_in_export <box>: why it cannot be exported, if a car
 
 cmd_export() {
   local box="${args[0]}" file="${args[1]:-}"
+  case "$file" in -|/dev/stdout|/dev/fd/1|/proc/self/fd/1) usage_error "box export writes to a file, as its own messages go to the output (#359): $(synopsis_of export)" ;; esac
   # Down first, by OUR decision, not incus's necessity: incus can back up a
   # running instance, but a live root disk is a moving target, and this
   # artifact's whole job is to be trusted later, on a host that no longer
@@ -4202,7 +4215,7 @@ cmd_export() {
   # Now, and not when the file is all that is left of the box (#358).
   local found
   found="$(brought_along "$inst")" || die "could not read what $box is made of, so nothing was exported"
-  found="$(sed '/^lacks /d; /^has /d' <<<"$found")"   # limits: the import adds them, or says them
+  found="$(refused_of <<<"$found")"
   [ "$instance_only" -ne 1 ] || found="$(sed '/^snapshot /d' <<<"$found")"
   if [ -n "$found" ]; then
     {
@@ -4228,9 +4241,9 @@ cmd_export() {
   [ "$instance_only" -eq 1 ] && extra+=(--instance-only)
   echo "box: exporting $box → $file ..."
   # Written beside its name, in a folder that says what it is, and moved there when it
-  # is whole (#349). What is no file, as a pipe or /dev/stdout, is written to as it is.
+  # is whole (#349). What is no file, as a pipe, is written to as it is.
   local to="$file" final=""
-  case "$file" in -|/dev/*|/proc/*) ;; *)
+  case "$file" in /dev/*|/proc/*) ;; *)
     if [ ! -e "$file" ] || [ -f "$file" ]; then
       final="$(realpath -m -- "$file")"   # a symlink stays, and what it leads to is replaced
       trap cp_clean EXIT
@@ -4345,6 +4358,9 @@ brought_along() {   # brought_along <instance>: the lines of foreign_config
   foreign_config "${2:-}" <<<"$json"
 }
 
+# Of those lines, what an import refuses. The others are limits: it adds them, or says them.
+refused_of() { sed '/^lacks /d; /^has /d'; }
+
 # The EXIT trap of an import. Incus may finish one that box no longer waits for.
 unchecked=""
 import_ended() {
@@ -4364,7 +4380,7 @@ refuse_foreign_config() {   # $1 = instance, $2 = the user.box.id that this run 
   unchecked=""
   lacking="$(sed -n 's/^lacks //p' <<<"$found")"
   brought="$(sed -n 's/^has //p' <<<"$found" | paste -sd' ')"
-  found="$(sed '/^lacks /d; /^has /d' <<<"$found")"
+  found="$(refused_of <<<"$found")"
   [ -n "$found" ] || return 0
   {
     echo "box: this file configures more than box does, and it could reach this host:"
@@ -4527,6 +4543,8 @@ print "\n$index";
 exit 0;
 '
 
+in_restricted() { [ "$(bounded 60 incus project get "$(client_project)" restricted </dev/null 2>/dev/null)" = true ]; }
+
 # The way back in. Everything 'incus import' restores is the ARTIFACT's truth
 # (disk, config, devices, snapshots); everything box then re-stamps is THIS
 # host's truth (the boundary tag, the placement contract, a fresh machine
@@ -4535,6 +4553,7 @@ exit 0;
 cmd_import() {
   local file="${args[0]:-}"
   [ -n "$file" ] || usage_error "usage: $(synopsis_of import)"
+  no_share "${BOX_CPU:-}" "${BOX_MEMORY:-}"   # for a file without limits, and before it is unpacked
   [ -f "$file" ] || die "no such file: $file"
   # The artifact names its instance in backup/index.yaml — read it up front:
   # the collision check and the re-stamping both need the final name BEFORE
@@ -4670,7 +4689,7 @@ cmd_import() {
   # missing one at the start, but only after it was needed for the vsock CID.
   # A restricted project forbids it: there Incus has drawn it in the import (#351).
   local uuid; uuid="$(box_id || true)"
-  [ "$(bounded 60 incus project get "$(client_project)" restricted </dev/null 2>/dev/null)" != true ] || uuid=""
+  ! in_restricted || uuid=""
   [ -z "$uuid" ] || istamp+=(volatile.uuid="$uuid" volatile.uuid.generation="$uuid")
   # No 'user.box.schema' is written here, on either path: stamping schema=1 onto
   # an artifact that carries no mint stamp (#284) would claim a shape it does
@@ -5261,10 +5280,45 @@ restore_note() {
   if [[ "$row" != STOPPED,* ]]; then bounded 60 incus config set "$inst" user.box.restoring="${row#*,}" </dev/null || true
   elif [ "$(box_cfg "$inst" user.box.restoring)" = "${row#*,}" ]; then restore_again=1; fi
 }
+# A snapshot that came along with an import or a clone is of another box (#359): with its MAC
+# address Incus does not start this one beside it, and with its machine-id this one gets its
+# DHCP lease. So the box keeps what it has. The id tells: a box's own snapshots have it too.
+own=()   # what to set again after the restore; empty for a snapshot of its own
+restore_own_note() {
+  local theirs mac uuid vsock
+  made_id="$(bounded 60 incus config get "$inst" user.box.id </dev/null)" \
+    && theirs="$(bounded 60 incus config get "$inst/${args[1]}" user.box.id </dev/null)" || exit 1
+  [ "$made_id" != "$theirs" ] || return 0
+  mac="$(bounded 60 incus config get "$inst" volatile.eth0.hwaddr </dev/null)" || exit 1
+  own=(user.box.id="$made_id" volatile.eth0.hwaddr="$mac")
+  vsock="$(bounded 60 incus config get "$inst" volatile.vsock_id </dev/null)" || exit 1   # a VM's
+  [ -z "$vsock" ] || own+=(volatile.vsock_id="$vsock")
+  if ! in_restricted; then
+    uuid="$(bounded 60 incus config get "$inst" volatile.uuid </dev/null)" || exit 1
+    own+=(volatile.uuid="$uuid" volatile.uuid.generation="$uuid")
+  fi
+  # Incus would start a running one before it has them.
+  if instance_is_running "$inst"; then restore_again=1; bounded 600 incus stop -f "$inst" </dev/null || exit 1; fi
+}
+restore_own() {
+  bounded 60 incus config set "$inst" "${own[@]}" </dev/null \
+    || die "${args[0]} is restored, but still has the network address of the box that '${args[1]}' was made of. Make a new box of it instead: box new --name <new> --from ${args[0]}/${args[1]}$at_remote"
+  echo "box: '${args[1]}' was made of another box, so ${args[0]} is started to get its own identity again"
+  gpu_ready "$inst" || exit 1
+  bounded 600 incus start "$inst" </dev/null || exit 1
+  wait_agent "$inst"
+  reset_identity "$inst"
+  [ -z "$restore_again" ] || return 0
+  bounded 60 incus exec "$inst" -- sync </dev/null >/dev/null 2>&1 || true   # nobody has worked in it yet
+  bounded 600 incus stop -f "$inst" </dev/null || exit 1
+}
 restore_failed() {   # one that ended while the box runs on needs no note
   [ "$(exact_state "$inst")" != RUNNING ] || bounded 60 incus config unset "$inst" user.box.restoring </dev/null >/dev/null 2>&1 || true
+  # box stopped it, for a snapshot of another box.
+  if [ "${#own[@]}" -gt 0 ] && [ -n "$restore_again" ]; then bounded 600 incus start "$inst" </dev/null || true; fi
 }
 restore_start() {
+  if [ "${#own[@]}" -gt 0 ]; then restore_own; restore_again=""; fi
   if [ -n "$restore_again" ]; then
     echo "box: ${args[0]} ran before a restore that was cut off, so it is started"
     gpu_ready "$inst" || exit 1
@@ -5702,12 +5756,18 @@ disk_take() {
   echo "box: $d is with nobody now, and keeps its data. To give it: box disk give <box> $d$at_remote. To delete it: box disk rm $d$at_remote"
 }
 
+disk_born() {   # disk_born <disk>: when it was made, which tells two of one name apart (#359)
+  local show; show="$(bounded 60 incus storage volume show "$remote$d_pool" "$1" </dev/null)" || return 1
+  sed -n 's/^created_at: //p' <<<"$show"
+}
 disk_rm() {
-  local d="${args[1]}"
+  local d="${args[1]}" born
   disk_read || no_answer
   disk_find "$d" || die "there is no disk '$d'$(awk -F'\t' '$1 == "away" { printf ", but pool %s %s", $2, $3 }' <<<"$disk_facts") (see: box disk$at_remote)"
   [ -z "$d_box" ] || die "$d_box has $d. Nothing was deleted. First: box disk take $d$at_remote"
+  [ "$force" -eq 1 ] || born="$(disk_born "$d")" || die "could not read the disk $d, incus said why above. Nothing was deleted"
   confirm "delete the disk $d ($(disk_human "$d_max") on pool $d_pool) and all its data"
+  [ "$force" -eq 1 ] || [ "$(disk_born "$d")" = "$born" ] || die "the name $d belongs to another disk now, or to none, so nothing was deleted (see: box disk$at_remote)"
   bounded 600 incus storage volume delete "$remote$d_pool" "$d" </dev/null >/dev/null || die "Incus did not delete $d, and said why above"
   echo "box: deleted the disk $d"
 }
@@ -6081,6 +6141,7 @@ esac
 case ",$pre," in *,arg2,*)    need_arg2 ;; esac
 case "$cmd,$fleet" in start,0|restart,0|restore,0|snapshot,0|export,0) refuse_half_made "$inst" "${args[0]}" ;; esac
 case ",$pre," in *,stopped,*) require_stopped "$inst" "${args[0]}" ;; esac
+case "$cmd,$force" in rm,0|restore,0) asked_about="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was changed" ;; esac
 if [ "$cmd" = restore ]; then
   label_ok "${args[0]}" "${args[1]}"
   refuse_old_socket "${args[0]}" "${args[1]}"
@@ -6148,7 +6209,8 @@ case "$action" in
       case "$cmd" in start|restart) gpu_ready "$inst" || exit 1 ;; restore) restore_ready
         # The question may have stood for long, and a disk gone to another box meanwhile (#357).
         disk_remote="$remote"; disk_lock || exit 1
-        refuse_other_disks "${args[0]}" "${args[1]}"; restore_note ;; esac
+        same_box "$([ -z "$asked_about" ] || exact_list "$inst" n,volatile.uuid)"
+        refuse_other_disks "${args[0]}" "${args[1]}"; restore_note; restore_own_note ;; esac
       case "$sub$force_flag" in stop|restart) wake_for_stop "$inst" ;; esac
       run="$(incus_run)" || run=""
       said="" rc=0

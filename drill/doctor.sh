@@ -1012,8 +1012,11 @@ fi
 
 if [ "$PIN" = 1 ]; then
   head_ "Pinning boxnet's resolver (issue #33)"
-  if err="$(network_set boxnet raw.dnsmasq="$(printf 'no-resolv\ndhcp-ignore-names\nno-hosts\nno-ident\nserver=1.1.1.1\nserver=8.8.8.8\n')" 2>&1)"; then
-    ok "set raw.dnsmasq: no-resolv + 1.1.1.1 + 8.8.8.8 — dnsmasq now ignores /etc/resolv.conf"
+  # The servers of BOX_DNS stay (#359).
+  if err="$(incus network get boxnet raw.dnsmasq 2>&1)" \
+     && { mapfile -t dns < <(dns_servers <<<"$err"); [ "${#dns[@]}" -gt 0 ] || dns=(1.1.1.1 8.8.8.8); } \
+     && err="$(network_set boxnet raw.dnsmasq="$(printf 'no-resolv\ndhcp-ignore-names\nno-hosts\nno-ident\n'; printf 'server=%s\n' "${dns[@]}")" 2>&1)"; then
+    ok "set raw.dnsmasq: no-resolv + ${dns[*]} — dnsmasq now ignores /etc/resolv.conf"
     inf "a box's DNS no longer depends on the host's VPN state, and MagicDNS is out of the path"
     inf "now make a box. If it resolves names, this was the fault"
   else

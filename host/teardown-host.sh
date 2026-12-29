@@ -121,9 +121,12 @@ if [ -n "$has_incus" ]; then
   incus network delete boxnet 2>/dev/null || true
   # box's limits for the disks of the default project (#340): without box nobody keeps
   # them right, and they refuse every disk without a size.
+  # Under the lock, as another box command may be writing them (#359).
+  disk_lock || fail "the limits for the disks are still there. Run this again."
   have="$(incus project show default 2>/dev/null </dev/null)" || have=""
   ! grep -q '^  limits\.disk' <<<"$have" || timeout --foreground -k 5 120 incus project edit default <<<"$(grep -v '^  limits\.disk[.:]' <<<"$have")" \
     || fail "Incus keeps box's limits.disk on its default project. Run this again."
+  disk_unlock
 
   # The verdict on those deletes. Whatever still holds boxnet may be running: its
   # firewall stays (#312).

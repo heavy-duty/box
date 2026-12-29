@@ -35,6 +35,9 @@ fi
 # shellcheck source=SCRIPTDIR/as-root.sh
 . "$(dirname "$0")/as-root.sh"
 as_root "$0" ${yes:+--yes} "$@"
+# shellcheck source=SCRIPTDIR/record.sh
+. "$(dirname "$0")/record.sh"
+[ -n "${BOX_EVERYTHING:-}" ] || no_uninstall   # which calls this one itself
 
 getent passwd "$user" >/dev/null || { echo "box revoke: no such user: $user" >&2; exit 1; }
 uid="$(id -u "$user")"

@@ -2538,7 +2538,8 @@ rs_stub id 'case "$*" in "-u") echo 0 ;; "-u svc") echo 1500 ;; "-nG svc") echo 
 rs_stub getent '[ "$2" = svc ]'
 rs_stub setfacl 'echo "closed" >>"$RS/log"'
 rs_stub pgrep '[ -e "$RS/state/alive" ]'
-rs_stub systemctl 'echo "systemctl $*" >>"$RS/log"'
+rs_stub systemctl '[ "$*" != "is-active --quiet box-uninstall" ] || { [ -e "$RS/state/uninstalls" ]; exit; }
+echo "systemctl $*" >>"$RS/log"'
 rs_stub ps 'cat "$RS/state/units" 2>/dev/null; exit 0'
 rs_stub incus '[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 st="$RS/state"; log() { echo "incus $*" >>"$RS/log"; }
@@ -2602,6 +2603,10 @@ check "revoke --purge: ^C ends it at the first delete (#312)" 0 "exit 130, calls
   int_at "-X DELETE" "$RS/bin" env PATH="$INTSHIM:$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" svc --purge
 rs_reset
 check "revoke --purge: with another default remote, deletes on this host (#312)" 0 "" here_only rs_revoke svc --purge
+rs_reset; : >"$RS/state/uninstalls"
+check "revoke: does not begin beside an uninstall (#359)" 1 "is at work on this host" rs_revoke svc --purge
+check "revoke: ...and does nothing (#359)" 1 "" test -s "$RS/log"
+check "revoke: ...but it is a part of that one (#359)" 0 "" env BOX_EVERYTHING=1 bash -c "$(declare -f rs_revoke); RS='$RS' ROOT='$ROOT'; rs_revoke svc --purge"
 rs_reset; printf 'garm.service\nuser@1500.service\n' >"$RS/state/units"
 check "revoke: refuses a service whose unit still runs, naming it" 1 "garm.service" rs_revoke svc
 check "revoke: the refusal says to stop it first" 1 "stop them first, so it drains" rs_revoke svc
@@ -2934,7 +2939,10 @@ case "$*" in
   "config get work user.box"|"config get --expanded work user.box") echo 1 ;;
   "--debug monitor "*) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
   "list "*"--columns s,user.box,user.box.id") echo RUNNING,1, ;;
-  "list ^work\$ --format csv --columns n,volatile.uuid") echo work,u-1 ;;
+  # With FAKE_RETAKEN the name is another box's from the second look on.
+  "list ^work\$ --format csv --columns n,volatile.uuid")
+    if [ -n "${FAKE_RETAKEN:-}" ] && [ "$(grep -c 'n,volatile.uuid' "$FAKE_INCUS_LOG")" -gt 1 ]; then echo work,u-2; else echo work,u-1; fi ;;
+  "config get "*" user.box.id") echo id-1 ;;
   "exec work -- bash -l")
     if [ "${FAKE_ROOT_STOPPED:-0}" = 1 ]; then
       echo "Error: Instance is not running" >&2
@@ -3649,16 +3657,16 @@ case "$*" in
     [ -z "${FAKE_WARNS:-}" ] || { trap 'echo "Warning: old client" >&2' EXIT; }
     /bin/sleep "${FAKE_LIST_SLOW:-0}"
     [ -z "${FAKE_ABSENT:-}" ] || exit 0
-    if [ "$(grep -c 'user.box.id$' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ]; then echo "RUNNING,${FAKE_TAG-1},"; exit; fi
+    if [ "$(grep -c '^list .*user.box.id$' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ]; then echo "RUNNING,${FAKE_TAG-1},"; exit; fi
     case "${FAKE_STATE:-RUNNING}" in
-      GONE) [ "$(grep -c 'user.box.id$' "$WRLOG")" -gt 1 ] || echo RUNNING,1, ;;
+      GONE) [ "$(grep -c '^list .*user.box.id$' "$WRLOG")" -gt 1 ] || echo RUNNING,1, ;;
       DEAD) printf 'a warning\nError: no \033[1mdaemon\n' >&2; exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
       *) echo "${FAKE_STATE:-RUNNING},${FAKE_TAG-1}," ;; esac ;;
   "list "*) echo "${FAKE_STATE:-RUNNING}" ;;
   "file pull work/etc/passwd /dev/stdout")
     n="$(grep -c '^file pull' "$WRLOG")"
     if [ "$n" -le "${FAKE_AGENT_HANGS:-0}" ]; then echo $$ >> "$WRLOG.pids"; exec sleep 30; fi
-    { [ -z "${FAKE_EVENT_AT:-}" ] || [ -e "$WRLOG.up" ]; } && [ "$(grep -c 'user.box.id$' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ||
+    { [ -z "${FAKE_EVENT_AT:-}" ] || [ -e "$WRLOG.up" ]; } && [ "$(grep -c '^list .*user.box.id$' "$WRLOG")" -ge "${FAKE_AGENT_AFTER:-1}" ] ||
       { off="VM agent isn't currently running"; echo "Error: Failed getting instance SFTP connection: ${FAKE_PULL_SAYS:-$off}" >&2; exit 1; } ;;
   "exec work -- systemctl is-system-running --wait")
     # shellcheck disable=SC2206
@@ -3682,11 +3690,11 @@ wr_lacks() { ! grep -q -- "$1" "$WRDIR/log"; }
 check "wait-ready: a box that takes exec is ready (#310)" 0 "ready: work" wready --
 check "wait-ready: ...and its boot was not asked about (#310)" 0 "" wr_lacks is-system-running
 check "wait-ready: one whose agent answers later is waited for (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=3 --
-check "wait-ready: ...asked until then (#310)" 0 "3" grep -c 'user.box.id$' "$WRDIR/log"
+check "wait-ready: ...asked until then (#310)" 0 "3" grep -c '^list .*user.box.id$' "$WRDIR/log"
 check "wait-ready: ...and never with an exec, which can crash Incus (#339)" 0 "" wr_lacks '^exec'
 wr_event() { local t=$SECONDS; wready FAKE_EVENT_AT=3 -- --timeout 20 && [ $((SECONDS - t)) -le 8 ]; }
 check "wait-ready: an agent that starts is heard of, not asked for (#339)" 0 "ready: work" wr_event
-check "wait-ready: ...one look before the event and one after it, whatever else happens (#339)" 0 "2" grep -c 'user.box.id$' "$WRDIR/log"
+check "wait-ready: ...one look before the event and one after it, whatever else happens (#339)" 0 "2" grep -c '^list .*user.box.id$' "$WRDIR/log"
 check "wait-ready: ...on one stream (#339)" 0 "1" grep -c '^--debug monitor' "$WRDIR/log"
 wr_missed() { local t=$SECONDS; wready FAKE_EVENT_AT=3 FAKE_NO_EVENT=1 FAKE_PULL_SAYS="connection reset by peer" -- --timeout 40 && [ $((SECONDS - t)) -le 12 ]; }
 wr_order() { grep -m2 -oE '^(--debug|list)' "$WRDIR/log" | paste -sd,; }
@@ -3836,7 +3844,7 @@ started() {   # started [VAR=val ...] -- <box args...>
   : > "$WRDIR/log"
   env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "${e[@]+"${e[@]}"}" "$WRDIR/box" "$@" </dev/null 2>&1
 }
-asked() { grep -c 'user.box.id$' "$WRDIR/log"; }
+asked() { grep -c '^list .*user.box.id$' "$WRDIR/log"; }
 for c in "start work" "restart work" "restore work s1 --force"; do
   was=RUNNING; [ "$c" != "start work" ] || was=STOPPED
   # shellcheck disable=SC2086  # words of a command line
@@ -3883,6 +3891,15 @@ case "$*" in
   "list ^work$ --format csv --columns s,l") echo "${FAKE_STATE:-RUNNING},2026/12/29 04:31 UTC"; exit ;;
   "config get work user.box.restoring") echo "${FAKE_NOTE:-}"; exit ;;
   "snapshot restore "*) echo "$*" >> "$WRLOG"; exit "${FAKE_RESTORE_RC:-0}" ;;
+  "config get work user.box.id") echo mine; exit ;;
+  "config get work/s1 user.box.id") echo "${FAKE_THEIRS:-mine}"; exit ;;
+  "config get work volatile.eth0.hwaddr") echo 10:66:6a:00:00:01; exit ;;
+  "config get work volatile.uuid") echo u-1; exit ;;
+  "config get work volatile.vsock_id") echo 77; exit ;;
+  "project get-current") echo user-1000; exit ;;
+  "project get user-1000 restricted") echo "${FAKE_RESTRICTED:-false}"; exit ;;
+  "config set "*volatile.uuid*) [ -z "${FAKE_RESTRICTED:-}" ] || { echo "Error: forbidden" >&2; exit 1; } ;;
+  "exec work -- sh -c"*systemd-machine-id-setup*) echo "new machine-id" >> "$WRLOG"; echo ok; exit ;;
 esac
 exec "$WRDIR/incus" "$@"
 SHIM
@@ -3898,6 +3915,21 @@ check "restore: a box that was started since, and stopped, stays so (#349)" 0 "b
 check "restore: ...really (#349)" 1 "" grep '^start ' "$WRDIR/log"
 check "restore: one that fails while the box runs on takes its note back (#349)" 1 "" again FAKE_RESTORE_RC=1
 check "restore: ...really (#349)" 0 "" grep -q '^config unset work user.box.restoring' "$WRDIR/log"
+# A snapshot that came with an import or a clone has the addresses of its source (#359).
+foreign() { grep -xE 'stop .*|start .*|restart .*|snapshot restore .*|new machine-id|config set work user.box.id=.*' "$WRDIR/log" | paste -sd'|'; }
+OWN_ID="config set work user.box.id=mine volatile.eth0.hwaddr=10:66:6a:00:00:01 volatile.vsock_id=77"
+check "restore: a snapshot of another box, on a running one (#359)" 0 "work is started to get its own identity again" again FAKE_THEIRS=src
+check "restore: ...is stopped first, and gets its own addresses before the start (#359)" 0 "" \
+  test "$(foreign)" = "stop -f work|snapshot restore work s1|$OWN_ID volatile.uuid=u-1 volatile.uuid.generation=u-1|start work|new machine-id|restart -f work"
+check "restore: ...for a granted user, without what Incus forbids them (#359)" 0 "restored work" again FAKE_THEIRS=src FAKE_RESTRICTED=true
+check "restore: ...with their address too (#359)" 0 "" \
+  test "$(foreign)" = "stop -f work|snapshot restore work s1|$OWN_ID|start work|new machine-id|restart -f work"
+check "restore: ...one that was stopped is stopped again (#359)" 0 "box: work is stopped. To start it: box start work" again FAKE_THEIRS=src FAKE_STATE=STOPPED FAKE_AGENT_AFTER=1
+check "restore: ...really (#359)" 0 "restart -f work|stop -f work" foreign
+check "restore: ...one that fails lets the box run on (#359)" 1 "" again FAKE_THEIRS=src FAKE_RESTORE_RC=1
+check "restore: ...really (#359)" 0 "" test "$(foreign)" = "stop -f work|snapshot restore work s1|start work"
+check "restore: a snapshot of its own changes no address (#359)" 0 "restored work" again
+check "restore: ...really (#359)" 0 "" test "$(foreign)" = "snapshot restore work s1"
 rm -rf "$WRDIR"
 
 # --- a stop that the guest can hear, and nobody else's stdin (#338) -----------
@@ -4300,6 +4332,9 @@ check "export: the file is for its owner alone (#358)" 0 "600" ex_new
 check "export: a file that is there is refused (#317)" 1 "already exists" exwork "$EXDIR/a.tar.gz"
 check "export --force: replaces it (#317)" 0 "exported work" exwork "$EXDIR/a.tar.gz" --force
 check "export --force: ...really (#317)" 0 "new" cat "$EXDIR/a.tar.gz"
+for f in - /dev/stdout /dev/fd/1 /proc/self/fd/1; do
+  check "export: '$f' would mix box's lines into the file (#359)" 2 "box export writes to a file" exwork "$f"
+done
 # An export that fails, or is ended, halfway (#349).
 export FAKE_HALF=1; echo old > "$EXDIR/a.tar.gz"; chmod 600 "$EXDIR/a.tar.gz"
 check "export --force: one that breaks off is a failure (#349)" 1 "" exwork "$EXDIR/a.tar.gz" --force
@@ -4446,7 +4481,7 @@ if command -v script >/dev/null 2>&1 && script --version 2>/dev/null | grep -q u
   # path and the shim PATH ride the environment script hands to the child.
   cat > "$PWORK/run" <<RUNNER
 #!/usr/bin/env bash
-exec env PATH="$CSHIM:\$PATH" "$BOX" rm work
+exec env PATH="$CSHIM:\$PATH" "$BOX" \${PTY_DOES:-rm} work \${PTY_WITH:-}
 RUNNER
   chmod +x "$PWORK/run"
   ptybox() {  # ptybox <answers-file> — 'box rm work' on a pty, answered
@@ -4470,6 +4505,16 @@ RUNNER
     ptybox "$PWORK/yes"
   check "rm: ...and 'y' really reached 'incus delete -f' (#111)" 0 "" \
     grep -qF 'incus delete -f work' "$PLOG"
+  # The name may be another box's when the answer comes (#359).
+  export FAKE_RETAKEN=1
+  check "rm: a box that took the name meanwhile is left alone (#359)" 1 "box cannot see that 'work' is still the box it asked about" ptybox "$PWORK/yes"
+  check "rm: ...really (#359)" 1 "" grep -qF 'incus delete' "$PLOG"
+  export PTY_DOES=restore PTY_WITH="s1 --no-wait"
+  check "restore: ...nor is it rolled back (#359)" 1 "box cannot see that 'work' is still the box it asked about" ptybox "$PWORK/yes"
+  check "restore: ...really (#359)" 1 "" grep -qF 'snapshot restore' "$PLOG"
+  unset FAKE_RETAKEN
+  check "restore: 'y' for the same box goes through (#359)" 0 "restored work to s1" ptybox "$PWORK/yes"
+  unset PTY_DOES PTY_WITH
   rm -rf "$PWORK"
 else
   echo "skip: the interactive confirm answers (no util-linux 'script' here; CI has it)"
@@ -6292,8 +6337,8 @@ snapshot_leaves_id_alone() {
 }
 check "snapshot: leaves the id alone — a snapshot is the same box (#181)" 0 "" \
   snapshot_leaves_id_alone
-# 'restore' is a table row straight to 'incus snapshot restore', so there is no
-# function to inspect: what proves it is that the row has no re-stamp in it.
+# 'restore' is a table row straight to 'incus snapshot restore'. It writes the id only
+# after a snapshot of another box, whose id Incus puts on this one (#359).
 check "restore: is a passthrough row, so it cannot rewrite the id (#181)" 0 "" \
   bash -c 'grep -F "\"restore^" "'"$ROOT"'/bin/box" | grep -qv "user.box.id"'
 
@@ -7534,6 +7579,17 @@ if python3 -c 'import yaml' 2>/dev/null; then
   runsetup FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_IP4_BOXNET="$B_88" BOX_DNS="9.9.9.9 1.0.0.1" FAKE_INCUS_LOG="$W227/dns.log" >/dev/null 2>&1
   check "setup-host: ...with the servers of BOX_DNS, as YAML has them (#33)" 0 "'no-resolv\ndhcp-ignore-names\nno-hosts\nno-ident\nserver=9.9.9.9\nserver=1.0.0.1'" boxnet_dns "$W227/dns.log"
 fi
+# An Incus that takes a call and never answers must not keep the lock (#359).
+mkdir "$W227/hang"; printf '#!/bin/sh\nshift 4; exec /usr/bin/timeout 1 "$@"\n' > "$W227/hang/timeout"; cat > "$W227/hang/incus" <<'SHIM'
+#!/bin/bash
+[ "$*" != "$FAKE_HANGS_AT" ] || exec sleep 5
+exec "$SETUPSHIM/incus" "$@"
+SHIM
+chmod +x "$W227/hang/"*
+for c in "storage show default" "network show boxnet" "network get boxnet ipv4.address" "network get boxnet raw.dnsmasq" "admin init --preseed" "--project default profile show box-profile" "--project default profile edit box-profile"; do
+  check "setup-host: ends when Incus does not answer: $c (#359)" 1 "ERROR: Incus did not answer 'incus ${c%% *}" \
+    runsetup "${READY[@]}" SETUPSHIM="$SETUPSHIM" PATH="$W227/hang:$SETUPSHIM:$SHIMDIR:$PATH" FAKE_HANGS_AT="$c"
+done
 # The next run keeps them (#355).
 keepsdns() { rm -f "$W227/keep.log"; runsetup FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_IP4_BOXNET="$B_88" FAKE_BOXNET_DNS="${FAKE_BOXNET_DNS-$'no-resolv\nserver=9.9.9.9\nserver=/lan/10.0.0.1'}" FAKE_INCUS_LOG="$W227/keep.log" "$@"; }
 kept_dns() { boxnet_keys "$W227/keep.log" | sed -n 's/^ *server=//p' | paste -sd' '; }
@@ -9032,6 +9088,12 @@ check "doctor: ...which --fix repairs (#347)" 0 "clean" docdnsfix
 check "doctor: ...keeping the resolvers (#347)" 0 "" test "$(cat "$DOCSTATE/dns/raw.dnsmasq")" = $'no-resolv\nserver=9.9.9.9\ndhcp-ignore-names\nno-hosts\nno-ident'
 cp -r "$DFW" "$DOCSTATE/pin"; ( FAKE_DOC_UNIT="" rundoctor "$DOCSTATE/pin" --pin-dns ) >/dev/null 2>&1
 check "doctor: --pin-dns does not open it again (#347)" 0 "3" grep -cxE 'dhcp-ignore-names|no-hosts|no-ident' "$DOCSTATE/pin/raw.dnsmasq"
+docpinned() { ( FAKE_DOC_UNIT="" rundoctor "$DOCSTATE/pin" --pin-dns ); }
+printf no-resolv > "$DOCSTATE/pin/raw.dnsmasq"; docpinned >/dev/null 2>&1
+check "doctor: --pin-dns sets the public servers where there are none (#359)" 0 "2" grep -cxE 'server=(1.1.1.1|8.8.8.8)' "$DOCSTATE/pin/raw.dnsmasq"
+printf 'no-resolv\n server = 9.9.9.9 # home\nserver=/lan/10.0.0.1' > "$DOCSTATE/pin/raw.dnsmasq"
+check "doctor: --pin-dns says which servers it sets (#359)" 1 "no-resolv + 9.9.9.9 /lan/10.0.0.1 —" docpinned
+check "doctor: ...and keeps those that are there (#359)" 0 "" test "$(grep ^server "$DOCSTATE/pin/raw.dnsmasq" | paste -sd' ')" = "server=9.9.9.9 server=/lan/10.0.0.1"
 PORT_ON='5: veth1: <UP> master boxnet state forwarding\n    hairpin off isolated on\n' PORT_OFF='6: tap2: <UP> master boxnet state forwarding\n    hairpin off isolated off\n'
 check "doctor: bridge ports that are all isolated pass" 0 "the bridge ports are ISOLATED" docfw FAKE_DOC_PORTS="$PORT_ON$PORT_ON"
 check "doctor: one that is not is a problem, beside one that is (#335)" 1 "not every bridge port is isolated" docfw FAKE_DOC_PORTS="$PORT_ON$PORT_OFF"
@@ -11555,6 +11617,12 @@ check "teardown-host: ...before anything is asked of Incus (#357)" 0 "" test ! -
 check "teardown-host: ...but it is a part of that one (#357)" 0 "" teardown TD_UNINSTALLS=1 BOX_EVERYTHING=1
 td_two() { : > "$TDW/two"; (flock 9; sleep 1; echo setup >> "$TDW/two") 9>"$TDW/box-setup.lock" & sleep 0.3; teardown A=1 >/dev/null; echo teardown >> "$TDW/two"; wait; paste -sd' ' "$TDW/two"; }
 check "teardown-host: waits for a host setup (#357)" 0 "setup teardown" td_two
+td_locked() {
+  local rc=0; exec 7<"$BOX_DISK_LOCK"; flock 7
+  timeout 6 bash -c "$(declare -f nosudo teardown); $(declare -p TDW TDR ROOT SHIMDIR NOSUDO); teardown" </dev/null 7<&- || rc=$?
+  exec 7<&-; ! grep "project edit" "$TDW/log" || return 1; return "$rc"
+}
+check "teardown-host: changes the disk limits under the lock of the box commands (#359)" 124 "waiting for another box command" td_locked
 mv "$TDR/incus" "$TDW/away"
 check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardown complete" teardown
 check "teardown-host: ...but not from under a bridge that is still up (#312)" 1 "sudo ip link delete boxnet" teardown TD_LINK=1
@@ -11673,7 +11741,7 @@ rm -rf "$TDW" "$INTSHIM"
 UE="$(mktemp -d)"; mkdir "$UE/bin" "$UE/host"
 cp "$ROOT"/host/{uninstall,record,incus,as-root,gpu,disk}.sh "$UE/host/"
 cat > "$UE/host/revoke-user.sh" <<'SHIM'
-echo "revoke $* BOX_YES=${BOX_YES:-}" >> "$UE/log"
+echo "revoke $* BOX_YES=${BOX_YES:-}${BOX_EVERYTHING:+ as a part}" >> "$UE/log"
 [ -z "${UE_NOREVOKE:-}" ] || exit 1
 sed -i '/^user-/d' "$UE/h/projects" "$UE/h/profiles" "$UE/h/instances" "$UE/h/volumes"
 sed -i '/,incusbr-1000,/d' "$UE/h/networks"
@@ -11886,7 +11954,7 @@ check "uninstall --everything: ...from a copy that no package owns, and a power 
 check "uninstall --everything: ...which goes too, at the end (#332)" 1 "" test -e "$UE/h/var/lib/box-uninstall"
 ue_order() { sed -nE 's/^(revoke|teardown|purge) .*/\1/p; s/^incus default: pool default$/pool/p; s/^systemctl stop .*incus\.service.*/stop/p' "$UE/log" | paste -sd' '; }
 check "uninstall --everything: ...users, boxes, pool, Incus, packages (#321)" 0 "revoke teardown pool stop purge" ue_order
-check "uninstall --everything: ...the user with --purge and a yes (#321)" 0 "" ue_log '^revoke ann --purge BOX_YES=1$'
+check "uninstall --everything: ...the user with --purge and a yes (#321)" 0 "" ue_log '^revoke ann --purge BOX_YES=1 as a part$'
 check "uninstall --everything: ...lxcfs stopped, which its package leaves running (#321)" 0 "" ue_log '^systemctl stop lxcfs'
 # Its stop is a failure to systemd, and the host would stay "degraded" for good.
 ue_after() { [ "$(grep -nE "$2" "$UE/log" | cut -d: -f1 | tail -n 1)" -gt "$(grep -nE "$1" "$UE/log" | cut -d: -f1 | tail -n 1)" ]; }
@@ -13466,6 +13534,8 @@ case "$*" in
   "config get --expanded plain user.box") exit ;;
   "config get "*" user.box") echo 1; exit ;;
   "config get "*" user.box.unfinished") echo "${DK_CUT:-}"; exit ;;
+  "storage volume show default data") echo x >> "$DK/shown"; n=1; [ -z "${DK_RETAKEN:-}" ] || n="$(grep -c x "$DK/shown")"
+    printf 'config: {}\ncreated_at: 2026-12-0%sT10:00:00Z\n' "$n"; exit ;;
   "config device list "*) printf 'eth0\nroot\n'; exit ;;
   "config device get work data source") [ -n "${DK_ADD_HALF:-}" ]; exit ;;
   "config show old") exit 1 ;;
@@ -13776,6 +13846,23 @@ dk_refuses "disk rm: asks first" 2 "without --force" DISK_VOLS="default/data=7" 
 dk_refuses "disk rm: one that is not there" 1 "there is no disk 'data'" -- disk rm data --force
 check "disk rm: with nobody (#340)" 0 "deleted the disk data" dk DISK_VOLS="default/data=7" -- disk rm data --force
 check "disk rm: ...is one call (#340)" 0 "storage volume delete default data" dk_did
+if command -v script >/dev/null 2>&1 && script --version 2>/dev/null | grep -q util-linux; then
+  echo y > "$DK/yes"
+  # shellcheck disable=SC2016  # expands in the stub
+  printf '#!/bin/bash\nexec "$BOX" disk rm data\n' > "$DK/asks"; chmod +x "$DK/asks"
+  dk_asked() { rm -f "$DK/log" "$DK/gave" "$DK/shown"; env "$@" DK="$DK" BOX="$BOX" PATH="$DK/bin:$PATH" DISK_POOLS="default=100=10" DISK_BOXES="work=20=4" DISK_VOLS="default/data=7" script -qec "$DK/asks" /dev/null < "$DK/yes"; }
+  check "disk rm: a disk that took the name meanwhile is left alone (#359)" 1 "the name data belongs to another disk now" dk_asked DK_RETAKEN=1
+  check "disk rm: ...really (#359)" 1 "" test -s "$DK/log"
+  check "disk rm: 'y' for the same disk deletes it (#359)" 0 "deleted the disk data" dk_asked A=1
+fi
+# An import refuses a share of the host, so box does not set one (#359).
+for a in "--memory 50%" "--cpu 50%" "--from work --memory 50%"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "new $a: a share of the host is refused (#359)" 2 "a share of the host ('50%') is no limit of a box" dk -- new --name w $a
+  check "new $a: ...nothing was changed (#359)" 0 "" dk_nothing
+done
+check "new: ...one of BOX_MEMORY too (#359)" 2 "a share of the host ('50%')" dk BOX_MEMORY=50% -- new --name w --container
+check "import: ...which a file without limits would get (#359)" 2 "a share of the host ('50%')" dk BOX_MEMORY=50% -- import "$DK/art.tar.gz" --container
 for a in "disk frob" "disk give work" "disk --size 5GiB" "disk rm x --restart" "disk take x --force" "disk take x --json" "list --pool x" "start work --restart"; do
   # shellcheck disable=SC2086  # words of a command line
   dk_refuses "box $a is a usage error" 2 "" -- $a

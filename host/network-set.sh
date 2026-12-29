@@ -26,3 +26,6 @@ network_try() {   # network_try <network> <command...>, stdin from $network_inpu
   return 1
 }
 network_set() { network_try "$1" incus network set "$@"; }   # network_set <network> <key=value...>
+# The servers in the raw.dnsmasq on stdin. dnsmasq allows spaces around the '=', and a
+# comment behind the value.
+dns_servers() { sed -nE 's/^[[:space:]]*server[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1/p'; }
