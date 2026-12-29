@@ -307,6 +307,38 @@ jobs:
           kill "${load[@]}"
           sudo box doctor
           sudo box rm upd --force
+      # A changed file under /etc is where dpkg asks, and where nobody answers it stops
+      # with box half installed. install.sh goes on from there.
+      - name: box goes up and down under a running box, with a changed file under /etc (#332)
+        shell: bash test/debian-vm.sh run {0}
+        run: |
+          set -x
+          pin=/etc/apt/preferences.d/box-incus.pref
+          next="$(mktemp -d)"
+          cp -R bin deb dist guest host profiles seed drill VERSION LICENSE "$next/"
+          echo 99.0.0 > "$next/VERSION"
+          echo '# of a newer version' >> "$next/deb$pin"
+          old="$(bash dist/build-deb.sh /var/tmp)"
+          new="$(bash "$next/dist/build-deb.sh" /var/tmp)"
+          sudo box new --name ver --container
+          pid="$(sudo incus list '^ver$' --format csv --columns p)"
+          test "$pid" -gt 0
+          up_and_down() {
+            for deb in "$new" "$old"; do
+              BOX_YES=1 BOX_SKIP_SETUP_HOST=1 BOX_INSTALL_SOURCE="$deb" bash install.sh
+              test -z "$(sudo dpkg --audit)"
+              test "$(dpkg-query -W -f '${Version}' box)" = "$(dpkg-deb -f "$deb" Version)"
+              test "$(sudo incus list '^ver$' --format csv --columns p)" = "$pid"
+              sudo box exec ver -- true
+            done
+          }
+          up_and_down
+          echo '# mine' | sudo tee -a "$pin"
+          if sudo apt-get install -y "$new" </dev/null; then exit 1; fi
+          test -n "$(sudo dpkg --audit)"
+          up_and_down
+          grep -qx '# mine' "$pin"
+          sudo box rm ver --force
       - name: multi-user rehearsal (criteria a-l, container mode)
         shell: bash test/debian-vm.sh run {0}
         run: sudo BOX_MULTIUSER_REHEARSAL=1 bash drill/multiuser.sh --yes --container

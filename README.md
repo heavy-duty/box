@@ -63,6 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | BO
 | `BOX_STORAGE_SIZE`, `BOX_STORAGE_SOURCE`, `BOX_SUBNET`, `BOX_DNS` | For the host setup, see below. |
 
 It exits 1 when box was not installed, and 3 when it was and the host setup failed.
+The package is installed in a systemd unit, so a lost connection does not cut that off.
 The same command again repairs an install that a power cut or an error ended halfway.
 
 ### Updating box
@@ -94,7 +95,7 @@ BOX_INSTALL_SOURCE=./box_0.12.0_all.deb bash install.sh
 A checksum beside the package is checked. This needs no GitHub, but the host still gets
 Incus from Debian, and `box new` its image from an Incus remote.
 
-Where box has been installed once, its pin and source are there, and `apt` alone will do:
+Where box is installed, its pin and source are there, and `apt` alone will do:
 `sudo apt install ./box_0.13.0_all.deb`. On a new host it will not: Incus 7.0 is only in
 backports, and `box uninstall --everything` goes by a record that `install.sh` makes.
 
@@ -1328,7 +1329,8 @@ refuses and changes nothing.
   instance, volume, network, profile, image or project in Incus, by name, and a
   network ACL, address set, DNS zone, trusted certificate or server setting of yours.
   `--delete-others` deletes those too. `--yes` and `BOX_YES=1` answer the
-  question, and are no yes to that.
+  question, and are no yes to that. What somebody makes in Incus while it runs stops it
+  too: it names that, says what is gone by then, and with which command it goes on.
 - **A graphics card that a box has stops it** as well: `box gpu take` first, so that
   the host has it back.
 - **An Incus that was there before box stays**, with all that is in it, also where only

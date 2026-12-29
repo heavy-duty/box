@@ -7574,6 +7574,7 @@ cat > "$SETUPSHIM/root" <<'SHIM'
 # setup-host must never mutate the machine running this suite.
 case "$*" in
   "systemctl is-enabled "*) exit 1 ;;
+  "systemctl is-active --quiet box-uninstall") [ -n "${FAKE_UNINSTALL:-}" ]; exit ;;
 esac
 [ -n "${FAKE_ROOT_LOG:-}" ] && printf '%s\n' "$*" >> "$FAKE_ROOT_LOG"
 [ -z "${FAKE_ROOT_FAIL:-}" ] || case "$*" in *"$FAKE_ROOT_FAIL"*) exit 1 ;; esac
@@ -7886,6 +7887,8 @@ check "setup-host: ...its socket too, which an older one left deaf (#332)" 0 "1"
 two_setups() { : > "$W313/two"; (flock 9; sleep 1; echo first >> "$W313/two") 9>"$SETUPSHIM/box-setup.lock" & sleep 0.3
   runsetup "${READY[@]}" >/dev/null 2>&1; echo second >> "$W313/two"; wait; paste -sd' ' "$W313/two"; }
 check "setup-host: a second one at the same time waits for the first (#332)" 0 "first second" two_setups
+check "setup-host: does not begin beside an uninstall (#332)" 1 "is at work on this host" runsetup "${READY[@]}" FAKE_UNINSTALL=1 FAKE_ROOT_LOG="$W313/un"
+check "setup-host: ...and changes nothing (#332)" 1 "" test -e "$W313/un"
 check "setup-host: takes 7.0 as Incus writes a bare one (#317)" 0 "incus: server 7.0" runsetup "${READY[@]}" FAKE_INCUS_VERSION='"7.0"'
 check "setup-host: a host that install.sh did not set up is told that there is no record (#321)" 0 "does not work here" \
   runsetup "${READY[@]}" BOX_HOST_RECORD="$W313/norecord"
@@ -11806,7 +11809,7 @@ rm -rf "$TDW" "$INTSHIM"
 # revoke-user.sh and teardown-host.sh, have their own tests and are stubs here too.
 # ---------------------------------------------------------------------------
 UE="$(mktemp -d)"; mkdir "$UE/bin" "$UE/host"
-cp "$ROOT"/host/{uninstall,record,incus,as-root,gpu}.sh "$UE/host/"
+cp "$ROOT"/host/{uninstall,record,incus,as-root,gpu,disk}.sh "$UE/host/"
 cat > "$UE/host/revoke-user.sh" <<'SHIM'
 echo "revoke $* BOX_YES=${BOX_YES:-}" >> "$UE/log"
 [ -z "${UE_NOREVOKE:-}" ] || exit 1
@@ -11818,51 +11821,57 @@ echo "teardown $* ${BOX_EVERYTHING:-}" >> "$UE/log"
 [ -z "${UE_NOTEARDOWN:-}" ] || exit 1
 sed -i '/^default,[^,]*,1,/d' "$UE/h/instances"; sed -i '/,box-profile$/d' "$UE/h/profiles"; sed -i '/,boxnet,/d' "$UE/h/networks"
 rm -f "$UE/h/boxnet-used"
+[ -z "${UE_LATE:-}" ] || echo "${UE_LATE#* }" >> "$UE/h/${UE_LATE%% *}"   # a second admin, meanwhile
 SHIM
 cat > "$UE/bin/incus" <<'SHIM'
 #!/usr/bin/env bash
-h="$UE/h"; [ -z "${UE_DEAD:-}" ] && [ ! -e "$h/no-incus" ] || exit 1
+# Lists are JSON, as 'incus query' prints it. In the files here a ; is a comma of a name.
+h="$UE/h"; [ -z "${UE_DEAD:-}" ] && [ ! -e "$h/no-incus" ] && [ -e "${INCUS_SOCKET:-$h/var/lib/incus/unix.socket}" ] || exit 1
+[ "$1" = query ] || set -- "${@//,/;}"
+list() {   # list <file> <key of field 1> <key of field 2>...: stdin or a file of rows
+  local f="$1"; shift
+  awk -F, -v keys="$*" 'BEGIN { n = split(keys, k, " "); print "[" } NF { if (r++) print "\t},"; print "\t{\n\t\t\"description\": \"two\\nlines,of it\","
+    for (i = 1; i <= n; i++) if (k[i] != "-" && $i != "") { v = $i; gsub(/;/, ",", v); if (v == "YES" || v == "yes") v = "true"; else if (v == "NO" || v == "no") v = "false"; else v = "\"" v "\""
+      if (split(k[i], s, "/") == 2) print "\t\t\"" s[1] "\": {\n\t\t\t\"" s[2] "\": " v "\n\t\t},"; else print "\t\t\"" k[i] "\": " v "," } }
+    END { if (r) print "\t}"; print "]" }' "$f"
+}
+db() { [ -z "${UE_DB:-}" ] || printf '%s\n' "$@"; }
+used() { printf '{\n\t"used_by": [\n'; sed -n 's/^ *- \(.*\)/\t\t"\1",/p'; printf '\t]\n}\n'; }
 p=default; [ "$1" != --project ] || { p="$2"; shift 2; }
 gone() { grep -q "$1" "$h/$2" || { echo "Error: not found" >&2; exit 1; }; echo "incus $p: $3" >> "$UE/log"; sed -i "/$1/d" "$h/$2"; }
 case "$*" in
-  "project list -f csv -c n") sed 's/^default$/default (current)/' "$h/projects" ;;
+  "query /1.0/projects?"*) list "$h/projects" name ;;
+  "query /1.0/profiles?"*) list "$h/profiles" project name ;;
+  "query /1.0/storage-pools?"*) sed 's/$/,btrfs/; s/^\(bulk,.*\),btrfs/\1,dir/' "$h/pools" | list - name config/user.box.grant driver ;;
+  "query /1.0/storage-pools/"*/resources) printf '{\n\t"space": {\n\t\t"used": 4096\n\t}\n}\n' ;;
+  "query /1.0/storage-pools/"*/buckets*) list /dev/null ;;
+  "query /1.0/storage-pools/"*/volumes*) o="${2#*pools/}"; grep ",${o%%/*}\$" "$h/volumes" | sed 's/\(,custom,data\),.*/\1,x,1,5368709120/' | list - project type name - config/user.box.disk config/size ;;
+  "query /1.0/storage-pools/default") printf '%s\n' '  - /1.0/profiles/default' "${UE_POOLUSED:+  - /1.0/$UE_POOLUSED}" | used ;;
+  "query /1.0/instances?"*) list "$h/instances" project name expanded_config/user.box type ;;
+  "query /1.0/networks?"*) list "$h/networks" project name type managed ;;
+  "query /1.0/networks/boxnet") cat "$h/boxnet-used" 2>/dev/null | used ;;
+  "query /1.0/images?"*) list "$h/images" project fingerprint cached ;;
+  "query /1.0/certificates?"*) { echo incus-user-4000000001,f00; db 'lap;\"top,f01'; } | list - name fingerprint ;;
+  "query /1.0/network-acls?"*) db default,web-only user-1000,theirs | list - project name ;;
+  "query /1.0/network-zones?"*) db default,lan.example | list - project name ;;
+  "query /1.0/network-address-sets?"*) db default,office | list - project name ;;
+  "query /1.0/network-integrations?"*) db ovn | list - name ;;
+  "query /1.0") if [ -z "${UE_DB:-}" ]; then printf '{\n\t"config": {}\n}\n'; else printf '{\n\t"config": {\n\t\t"core.https_address": ":8443"\n\t}\n}\n'; fi ;;
   "project get "*" user.box.service") echo "${UE_SERVICE:-}" ;;
   "project get "*" user.box.pool") echo "${UE_POOL:-}" ;;
-  "query --wait -X DELETE /1.0/projects/"*) n="${5#/1.0/projects/}"; n="${n%\?force=1}"; gone "^$n\$" projects "project $n"
+  "query --wait -X DELETE /1.0/projects/"*) n="${5#/1.0/projects/}"; n="${n%\?force=1}"; n="${n//%2C/;}"; gone "^$n\$" projects "project $n"
     sed -i "/^$n,/d" "$h/instances" "$h/profiles" "$h/volumes" "$h/images" ;;
-  "profile list --all-projects -f csv") cat "$h/profiles" ;;
   "profile device list default") cat "$h/devices" ;;
   "profile device remove default "*) gone "^$5\$" devices "device $5" ;;
   "profile delete "*) gone "^$p,$3\$" profiles "profile $3" ;;
-  "storage list -f csv -c n") cut -d, -f1 "$h/pools" ;;
-  "storage get "*" user.box.grant") sed -n "s/^$3,//p" "$h/pools" ;;
-  "storage info "*" --bytes") echo '  space used: "4096"' ;;
-  "storage show bulk") echo 'driver: dir' ;;
   "storage show default") grep -q '^default,' "$h/pools" || exit 1; printf '%s\n' 'driver: btrfs' '  - /1.0/profiles/default' "${UE_POOLUSED:+  - /1.0/$UE_POOLUSED}" ;;
-  "storage show own") echo 'driver: btrfs' ;;
-  "storage delete "*) [ -z "${UE_POOLSTAYS:-}" ] || exit 1; gone "^$3," pools "pool $3" ;;
-  "storage volume list "*" --all-projects -f csv -c etn") grep "^[^,]*,[^,]*,[^,]*,$4\$" "$h/volumes" | cut -d, -f1-3 || true ;;
-  "storage volume list "*) sed -n "s/^default,custom,\([^,]*\),$4\$/custom,\1/p" "$h/volumes" ;;
-  "storage volume get default data user.box.disk") echo 1 ;;
-  "storage volume get default data size") echo 5368709120 ;;
-  "storage volume get "*) ;;
+  "storage delete "*) [ -z "${UE_POOLSTAYS:-}" ] || exit 1; gone "^$3," pools "pool $3"
+    [ -z "${UE_LATER:-}" ] || echo "${UE_LATER#* }" >> "$h/${UE_LATER%% *}" ;;
   "storage volume delete "*) gone "^$p,custom,$5,$4\$" volumes "volume $4/$5" ;;
-  "storage bucket list "*) ;;
-  "list --all-projects -f csv -c en,user.box,t") cat "$h/instances" ;;
   "delete -f "*) gone "^$p,$3," instances "instance $3" ;;
-  "network list --all-projects -f csv") cat "$h/networks" ;;
-  "network show boxnet") [ ! -e "$h/boxnet-used" ] || printf 'used_by:\n%s\n' "$(cat "$h/boxnet-used")" ;;
   "network show "*) grep -q "^$p,$3," "$h/networks" ;;
   "network delete "*) gone "^$p,$3," networks "network $3" ;;
-  "image list -f csv -c F") sed -n "s/^$p,\([^,]*\),.*/\1/p" "$h/images" ;;
-  "image info "*) echo "Cached: $(sed -n "s/^$p,$3,//p" "$h/images")" ;;
   "image delete "*) gone "^$p,$3," images "image $3" ;;
-  "config trust list -f csv -c nf") echo incus-user-4000000001,f00; [ -z "${UE_DB:-}" ] || echo laptop,f01 ;;
-  "network acl list --all-projects -f csv") [ -z "${UE_DB:-}" ] || printf '%s\n' default,web-only,,1 user-1000,theirs,,0 ;;
-  "network zone list --all-projects -f csv") [ -z "${UE_DB:-}" ] || echo default,lan.example,,0 ;;
-  "network address-set list --all-projects -f csv") [ -z "${UE_DB:-}" ] || echo default,office,,,0 ;;
-  "network integration list -f csv -c n") [ -z "${UE_DB:-}" ] || echo ovn ;;
-  "config show") if [ -z "${UE_DB:-}" ]; then echo 'config: {}'; else printf 'config:\n  core.https_address: :8443\n'; fi ;;
   "config trust remove "*) echo "incus: cert $4" >> "$UE/log" ;;
   *) exit 1 ;;
 esac
@@ -11882,10 +11891,11 @@ gone() { awk -v purged=" $* " -v rec="$rec" -v marks="$marks" '
           for (p in manual) if (p in has && !(p in out) && !(p in auto)) keep[p]
           do { more = 0; for (i = 1; i <= n; i++) if (a[i] in keep && b[i] in has && !(b[i] in keep)) { keep[b[i]]; more = 1 } } while (more)
           for (p in has) if (!(p in keep)) print p }' "$h/packages" "$h/needs" ${marks:+"$marks"} "$h/manual"; }
-sim=""; marks=""; rec=1; while [[ "$me" = apt-* && "${1:-}" = -* ]]; do
+hook=""; sim=""; marks=""; rec=1; while [[ "$me" = apt-* && "${1:-}" = -* ]]; do
   case "$1 ${2:-}" in "-s "*) sim=1; shift ;;
     "-o Dir::State::extended_states="*) marks="${2#*=}"; shift 2 ;;
     "-o APT::AutoRemove::RecommendsImportant=false") rec=""; shift 2 ;;
+    "-o DPkg::Pre-Install-Pkgs::="*) hook="${2#*::=}"; shift 2 ;;
     "-o "*) shift 2 ;; *) break ;; esac; done
 case "$me" in
   apt-get)
@@ -11894,12 +11904,14 @@ case "$me" in
       "1 purge --auto-remove "*) [ -z "${UE_APTBROKEN:-}" ] || exit 100; shift 2; gone "$@" | sed 's/$/ [1]/; s/^/Purg /' ;;
       "1 autoremove") gone | sed 's/$/ [1]/; s/^/Remv /' ;;
       " purge -y "*|" remove -y "*) echo "$1 ${*:3}" >> "$UE/log"; [ -z "${UE_NOPURGE:-}" ] || exit 100; verb="$1"; shift 2
-        for p; do if [ "$verb" = remove ]; then sed -i "s/^$p .*/$p 1 config-files/" "$h/packages"; else sed -i "/^$p /d" "$h/packages"; fi; [ "$p" != incus-base ] || : > "$h/no-incus"; done
+        for p in "$@" ${UE_NEEDS:-}; do echo "$p 1 < - **REMOVE**"; done | sh -c "$hook" || exit 100
+        for p; do if [ "$verb" = remove ]; then sed -i "s/^$p .*/$p 1 config-files/" "$h/packages"; else sed -i "/^$p /d" "$h/packages"; fi; [ "$p" != incus-base ] || { : > "$h/no-incus"; rm -rf "$h/var/lib/incus"; }; [ "$p" != box ] || rm -f "$h/bin/box"; done
         [ ! -e "$h/no-incus" ] || rm -rf "$UE/h/bin/incus" ;;
       *) echo "apt-get $*" >> "$UE/stray"; exit 1 ;;
     esac ;;
   apt-mark)
     if [ "$1" = showmanual ]; then awk 'NR == FNR { auto[$2] = $1 == "auto"; next } !auto[$1] { m[$1] } END { for (p in auto) if (!auto[p]) m[p]; for (p in m) print p }' "${marks:-/dev/null}" "$h/manual"
+    elif [ "$1" = showhold ]; then printf '%s\n' ${UE_HOLD:-}
     elif [ -n "$marks" ]; then for p in "${@:2}"; do echo "$1 $p"; done >> "$marks"
     else echo "apt-mark $*" >> "$UE/log"; fi ;;
   apt-cache) for p in incus incus-base; do printf '%s\nReverse Depends:\n' "$p"; awk -v p="$p" '$2 == p { print "  " $1 }' "$h/needs"; done ;;
@@ -11914,7 +11926,8 @@ case "$me" in
       "show -P MainPID box-uninstall") echo 0 ;;
       "is-enabled "*) [ -e "$h/enabled" ] ;;
       "disable --now "*) rm -f "$h/enabled" ;;
-      "stop "*) echo "systemctl $*" >> "$UE/log"; [ -z "${UE_NOSTOP:-}" ] ;;
+      "stop "*) echo "systemctl $*" >> "$UE/log"
+        if [[ "$*" = *incus.socket* ]]; then [ ! -e "$h/var/lib/incus/unix.socket" ] || echo "its door is open" >> "$UE/log"; [ -z "${UE_LAST:-}" ] || mkdir -p "$UE_LAST"; fi; [ -z "${UE_NOSTOP:-}" ] ;;
       "start "*) echo "systemctl start" >> "$UE/log" ;;
       "cat "*) [ ! -e "$h/no-incus" ] ;;   # the units of what a purge took
       "reset-failed "*) echo "systemctl $*" >> "$UE/log" ;;
@@ -11935,10 +11948,10 @@ case "$me" in
 esac
 SHIM
 chmod +x "$UE/bin/incus" "$UE/bin/stub"
-for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables sleep; do ln -s stub "$UE/bin/$k"; done
+for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables sleep box; do ln -s stub "$UE/bin/$k"; done
 ue_host() {   # a host as box leaves it, with one box and one granted user
-  rm -rf "$UE/h" "$UE/run" "$UE/log" "$UE/stray"; mkdir -p "$UE/h/etc/box/firewall.d" "$UE/h/bin" "$UE/h/var/lib/apt" "$UE/h/sys/net/ipv4/conf/all" "$UE/h/sys/net/ipv6/conf/all"
-  cp -P "$UE/bin/"* "$UE/h/bin/"; : > "$UE/log"
+  rm -rf "$UE/h" "$UE/run" "$UE/log" "$UE/stray"; mkdir -p "$UE/h/etc/box/firewall.d" "$UE/h/bin" "$UE/h/var/lib/apt" "$UE/h/var/lib/incus" "$UE/h/sys/net/ipv4/conf/all" "$UE/h/sys/net/ipv6/conf/all"
+  cp -P "$UE/bin/"* "$UE/h/bin/"; : > "$UE/log"; : > "$UE/h/var/lib/incus/unix.socket"
   ( cd "$UE/h" || exit
     printf '%s\n' default user-1000 > projects
     printf '%s\n' default,default default,box-profile user-1000,default user-1000,box-profile > profiles
@@ -11965,7 +11978,7 @@ ue_host() {   # a host as box leaves it, with one box and one granted user
 ue() {   # ue [VAR=val ...] -- <args>
   local e=(); while [ "$#" -gt 0 ] && [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   env UE="$UE" TMPDIR="$UE" BOX_HOST_RECORD="$UE/h/etc/box/host-record" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" \
-    BOX_UNINSTALL_RUN="$UE/run" PATH="$UE/h/bin:$NOSUDO" ${e[@]+"${e[@]}"} \
+    BOX_UNINSTALL_RUN="$UE/run" BOX_RUN="$UE" PATH="$UE/h/bin:$NOSUDO" ${e[@]+"${e[@]}"} \
     bash "$UE/host/uninstall.sh" "$@" </dev/null 2>&1
 }
 fresh() { ue_host; ue "$@"; }
@@ -12053,7 +12066,7 @@ own_things() { ue_host; ( cd "$UE/h" && echo lab >> projects && printf '%s\n' de
 # ...and has in its Incus's database alone (#332).
 ue_host; ue_json others UE_DB=1 > "$UE/list"
 check "uninstall --everything: ...ACLs, zones, address sets, integrations, certificates, server settings; not box's and not a granted user's (#332)" 0 \
-  "certificate:laptop:None:None,network-acl:web-only:default:None,network-address-set:office:default:None,network-integration:ovn:None:None,network-zone:lan.example:default:None,setting:core.https_address:None:None" paste -sd, "$UE/list"
+  "certificate:lap,\"top:None:None,network-acl:web-only:default:None,network-address-set:office:default:None,network-integration:ovn:None:None,network-zone:lan.example:default:None,setting:core.https_address:None:None" paste -sd, "$UE/list"
 check "uninstall --everything: ...they end it too (#332)" 3 "network-acl web-only" ue UE_DB=1 -- --yes
 check "uninstall --everything: ...before anything is removed (#332)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
 check "uninstall --everything: ...but not where Incus stays (#332)" 0 "box is gone from this host" ue UE_DB=1 -- --yes --keep-incus
@@ -12073,7 +12086,52 @@ for k in "project lab" "instance db" "volume default/photos" "image bbb" "networ
   check "uninstall --everything: ...and deletes the $k (#321)" 0 "" ue_log "^incus default: $k\$"
 done
 
+# Somebody makes something in Incus while it runs: without --delete-others that stays (#332).
+stays_there() { [ "$1" = 3 ] && grep -qF "$2" "$UE/out" && ! grep -q "Nothing was removed" "$UE/out"; }
+ue_late() {   # ue_late <what> <when> <VAR=val> <line that names it> <what is gone> [<option>]
+  ue_host; ue "$3" -- --yes ${6:+"$6"} > "$UE/out"; rc=$?
+  check "uninstall --everything: $1, made $2, ends it by name (#332)" 0 "" stays_there "$rc" "$4"
+  check "uninstall --everything: ...says what is gone: $1, $2 (#332)" 0 "Gone already: $5." cat "$UE/out"
+  check "uninstall --everything: ...and how to go on: $1, $2 (#332)" 0 "To go on after that: sudo box uninstall --everything" cat "$UE/out"
+  check "uninstall --everything: ...and Incus stays, for all: $1, $2 (#332)" 0 "" test -e "$UE/h/var/lib/incus/unix.socket" -a ! -e "$UE/h/no-incus"
+}
+ue_late "a volume" "while the boxes go" "UE_LATE=volumes default,custom,precious,default" "volume default/precious" "granted users; boxes and their network"
+check "uninstall --everything: ...which is not deleted (#332)" 0 "precious" cat "$UE/h/volumes"
+check "uninstall --everything: ...with --delete-others it is (#332)" 0 "box is gone from this host" fresh "UE_LATE=volumes default,custom,precious,default" -- --yes --delete-others
+ue_late "an image" "while the boxes go" "UE_LATE=images default,ccc,no" "image ccc" "granted users; boxes and their network"
+ue_late "a project" "after the last delete" "UE_LATER=projects lab" "project lab" "granted users; boxes and their network; Incus: images, pool, bridge"
+check "uninstall --everything: ...and no package goes (#332)" 0 "" ue_not '^purge'
+fresh -- --yes >/dev/null; check "uninstall --everything: nobody else gets into Incus after the last look (#332)" 0 "" ue_not '^its door is open'
+ue_host; check "uninstall --everything: what a last request left on the disk stays too (#332)" 1 "it stays: $UE/h/var/lib/incus/storage-pools/new" ue UE_LAST="$UE/h/var/lib/incus/storage-pools/new" -- --yes
+check "uninstall --everything: ...with Incus and its packages (#332)" 0 "" ue_not '^purge'
+check "uninstall --everything: ...and the next run asks Incus again (#332)" 1 "" test -e "$UE/h/var/lib/box-uninstall/packages"
+ue_host; check "uninstall --everything: a package that came meanwhile and needs one of box's ends it (#332)" 1 "box did not bring podman" ue UE_NEEDS=podman -- --yes
+check "uninstall --everything: ...so none goes (#332)" 0 "incus-base 100" cat "$UE/h/packages"
+
+# Names with a comma or a quote, and a description with a line break (#332).
+ue_host; ( cd "$UE/h" && echo 'lab;x' >> projects && echo 'default,custom,a;b,default' >> volumes && echo 'default,p;two' >> profiles )
+ue_json others > "$UE/list"
+check "uninstall --everything: names with a comma are one name (#332)" 0 "profile:p,two:default:None project:lab,x:None:None volume:default/a,b:default:None" paste -sd" " "$UE/list"
+check "uninstall --everything: ...and go by it, after that yes (#332)" 0 "box is gone from this host" ue -- --yes --delete-others
+
+# A record that was cut off, and an account that was there under a name of box's.
+ue_host; sed -i '/^package incus$/,$d' "$UE/h/etc/box/host-record"
+check "uninstall --everything: a record that was cut off is refused (#332)" 1 "is not whole" ue -- --yes
+check "uninstall --everything: ...before anything is removed: record (#332)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
+ue_host; sed -i '/^made-user/d; s/^accounts-done$/had-user dnsmasq\naccounts-done/' "$UE/h/etc/box/host-record"; ue -- --yes >/dev/null
+check "uninstall --everything: an account that was there under such a name stays (#332)" 0 "dnsmasq" cat "$UE/h/etc/passwd"
+
+# Beside an install or a host setup: it waits, and they do not begin.
+busy() { ue_host; ( exec 9>"$UE/box-$1.lock"; flock 9; timeout 30 sh -c "until grep -q ^unit \"$UE/log\"; do sleep 0.1; done"; sleep 1; echo "$1 ended" >> "$UE/log" ) & sleep 0.3; ue -- --yes; wait; }
+for k in install setup; do
+  check "uninstall --everything: waits for one that is at work: $k (#332)" 0 "This waits for it" busy $k
+  check "uninstall --everything: ...before it removes anything: $k (#332)" 0 "" ue_after "^$k ended" '^teardown'
+done
+
 # Packages that others need, or that somebody wants now (#332).
+for k in incus box; do
+  ue_host; check "uninstall --everything: a hold on $k ends it, by its true name (#332)" 1 "told to hold $k, so that cannot go. Nothing was removed. Take that back first: sudo apt-mark unhold $k" ue UE_HOLD=$k -- --yes
+done
 ue_host; echo 'theirs libnew' >> "$UE/h/needs"
 check "uninstall --everything: a package that another needs stays, and is named (#321)" 0 "package libnew: something else needs it" ue -- --yes
 check "uninstall --everything: ...the rest goes (#321)" 0 "" ue_log '^purge box incus incus-base incus-client lxcfs$'
@@ -12098,6 +12156,7 @@ check "uninstall --everything: ...not what is of no use to anybody already (#321
 ue_host; echo 'orphan extra' >> "$UE/h/etc/box/host-record"; echo 'extra 3' >> "$UE/h/packages"; echo 'incus extra' >> "$UE/h/needs"; ue -- --yes >/dev/null
 check "uninstall --everything: ...nor what was so before box (#321)" 0 "" ue_not '^purge .*extra'
 check "uninstall --everything: an apt that cannot tell ends it (#321)" 1 "apt cannot say" fresh UE_APTBROKEN=1 -- --yes
+check "uninstall --everything: ...with no file left in TMPDIR (#332)" 1 "" test -n "$(find "$UE" -mindepth 1 -maxdepth 1 -name 'tmp.*')"
 check "uninstall --everything: ...before anything is removed: apt (#321)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
 
 # Kernel settings that something else wants.
@@ -12125,7 +12184,7 @@ check "uninstall --everything: ...its packages and what its btrfs pool needs, an
 check "uninstall --everything: ...no failure of a unit that stays is forgotten (#332)" 0 "" ue_not 'reset-failed (lxcfs|incus)'
 check "uninstall --everything: ...the unit that box turned on is off again (#321)" 0 "" test ! -e "$UE/h/enabled"
 # What is in that Incus now may need what box brought.
-was_here; echo default,vm,,VIRTUAL-MACHINE >> "$UE/h/instances"; echo default,mynet,bridge,YES,x >> "$UE/h/networks"; ue -- --yes > /dev/null
+was_here; echo default,vm,,virtual-machine >> "$UE/h/instances"; echo default,mynet,bridge,YES,x >> "$UE/h/networks"; ue -- --yes > /dev/null
 check "uninstall --everything: ...not what a VM and a bridge in it need (#332)" 0 "" ue_log '^purge box btr$'
 check "uninstall --everything: ...which apt is told (#332)" 0 "" ue_after '^apt-mark manual .*btrfs-progs.*dnsmasq-base' '^purge '
 was_here; printf '  - /1.0/instances/db\n  - /1.0/instances/one\n  - /1.0/profiles/box-profile\n' > "$UE/h/boxnet-used"
@@ -12179,7 +12238,7 @@ for k in UE_NOREVOKE UE_NOTEARDOWN UE_NOSTOP UE_NOPURGE UE_POOLSTAYS; do
 done
 ue_host; check "uninstall --everything: names what is left (#321)" 1 "  group incus" ue UE_NOGROUPDEL=1 -- --yes
 # box and its record are gone by then, and with them the command. The copy has both.
-ue_on() { env UE="$UE" TMPDIR="$UE" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" BOX_UNINSTALL_RUN="$UE/run" PATH="$UE/h/bin:$NOSUDO" bash "$UE/h/var/lib/box-uninstall/uninstall.sh" "$@" 2>&1; }
+ue_on() { env UE="$UE" TMPDIR="$UE" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" BOX_UNINSTALL_RUN="$UE/run" BOX_RUN="$UE" PATH="$UE/h/bin:$NOSUDO" bash "$UE/h/var/lib/box-uninstall/uninstall.sh" "$@" 2>&1; }
 check "uninstall --everything: ...and how to go on without box (#332)" 0 "sudo bash $UE/h/var/lib/box-uninstall/uninstall.sh --work" cat "$UE/run/log"
 check "uninstall --everything: ...which ends it (#332)" 0 "box is gone from this host" ue_on --work
 check "uninstall --everything: ...really (#332)" 1 "" grep incus "$UE/h/etc/group"
@@ -12196,7 +12255,7 @@ check "uninstall --everything: ...so nothing is removed (#332)" 0 "" ue_not '^(u
 rm -r "$UE/h/var/lib/incus"
 check "uninstall --everything: goes on where Incus's client is gone already (#321)" 0 "box is gone from this host" ue -- --yes
 fresh -- --yes >/dev/null; check "uninstall --everything: a dpkg that is whole is left alone (#332)" 0 "" ue_not '^dpkg'
-fresh UE_CHECK=100 -- --yes >/dev/null; check "uninstall --everything: ...one that was cut short is mended first, once apt has waited for the lock (#332)" 0 "" ue_after '^dpkg --configure -a$' '^purge '
+fresh UE_CHECK=100 -- --yes >/dev/null; check "uninstall --everything: ...one that was cut short is mended first, once apt has waited for the lock (#332)" 0 "" ue_after '^dpkg .*--configure -a$' '^purge '
 ue_host; mkdir "$UE/run"; echo "so far" > "$UE/run/log"; echo 7 > "$UE/run/exit"
 check "uninstall --everything: while one runs, a second follows it and ends as it does (#321)" 7 "so far" ue UE_RUNNING=1 -- --yes
 check "uninstall --everything: ...and starts nothing (#321)" 0 "" test ! -s "$UE/log"

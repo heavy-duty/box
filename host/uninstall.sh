@@ -40,10 +40,45 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 [ ! -e "$here/host-record" ] || BOX_HOST_RECORD="$here/host-record"
 # shellcheck source=SCRIPTDIR/record.sh
 . "$here/record.sh"
+# shellcheck source=SCRIPTDIR/disk.sh
+. "$here/disk.sh"
 run="${BOX_UNINSTALL_RUN:-/run/box-uninstall}"   # the log and how it ended; settable for the tests
 var="${BOX_VAR:-/var}"                           # likewise
 copy="$var/lib/box-uninstall"
 unit=box-uninstall
+
+# --- what is gone, and how to go on ---
+gone=(); begun=""   # the steps that are done, and the one at work
+[ ! -e "$here/packages" ] || gone+=("some of the packages")
+step() { echo; echo "== $1"; begun="$1"; }
+finished() { [ -z "$begun" ] || gone+=("$begun"); begun=""; }
+so_far() {
+  local s=""
+  [ "${#gone[@]}" -eq 0 ] || { printf -v s '%s; ' "${gone[@]}"; s="Gone already: ${s%; }."; }
+  [ -z "$begun" ] || s+="${s:+ }Perhaps in part: $begun."
+  echo "${s:-Nothing was removed.}"
+}
+again() {
+  local how="sudo box uninstall --everything"
+  type -P box >/dev/null || [ "$work" -eq 0 ] || how="sudo bash $copy/uninstall.sh --work"
+  echo "$how$([ "$keep_incus" -eq 0 ] || echo ' --keep-incus')$([ "$delete_others" -eq 0 ] || echo ' --delete-others')"
+}
+
+# --- the door ---
+# Before Incus's data goes, nobody else may get in any more, root neither: its socket has
+# another name then, which only this script knows. What is open is ended by the stop.
+door="$var/lib/incus/unix.socket"; shut=""
+shut_door() {
+  if [ -n "$stays$broken" ] || [ -z "$has_incus" ]; then return 0; fi
+  shut=1; mv "$door" "$door.box"; export INCUS_SOCKET="$door.box"
+}
+open_door() {   # also after a run that was cut short, or that had stopped Incus
+  shut=""; unset INCUS_SOCKET
+  [ -e "$door" ] || mv "$door.box" "$door" 2>/dev/null || true
+  systemctl start incus.socket incus-user.socket 2>/dev/null || true
+}
+marks=""   # a copy of apt's
+trap 'rm -f ${marks:+"$marks"}; [ -z "$shut" ] || open_door' EXIT
 
 # Prints what the unit has said so far and goes on until it ends, then exits as it did.
 follow() {
@@ -60,6 +95,8 @@ fi
 
 [ -e "$box_record" ] || fail "this host has no record of what box changed ($box_record): it was set up before box 0.12.0, or never. Nothing was changed. Without boxes, box alone goes with: sudo apt purge box"
 grep -qx 'format 1' "$box_record" || fail "$box_record is not in a format that this box knows. Nothing was changed."
+# The mark stands behind all that says what was here before, so that has not been cut off.
+grep -qx apt-began "$box_record" || fail "$box_record is not whole, so nobody can say what of this host is box's. Nothing was changed."
 
 # Taken back by the operator, as that loads the host's driver.
 cards="$(bash "$here/gpu.sh" left)" || fail "cannot see whether this host still keeps a card for boxes. Nothing was removed."
@@ -89,7 +126,7 @@ entry() {   # entry <list> <kind> <name> [project] [bytes] [why]
 }
 lines() { [ "$#" -eq 0 ] || printf '%s\n' "$@"; }
 usage() { du -xsB1 -- "$1" 2>/dev/null | cut -f1 || true; }
-no_answer() { fail "Incus does not answer, so nobody can say what is in it (see: incus project list). Nothing was removed."; }
+no_answer() { fail "Incus does not answer, so nobody can say what is in it (see: incus project list). $(so_far)"; }
 
 has_incus=""; broken=""
 data=$var/lib/incus/storage-pools
@@ -97,10 +134,34 @@ uses=""          # packages that others' things need, in an Incus that stays
 granted=" "      # the projects of box's users, with spaces around each
 bridge_of() { local b="incusbr-$1"; [ "${#b}" -le 15 ] || b="user-$1"; echo "$b"; }   # as in revoke-user.sh
 
+# ask <list> <key>...: each thing in a list of Incus, as the values of these keys with $S
+# between. From its JSON, as names have commas and descriptions line breaks.
+ask() {
+  local raw
+  raw="$(disk_get "/1.0/$1" x)" || return 1; shift
+  awk -F '\t' -v S="$S" -v keys="$*" '
+    function out(  i, s) { for (i = 1; i <= n; i++) { s = s (i > 1 ? S : "") v[keep[i]]; v[keep[i]] = "" } print s }
+    BEGIN { n = split(keys, keep, " ") }
+    NF < 3 { next }
+    { i = $2; sub(/\/.*/, "", i); if (i != at && at != "") out(); at = i
+      gsub(/\\\\/, "\001", $3); gsub(/\\"/, "\"", $3); gsub(/\\u0026/, "\\&", $3); gsub(/\\u003c/, "<", $3); gsub(/\\u003e/, ">", $3); gsub(/\001/, "\\", $3)
+      v[substr($2, length(i) + 2)] = $3 }
+    END { if (at != "") out() }' <<<"$raw"
+}
+used_by() { disk_get "/1.0/$1" x 2>/dev/null | sed -n 's|^x\tused_by/[0-9]*\t/1\.0/||p'; }
+in_url() {   # a name as a URL has it
+  local i c
+  for ((i = 0; i < ${#1}; i++)); do c="${1:i:1}"
+    case "$c" in [A-Za-z0-9._~-]) printf %s "$c" ;; *) printf '%%%02X' "$(($(printf %d "'$c") & 255))" ;; esac
+  done
+}
+volumes() { ask "storage-pools/$(in_url "$1")/volumes?recursion=1&all-projects=true" type project name config/user.box.disk config/size; }
+images() { ask "images?recursion=1&all-projects=true" project fingerprint cached; }
+
 # Everything on an Incus that goes with box; on one that stays, what box made there
 # and what of others hangs on that.
 read_incus() {
-  local projects rows p n tag type pool driver kind owner uid list used url at bytes unknown
+  local projects rows p n tag type pool driver kind owner uid used url at bytes unknown ours max cached
   local -A pools=()
   has_incus=""; broken=""; granted=" "; uses=""
   # Without a database it has never run: a setup that was cut short. And when the purge had
@@ -112,41 +173,39 @@ read_incus() {
     [ -z "$unknown" ] || entry others incus incus "" "$(usage "$var/lib/incus")" "its command is gone, so nobody can say what is in it"
     return 0
   fi
-  if ! projects="$(incus project list -f csv -c n 2>/dev/null)" || ! grep -qE '^default( |$)' <<<"$projects"; then
+  if ! projects="$(ask "projects?recursion=1" name)" || ! grep -qx default <<<"$projects"; then
     [ -z "$stays" ] || no_answer
     broken=1
     [ -z "$unknown" ] || entry others incus incus "" "$(usage "$var/lib/incus")" "it does not answer, so nobody can say what is in it (see: incus project list)"
     return 0
   fi
-  projects="${projects/ (current)/}"
 
   # A project that 'box grant' made has box's profile in it.
-  rows="$(incus profile list --all-projects -f csv)" || no_answer
-  while IFS=, read -r p n _; do
+  rows="$(ask "profiles?recursion=1&all-projects=true" project name)" || no_answer
+  while IFS="$S" read -r p n; do
     if [[ "$p" =~ ^user-[0-9]+$ ]] && [ "$n" = box-profile ]; then granted+="$p "; fi
   done <<<"$rows"
-  for p in $projects; do
+  while IFS= read -r p; do
     case "$granted" in *" $p "*)
       uid="${p#user-}"
       entry items grant "$(id -nu "$uid" 2>/dev/null || echo "$uid")" "$p" "" "all of it: boxes, images, volumes, the project"
       continue ;;
     esac
     [ "$p" = default ] || [ -n "$stays" ] || entry others project "$p" "" "" "with everything in it"
-  done
+  done <<<"$projects"
   if [ -z "$stays" ]; then
-    while IFS=, read -r p n _; do
+    while IFS="$S" read -r p n; do
       case "$granted" in *" $p "*) continue ;; esac
       case "$n" in ""|default|box-profile) ;; *) entry others profile "$n" "$p" ;; esac
     done <<<"$rows"
   fi
 
-  list="$(incus storage list -f csv -c n)" || no_answer
-  for pool in $list; do
-    owner="$(incus storage get "$pool" user.box.grant)" || no_answer
+  rows="$(ask "storage-pools?recursion=1" name driver config/user.box.grant)" || no_answer
+  while IFS="$S" read -r pool driver owner; do
+    [ -n "$pool" ] || continue
     pools[$pool]="$owner"
-    bytes="$(incus storage info "$pool" --bytes 2>/dev/null | sed -n 's/^ *space used: "\([0-9]*\)"/\1/p' || true)"
+    bytes="$(disk_get "/1.0/storage-pools/$(in_url "$pool")/resources" x 2>/dev/null | sed -n 's|^x\tspace/used\t||p')" || true
     # A 'dir' pool gives the use of the whole file system it is on.
-    driver="$(incus storage show "$pool" 2>/dev/null | sed -n 's/^driver: //p')" || true
     [ "$driver" != dir ] || bytes="$(usage "$data/$pool")"
     if [ -n "$owner" ]; then entry items pool "$pool" "" "$bytes" "made for $owner by 'box grant --pool'"
     elif [ "$pool" = default ] && given pool; then
@@ -154,10 +213,10 @@ read_incus() {
     elif [ -z "$stays" ]; then entry others pool "$pool" "" "$bytes"
     elif [ "$driver" = btrfs ]; then uses+=" btrfs-progs"
     fi
-  done
+  done <<<"$rows"
 
-  rows="$(incus list --all-projects -f csv -c en,user.box,t)" || no_answer
-  while IFS=, read -r p n tag type; do
+  rows="$(ask "instances?recursion=1&all-projects=true" project name expanded_config/user.box type)" || no_answer
+  while IFS="$S" read -r p n tag type; do
     [ -n "$n" ] || continue
     bytes=""
     for pool in "${!pools[@]}"; do
@@ -169,27 +228,26 @@ read_incus() {
     case "$granted" in *" $p "*) entry items instance "$n" "$p" "$bytes"; continue ;; esac
     if [ "$p" = default ] && [ -n "$tag" ]; then entry items instance "$n" "$p" "$bytes"
     elif [ -z "$stays" ]; then entry others instance "$n" "$p" "$bytes"
-    elif [ "$type" = VIRTUAL-MACHINE ]; then uses+=" incus"
+    elif [ "$type" = virtual-machine ]; then uses+=" incus"
     fi
   done <<<"$rows"
 
   for pool in "${!pools[@]}"; do
     for kind in volume bucket; do
       if [ "$kind" = volume ]; then
-        rows="$(incus storage volume list "$pool" --all-projects -f csv -c etn)" || no_answer
-        rows="$(sed -n 's/^\([^,]*\),custom,/\1,/p' <<<"$rows")"
+        rows="$(volumes "$pool")" || no_answer
       else
-        rows="$(incus storage bucket list "$pool" --all-projects -f csv -c en)" || no_answer
+        rows="$(ask "storage-pools/$(in_url "$pool")/buckets?recursion=1&all-projects=true" type project name)" || no_answer
       fi
-      while IFS=, read -r p n; do
-        [ -n "$n" ] || continue
+      while IFS="$S" read -r type p n ours max; do
+        if [ -z "$n" ] || { [ "$kind" = volume ] && [ "$type" != custom ]; }; then continue; fi
         bytes=""; at="$data/$pool/custom/${p}_$n"
         [ "$kind" = bucket ] || [ ! -d "$at" ] || bytes="$(usage "$at")"
         case "$granted" in
           *" $p "*) entry items "$kind" "$pool/$n" "$p" "$bytes" ;;
           *) # 'box disk give' marks what it makes (#340).
-            if [ "$kind" = volume ] && [ "$p" = default ] && [ "$(incus storage volume get "$pool" "$n" user.box.disk 2>/dev/null </dev/null)" = 1 ]; then
-              entry items "$kind" "$pool/$n" "$p" "$bytes" "an extra disk, up to $(incus storage volume get "$pool" "$n" size </dev/null) bytes"
+            if [ "$kind" = volume ] && [ "$p" = default ] && [ "$ours" = 1 ]; then
+              entry items "$kind" "$pool/$n" "$p" "$bytes" "an extra disk, up to $max bytes"
             else [ -n "$stays" ] || entry others "$kind" "$pool/$n" "$p" "$bytes"
             fi ;;
         esac
@@ -197,9 +255,9 @@ read_incus() {
     done
   done
 
-  rows="$(incus network list --all-projects -f csv)" || no_answer
-  while IFS=, read -r p n _ tag _; do
-    [ "$tag" = YES ] || continue
+  rows="$(ask "networks?recursion=1&all-projects=true" project name managed)" || no_answer
+  while IFS="$S" read -r p n tag; do
+    [ "$tag" = true ] || continue
     for uid in $granted; do [ "$n" != "$(bridge_of "${uid#user-}")" ] || { entry items network "$n" "$p"; continue 2; }; done
     case "$n" in
       boxnet) entry items network "$n" "$p" ;;
@@ -208,50 +266,48 @@ read_incus() {
     esac
   done <<<"$rows"
 
+  cached="$(images)" || no_answer
   if [ -z "$stays" ]; then
     # An image that Incus downloaded for a box is cached; any other was put there.
-    for p in $projects; do
+    while IFS="$S" read -r p n tag; do
+      [ -n "$n" ] || continue
       case "$granted" in *" $p "*) continue ;; esac
-      list="$(incus --project "$p" image list -f csv -c F)" || no_answer
-      for n in $list; do
-        rows="$(incus --project "$p" image info "$n")" || no_answer
-        if grep -qx 'Cached: yes' <<<"$rows"; then entry items image "$n" "$p"
-        else entry others image "$n" "$p"; fi
-      done
-    done
+      if [ "$tag" = true ]; then entry items image "$n" "$p"; else entry others image "$n" "$p"; fi
+    done <<<"$cached"
     # What is in its database alone: these go with it, and need no deleting before.
     for kind in acl address-set zone; do
-      rows="$(incus network "$kind" list --all-projects -f csv)" || no_answer
-      while IFS=, read -r p n _; do
+      rows="$(ask "network-${kind}s?recursion=1&all-projects=true" project name)" || no_answer
+      while IFS="$S" read -r p n; do
         case "$granted" in *" $p "*) ;; *) [ -z "$n" ] || entry others "network-$kind" "$n" "$p" ;; esac
       done <<<"$rows"
     done
-    rows="$(incus network integration list -f csv -c n)" || no_answer
-    for n in $rows; do entry others network-integration "$n"; done
-    rows="$(incus config trust list -f csv -c nf)" || no_answer
-    while IFS=, read -r n p; do
+    rows="$(ask "network-integrations?recursion=1" name)" || no_answer
+    while IFS= read -r n; do [ -z "$n" ] || entry others network-integration "$n"; done <<<"$rows"
+    rows="$(ask "certificates?recursion=1" name fingerprint)" || no_answer
+    while IFS="$S" read -r n p; do
       [ -z "$p" ] || [[ "$n" =~ ^incus-user-[0-9]+$ ]] || entry others certificate "${n:-$p}" "" "" "a client that Incus trusts"
     done <<<"$rows"
-    rows="$(incus config show)" || no_answer   # a cluster has its address here
-    while read -r n; do [ -z "$n" ] || entry others setting "$n" "" "" "of the Incus server"; done <<<"$(sed -n 's/^  \([a-z][^ :]*\):.*/\1/p' <<<"$rows")"
+    rows="$(disk_get /1.0 x)" || no_answer   # a cluster has its address here
+    while read -r n; do [ -z "$n" ] || entry others setting "$n" "" "" "of the Incus server"; done <<<"$(sed -n 's/^x\tconfig\/\([^\t]*\)\t.*/\1/p' <<<"$rows")"
   else
     # What of others uses box's network or profile holds them, and so holds box. The same
     # for the pool and bridge that box gave this Incus, but for its own default profile.
-    used="$(incus network show boxnet 2>/dev/null; incus profile show box-profile 2>/dev/null
-      { ! given pool || incus storage show default 2>/dev/null; ! given network || incus network show incusbr0 2>/dev/null; } | grep -v '/profiles/default$')" || true
+    used="$(used_by networks/boxnet; used_by profiles/box-profile
+      { ! given pool || used_by storage-pools/default; ! given network || used_by networks/incusbr0; } | grep -vx 'profiles/default')" || true
     while IFS= read -r url; do
       p=default; case "$url" in *\?project=*) p="${url#*\?project=}"; url="${url%%\?*}" ;; esac
+      printf -v p %b "${p//%/\\x}"; printf -v url %b "${url//%/\\x}"
       case "$granted" in *" $p "*) continue ;; esac
       case "$url" in
         networks/boxnet|profiles/box-profile|"") continue ;;
-        images/*) ! grep -qx 'Cached: yes' <<<"$(incus --project "$p" image info "${url#*/}")" || continue ;;
+        images/*) ! grep -qxF "$p$S${url#*/}${S}true" <<<"$cached" || continue ;;
         storage-pools/default/volumes/custom/*) url="volumes/default/${url##*/}" ;;
         storage-pools/default/buckets/*) url="buckets/default/${url##*/}" ;;
       esac
       kind="${url%%/*}"; n="${url#*/}"
       ! grep -qF "${kind%s}$S$n$S$p$S" <<<"$(lines ${items[@]+"${items[@]}"})" || continue
       entry others "${kind%s}" "$n" "$p" "" "uses box's network, profile or pool"
-    done < <(sed -n 's|^ *- /1\.0/||p' <<<"$used" | sort -u)
+    done <<<"$(sort -u <<<"$used")"
   fi
 }
 
@@ -267,6 +323,11 @@ simulate() { apt-get -s "$@" || fail "apt cannot say what a removal would do, an
 would_remove() { simulate "$@" | awk '$1 == "Remv" || $1 == "Purg" { sub(/:.*/, "", $2); print $2 }' | sort -u; }
 less() { grep -vxF -f <(printf '%s' "$1") || true; }   # stdin without the lines of $1
 packages=()   # the ones to purge
+not_held() {
+  local held
+  held="$(apt-mark showhold | grep -xF -f <(lines "$@") | paste -sd' ')" || true
+  [ -z "$held" ] || fail "apt is told to hold ${held// /, }, so that cannot go. $(so_far) Take that back first: sudo apt-mark unhold $held"
+}
 # wanted <packages>: what they need or recommend, "<package> <which of them>", and what that
 # does. Not over what was here before box, which got on without: apt recommends gnupg.
 wanted() {
@@ -285,11 +346,11 @@ wanted() {
 # apt for since stays, by apt's own marks, and so does what that recommends. By default apt
 # would keep all that anything recommends, and that is nearly all of it (#332).
 read_packages() {
-  local go more p marks left bytes held="" why opt=(-o APT::AutoRemove::RecommendsImportant=false -o APT::AutoRemove::SuggestsImportant=false)
+  local go more p left bytes held="" why opt=(-o APT::AutoRemove::RecommendsImportant=false -o APT::AutoRemove::SuggestsImportant=false)
   # Decided once: a run that goes on after its first removal cannot ask any more.
   # shellcheck disable=SC2046  # package names
   if [ -e "$here/packages" ]; then mapfile -t packages < <(installed $(<"$here/packages"))
-  elif [ "$keep_incus" -eq 1 ]; then packages=(box)
+  elif [ "$keep_incus" -eq 1 ]; then packages=(box); not_held box
   else
     # A refused 'apt remove incus' leaves it marked as asked for. It came with box, so in
     # a copy of the marks it is a dependency again. A package that needs it still keeps it.
@@ -304,16 +365,18 @@ read_packages() {
     held="$(wanted $(apt-mark "${opt[@]}" showmanual | less "$(recorded had-package)" | less box) | awk 'NR == FNR { ours[$1]; next } $1 in ours' <(recorded package) -)"
     # shellcheck disable=SC2046
     [ -z "$held" ] || apt-mark "${opt[@]}" manual $(cut -d' ' -f1 <<<"$held") >/dev/null
-    go="$(would_remove "${opt[@]}" purge --auto-remove box | grep -xF -f <(recorded package))" || true
+    not_held box $([ -n "$stays" ] || echo incus incus-base)
+    go="$(would_remove "${opt[@]}" purge --auto-remove box)"; go="$(grep -xF -f <(recorded package) <<<"$go")" || true
     if [ -z "$stays" ] && ! grep -qx incus-base <<<"$go"; then
       left="$(apt-cache rdepends --installed incus incus-base | sed -n 's/^[ |]\{1,\}//p' | grep -vE '^(box|incus.*)$' | sort -u | paste -sd' ')" || true
-      fail "Incus cannot go, because another package needs it${left:+: $left}. Nothing was removed. Remove that first, or use --keep-incus."
+      fail "Incus cannot go, because another package needs it${left:+: $left}. $(so_far) Remove that first, or use --keep-incus."
     fi
     # What came later, with an update of these, and is of no use without them.
     # shellcheck disable=SC2086  # package names
     more="$(would_remove -o "Dir::State::extended_states=$marks" purge --auto-remove $go | less "$go" | less "$(would_remove autoremove)" | less "$(recorded orphan)")"
-    rm -f "$marks"
+    rm -f "$marks"; marks=""
     mapfile -t packages < <(lines "$go" "$more" | grep .)
+    not_held "${packages[@]}"
     # shellcheck disable=SC2046
     for p in $(installed $(recorded package) | less "$go"); do
       why="$(sed -n "s/^$p \(.*\)/\1, which came after box, uses it/p" <<<"$held")"
@@ -349,20 +412,8 @@ read_accounts() {
     if [ -n "$name" ] && [ -z "$stays" ]; then entry items "$kind" "$name"; fi
   done
 }
-# Those of a setup that did not come to noting them. An account made by somebody else
-# since is new too, so a package that goes must be seen to make it.
-cut_short_accounts() {
-  local kind name f pkg
-  ! grep -qx accounts-done "$box_record" || return 0
-  while read -r kind name; do
-    for pkg in ${packages[@]+"${packages[@]}"}; do
-      for f in "$var/lib/dpkg/info/$pkg.postinst" "$var/lib/dpkg/info/$pkg":*.postinst; do
-        if grep -qsE 'adduser|useradd|addgroup|groupadd|systemd-sysusers' "$f" && grep -qw -- "$name" "$f"; then
-          echo "$kind $name"; continue 3
-        fi
-      done
-    done
-  done < <(new_accounts | sed 's/^made-//')
+cut_short_accounts() {   # those of a setup that did not come to noting them
+  grep -qx accounts-done "$box_record" || package_accounts ${packages[@]+"${packages[@]}"}
 }
 used_account() {   # used_account <name> <packages that stay>
   local f pkg
@@ -488,14 +539,12 @@ as_text() {   # packages and kernel settings together, as there are many
 }
 
 # --- the work -------------------------------------------------------------------
-step() { echo; echo "== $1"; }
-
 drop() {   # drop <kind> <name> <project>: one thing that box did not make
   local p=(--project "${3:-default}")
   echo "deleting $1 $2${3:+ (project $3)}"
   case "$1" in
     # 'project delete --force' asks on a terminal.
-    project) timeout --foreground -k 5 900 incus query --wait -X DELETE "/1.0/projects/$2?force=1" </dev/null ;;
+    project) timeout --foreground -k 5 900 incus query --wait -X DELETE "/1.0/projects/$(in_url "$2")?force=1" </dev/null ;;
     instance) incus "${p[@]}" delete -f "$2" ;;
     volume) incus "${p[@]}" storage volume delete "${2%%/*}" "${2#*/}" ;;
     bucket) incus "${p[@]}" storage bucket delete "${2%%/*}" "${2#*/}" ;;
@@ -506,14 +555,14 @@ drop() {   # drop <kind> <name> <project>: one thing that box did not make
 }
 # Users before what they use. What is in a project that goes went with it.
 drop_others() {   # exit 1 when something was not deleted
-  local want e kind name project rc=0 gone=" "
+  local want e kind name project rc=0 went=" "
   for want in project instance profile volume bucket image network pool; do
     for e in ${others[@]+"${others[@]}"}; do
       IFS="$S" read -r kind name project _ <<<"$e"
       [ "$kind" = "$want" ] || continue
-      case "$gone" in *" ${project:--} "*) continue ;; esac
+      case "$went" in *" ${project:--} "*) continue ;; esac
       drop "$kind" "$name" "$project" || { rc=1; continue; }
-      [ "$kind" != project ] || gone+="$name "
+      [ "$kind" != project ] || went+="$name "
     done
   done
   return "$rc"
@@ -528,8 +577,8 @@ revoke_users() {
       drop project "$p" ""
       bridge="$(bridge_of "$uid")"
       ! incus network show "$bridge" >/dev/null 2>&1 || incus network delete "$bridge"
-      list="$(incus config trust list -f csv -c nf)"
-      while IFS=, read -r name fp; do [ "$name" != "incus-user-$uid" ] || incus config trust remove "$fp"; done <<<"$list"
+      list="$(ask "certificates?recursion=1" name fingerprint)"
+      while IFS="$S" read -r name fp; do [ "$name" != "incus-user-$uid" ] || incus config trust remove "$fp"; done <<<"$list"
       continue
     fi
     opts=(--purge)
@@ -541,56 +590,58 @@ revoke_users() {
       [ -z "$units" ] || { echo "stopping ${units//$'\n'/ }"; systemctl stop $units; }
     fi
     [ -z "$(incus project get "$p" user.box.pool)" ] || opts+=(--purge-pool)
-    BOX_YES=1 bash "$here/revoke-user.sh" "$user" "${opts[@]}" || fail "$user still has what 'box grant' made. Run this again."
+    BOX_YES=1 bash "$here/revoke-user.sh" "$user" "${opts[@]}" || stuck "$user still has what 'box grant' made."
   done
   # A pool whose project went in a run that was cut short.
-  list="$(incus storage list -f csv -c n)"
-  for pool in $list; do
-    owner="$(incus storage get "$pool" user.box.grant)"
-    [ -z "$owner" ] || drop_pool "$pool"
-  done
+  list="$(ask "storage-pools?recursion=1" name config/user.box.grant)"
+  while IFS="$S" read -r pool owner; do [ -z "$owner" ] || drop_pool "$pool"; done <<<"$list"
 }
 drop_pool() {   # with the images that Incus keeps on it
-  local list fp
-  list="$(incus storage volume list "$1" --all-projects -f csv -c tn)"
-  list="$(sed -n 's/^image,//p' <<<"$list")"
-  for fp in $list; do incus storage volume delete "$1" "image/$fp" >/dev/null 2>&1 || true; done
-  incus storage delete "$1"
+  local list type fp
+  list="$(volumes "$1")"
+  while IFS="$S" read -r type _ fp _; do
+    [ "$type" != image ] || incus storage volume delete "$1" "image/$fp" >/dev/null 2>&1 || true
+  done <<<"$list"
+  incus storage delete "$1" || stuck "The pool '$1' was not deleted, and Incus says why above."
 }
 
 # What box gave an Incus that goes, or, on one that stays, what the record names. The
 # pool goes through Incus, as it may be on another disk or path (BOX_STORAGE_SOURCE).
 drop_init() {
-  local list d pool
+  local list pools pool type p n ours
   # The extra disks of 'box disk give' (#340).
-  for pool in $(incus storage list -f csv -c n); do
-    list="$(incus storage volume list "$pool" -f csv -c tn | sed -n 's/^custom,//p')"
-    for d in $list; do
-      [ "$(incus storage volume get "$pool" "$d" user.box.disk)" != 1 ] || drop volume "$pool/$d" default
-    done
-  done
-  if [ -z "$stays" ]; then
-    list="$(incus image list -f csv -c F)"
-    for d in $list; do incus image delete "$d"; done
+  pools="$(ask "storage-pools?recursion=1" name)"
+  while IFS= read -r pool; do
+    [ -n "$pool" ] || continue
+    list="$(volumes "$pool")"
+    while IFS="$S" read -r type p n ours _; do
+      [ "$type$p$ours" != customdefault1 ] || drop volume "$pool/$n" default || stuck "The disk '$n' was not deleted, and Incus says why above."
+    done <<<"$list"
+  done <<<"$pools"
+  if [ -z "$stays" ]; then   # what Incus downloaded, and not what somebody put there
+    list="$(images)"
+    while IFS="$S" read -r p n ours; do
+      [ "$p$ours" != defaulttrue ] || incus image delete "$n" || stuck "An image was not deleted, and Incus says why above."
+    done <<<"$list"
   elif given pool; then
-    list="$(incus storage show default 2>/dev/null | sed -n 's|^ *- /1\.0/||p' | grep -vE '^(images/|profiles/default$)' || true)"
+    list="$(used_by storage-pools/default | grep -vE '^(images/|profiles/default$)' || true)"
     [ -z "$list" ] || fail "the pool 'default' that box made is used by others now, so it stays:
 ${list}
        Move that to another pool, or delete it, then run this again."
-    list="$(incus storage volume list default -f csv -c tn | sed -n 's/^image,//p')"
-    for d in $list; do incus image delete "$d" || true; done
+    list="$(volumes default)"
+    while IFS="$S" read -r type _ n _; do [ "$type" != image ] || incus image delete "$n" || true; done <<<"$list"
   fi
   if given profile; then
     list="$(incus profile device list default)"
-    for d in $list; do
-      case "$stays$d" in 1root|1eth0|[!1]*) incus profile device remove default "$d" ;; esac
+    for n in $list; do
+      case "$stays$n" in 1root|1eth0|[!1]*) incus profile device remove default "$n" || stuck "The profile 'default' still has '$n', and Incus says why above." ;; esac
     done
   fi
   if given network; then
-    ! incus network show incusbr0 >/dev/null 2>&1 || incus network delete incusbr0
+    ! incus network show incusbr0 >/dev/null 2>&1 || incus network delete incusbr0 || stuck "The bridge incusbr0 was not deleted, and Incus says why above."
   fi
   if given pool; then
-    ! incus storage show default >/dev/null 2>&1 || incus storage delete default
+    ! incus storage show default >/dev/null 2>&1 || incus storage delete default || stuck "The pool 'default' was not deleted, and Incus says why above."
   fi
 }
 
@@ -619,25 +670,38 @@ kill_incus() {
 stop_updates() { stop_units box-incus-update.timer box-incus-update.service box-updates-now.service; }
 
 purge_packages() {
-  local disabled="" verb=purge
+  local disabled="" verb=purge new
   # Its purge deletes all that is in Incus.
   [ -z "$stays" ] || ! grep -qx incus-base <<<"$(lines ${packages[@]+"${packages[@]}"})" || fail "Incus is to stay, and its package was about to go. That is a fault in box. Nothing more was removed."
   [ "$keep_incus" -eq 0 ] || verb=remove   # its source and pin stay, for the updates of Incus
   if [ -z "$stays" ]; then
-    # Whatever ends this halfway, the next run needs an Incus that answers.
-    trap 'systemctl start incus.socket incus-user.socket 2>/dev/null || true' EXIT
+    shut=1   # whatever ends this halfway, the next run needs an Incus that answers
     stop_units incus-startup.service incus-user.service incus-user.socket incus.service incus.socket \
-      || fail "Incus did not stop, so it stays installed. Run this again."
+      || fail "Incus did not stop, so it stays installed. $(so_far) Run this again: $(again)"
+    # The one place where a last request can still have left something: on the disk. With
+    # --delete-others and an Incus that did not answer, that was agreed to.
+    if [ "$delete_others" -eq 0 ] || { [ -n "$has_incus" ] && [ -z "$broken" ]; }; then
+      new="$(find "$var/lib/incus/storage-pools" "$var/lib/incus/images" -mindepth 1 -maxdepth 1 2>/dev/null)" || true
+      if [ -n "$new" ]; then
+        rm -f "$copy/packages"
+        fail "somebody made this in Incus while this ran, and it stays: ${new//$'\n'/ }
+       $(so_far) To see it, and go on: $(again)"
+      fi
+    fi
     # Its package leaves it running, and mounted.
     ! grep -qx lxcfs <<<"$(lines ${packages[@]+"${packages[@]}"})" || stop_units lxcfs.service
   fi
   [ ! -d "$box_etc/apparmor.d/disable" ] || disabled=1   # purges take this directory of apparmor's along when it is empty
   if [ "${#packages[@]}" -gt 0 ]; then
-    # The option is for a package that a power cut left half unpacked.
-    apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-remove-reinstreq "$verb" -y "${packages[@]}" || fail "apt did not remove the packages, and says why above. Run this again."
+    # force-remove-reinstreq is for a package that a power cut left half unpacked. The hook
+    # is asked when apt has its lock: a package that came since and needs one of these ends it.
+    apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-remove-reinstreq -o APT::Get::AutomaticRemove=false \
+      -o DPkg::Tools::Options::awk::Version=2 \
+      -o "DPkg::Pre-Install-Pkgs::=awk 'NR == FNR { ours[\$1]; next } \$NF == \"**REMOVE**\" && !(\$1 in ours) { print \"box did not bring \" \$1 \", and it needs one of these packages\"; bad = 1 } END { exit bad }' '$copy/packages' - >&2" \
+      "$verb" -y "${packages[@]}" || fail "apt did not remove the packages, and says why above. $(so_far) Run this again: $(again)"
   fi
   [ -z "$disabled" ] || mkdir -p "$box_etc/apparmor.d/disable"
-  trap - EXIT
+  shut=""
   if [ -z "$stays" ]; then
     rmdir "$var/lib/lxcfs" 2>/dev/null || true
   fi
@@ -676,39 +740,60 @@ take_back() {   # memberships, accounts, kernel settings, units: what the lists 
   done < <(recorded sysctl; recorded sysctl)
 }
 
+# Looks once more, before what is deleted next: others may have made something meanwhile.
+look() {
+  items=(); others=(); read_incus
+  if [ "${#others[@]}" -eq 0 ]; then return 0; fi
+  [ "$delete_others" -eq 1 ] || refuse_others
+  drop_others || fail "not everything that box did not make was deleted. Incus says why above. $(so_far) Run this again: $(again)"
+}
+stuck() {   # Incus keeps something: because of what others made, or for the reason it gave
+  items=(); others=(); read_incus
+  if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
+  fail "$1 $(so_far) Run this again: $(again)"
+}
+
 everything() {
   local e kind name left=() f
+  # Not beside an install or a host setup. Those that come now see this unit, and end.
+  for f in install setup; do
+    exec {e}>"${BOX_RUN:-/run}/box-$f.lock"
+    flock -n "$e" || { echo "An install or a host setup is at work. This waits for it."; flock "$e"; }
+  done
   repair_dpkg   # after a run that was cut short
-  systemctl start incus.socket incus-user.socket 2>/dev/null || true   # stopped by a run that was cut short
+  open_door
   read_incus
   if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
 
-  stop_updates || fail "an update of Incus is still at work. Nothing was removed. Run this again when it is done."
+  stop_updates || fail "an update of Incus is still at work. $(so_far) Run this again when it is done."
 
   if [ -n "$broken" ]; then
     step "Incus does not answer: ending it"
     read_packages; lines "${packages[@]}" > "$copy/packages"
     kill_incus
     rm -f "$var/lib/box/stack"
-    purge_packages
+    purge_packages; finished
   elif [ -n "$has_incus" ]; then
-    step "granted users"; revoke_users
-    if [ "${#others[@]}" -gt 0 ]; then step "what box did not make (--delete-others)"; drop_others || true; fi
+    if [ "$granted" != " " ]; then step "granted users"; fi
+    revoke_users; finished
+    if [ "${#others[@]}" -gt 0 ]; then step "what box did not make (--delete-others)"; drop_others || true; finished; fi
   fi
-  step "boxes, their network and firewall"
-  BOX_EVERYTHING=1 bash "$here/teardown-host.sh" --yes || fail "the host stack is not gone. Run this again."
+  step "boxes and their network"
+  BOX_EVERYTHING=1 bash "$here/teardown-host.sh" --yes || stuck "The host stack is not gone."
+  finished
   if [ -n "$has_incus" ] && [ -z "$broken" ]; then
-    items=(); others=(); read_incus   # once more, as a box may have held one of these
-    if [ "${#others[@]}" -gt 0 ]; then drop_others || fail "not everything that box did not make was deleted. Incus says why above. Run this again."; fi
-    step "Incus: images, pool, bridge"; drop_init
+    look   # also as a box may have held one of these
+    step "Incus: images, pool, bridge"; drop_init; finished
   fi
-  step "packages"; read_all
+  step "packages"; begun=""
+  shut_door; read_all
+  if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
   lines ${packages[@]+"${packages[@]}"} > "$copy/packages"
   # shellcheck disable=SC2046,SC2086
   [ -z "$stays" ] || present incus-base $([ "$keep_incus" -eq 0 ] || echo incus) $uses | awk 'NR == FNR { ours[$1]; next } $1 in ours' <(recorded package) - | xargs -r apt-mark manual >/dev/null
   rm -f "$var/lib/box/stack"
   grep -qx accounts-done "$box_record" || { cut_short_accounts | sed 's/^/made-/'; echo accounts-done; } | record
-  purge_packages
+  begun="packages"; purge_packages; finished
   rm -rf "$etc_box"
   step "accounts and kernel settings"; take_back
 
@@ -739,7 +824,8 @@ everything() {
 refuse_others() {
   {
     echo "box uninstall: box did not make these, and they would go too:"; as_text others
-    echo "Nothing was removed. Move them away first, or agree to lose them: --delete-others"
+    echo "$(so_far) Move them away first, or agree to lose them: --delete-others"
+    [ "${#gone[@]}$begun" = 0 ] || echo "To go on after that: $(again)"
   } >&2
   exit 3
 }

@@ -30,7 +30,7 @@ WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 export WORK
 B="$WORK/bin"; mkdir -p "$B" "$WORK/web" "$WORK/tmp" "$WORK/run"
 ln -s /usr/bin/* "$B/"   # but nothing of what follows is the real one
-rm -f "$B"/{apt,apt-get,apt-mark,dpkg,dpkg-query,sudo,curl,box,incus,id,getent}
+rm -f "$B"/{apt,apt-get,apt-mark,dpkg,dpkg-query,systemctl,systemd-run,sudo,curl,box,incus,id,getent}
 
 cat > "$B/curl" <<'SHIM'
 #!/usr/bin/env bash
@@ -46,15 +46,26 @@ cat > "$B/stub" <<'SHIM'
 #!/usr/bin/env bash
 # dpkg's state is a file here: "<package> <status> <version>".
 me="${0##*/}"; e="$WORK/etc"; db="$WORK/dpkg"
-[ "$me" = dpkg-query ] || [ "$me" = getent ] || echo "$me $*" >> "$WORK/log"
+case "$me $*" in dpkg-query*|getent*|systemctl*|*showauto) ;; *) echo "$me $*" >> "$WORK/log" ;; esac
 case "$me $*" in
   "sudo -H "*) [ -z "${NOSUDO:-}" ] || exit 1; shift; exec "$@" ;;
+  "dpkg-query -W -f "*Eflag*) [ -z "${HALF:-}" ] || printf '%s\n' "ok libc6" "reinstreq $HALF" ;;
   "dpkg-query -W -f "*) f="$3"; shift 3; rc=0
     [ "$#" -gt 0 ] || while read -r p _; do set -- "$@" "$p"; done < "$db"
     for p; do read -r _ st v < <(grep "^$p " "$db") || { rc=1; continue; }
       o="${f//\$\{Package\}/$p}"; o="${o//\$\{db:Status-Status\}/$st}"; printf '%b' "${o//\$\{Version\}/$v}"; done; exit "$rc" ;;
+  "systemctl is-active --quiet box-uninstall") [ -n "${UNINSTALLS:-}" ] ;;
+  systemd-run*) while [ "$1" != bash ]; do case "$1" in StandardOutput=append:*) out="${1#*append:}" ;; esac; shift; done
+    [ -z "${HANGS_UP:-}" ] || kill $(ps -o ppid= "$PPID") "$PPID"   # both halves of the caller
+    setsid "$@" >> "$out" 2>&1 ;;
+  "apt-mark showauto") cat "$WORK/auto" 2>/dev/null ;;
   "getent passwd") echo root:x:0:0::/root:/bin/sh ;;
   "dpkg --audit") printf '%s' "${AUDIT:-}" ;;
+  # As the real one, where a package stopped at a changed file and nobody can answer.
+  "dpkg "*"--configure -a") [ -z "${CONFFILE:-}" ] || [[ " $* " = *" --force-confdef --force-confold "* ]] || { echo "end of file on stdin at conffile prompt" >&2; exit 1; }
+    [ -z "${CONFIGURE_RC:-}" ] || exit 1
+    [ -z "${HALF:-}" ] || { echo "package is in a very bad inconsistent state" >&2; exit 1; } ;;
+  "apt-get "*" install --fix-broken "*) exit "${FIX_RC:-0}" ;;
   "apt-get "*" check") exit "${CHECK_RC:-0}" ;;
   "apt-get "*" update") exit "${UPDATE_RC:-0}" ;;
   "apt-get indextargets "*) printf '%s\n' trixie ${SUITES:-} ;;
@@ -63,6 +74,7 @@ case "$me $*" in
     printf 'Inst lxcfs (6 Debian:13 [amd64])\nInst libold [1.0] (1.1 Debian:13 [amd64])\nInst incus-base (7 Debian:13 [amd64]) []\nInst incus (7 Debian:13 [amd64]) []\nInst box (1 local)\nConf incus (7 x)\n' ;;
   "apt-get "*" install -y "*)
     cp "$BOX_HOST_RECORD" "$WORK/at-install" 2>/dev/null; cp "${@: -1}" "$WORK/installed.deb"
+    [ -z "${SAYS:-}" ] || echo "$SAYS"
     [ -z "${APT_FAILS:-}" ] || exit 100   # a lock, or a download: dpkg never runs
     for a; do case "$a" in DPkg::Pre-Install-Pkgs::=*) echo box | sh -c "${a#*=}" || exit 100 ;; esac; done
     # What a power cut leaves: the first of them, and nothing of the rest.
@@ -75,7 +87,7 @@ esac
 SHIM
 # shellcheck disable=SC2016
 printf '#!/bin/sh\necho "${FAKE_UID:-1000}"\n' > "$B/id"
-chmod +x "$B"/{curl,stub,id}; for c in apt-get apt-mark dpkg dpkg-query sudo box getent; do ln -s stub "$B/$c"; done
+chmod +x "$B"/{curl,stub,id}; for c in apt-get apt-mark dpkg dpkg-query systemctl systemd-run sudo box getent; do ln -s stub "$B/$c"; done
 printf 'ID=debian\nVERSION_ID="13"\n' > "$WORK/debian13"
 
 # A box to install. Its preinst asks for a directory here, and not for this machine's.
@@ -88,8 +100,9 @@ echo 9.9.11-dev > "$SRC/VERSION"; mkdir -p "$WEB/archive"; tar -C "$WORK" --tran
 mkdir "$WORK/older"; cp "$ROOT/README.md" "$WORK/older/"; tar -C "$WORK" -czf "$WEB/archive/0.11.0.tar.gz" older
 
 # inst [VAR=val ...]: install.sh on a fresh host, as a user with sudo.
-fresh() { rm -rf "${WORK:?}"/{etc,sys,log,urls,at-install,installed.deb,record,var}; mkdir -p "$WORK/etc/apt/sources.list.d" "$WORK/sys/net/ipv4"
+fresh() { rm -rf "${WORK:?}"/{etc,sys,log,urls,at-install,installed.deb,record,var,auto}; mkdir -p "$WORK/etc/apt/sources.list.d" "$WORK/sys/net/ipv4"
   echo 0 > "$WORK/sys/net/ipv4/ip_forward"; echo root:x:0: > "$WORK/etc/group"; echo root:x:0:0:: > "$WORK/etc/passwd"
+  mkdir -p "$WORK/var/lib/dpkg/info"; echo 'systemd-sysusers incus.conf' > "$WORK/var/lib/dpkg/info/incus-base.postinst"
   echo 'libold installed 1.0' > "$WORK/dpkg"; : > "$WORK/etc/subuid"; : > "$WORK/etc/subgid"; }
 again() { rm -f "$WORK/log" "$WORK/urls"; env -u BOX_REF -u BOX_REPO -u BOX_HOME -u BOX_BIN PATH="$B" TMPDIR="$WORK/tmp" BOX_OS_RELEASE="$WORK/debian13" BOX_ETC="$WORK/etc" BOX_VAR="$WORK/var" BOX_RUN="$WORK/run" \
   BOX_HOST_RECORD="$WORK/record/host-record" BOX_PROC_SYS="$WORK/sys" LATEST="https://github.com/heavy-duty/box/releases/tag/9.9.9" BOX_YES=1 "$@" bash "$ROOT/install.sh" </dev/null; }
@@ -154,11 +167,17 @@ check "install: ...really" 1 "" grep '^sudo' "$WORK/log"
 
 # --- what it does ---
 inst >/dev/null 2>&1
-steps() { sed -nE 's/^apt-get -o DPkg::Lock::Timeout=300 check$/wait/p; s/^dpkg --configure -a$/repair/p; s/^apt-get .* update$/update/p; s/^apt-get .* install -y .*/install/p; s/^(box setup-host)$/\1/p' "$WORK/log" | paste -sd, ; }
+steps() { sed -nE 's/^apt-get -o DPkg::Lock::Timeout=300 check$/wait/p; s/^dpkg .*--configure -a$/repair/p; s/^apt-get .* update$/update/p; s/^apt-get .* install -y .*/install/p; s/^(box setup-host)$/\1/p' "$WORK/log" | paste -sd, ; }
 check "install: waits for another apt, reads the sources with backports, installs, sets up" 0 "wait,update,update,install,box setup-host" steps
 for v in CHECK_RC=100 AUDIT=broken; do
   inst $v >/dev/null 2>&1; check "install: finishes first what was cut short, seen by ${v%=*} (#332)" 0 "wait,repair,update,update,install" steps
 done
+check "install: ...also where a package stopped at a changed file under /etc (#332)" 0 "installed: box 9" inst AUDIT=broken CONFFILE=1
+check "install: ...one that was cut off while it was unpacked is installed again (#332)" 0 "installed: box 9" inst AUDIT=broken HALF=nftables
+check "install: ...that one, by its name (#332)" 0 "" grep -qE 'install --fix-broken --reinstall --no-remove -y nftables$' "$WORK/log"
+check "install: ...box too, which has no source: by the install itself (#332)" 0 "installed: box 9" inst AUDIT=broken HALF=box FIX_RC=100
+check "install: ...and a package that cannot be configured ends it (#332)" 1 "ERROR" inst AUDIT=broken CONFIGURE_RC=1
+check "install: ...and what apt cannot mend ends it (#332)" 1 "ERROR" inst AUDIT=broken HALF=nftables FIX_RC=100
 check "install: a package source that cannot be read does not stop it (#332)" 0 "installed: box 9" inst UPDATE_RC=100
 check "install: ...and is said (#332)" 0 "could not read every package source" inst UPDATE_RC=100
 fresh; mkdir -p "$WORK/etc/apt/preferences.d"; echo mine > "$WORK/etc/apt/preferences.d/box-incus.pref"; again >/dev/null 2>&1
@@ -193,7 +212,13 @@ lives_on() { echo 'uidmap installed 1' >> "$WORK/dpkg"; echo 'lxcfs installed 6'
 inst APT_CUT=1 >/dev/null 2>&1; echo 1 > "$WORK/sys/net/ipv4/ip_forward"; again >/dev/null 2>&1
 check "record: nor does one after a power cut in dpkg, whose Incus is half there (#321)" 0 "sysctl net/ipv4/ip_forward 0" rec
 check "record: ...which still notes the accounts (#321)" 0 "" has 'made-group incus'
-check "record: ...and marks what apt had no time to mark, but not box (#321)" 0 "apt-mark auto lxcfs incus" grep '^apt-mark' "$WORK/log"
+check "record: ...and marks what apt had no time to mark, but not box (#321)" 0 "apt-mark auto lxcfs" grep '^apt-mark' "$WORK/log"
+# Between a cut install and the next one the owner makes an account, and asks for a package.
+inst APT_CUT=1 >/dev/null 2>&1; echo 'uidmap installed 1' >> "$WORK/dpkg"; echo 'package uidmap' >> "$WORK/record/host-record"; echo lxcfs > "$WORK/auto"
+echo 'myapp:x:990:' >> "$WORK/etc/group"; again >/dev/null 2>&1
+check "record: ...but no account that none of its packages makes (#332)" 1 "" has 'made-group myapp'
+check "record: ...the one that a package makes, still (#332)" 0 "" has 'made-group incus'
+check "record: ...nor does it take the mark from what the owner asked apt for (#332)" 1 "" grep '^apt-mark auto' "$WORK/log"
 inst APT_FAILS=1 >/dev/null 2>&1
 check "record: an apt that failed before dpkg ran leaves no mark of it (#332)" 1 "" has apt-began
 lives_on; again >/dev/null 2>&1
@@ -216,9 +241,20 @@ fresh; echo 'incus-base installed 7.0.2-1' >> "$WORK/dpkg"
 check "install: goes through where box is all that is new (#332)" 0 "installed: box 9" again ONLY_BOX=1
 fresh; printf '%s\n' 'box installed 9' 'incus-base installed 7.0.2-1' >> "$WORK/dpkg"; again >/dev/null 2>&1
 check "record: none for a host that has box already, as nobody knows what was before (#321)" 1 "" test -e "$WORK/record/host-record"
+# The part with apt is a unit's (#332).
+fresh; again HANGS_UP=1 2>&1 | cat >/dev/null   # until the unit has ended
+check "install: goes on when its caller is gone: box is there (#332)" 0 "box installed" grep '^box' "$WORK/dpkg"
+check "install: ...as it is a unit's, with the package where the caller deletes nothing (#332)" 0 "" grep -qE "install -y .* $WORK/run/box-install\.[^/]*/box\.deb\$" "$WORK/log"
+check "install: ...the record is whole (#332)" 0 "" has accounts-done
+nothing_left() { [ -z "$(find "$WORK/run" -name 'box-install.*' -type d)" ]; }
+check "install: ...and its files under /run are gone (#332)" 0 "" nothing_left
+inst APT_CUT=1 >/dev/null 2>&1; check "install: ...also when apt failed (#332)" 0 "" nothing_left
+fresh; check "install: what apt says reaches the terminal (#332)" 1 "from apt" again SAYS="from apt" APT_CUT=1
+fresh; check "install: does not begin beside an uninstall (#332)" 1 "is at work on this host" again UNINSTALLS=1
+check "install: ...and changes nothing (#332)" 1 "" grep -E '^(apt|dpkg|box)' "$WORK/log"
 # Two at once: the second waits for the lock, which nothing that was started keeps.
 two() { fresh; (flock 9; sleep 1; echo first >> "$WORK/log") 9>"$WORK/run/box-install.lock" & sleep 0.3; env PATH="$B" BOX_ETC="$WORK/etc" BOX_VAR="$WORK/var" BOX_RUN="$WORK/run" \
-  BOX_HOST_RECORD="$WORK/record/host-record" BOX_PROC_SYS="$WORK/sys" bash "$WORK/tree/usr/share/box/host/apt-install.sh" "$WEB/releases/download/9.9.9/box_9.9.9_all.deb" >/dev/null 2>&1; wait; head -n 1 "$WORK/log"; }
+  BOX_HOST_RECORD="$WORK/record/host-record" BOX_PROC_SYS="$WORK/sys" bash "$WORK/tree/usr/share/box/host/apt-install.sh" "$WEB/releases/download/9.9.9/box_9.9.9_all.deb" >/dev/null 2>&1; wait; grep -v ^systemd-run "$WORK/log" | head -n 1; }
 dpkg-deb -R "$WEB/releases/download/9.9.9/box_9.9.9_all.deb" "$WORK/tree"
 check "install: a second one at the same time waits for the first (#332)" 0 "first" two
 

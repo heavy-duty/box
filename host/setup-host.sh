@@ -27,6 +27,7 @@ fi
 # shellcheck source=SCRIPTDIR/as-root.sh
 . "$(dirname "$0")/as-root.sh"
 as_root "$self" "$@"
+no_uninstall
 # Two at once: the second waits.
 [ -n "${BOX_LOCKED:-}" ] || BOX_LOCKED=1 exec flock -o "${BOX_RUN:-/run}/box-setup.lock" bash "$self" "$@"
 # This host's Incus, in its default project, whatever the client has saved (#312).

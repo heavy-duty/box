@@ -10,8 +10,7 @@
 #   apt-began             dpkg was about to run, for box
 #   sysctl <key> <value>  the value before Incus changed it
 #   had-user, had-group   the accounts that were there before
-#   made-user, made-group what the packages added; complete once accounts-done is there,
-#                         and then apt has them marked as dependencies
+#   made-user, made-group what the packages added; complete once accounts-done is there
 #   made-subid subuid     root's range in /etc/subuid is Incus's; the same for subgid
 #   made-dir <path>       a directory that a package makes and leaves
 #   orphan <package>      apt would already have removed it as no longer needed
@@ -23,6 +22,11 @@
 #   disk <device>         was formatted for the boxes
 box_record="${BOX_HOST_RECORD:-/etc/box/host-record}"   # settable for the tests
 box_etc="${BOX_ETC:-/etc}"                              # likewise
+
+no_uninstall() {   # neither an install nor a host setup beside 'box uninstall --everything'
+  ! systemctl is-active --quiet box-uninstall 2>/dev/null ||
+    { echo "ERROR: 'box uninstall --everything' is at work on this host. To follow it: sudo box uninstall --everything" >&2; exit 1; }
+}
 
 # record: the lines on stdin that are not there yet. Nothing on a host without a record.
 record() {
@@ -44,6 +48,20 @@ accounts() {   # "user <name>" and "group <name>", system ones only: people make
 }
 new_accounts() {   # those that came since the record was begun
   accounts | sed 's/^/had-/' | { grep -vxF -f "$box_record" || true; } | sed 's/^had-/made-/'
+}
+# package_accounts <packages>: "user <name>" and "group <name>", the new ones that a script
+# of these packages makes. What somebody else made since the record was begun is new too.
+package_accounts() {
+  local kind name f pkg info="${BOX_VAR:-/var}/lib/dpkg/info"
+  while read -r kind name; do
+    for pkg; do
+      for f in "$info/$pkg.postinst" "$info/$pkg":*.postinst; do
+        if grep -qsE 'adduser|useradd|addgroup|groupadd|systemd-sysusers' "$f" && grep -qw -- "$name" "$f"; then
+          echo "$kind $name"; continue 3
+        fi
+      done
+    done
+  done < <(new_accounts | sed 's/^made-//')
 }
 
 # The values that Incus sets when it brings up a bridge (network_utils.go and
@@ -80,9 +98,21 @@ record_holds() {
 # for another apt, as on a server in its first minutes. 'apt-get check' does: it takes the
 # lock, and fails when dpkg was cut short.
 repair_dpkg() {
+  local again
   if ! apt-get -o DPkg::Lock::Timeout=300 check >/dev/null || [ -n "$(dpkg --audit)" ]; then
     echo "Finishing what was cut short here before: dpkg --configure -a"
-    dpkg --configure -a
+    # Nobody is asked about a changed file under /etc, whichever package stopped there:
+    # the owner's stays, as in the install itself.
+    if ! dpkg --force-confdef --force-confold --configure -a </dev/null; then
+      # One that was cut off while it was unpacked can only be installed again. box itself
+      # has no source: what follows installs or removes it.
+      again="$(dpkg-query -W -f '${db:Status-Eflag} ${binary:Package}\n' | sed -n 's/^reinstreq //p')"
+      [ -n "$again" ] || return 1
+      again="$(sed '/^box$/d' <<<"$again")"
+      # shellcheck disable=SC2086  # package names
+      [ -z "$again" ] || apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+        install --fix-broken --reinstall --no-remove -y $again </dev/null
+    fi
   fi
 }
 
