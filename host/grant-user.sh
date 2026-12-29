@@ -120,7 +120,10 @@ done
 
 # shellcheck source=SCRIPTDIR/as-root.sh
 . "$(dirname "$0")/as-root.sh"
+# shellcheck source=SCRIPTDIR/record.sh
+. "$(dirname "$0")/record.sh"
 as_root "$self" "${args[@]}"
+no_uninstall
 # This host's Incus, in its default project, whatever the client has saved (#312).
 export INCUS_PROJECT=default INCUS_REMOTE=local
 
@@ -198,6 +201,7 @@ if [ "$unshare" -eq 1 ]; then
   rm -f -- "$share_dir/$user"
   echo "share: $user is no longer shared ('box --as $user' now refuses everyone)"
 fi
+dead_shares
 
 # An incus-admin member gets the full convergence anyway (#99): a project of their own,
 # which nothing else provisions. That is no confinement: the end says so.
@@ -398,7 +402,7 @@ fi
 # 6b. A pool of the grant's own (#282). A full tenant pool then fails that
 # tenant and never 'default', which carries every other guest. Created as a
 # btrfs loop file of the given size, or adopted when an earlier grant of THIS
-# user made it (the user.box.grant marker); anything else is refused and never
+# user made it (the marker user.box.grant=user-<uid>, as a name can change); anything else is refused and never
 # resized or deleted here. 7b confines the project to it.
 # Incus sets no limit while an instance has no size, and incus-user's profile has none.
 [ -n "$(incus --project "$project" profile device get default root size 2>/dev/null </dev/null)" ] \
@@ -408,14 +412,14 @@ if [ -n "$pool" ]; then
     driver="$(incus storage show "$pool" </dev/null | awk '/^driver:/{print $2}')"
     owner="$(incus storage get "$pool" user.box.grant </dev/null 2>/dev/null || true)"
     have="$(incus storage get "$pool" size </dev/null 2>/dev/null || true)"
-    [ "$owner" = "$user" ] || { echo "box grant --pool: pool '$pool' exists and is not $user's grant pool (user.box.grant=${owner:-unset}) — choose another name" >&2; exit 1; }
+    [ "$owner" = "$project" ] || { echo "box grant --pool: pool '$pool' exists and is not $user's grant pool (user.box.grant=${owner:-unset}) — choose another name" >&2; exit 1; }
     [ "$driver" = btrfs ] || { echo "box grant --pool: pool '$pool' is $driver, not btrfs" >&2; exit 1; }
     if [ -z "$have" ] || [ "$(size_bytes "$have" 2>/dev/null || echo 0)" -lt "$(size_bytes "$pool_size")" ]; then
       echo "box grant --pool: pool '$pool' is ${have:-of unknown size}, smaller than $pool_size — box never resizes a pool; grow it by hand or pick a smaller --pool-size" >&2; exit 1
     fi
     echo "pool: $pool already exists ($have, btrfs, $user's)"
   else
-    if ! err="$(incus storage create "$pool" btrfs size="$pool_size" btrfs.mount_options="$POOL_MOUNT" user.box.grant="$user" </dev/null 2>&1)"; then
+    if ! err="$(incus storage create "$pool" btrfs size="$pool_size" btrfs.mount_options="$POOL_MOUNT" user.box.grant="$project" </dev/null 2>&1)"; then
       echo "box grant --pool: could not create pool '$pool': $err" >&2; exit 1
     fi
     echo "pool: created $pool ($pool_size btrfs loop file) for $user"

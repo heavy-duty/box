@@ -19,6 +19,9 @@ done
 # shellcheck source=SCRIPTDIR/as-root.sh
 . "$(dirname "$0")/as-root.sh"
 as_root "$0" ${BOX_YES:+--yes} "$@"
+# shellcheck source=SCRIPTDIR/record.sh
+. "$(dirname "$0")/record.sh"
+[ -n "${BOX_EVERYTHING:-}" ] || no_uninstall   # which calls this one itself
 
 echo "This removes ALL boxes (uncommitted work in them is lost), the"
 echo "boxnet network and the box-profile profile. box itself and Incus stay."
@@ -43,6 +46,11 @@ else
 fi
 
 fail() { echo "teardown-host: $1" >&2; exit 1; }
+# Not beside a host setup, and not while the question stands. The uninstall has this lock.
+if [ -z "${BOX_EVERYTHING:-}" ]; then
+  exec {setup_lock}>"${BOX_RUN:-/run}/box-setup.lock"
+  flock -n "$setup_lock" || { echo "A host setup is at work. This waits for it."; flock "$setup_lock"; }
+fi
 has_incus=""; ! command -v incus >/dev/null || has_incus=1
 # What Incus does not say is not a "no": boxes that a broken Incus still has come
 # back with it, so box's firewall stays until Incus says they are gone.
@@ -165,5 +173,9 @@ rules="$(ufw_rules)" || fail "cannot read UFW's rules (ufw show added), so box's
 rm -f "${BOX_DISK_LOCK:-/etc/box/disk.lock}" "${BOX_GPU_ROOT:-}/etc/box/gpu.lock"
 rm -f "${BOX_VAR:-/var}/lib/box/stack"   # now the package can be removed
 [ -z "${BOX_EVERYTHING:-}" ] || exit 0
+if [ -n "$has_incus" ] && disk_load "" && disks="$(disk_sums "")"; then
+  disks="$(awk -F'\t' '$1 == "disk" && $3 == "default" && $9 == "disk" { printf "%s%s", (n++ ? ", " : ""), $8 }' <<<"$disks")"
+  [ -z "$disks" ] || echo "The extra disks stay, with their data: $disks (see: box disk)"
+fi
 echo "Teardown complete. box itself, its firewall and Incus are still installed. They go with: box uninstall --everything"
 echo "box alone goes with: sudo apt purge box. After it 'sudo apt autoremove --purge' takes an Incus that came with box, and all that is in it. To keep that Incus, and its updates: sudo box uninstall --everything --keep-incus"

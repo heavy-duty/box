@@ -25,3 +25,16 @@ user_cert() {   # user_cert <uid> <projects, as JSON>
     [ "$name" != "incus-user-$1" ] || incus query -X PATCH "/1.0/certificates/$fp" -d "{\"projects\": $2}" </dev/null || return 1
   done <<<"$list"
 }
+# 'box grant --share' goes by the account's name, for sudo. With no account of that name any
+# more (usermod -l) both files go, or the next one of that name would be shared (#357).
+dead_shares() {
+  local f name rc
+  for f in "${BOX_SHARE_DIR:-/etc/box/shares}"/*; do
+    [ -e "$f" ] || continue
+    name="${f##*/}"; rc=0; getent passwd "$name" >/dev/null || rc=$?
+    [ "$rc" -eq 2 ] || continue   # 2 is "not found"
+    rm -f -- "${BOX_SUDOERS_D:-/etc/sudoers.d}/box-share-$name"
+    rm -f -- "$f"
+    echo "share: that of $name is removed, as there is no such account any more. Under a new name: box grant --service <name> --share <group>"
+  done
+}

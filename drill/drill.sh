@@ -1749,19 +1749,14 @@ if mint_box /tmp/mint-tpl.log --name tpl --cpu 1 --memory 1GiB; then
   [ "$cm" = 1GiB ] && ok "...and a flag not passed keeps the source's value (memory = $cm) — a partly overridden clone (#171 D1/D6)" \
                    || no "the clone's memory is '${cm:-<unset>}', expected the source's 1GiB"
   box rm cbcopy --force >/dev/null 2>&1 || incus delete -f cbcopy >/dev/null 2>&1
-  # D2/D3 fail-closed, on the arm that needs no VM. box refuses --disk when it
-  # cannot read what root device the source has, BEFORE the copy, and creates
-  # nothing. The other entrance to D3 — a VM source whose root comes from a
-  # profile — cannot be reached from box's own surface at all: every VM mint
-  # attaches '--device root,size=' (bin/box), so no box box mints lacks a root
-  # device of its own. Making one would mean an 'incus init --empty --vm' on a
-  # host this drill does not require to have KVM, so the probe takes the
-  # entrance that is always there.
+  # A source that is not there is refused before the copy, and nothing is created. The
+  # refusals of --disk behind that one (#171 D2/D3) need a source that box itself never
+  # makes: test/cli.sh has them.
   cbout="$(box new --name cbcopy --from nowhere --disk 20GiB </dev/null 2>&1 || true)"
-  if printf '%s\n' "$cbout" | grep -q 'could not be read' && ! incus info cbcopy >/dev/null 2>&1; then
-    ok "--disk refuses a source box cannot read, before the copy, creating nothing (#171 D2/D3)"
+  if printf '%s\n' "$cbout" | grep -q 'no such box: nowhere' && ! incus info cbcopy >/dev/null 2>&1; then
+    ok "--from a box that is not there is refused before the copy, creating nothing (#356)"
   else
-    no "--disk on an unreadable source did not fail closed (or left an instance behind) — said: $(printf '%s' "$cbout" | head -2 | tr '\n' ' ')"
+    no "--from a box that is not there was not refused (or left an instance behind) — said: $(printf '%s' "$cbout" | head -2 | tr '\n' ' ')"
   fi
   box rm tpl --force >/dev/null 2>&1 && ok "blank box removed" || no "could not remove the blank box"
 else

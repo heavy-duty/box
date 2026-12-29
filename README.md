@@ -682,6 +682,7 @@ empty disk that you format (`box help disk` has its path):
 | `box export` | refused until `box disk take` |
 | `box rm` | stays with its data, and box names it |
 | `box rename`, `down`, `start`, `restart` | stays with the box |
+| `box teardown-host` | stays with its data, and box names it |
 | `box revoke --purge`, `box uninstall --everything` | is deleted, and named before |
 
 **Known limits.** A container that has filled its own size may not start again;
@@ -903,9 +904,11 @@ box checkup <box>            # is this guest fit for work? read-only fitness rep
 box doctor [--fix|--pin-dns] # is this host fit to mint boxes? diagnose from ground truth
 box setup-host               # one-time host setup: Incus, the boxnet stack, the firewall
 box updates [on|off|now]     # this host's nightly updates of Incus: look, switch, install at once
+box grant [--service] [--disk <size>] <user>
+                             # admin: a user's own boxes, and only those (see Multi-user hosts)
+box revoke <user> [--purge]  # admin: take that back; --purge deletes their boxes too
 box teardown-host            # remove the boxes and the host stack, not Incus and not box
 sudo box uninstall --everything     # the host as it was before box, Incus included (see Uninstall)
-box status                   # deprecated alias for `list`
 box help [<command>]         # full help, or one command's page
 ```
 
@@ -914,7 +917,7 @@ Every command takes `--help`, and options come after the command
 wrong. Other codes may be added, so take every code but `0` as failed.
 `box wait-ready` adds `3`, not ready in time, and `4`, stopped or failed
 for 30 seconds, and so do `box start`, `restart` and `restore`, which wait up to 300
-seconds for a box that they started (`--no-wait`: not at all); `setup-host` and `install.sh` use `3` for a host that is not ready yet;
+seconds for a box that they started (`--no-wait`: not at all); `install.sh` uses `3` where box is installed and the host setup failed;
 `uninstall --everything` uses `3` for something in Incus that box did not make.
 `box exec`, `box shell` and `box checkup` give the command's own status, or `119` when Incus stopped
 or restarted meanwhile: then nobody knows how the command ended, and it may still be

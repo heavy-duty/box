@@ -91,7 +91,9 @@ absent() {   # absent <text>...: the commands and files of box in it that a host
 }
 check "said: commands were found, so this looks at something" 0 "" grep -q "box setup-host" "$WORK/said"
 check "said: every command and file of box in its help and messages is there" 0 "" test -z "$(absent "$WORK/said")"
-check "said: ...and in the README" 0 "" test -z "$(absent "$ROOT/README.md")"
+# A line of a code block that begins with box is a command too (#357).
+awk '/^```/ { code = !code } { print (code && /^box / ? "\047" : "") $0 }' "$ROOT/README.md" > "$WORK/readme"
+check "said: ...and in the README" 0 "" test -z "$(absent "$WORK/readme")"
 bare='(^|[^]/A-Za-z0-9_.$*-])([a-z-]+/)?[a-z][a-z-]*\.(sh|env)\b'
 check "said: no script by a name that only a checkout has" 1 "" grep -nE "$bare" "$WORK/said"
 

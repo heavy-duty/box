@@ -66,13 +66,13 @@ if [ -n "$answers" ] && has_project; then
   [ "$marker" != true ] || service=1
   grant_pool="$(incus project get "$project" user.box.pool)" || answers=""
 fi
-# The grant pool is found by its OWN marker (user.box.grant=<user>), not only
+# The grant pool is found by its OWN marker (user.box.grant=user-<uid>), not only
 # through the project: a purge that removed the project and then failed to
 # delete the pool must still be able to finish on a re-run (#282, #285).
 if [ -n "$answers" ] && [ -z "$grant_pool" ]; then
   pools="$(ask "storage-pools?recursion=1" name config/user.box.grant)" || answers=""
   while IFS="$S" read -r p_ owner; do
-    if [ "$owner" = "$user" ]; then grant_pool="$p_"; break; fi
+    if [ "$owner" = "$project" ]; then grant_pool="$p_"; break; fi
   done <<<"$pools"
 fi
 if [ -z "$answers" ]; then
@@ -116,7 +116,7 @@ fi
 if [ "$purge_pool" -eq 1 ]; then
   [ -n "$grant_pool" ] || { echo "box revoke: $project has no grant pool to purge" >&2; exit 2; }
   owner="$(incus storage get "$grant_pool" user.box.grant)" || { echo "box revoke: cannot read pool $grant_pool. Nothing was purged." >&2; exit 1; }
-  [ "$owner" = "$user" ] || { echo "box revoke: pool $grant_pool is not $user's grant pool (user.box.grant=${owner:-unset}) — not deleting it" >&2; exit 1; }
+  [ "$owner" = "$project" ] || { echo "box revoke: pool $grant_pool is not $user's grant pool (user.box.grant=${owner:-unset}) — not deleting it" >&2; exit 1; }
   # Refused BEFORE anything is purged: a pool something else uses would leave
   # the purge half-done at the last step.
   # Image entries are CACHES, not users: minting on a pool leaves the image's
@@ -212,6 +212,7 @@ if [ -e "$share_dir/$user" ]; then
   rm -f -- "$share_dir/$user"
   echo "share: removed — 'box --as $user' refuses everyone now"
 fi
+dead_shares
 
 if [ "$purge" -eq 0 ] && pgrep -u "$user" >/dev/null 2>&1; then
   echo "NOTE: $user has live processes. A 'box shell' or 'box exec' among them goes on until it ends. To end them now:"
@@ -246,11 +247,11 @@ fi
 
 # --purge: unmake what the tier made, in one call to Incus. Its user can put much there
 # that a delete one by one stops at: a box with delete protection, a bucket, a volume that
-# the project's default profile has. 'incus project delete --force' asks on a terminal.
+# the project's default profile has.
 if has_project; then
   list="$(incus --project "$project" list --format csv --columns n)" || stopped "Incus did not list the boxes of $project"
   echo "purge: deleting $project and all that is in it${list:+, with the boxes ${list//$'\n'/ }}"
-  incus query --wait -X DELETE "/1.0/projects/$project?force=1" </dev/null || stopped "could not delete $project"
+  delete_project "$project" || stopped "could not delete $project"
   echo "purge: project $project removed"
 fi
 
@@ -265,14 +266,10 @@ if [ -n "$grant_pool" ]; then
       fp="${ref#/1.0/images/}"; fp="${fp%%\?*}"
       incus storage volume delete "$grant_pool" "image/$fp" >/dev/null 2>&1 || true
     done < <(incus storage show "$grant_pool" | pool_refs | sort -u)
-    # The limits on this pool go first, box's own on the default project among them:
-    # Incus takes no change to a project that names a pool it does not know (#317).
-    # Under the lock, or another box command sets that one anew in between (#348).
+    # Under the lock, or another box command sets the limit of the default project anew
+    # in between (#348).
     disk_lock
-    list="$(ask "projects?recursion=1" name "config/limits.disk.pool.$grant_pool")" || stopped "Incus did not list its projects"
-    while IFS="$S" read -r other limit; do
-      [ -z "$limit" ] || incus project unset "$other" "limits.disk.pool.$grant_pool" || stopped "the limit on $grant_pool stayed in $other"
-    done <<<"$list"
+    drop_limits "$grant_pool" || stopped "a limit on $grant_pool stayed"
     incus storage delete "$grant_pool" \
       || stopped "could not delete pool $grant_pool (incus storage show $grant_pool)"
     disk_unlock

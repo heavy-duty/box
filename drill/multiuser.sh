@@ -968,9 +968,9 @@ if [ "$rc" -eq 0 ]; then
 else
   no "(r) box grant --pool/caps FAILED (rc=$rc):"; printf '%s\n' "$out" | tail -4 | sed 's/^/        /'
 fi
-[ "$(incus storage get "$POOL" user.box.grant 2>/dev/null)" = "$US" ] \
+[ "$(incus storage get "$POOL" user.box.grant 2>/dev/null)" = "user-$(id -u "$US")" ] \
   && ok "(r) $POOL exists and is marked $US's grant pool" \
-  || no "(r) $POOL carries no user.box.grant=$US"
+  || no "(r) $POOL carries no user.box.grant=user-$(id -u "$US")"
 acc="$(incus project get "$ps_" restricted.storage-pools.access 2>/dev/null)"
 [ "$acc" = "$POOL" ] && ok "(r) $ps_ may use $POOL and no other pool" || no "(r) $ps_ restricted.storage-pools.access = '$acc', wanted $POOL"
 # $U1 was granted before this pool was there (#348).

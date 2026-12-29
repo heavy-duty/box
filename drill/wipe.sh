@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut cbhost cbreach tpl codex grok"   # every one the drill has ever used
+NAMES="drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut cbhost cbreach tpl tripct tripback codex grok"   # every one the drill has ever used
 PROFILES="box-profile"
 
 say()  { printf 'wipe: %s\n' "$*"; }

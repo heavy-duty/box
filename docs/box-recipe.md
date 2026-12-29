@@ -1,7 +1,7 @@
 # The `.box/` convention
 
 `box` mints trust-less, creds-free, isolated VMs
-(`box new/shell/snapshot/restore/exec/down/start/rm/status`), and **it does not
+(`box new/shell/snapshot/restore/exec/down/start/rm`), and **it does not
 converge them** ([#214](https://github.com/heavy-duty/box/issues/214)): a mint
 lands one thin seed and stops, so a fresh box has no coding agent on it. An
 agent is one of the things the operator installs inside it afterwards — see the
@@ -40,8 +40,8 @@ box new --name work --size medium   # a blank box, nothing converged
 box root work                       # root inside it, and converge it:
 curl -fsSL https://raw.githubusercontent.com/heavy-duty/rig/<ref>/install.sh \
   | RIG_REPO=heavy-duty/rig RIG_REF=<ref> bash
-rig bootstrap claude-box --user dev
-box shell work                      # in as the tenant user, on the box you just converged
+rig bootstrap claude-box            # creates the tenant user, claude
+box shell --user claude work        # in as that user, on the box you just converged
 git clone <repo> && cd <repo>
 claude                              # the agent reads .box/ and brings the project up
 ```

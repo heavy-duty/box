@@ -109,7 +109,7 @@ fi
 stays=""; ! grep -qx incus-was-here "$box_record" || stays=1   # Incus, then
 kept="--keep-incus"
 # Its data was here, and box brought the daemon for it. That daemon is kept as if asked for.
-if [ -n "$stays" ] && recorded package | grep -qx incus-base; then keep_incus=1; kept="its data was here before box"; fi
+if [ -n "$stays" ] && grep -qx "package incus-base" "$box_record"; then keep_incus=1; kept="its data was here before box"; fi
 [ "$keep_incus" -eq 0 ] || stays=1
 # What setup-host gave Incus goes too, but from an Incus that is kept: that one is to
 # go on working, and others may have come to use its pool.
@@ -185,7 +185,7 @@ read_incus() {
     bytes="$(disk_get "/1.0/storage-pools/$(in_url "$pool")/resources" x 2>/dev/null | sed -n 's|^x\tspace/used\t||p')" || true
     # A 'dir' pool gives the use of the whole file system it is on.
     [ "$driver" != dir ] || bytes="$(usage "$data/$pool")"
-    if [ -n "$owner" ]; then entry items pool "$pool" "" "$bytes" "made for $owner by 'box grant --pool'"
+    if [ -n "$owner" ]; then entry items pool "$pool" "" "$bytes" "made for $(id -nu "${owner#user-}" 2>/dev/null || echo "$owner") by 'box grant --pool'"
     elif [ "$pool" = default ] && given pool; then
       entry items pool "$pool" "" "$bytes" "all of the boxes and images together"
     elif [ -z "$stays" ]; then entry others pool "$pool" "" "$bytes"
@@ -557,8 +557,7 @@ drop() {   # drop <kind> <name> <project>: one thing that box did not make
   local p=(--project "${3:-default}")
   echo "deleting $1 $(plain "$2")${3:+ (project $3)}"
   case "$1" in
-    # 'project delete --force' asks on a terminal.
-    project) timeout --foreground -k 5 900 incus query --wait -X DELETE "/1.0/projects/$(in_url "$2")?force=1" </dev/null ;;
+    project) delete_project "$(in_url "$2")" ;;
     instance) incus "${p[@]}" delete -f "$2" ;;
     volume) incus "${p[@]}" storage volume delete "${2%%/*}" "${2#*/}" ;;
     bucket) incus "${p[@]}" storage bucket delete "${2%%/*}" "${2#*/}" ;;
@@ -616,6 +615,7 @@ drop_pool() {   # with the images that Incus keeps on it
   while IFS="$S" read -r type _ fp _; do
     [ "$type" != image ] || incus storage volume delete "$1" "image/$fp" >/dev/null 2>&1 || true
   done <<<"$list"
+  drop_limits "$1" || stuck "A limit on the pool '$1' was not taken off."
   incus storage delete "$1" || stuck "The pool '$1' was not deleted, and Incus says why above."
 }
 

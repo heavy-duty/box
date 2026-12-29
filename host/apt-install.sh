@@ -61,7 +61,8 @@ if ! grep -qx trixie-backports <<<"$suites"; then   # Debian's cloud images have
 fi
 # apt marks what comes as a dependency, all in one go before dpkg runs. Where not one of
 # them is marked, a power cut took that. Else a missing mark is somebody's wish.
-if [ -e "$box_record" ] && ! apt-mark showauto | grep -qxF -f <(recorded package); then
+auto="$(apt-mark showauto)"   # no pipe: a grep that ends early kills apt-mark, and that reads as "none" (#357)
+if [ -e "$box_record" ] && ! grep -qxF -f <(recorded package) <<<"$auto"; then
   # shellcheck disable=SC2046  # package names
   present $(recorded package | sed '/^box$/d') | xargs -r apt-mark auto >/dev/null
 fi

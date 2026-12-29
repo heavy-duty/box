@@ -45,7 +45,7 @@ BOX_STAMP_SCHEMA=1
 # admin, an unpooled grant, or a project the caller cannot read.
 box_grant_pool() {
   [ "$(box_tier)" = restricted ] || return 0
-  incus project get "user-$(id -u)" user.box.pool </dev/null 2>/dev/null || true
+  bounded 15 incus project get "user-$(id -u)" user.box.pool </dev/null 2>/dev/null || true
 }
 
 # A capped grant (#283, ruled 2026-11-22: fail loudly, never adjust): when a
@@ -56,9 +56,9 @@ box_grant_pool() {
 check_grant_caps() {
   [ "$(box_tier)" = restricted ] || return 0
   local p c m d over="" fit=""; p="user-$(id -u)"
-  c="$(incus project get "$p" limits.cpu </dev/null 2>/dev/null || true)"
-  m="$(incus project get "$p" limits.memory </dev/null 2>/dev/null || true)"
-  d="$(incus project get "$p" limits.disk </dev/null 2>/dev/null || true)"
+  c="$(bounded 15 incus project get "$p" limits.cpu </dev/null 2>/dev/null || true)"
+  m="$(bounded 15 incus project get "$p" limits.memory </dev/null 2>/dev/null || true)"
+  d="$(bounded 15 incus project get "$p" limits.disk </dev/null 2>/dev/null || true)"
   if [ -z "$cpu$size${BOX_CPU:-}" ] && [ -n "$c" ] && [ "$c" -lt "$T_CPU" ] 2>/dev/null; then
     over="$over cpu $c (default $T_CPU),"; fit="$fit --cpu $c"
   fi
@@ -173,7 +173,7 @@ CMDS=(
   "doctor^[--fix | --pin-dns]^^Is this host fit to mint boxes? Diagnose the daemon, network, DNS, isolation^fn:cmd_doctor^"
   "setup-host^^^One-time host setup: Incus, the boxnet stack, the profile, the firewall^fn:cmd_setup_host^"
   "updates^[show | on | off | now [--force]]^^Admin: this host's nightly updates of Incus, which wait for open sessions and running tasks^fn:cmd_updates^"
-  "grant^[--service [--share GROUP|--unshare]] [--disk SIZE] [--pool NAME --pool-size SIZE] [--memory SIZE] [--cpu N] [--instances N] <user>^^Admin: give a host user (or a service, --service) the restricted tier — their own boxes, on the hardened boxnet^fn:cmd_grant^"
+  "grant^[--service [--share GROUP|--unshare]] [--disk SIZE] [--pool NAME --pool-size SIZE] [--memory SIZE|none] [--cpu N|none] [--instances N|none] <user>^^Admin: give a host user (or a service, --service) the restricted tier — their own boxes, on the hardened boxnet^fn:cmd_grant^"
   "revoke^<user> [--purge [--purge-pool]] [--force] [--yes]^^Admin: take the restricted tier back (--purge also deletes their boxes)^fn:cmd_revoke^"
   "teardown-host^[--yes]^^Remove the box host stack^fn:cmd_teardown_host^"
   "uninstall^--everything [--dry-run [--json]] [--delete-others] [--keep-incus] [--yes]^^Remove the boxes, Incus and box: this host as it was before^fn:cmd_uninstall^"
@@ -311,7 +311,8 @@ EXIT STATUS
   2  you asked wrong (unknown command, bad flag, destructive act without --force)
   3, 4  'box wait-ready', and the wait of start, restart and restore:
         not ready in time; stopped or failed
-  3     'box updates now' too: a session or a task runs, so the build waits
+  3     'box updates now' too: a session or a task runs, so the build waits;
+        and 'box uninstall --everything': Incus has something that box did not make
   119   'box exec', 'shell', 'root' and 'checkup': Incus stopped or restarted meanwhile, so
         how the command ended is not known. Otherwise theirs is the command's own
   Other codes may be added. Take every code but 0 as failed.
@@ -1009,7 +1010,8 @@ the guest's gateway and blackholes its egress, intermittently). Every check
 exists because its fault has happened — most kill a cold mint with a
 cloud-init error that names none of them.
 
-  --fix      also revert what a drill run may have left behind
+  --fix      also put back what is missing or wrong in box's network, profile and
+             disk limits, and what a drill run may have left; the rest names its fix
   --pin-dns  pin boxnet's resolver to public upstreams and re-test
              ('box setup-host' does that too)
 
@@ -1223,9 +1225,12 @@ they can step outside at will, and their own client keeps resolving to the
 admin socket (and the default project) until incus-admin is taken away. The
 grant says all of that out loud when it lands.
 
-The user's surface: new/list/info/shell/exec/snapshot/restore/export/
-import/rm/expose on their own boxes. Not theirs: setup-host, grant. Admin boxes and other users' boxes are invisible to them, and the
-existing box-to-box drop means even their instances cannot reach a sibling.
+On their own boxes the user has: new, list, info, checkup, shell, root, exec, cp,
+snapshot, restore, export, import, rename, down, start, restart, wait-ready, rm,
+expose, disk, incus; and doctor, which then looks at their project alone. Not
+theirs, as they reach the host: socket, gpu, setup-host, updates, grant, revoke,
+teardown-host, uninstall. Admin boxes and other users' boxes are invisible to them,
+and the box-to-box drop means even their instances cannot reach a sibling.
 
 --service grants a SERVICE: a no-login system account a daemon runs as (a
 CI runner manager, say), fenced to its own project like any person (#281):
@@ -1244,7 +1249,7 @@ of its own; later ones keep what is set.
 
 --pool NAME --pool-size SIZE gives the grant a storage pool of its own
 (#282): a btrfs loop file of SIZE, created once and marked as this user's
-(user.box.grant). The project is CONFINED to it — any other pool is closed to
+(user.box.grant=user-<uid>). The project is CONFINED to it — any other pool is closed to
 it, also one that is made later (restricted.storage-pools.access) — so a full
 tenant pool fails that tenant and never 'default'. Their box-profile roots on it, and 'box new' sizes every
 root disk (containers too), as Incus requires under disk limits. A pool box
@@ -1558,6 +1563,12 @@ if [ -z "${INCUS_CONF:-}" ] && [ ! -w "${HOME:-/nonexistent}" ]; then
   own_conf="$INCUS_CONF"
   trap 'rm -rf -- "$own_conf"' EXIT
 fi
+# The last thing box does. exec, but not where it would skip that trap (#357).
+go_to() {
+  [ -n "${own_conf:-}" ] || exec "$@"
+  local rc=0; "$@" || rc=$?
+  exit "$rc"
+}
 
 # Acting AS a shared tenant (#287): this process runs as a shared service user
 # because a member reached it through 'box --as' (sudo set SUDO_USER, and the
@@ -2808,7 +2819,7 @@ inst_type_of() {   # inst_type_of <instance>
 # absent answer, not a negative one.
 src_has_local_root() {   # src_has_local_root <source-ref> → 0 local | 1 none | 2 unreadable
   local yaml
-  yaml="$(incus config show "$1" 2>/dev/null </dev/null)" || return 2
+  yaml="$(bounded 30 incus config show "$1" 2>/dev/null </dev/null)" || return 2
   [ -n "$yaml" ] || return 2
   printf '%s\n' "$yaml" | awk '
     /^devices:/       { in_dev = 1; next }
@@ -3050,8 +3061,8 @@ cmd_new() {
     #
     # 'mode.asked' is the one key that sits in NEITHER column, and so it is
     # CLEARED rather than re-stamped or inherited. It is a mint-event fact —
-    # only the mint knew whether a container was asked for or fallen back into
-    # for want of /dev/kvm — and the asker was the SOURCE's operator. A clone
+    # only the mint knew what was asked for: a VM, a container, or neither
+    # — and the asker was the SOURCE's operator. A clone
     # refuses --vm/--container outright (nobody was asked anything here), so an
     # inherited 'asked' makes 'box info' print a demand that was never made of
     # this instance. There is no true value to re-stamp it with: the honest
@@ -3161,9 +3172,9 @@ cmd_new() {
     #            remote: two boxes minted a month apart from "the same
     #            image" are not the same box, and the alias alone cannot
     #            say so. What it resolved to is pinned after the launch below.
-    #   mode     what it minted as, and what was ASKED — a container that fell
-    #            back for want of /dev/kvm and one the operator asked for read
-    #            identically afterwards, and only the mint knew which
+    #   mode     what it minted as, and what was ASKED — a VM by default and one
+    #            that --vm asked for read identically afterwards, and only the
+    #            mint knew which
     #   created   when. See mint_time() for why a timestamp belongs here.
     #   origin    mint. A clone re-stamps it (see the --from branch above).
     #
@@ -3487,8 +3498,7 @@ box_provenance() {
   fi
   [ -z "$img" ] || printf '%-11s%s\n' IMAGE "$img${fp:+ @ ${fp:0:12}…}"
   # The mode is only worth a line alongside what was ASKED: TYPE above already
-  # says VM or CT, but only the mint knew whether a container was chosen or
-  # fallen back into for want of /dev/kvm.
+  # says VM or CT, but only the mint knew whether that was chosen.
   [ -z "$asked" ] || printf '%-11s%s\n' MODE "${m:-?} (asked: $asked)"
   [ -z "$origin" ] || printf '%-11s%s\n' ORIGIN "$origin${from:+ of $from}"
   # A schema box does not recognise is NEWER than box, not broken: show what is
@@ -3643,7 +3653,7 @@ cmd_checkup() {
     *) die "could not determine whether ${args[0]} is a VM or container" ;;
   esac
   seed="$(box_cfg "$inst" user.box.seed)"
-  swap_policy="$(incus config get --expanded "$inst" limits.memory.swap 2>/dev/null || true)"
+  swap_policy="$(bounded 15 incus config get --expanded "$inst" limits.memory.swap 2>/dev/null || true)"
 
   session_limit=30 session bash -s -- \
     "$type" "${seed:-unknown}" "${swap_policy:-default}" < "$script"
@@ -3660,14 +3670,14 @@ cmd_checkup() {
 box_regular_users() {
   # Captured, never piped: the passwd table is a multi-line writer, and the
   # suite's #102 race guard (rightly) refuses one feeding a reader.
-  local pw; pw="$(incus exec "$1" -- getent passwd </dev/null 2>/dev/null || true)"
+  local pw; pw="$(bounded 30 incus exec "$1" -- getent passwd </dev/null 2>/dev/null || true)"
   awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' <<<"$pw"
 }
 # require_guest_user <inst> <box> <user> — refuse (exit 2) unless it exists.
 require_guest_user() {
   [[ "$3" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || usage_error "--user must be a plain Linux user name, got '$3'"
   local rc=0 err pwline errf; errf="$(mktemp)"
-  pwline="$(incus exec "$1" -- getent passwd "$3" 2>"$errf" </dev/null)" || rc=$?
+  pwline="$(bounded 30 incus exec "$1" -- getent passwd "$3" 2>"$errf" </dev/null)" || rc=$?
   err="$(cat "$errf")"; rm -f "$errf"
   # The user's login shell, so --user's environment matches a login (runuser
   # -u sets USER/LOGNAME/HOME but not SHELL — the rehearsal's #169 diff). A
@@ -3798,7 +3808,7 @@ cp_incus_stdin() {
 cp_remote_kind() {
   local k
   # shellcheck disable=SC2016  # $1 expands in the guest shell, by design
-  k="$(incus exec "$1" -- sh -c 'if [ -d "$1" ]; then echo d; else echo f; fi' _ "$3" </dev/null 2>/dev/null || true)"
+  k="$(bounded 30 incus exec "$1" -- sh -c 'if [ -d "$1" ]; then echo d; else echo f; fi' _ "$3" </dev/null 2>/dev/null || true)"
   case "$k" in
     d|f) echo "$k" ;;
     *) die "could not reach $2 to copy (is it running? see 'box info $2$at_remote')" ;;
@@ -3902,7 +3912,7 @@ cmd_cp() {
         # Also report the first ancestor this creates, so the parents a
         # --user copy makes are that user's, like the file push's -p (#278).
         # shellcheck disable=SC2016  # expands inside the guest
-        rout="$(incus exec "$inst" -- sh -c 'top=""; d="$1"; while [ ! -e "$d" ]; do top="$d"; d="$(dirname "$d")"; done
+        rout="$(bounded 30 incus exec "$inst" -- sh -c 'top=""; d="$1"; while [ ! -e "$d" ]; do top="$d"; d="$(dirname "$d")"; done
                 mkdir -p "$1" && t="$(mktemp -d "$1/.box-cp.XXXXXXXX")" && printf "%s\n%s\n" "$t" "$top"' sh "$parent" </dev/null)" \
           || die "could not make a private directory under $box:$parent"
         rtmp="$(printf '%s\n' "$rout" | sed -n 1p)"; made="$(printf '%s\n' "$rout" | sed -n 2p)"
@@ -4022,7 +4032,7 @@ snapshot_rm() {
   local box="${args[0]}" label="${args[1]}" cell snaps
   [ "${#args[@]}" -eq 2 ] || usage_error "usage: box snapshot rm <box> <label> [--force]"
   case "$label" in ''|*/*) usage_error "not a snapshot label: '$label'" ;; esac
-  snaps="$(incus snapshot list "$inst" --format csv --columns n </dev/null)" \
+  snaps="$(bounded 30 incus snapshot list "$inst" --format csv --columns n </dev/null)" \
     || die "could not read $box's snapshots, incus said why above"
   # CSV puts some labels in quotes (a comma, a space in front), and doubles their own.
   cell="\"${label//\"/\"\"}\""
@@ -4034,7 +4044,7 @@ snapshot_rm() {
   if [ "$label" = pristine ] && [ "$force" -ne 1 ]; then
     usage_error "refusing to delete $box's 'pristine' snapshot without --force: it cannot be taken again"
   fi
-  incus snapshot delete "$inst" "$label" </dev/null
+  bounded 600 incus snapshot delete "$inst" "$label" </dev/null
   echo "box: deleted snapshot $label of $box"
 }
 
@@ -4383,7 +4393,7 @@ cmd_import() {
   # The boundary resolve_box enforces, seen from the other side: box will not
   # occupy a name ANY existing instance holds — not a box's (import is not
   # restore), and not an unmanaged VM's (not ours to shadow or clobber).
-  if incus config show "$target" >/dev/null 2>&1 </dev/null; then
+  if bounded 30 incus config show "$target" >/dev/null 2>&1 </dev/null; then
     name_taken "$target"
     die "an instance named '$target' already exists — import under another name: box import $file --name <new>"
   fi
@@ -4576,17 +4586,17 @@ cmd_doctor() {
   # see the nft tables or the kernel's bridge state, and telling them the
   # host is broken because THEY cannot read it would be a wrong diagnosis.
   export BOX_TIER; BOX_TIER="$(box_tier)"
-  exec bash "$script" "${args[@]}"
+  go_to bash "$script" "${args[@]}"
 }
 
 # The host lifecycle scripts, as first-class verbs — nobody should have to know
-# where the install tree keeps its scripts. Each execs the installed script
+# where the install tree keeps its scripts. Each starts the installed script
 # with its flags passed through; the script owns its own behavior (becoming root,
 # teardown's confirmation, revoke's --purge).
 host_script() {   # $1 = script basename under host/
   local script="$root/host/$1"
   [ -f "$script" ] || die "$1 not found at $script — install box again ('box help updates' has the command)"
-  exec bash "$script" "${args[@]}"
+  go_to bash "$script" "${args[@]}"
 }
 cmd_setup_host()    { host_script setup-host.sh; }
 cmd_updates()       { host_script box-incus-update.sh; }
@@ -4607,7 +4617,7 @@ cmd_uninstall() {
   [ "$force" -eq 0 ] || usage_error "box uninstall takes --yes, not --force"
   [ "$everything" -eq 1 ] || usage_error "box uninstall --everything removes the boxes, Incus and box. Without boxes, box alone goes with: sudo apt purge box"
   [ "$json" -eq 0 ] || opts+=(--json)
-  exec bash "$root/host/uninstall.sh" ${opts[@]+"${opts[@]}"}
+  go_to bash "$root/host/uninstall.sh" ${opts[@]+"${opts[@]}"}
 }
 
 cmd_help() { show_help "${args[0]:-}"; }
@@ -5003,7 +5013,7 @@ cmd_gpu() {
     gpu_as_root true || die "a card is the whole host's, so this needs root, by sudo. Nothing was changed"
     if [ "$restart" -eq 1 ]; then args+=(--restart); fi
     if [ -n "$no_wait" ]; then args+=(--no-wait); fi
-    exec sudo -H env BOX_GPU_HOME="$gpu_home" bash "$root/bin/box" gpu "${args[@]}"
+    go_to sudo -H env BOX_GPU_HOME="$gpu_home" bash "$root/bin/box" gpu "${args[@]}"
   fi
   remote="local:"   # this host, also where the client has another one saved
   # A closed terminal (HUP) does not stop this halfway, nor does writing to it.
@@ -5726,7 +5736,7 @@ cmd_expose() {
 # may open only this host path. A VM cannot have one, and has vsock.
 socket_of() {   # socket_of <instance or instance/snapshot>: "host path → path in the box"
   local config
-  config="$(incus config show "$1" </dev/null)" || return 1
+  config="$(bounded 30 incus config show "$1" </dev/null)" || return 1
   awk -v dev="  $SOCKET_DEV:" '
     /^[^ ]/ { on = ($0 == "devices:"); next }
     on && /^  [^ ]/ { mine = ($0 == dev); next }
@@ -5753,11 +5763,11 @@ cmd_socket() {
     die "box socket opens a path of the host, which the restricted tier may not — ask an incus-admin (#309)"
   fi
   [ -z "$remote" ] || die "the socket is a path of the box's own host — run 'box socket' there"
-  devices="$(incus config device list "$inst")" || die "could not read $box's devices, incus said why above"
+  devices="$(bounded 30 incus config device list "$inst" </dev/null)" || die "could not read $box's devices, incus said why above"
 
   if [ "$spec" = --remove ]; then
     grep -qxF -e "$SOCKET_DEV" <<<"$devices" || die "$box has no host socket"
-    incus config device remove "$inst" "$SOCKET_DEV" >/dev/null || die "the host socket could not be removed, incus said why above"
+    bounded 60 incus config device remove "$inst" "$SOCKET_DEV" >/dev/null </dev/null || die "the host socket could not be removed, incus said why above"
     echo "box: $box has no host socket any more"
     return 0
   fi
@@ -5797,8 +5807,8 @@ cmd_socket() {
     || die "$box has something else at $inbox, or could not be asked"
   # The relay runs as the socket's owner, who may surely connect to it.
   owner="$(stat -c '%u %g' -- "$host")" || die "could not read the owner of $host"
-  incus config device add "$inst" "$SOCKET_DEV" proxy bind=instance "listen=unix:$inbox" "connect=unix:$host" \
-    mode=0666 "security.uid=${owner% *}" "security.gid=${owner#* }" >/dev/null || die "incus refused the socket and said why above"
+  bounded 60 incus config device add "$inst" "$SOCKET_DEV" proxy bind=instance "listen=unix:$inbox" "connect=unix:$host" \
+    mode=0666 "security.uid=${owner% *}" "security.gid=${owner#* }" >/dev/null </dev/null || die "incus refused the socket and said why above"
   echo "box: $inbox in $box → $host"
 }
 
@@ -5932,7 +5942,10 @@ case "$action" in
     if [ "$cmd" = start ] && [ "$(exact_state "$inst")" = RUNNING ]; then
       echo "box: ${args[0]} is already running."
     else
-      case "$cmd" in start|restart) gpu_ready "$inst" || exit 1 ;; restore) restore_ready; restore_note ;; esac
+      case "$cmd" in start|restart) gpu_ready "$inst" || exit 1 ;; restore) restore_ready
+        # The question may have stood for long, and a disk gone to another box meanwhile (#357).
+        disk_remote="$remote"; disk_lock || exit 1
+        refuse_other_disks "${args[0]}" "${args[1]}"; restore_note ;; esac
       case "$sub$force_flag" in stop|restart) wake_for_stop "$inst" ;; esac
       run="$(incus_run)" || run=""
       # word-split intentionally: a subcommand may carry a flag ("delete -f"),
@@ -5944,6 +5957,7 @@ case "$action" in
         case "$cmd" in down|start|restart) say_error "${args[0]}" ;; restore) restore_failed ;; esac
         exit "$rc"
       }
+      disk_unlock
       if [ -n "$ok" ]; then
         echo "box: $(fill "$ok" "${args[0]}")"
       fi

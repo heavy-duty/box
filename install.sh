@@ -29,6 +29,9 @@ confirm() {
   case "$reply" in y|Y|yes|YES) ;; *) return 1 ;; esac
 }
 
+# A server that does not answer, or stops sending, is a failure and not a wait for ever.
+fetch() { curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 "$@"; }
+
 # Puts box's package at $work/box.deb, from wherever it was asked for. The checksum comes
 # first and is checked before anything reads the package.
 get_package() {
@@ -43,14 +46,14 @@ get_package() {
     from="${BOX_INSTALLED_FROM:-local:$src}"
   else
     if [ -z "$ref" ]; then   # GitHub answers with a redirect to the tag (#83)
-      base="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "https://github.com/$repo/releases/latest")" || true
+      base="$(curl -fsSI --connect-timeout 30 --max-time 60 -o /dev/null -w '%{redirect_url}' "https://github.com/$repo/releases/latest")" || true
       case "$base" in */releases/tag/?*) ref="${base##*/}" ;; *) die "cannot see which release of $repo is the latest. BOX_REF=<tag> names one." ;; esac
     fi
     name="box_${ref}_all.deb"; base="https://github.com/$repo/releases/download/$ref"
-    curl -fsSL "$base/$name.sha256" -o "$work/$name.sha256" 2>/dev/null || rc=$?
+    fetch "$base/$name.sha256" -o "$work/$name.sha256" 2>/dev/null || rc=$?
     if [ "$rc" -eq 0 ]; then
       log "downloading $name"
-      curl -fsSL "$base/$name" -o "$work/$name" || die "failed to download $base/$name"
+      fetch "$base/$name" -o "$work/$name" || die "failed to download $base/$name"
       (cd "$work" && sha256sum --quiet -c "$name.sha256") || die "$name is not what its checksum says. Nothing was installed."
       mv "$work/$name" "$work/box.deb"
       return
@@ -61,7 +64,7 @@ get_package() {
     [ "$rc" -eq 22 ] || die "failed to download $base/$name.sha256 (curl $rc)"
     log "$repo has no release '$ref' with a package: building it from the source"
     mkdir "$work/src"
-    curl -fsSL "https://github.com/$repo/archive/$ref.tar.gz" -o "$work/src.tar.gz" || die "'$ref' is no release, branch or commit of $repo"
+    fetch "https://github.com/$repo/archive/$ref.tar.gz" -o "$work/src.tar.gz" || die "'$ref' is no release, branch or commit of $repo"
     tar -xzf "$work/src.tar.gz" -C "$work/src" --strip-components=1
     src="$work/src"; from="$repo@$ref"
     [ -x "$src/dist/build-deb.sh" ] || die "'$ref' is from before box was a package. Use the install.sh of that version."
@@ -75,7 +78,7 @@ main() {
   local repo="${BOX_REPO:-heavy-duty/box}" ref="${BOX_REF:-}" work have sudo=()
   if [ "$(id -u)" -ne 0 ]; then
     command -v sudo >/dev/null || die "this needs root, and there is no sudo"
-    sudo=(sudo -H)
+    sudo=(sudo -H "--preserve-env=http_proxy,https_proxy,no_proxy")   # for apt
   fi
 
   # What could go wrong is asked before anything is changed.

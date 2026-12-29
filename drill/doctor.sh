@@ -750,8 +750,12 @@ if [ -n "$POOL_SHOW" ]; then
         # A limit that is missing: Incus then takes whatever plain incus asks for.
         if [ -z "$(incus project get default "limits.disk.pool.$p" 2>/dev/null </dev/null)" ]; then
           no "Incus has no limit for pool $p in the default project, so what is made with plain incus is not checked"
-          disk_wall 2>&1 >/dev/null </dev/null | grep -v '^$' | while IFS= read -r line; do inf "$line"; done
-          inf "fix:  give a size to what has none, then box setup-host"
+          if [ "$FIX" != 1 ]; then inf "fix:  box doctor --fix"
+          elif err="$(disk_lock 2>&1 && disk_load "" && disk_facts="$(disk_sums "")" && disk_wall 2>&1)"; then inf "set: limits.disk.pool.$p"
+          else
+            grep -v '^$' <<<"$err" | while IFS= read -r line; do inf "$line"; done
+            inf "fix:  give a size to what has none, then box doctor --fix"
+          fi
         fi
         # Only root sees the file. A sudo that asks would stop this here.
         if [ -n "$SUDO" ] && ! $SUDO -n true 2>/dev/null; then inf "$p: is its file reserved on the host? Only root can see that"; continue; fi
@@ -829,7 +833,7 @@ head_ "Instances"
 left="$(incus list --format csv --columns ns 2>/dev/null)"
 [ -z "$left" ] && inf "(none)" || printf '        %s\n' "$left"
 unfinished
-for b in drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut cbhost cbreach tpl codex grok; do
+for b in drill clone archive peer twin payroll cbprobe cbcopy cbnotours cbopen cbcut cbhost cbreach tpl tripct tripback codex grok; do
   incus config show "$b" >/dev/null 2>&1 || continue
   rm_b="box rm $b"; [ "$(incus config get "$b" user.box 2>/dev/null)" = 1 ] || rm_b="incus delete local:$b"
   inf "$b has a name that the drill uses. If the drill left it: $rm_b"
@@ -837,7 +841,7 @@ done
 # An interrupted multiuser.sh leaves its users (and their projects) behind —
 # and nothing else on this host will ever mention them. Its own cleanup is
 # 'box revoke --purge + userdel'; say so rather than absorbing them silently.
-for u in boxdrill1 boxdrill2 boxdrill3 boxdrill4 boxdrill5 boxdrillsvc; do
+for u in boxdrill1 boxdrill2 boxdrill3 boxdrill4 boxdrill5 boxdrillsvc boxdrillm boxdrillo; do
   if getent passwd "$u" >/dev/null 2>&1; then
     no "leftover rehearsal user: $u (an interrupted drill of box)"
     inf "fix:  sudo BOX_YES=1 box revoke $u --purge && sudo userdel -r $u"

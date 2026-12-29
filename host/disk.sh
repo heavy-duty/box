@@ -69,6 +69,13 @@ ask() {
       v[substr($2, length(i) + 2)] = $3 }
     END { if (at != "") out() }' <<<"$raw"
 }
+drop_limits() {   # drop_limits <pool>: from every project, before the pool goes. After that Incus
+  local list p limit   # takes no change to a project that names it (#317)
+  list="$(ask "projects?recursion=1" name "config/limits.disk.pool.$1")" || return 1
+  while IFS="$S" read -r p limit; do
+    [ -z "$limit" ] || incus project unset "$p" "limits.disk.pool.$1" </dev/null || return 1
+  done <<<"$list"
+}
 used_by() { disk_get "/1.0/$1" x 2>/dev/null | sed -n 's|^x\tused_by/[0-9]*\t/1\.0/||p'; }
 in_url() {   # a name or a label as a URL has it: Incus takes '#' and '%' in a label (#356)
   local LC_ALL=C i c

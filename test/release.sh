@@ -36,7 +36,7 @@ cat > "$B/curl" <<'SHIM'
 #!/usr/bin/env bash
 # The web is a directory: https://<x> is $WORK/web/<x>. /releases/latest is a redirect.
 out=""; for a; do [ "${prev:-}" != -o ] || out="$a"; case "$a" in https://*) url="$a" ;; esac; prev="$a"; done
-echo "$url" >> "$WORK/urls"
+echo "$url" >> "$WORK/urls"; echo "$*" >> "$WORK/curls"
 [ -z "${CURL_RC:-}" ] || exit "$CURL_RC"
 case "$url" in */releases/latest) printf '%s' "${LATEST:-}"; exit ;; esac
 [ -e "$WORK/web/${url#https://}" ] || exit 22
@@ -48,7 +48,9 @@ cat > "$B/stub" <<'SHIM'
 me="${0##*/}"; e="$WORK/etc"; db="$WORK/dpkg"
 case "$me $*" in dpkg-query*|getent*|systemctl*|*showauto) ;; *) echo "$me $*" >> "$WORK/log" ;; esac
 case "$me $*" in
-  "sudo -H "*) [ -z "${NOSUDO:-}" ] || exit 1; shift; exec "$@" ;;
+  "sudo -H "*) [ -z "${NOSUDO:-}" ] || exit 1; shift; keep=,   # it keeps of the environment what it is told to
+    case "$1" in --preserve-env=*) keep=",${1#*=},"; shift ;; esac
+    for v in http_proxy https_proxy no_proxy; do case "$keep" in *",$v,"*) ;; *) unset "$v" ;; esac; done; exec "$@" ;;
   "dpkg-query -W -f "*Eflag*) [ -z "${HALF:-}" ] || printf '%s\n' "ok libc6" "reinstreq $HALF" ;;
   "dpkg-query -W -f "*) f="$3"; shift 3; rc=0
     [ "$#" -gt 0 ] || while read -r p _; do set -- "$@" "$p"; done < "$db"
@@ -58,7 +60,7 @@ case "$me $*" in
   systemd-run*) while [ "$1" != bash ]; do case "$1" in StandardOutput=append:*) out="${1#*append:}" ;; esac; shift; done
     [ -z "${HANGS_UP:-}" ] || kill $(ps -o ppid= "$PPID") "$PPID"   # both halves of the caller
     setsid "$@" >> "$out" 2>&1 ;;
-  "apt-mark showauto") cat "$WORK/auto" 2>/dev/null ;;
+  "apt-mark showauto") [ ! -e "$WORK/auto" ] || cat "$WORK/auto" ;;
   "getent passwd") echo root:x:0:0::/root:/bin/sh ;;
   "dpkg --audit") printf '%s' "${AUDIT:-}" ;;
   # As the real one, where a package stopped at a changed file and nobody can answer.
@@ -108,13 +110,15 @@ again() { rm -f "$WORK/log" "$WORK/urls"; env -u BOX_REF -u BOX_REPO -u BOX_HOME
   BOX_HOST_RECORD="$WORK/record/host-record" BOX_PROC_SYS="$WORK/sys" LATEST="https://github.com/heavy-duty/box/releases/tag/9.9.9" BOX_YES=1 "$@" bash "$ROOT/install.sh" </dev/null; }
 inst() { fresh; again "$@"; }
 from() { dpkg-deb --fsys-tarfile "$WORK/installed.deb" | tar -xO ./usr/share/box/INSTALLED_FROM; }
-nothing() { [ ! -e "$WORK/installed.deb" ] && [ ! -e "$WORK/record" ] && [ -z "$(ls -A "$WORK/etc/apt/sources.list.d")" ] && ! grep -v '^sudo -H sh .*/DEBIAN/preinst ' "$WORK/log" 2>/dev/null | grep -qE '^(sudo|apt|dpkg|box)'; }
+nothing() { [ ! -e "$WORK/installed.deb" ] && [ ! -e "$WORK/record" ] && [ -z "$(ls -A "$WORK/etc/apt/sources.list.d")" ] && ! grep -v '^sudo -H [^ ]* sh .*/DEBIAN/preinst ' "$WORK/log" 2>/dev/null | grep -qE '^(sudo|apt|dpkg|box)'; }
 
 # --- from where ---
 check "install: takes the latest release" 0 "installed: box 9" inst
 check "install: ...its package" 0 "heavy-duty/box@9.9.9" from
 # shellcheck disable=SC2016  # expands in the child shell
 check "install: ...the checksum first" 0 "releases/latest box_9.9.9_all.deb.sha256 box_9.9.9_all.deb" bash -c 'sed -E "s#.*/(box_|releases/latest)#\1#" "$1" | xargs' _ "$WORK/urls"
+inst BOX_REF=main >/dev/null 2>&1
+check "install: no download can wait for ever (#357)" 1 "" grep -vE -e '--connect-timeout [0-9]+ .*(--speed-time|--max-time) [0-9]+' "$WORK/curls"
 check "install: BOX_REF names another release" 0 "installed" inst BOX_REF=9.9.10-rc1
 check "install: ...that one, without asking for the latest" 0 "heavy-duty/box@9.9.10-rc1" from
 check "install: ...really" 1 "" grep latest "$WORK/urls"
@@ -154,7 +158,7 @@ for p in incus incus-base incus-client; do
 done
 ln -s stub "$B/incus"; refused "an Incus that is not Debian's (#317)" "not Debian's package" A=1; rm "$B/incus"
 touch "$WORK/old"; refused "a host with a box from before the package" "$WORK/old" A=1
-check "install: ...which root looks for, as other people's homes are closed (#355)" 0 "" grep -q "^sudo -H sh .*/DEBIAN/preinst install" "$WORK/log"
+check "install: ...which root looks for, as other people's homes are closed (#355)" 0 "" grep -q "^sudo -H [^ ]* sh .*/DEBIAN/preinst install" "$WORK/log"
 fresh; echo 'incus installed 6.0.4-2' >> "$WORK/dpkg"
 check "install: ...which it names before its old Incus (#332)" 1 "$WORK/old" again
 check "install: ...with nothing changed: both" 0 "" nothing
@@ -163,6 +167,8 @@ check "install: ...but where box's package is, such a file is the owner's: a mas
 fresh; check "install: without a yes and without a terminal it says so" 1 "BOX_YES=1 means yes" setsid env -u BOX_YES PATH="$B" BOX_OS_RELEASE="$WORK/debian13" bash "$ROOT/install.sh"
 check "install: ...with nothing changed" 0 "" nothing
 check "install: a sudo that refuses is a failure" 1 "ERROR" inst NOSUDO=1
+inst http_proxy=http://p:1 no_proxy=here >/dev/null 2>&1
+check "install: a proxy gets past sudo, to apt (#357)" 0 "" grep -q '^systemd-run .*--setenv=http_proxy --setenv=no_proxy ' "$WORK/log"
 check "install: root needs none" 0 "installed" inst FAKE_UID=0
 check "install: ...really" 1 "" grep '^sudo' "$WORK/log"
 
@@ -220,6 +226,8 @@ echo 'myapp:x:990:' >> "$WORK/etc/group"; again >/dev/null 2>&1
 check "record: ...but no account that none of its packages makes (#332)" 1 "" has 'made-group myapp'
 check "record: ...the one that a package makes, still (#332)" 0 "" has 'made-group incus'
 check "record: ...nor does it take the mark from what the owner asked apt for (#332)" 1 "" grep '^apt-mark auto' "$WORK/log"
+{ echo lxcfs; seq 200000; } > "$WORK/auto"; again >/dev/null 2>&1   # more than a pipe holds, with the match in front
+check "record: ...also where apt has marked very much (#357)" 1 "" grep '^apt-mark auto' "$WORK/log"
 inst APT_FAILS=1 >/dev/null 2>&1
 check "record: an apt that failed before dpkg ran leaves no mark of it (#332)" 1 "" has apt-began
 lives_on; again >/dev/null 2>&1

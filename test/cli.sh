@@ -99,6 +99,8 @@ disk_stub() {   # 9: not a question about disks, so the stub's own
     /1.0/instances/*/snapshots\?*) echo '[]' ;;
     /1.0/instances/*/snapshots/*\?project=*) [ -z "${DISK_MUTE:-}" ] || { rm -f "$DISK_STUB.$$"; echo "Error: no answer" >&2; exit 1; }; echo '{'; v="${at#/1.0/instances/}"; DISK_BOXES="${DISK_OLD:-${DISK_BOXES-$some}}"; devices "${v%%/*}" $'\t' "${DISK_SNAP:-}"; echo '}' ;;
     /1.0/instances/*\?project=*) case "$at" in */logs/*|*recursion*) return 9 ;; esac
+      # The second time that it is asked, somebody else has the disks.
+      [ -z "${DISK_MOVES:-}" ] || { [ ! -e "$DISK_STUB.moved" ] || DISK_VOLS=""; : > "$DISK_STUB.moved"; }
       echo '{'; v="${at#/1.0/instances/}"; devices "${v%%\?*}" $'\t'; echo '}' ;;
     /1.0/storage-pools/*/resources) p="${at#/1.0/storage-pools/}"; p="${p%%/*}"
       for v in ${DISK_POOLS:-default=1000}; do [ "$(field 1 "$v")" != "$p" ] || { u="$(field 3 "$v")"; printf '{\n\t"space": {\n\t\t"total": %s,\n\t\t"used": %s\n\t}\n}\n' "$(b "$(field 2 "$v")")" "$(b "${u:-1}")"; }; done ;;
@@ -2019,6 +2021,9 @@ check "revoke: no argument is a usage error"     2 "usage: box revoke" bash "$RO
 check "revoke: two users is a usage error"       2 "usage: box revoke" bash "$ROOT/host/revoke-user.sh" a b
 check "box grant with no user exits 2 (via the CLI table)"  2 "usage: box grant"  "$BOX" grant
 check "box revoke with no user exits 2 (via the CLI table)" 2 "usage: box revoke" "$BOX" revoke
+# shellcheck disable=SC2016  # expands in the child shell
+check "help grant: names every command, as the user's or not (#357)" 0 "" bash -c 'h="$("$1" help grant | sed -n "/^On their own/,/invisible/p" | tr -cs "a-z-" "\n")"
+  for v in $("$1" help | sed -n "/^COMMANDS/,/^OPTIONS/s/^  \([a-z-]*\) .*/\1/p"); do [ "$v" = help ] || grep -qx "$v" <<<"$h" || { echo "$v"; exit 1; }; done' _ "$BOX"
 check "help grant names the hardened network" 0 "boxnet" "$BOX" help grant
 check "help revoke names --purge"             0 "purge"  "$BOX" help revoke
 
@@ -2103,7 +2108,7 @@ gs_stub id 'case "$*" in
   *) echo "fake id: $*" >&2; exit 2 ;; esac'
 gs_stub getent '[ "$2" = svc ]'
 gs_stub setfacl 'echo "setfacl $*" >>"$GS/log"'
-gs_stub systemctl 'exit 0'
+gs_stub systemctl '[ "$*" != "is-active --quiet box-uninstall" ] || [ -n "${GS_UNINSTALLS:-}" ]'
 gs_stub timeout 'while [[ "$1" = -* || "$1" =~ ^[0-9]+$ ]]; do shift; done; exec "$@"'
 gs_stub sleep 'echo "sleep $*" >>"$GS/log"'
 gs_stub setpriv 'echo "setpriv $*" >>"$GS/log"; while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
@@ -2195,7 +2200,10 @@ check "grant: again changes nothing for others, and nothing twice (#354)" 0 "u:1
 # shellcheck disable=SC2016  # expands in the child shell or stub
 gs_stub systemctl '[ "$1" = enable ] && [ -e "$BOX_USER_LIST" ]'; gs_reset
 check "grant: brings back a socket that fails for want of the list (#354)" 0 "granted:" gs_grant --service svc
-gs_stub systemctl 'exit 0'; gs_reset
+# shellcheck disable=SC2016
+gs_stub systemctl '[ "$*" != "is-active --quiet box-uninstall" ] || [ -n "${GS_UNINSTALLS:-}" ]'; gs_reset
+check "grant: does not begin beside an uninstall (#357)" 1 "is at work on this host" env GS_UNINSTALLS=1 bash -c "$(declare -f gs_grant); GS='$GS' ROOT='$ROOT' gs_grant --service svc"
+check "grant: ...and changes nothing (#357)" 1 "" grep . "$GS/log"
 check "grant: a uid that somebody else had stops it (#354)" 1 "was made for 'old'" env GS_MADE='User restricted project for "old" (1500)' bash -c "$(declare -f gs_grant); GS='$GS' ROOT='$ROOT' gs_grant --service svc"
 check "grant: ...before anything is changed (#354)" 1 "" grep . "$GS/log"
 check "grant: ...but not a project with words of an admin's (#354)" 0 "granted:" env GS_MADE=runners bash -c "$(declare -f gs_grant); GS='$GS' ROOT='$ROOT' gs_grant --service svc"
@@ -2219,7 +2227,7 @@ gs_reset
 check "grant --pool: creates the btrfs pool, marks it, confines and roots the project" 0 "pool: created gig (200GiB btrfs loop file) for svc" \
   gs_grant --service --pool gig --pool-size 200GiB svc
 check "grant --pool: the pool is created at the asked size" 0 "storage create gig btrfs size=200GiB" gs_log
-check "grant --pool: the pool is marked as this user's" 0 "user.box.grant=svc" gs_log
+check "grant --pool: the pool is marked as this user's, by uid, as a name can change (#357)" 0 "user.box.grant=user-1500" gs_log
 check "grant --pool: every other pool is closed, by the name of the one that is not (#348)" 0 "gig" cat "$GS/state/proj.restricted.storage-pools.access"
 gs_access() { sed -n 's/.*restricted.storage-pools.access=//p' "$GS/log" | paste -sd' '; }
 gs_access_is() { [ "$(gs_access)" = "$1" ] || { gs_access; return 1; }; }
@@ -2405,6 +2413,15 @@ for k in "project get user-1500 user.box.pool" "query /1.0/storage-pools?recursi
   check "grant: a pool that cannot be read is not 'no pool': '$k' (#312)" 1 "$([ "$k" = "query /1.0/storage-pools?recursion=1" ] && echo FAILED || echo "Nothing was changed")" env GS_NOREAD="$k" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service svc
   check "grant: ...the tenant stays on its own: '$k' (#312)" 0 "    pool: gig" gs_pool
 done
+# An account that was renamed leaves both files under its old name (#357).
+mv "$GS/bin/getent" "$GS/getent"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n[ "$2" = svc ] || [ "$2" = other ] || exit 2\n' > "$GS/bin/getent"; chmod +x "$GS/bin/getent"
+gs_renamed() { local f; for f in old other svc; do echo staging > "$GS/shares/$f"; echo rule > "$GS/sudoers.d/box-share-$f"; done
+  gs_share --service svc && (cd "$GS" && echo shares/* sudoers.d/*); }
+check "grant: the share of an account that is gone goes, and no other (#357)" 0 "shares/other shares/svc sudoers.d/box-share-other sudoers.d/box-share-svc" gs_renamed
+check "grant: ...and is said (#357)" 0 "share: that of old is removed" gs_renamed
+mv "$GS/getent" "$GS/bin/getent"; rm -f "$GS"/shares/* "$GS"/sudoers.d/*
 gs_share --service --share staging svc >/dev/null 2>&1
 check "grant --unshare: a grant that fails at a cap (#318)" 1 "could not set limits.memory" gs_share --service --unshare --memory 1GiB svc
 check "grant --unshare: ...has still taken the share away (#318)" 0 "" gs_same ""
@@ -2434,6 +2451,9 @@ check "box: with no writable home, INCUS_CONF is a per-run mktemp dir" 0 "" \
 # shellcheck disable=SC2016  # the $-strings expand in the child shell, by design
 check "box: ...and the run leaves nothing behind" 0 "[]" \
   env HOME=/nonexistent TMPDIR="$(mktemp -d)" bash -c '"$1" help >/dev/null; printf "[%s]" "$(ls -A "$TMPDIR")"' _ "$BOX"
+# shellcheck disable=SC2016
+check "box: ...nor where another script does the work, whose exit is box's (#357)" 0 "2 2 1 []" \
+  env HOME=/nonexistent PATH="$SHIMDIR:$NOSUDO" FAKE_UID=1000 TMPDIR="$(mktemp -d)" bash -c 'for c in "doctor --frob" grant "uninstall --everything"; do "$1" $c >/dev/null 2>&1; printf "%s " $?; done; printf "[%s]" "$(ls -A "$TMPDIR")"' _ "$BOX"
 # Acting AS a shared tenant (#287, review round): a member reached this through
 # sudo, so only the box surface runs — never the incus escape hatch (an editor
 # is a host shell as the tenant; file push/pull reads its files), export/import
@@ -2475,6 +2495,7 @@ capcheck() { env "$@" bash -c '
   usage_error() { echo "box: $*" >&2; exit 2; }
   box_tier() { echo restricted; }
   id() { echo 1500; }
+  bounded() { shift; "$@"; }
   incus() { case "$*" in
       "project get user-1500 limits.cpu") echo "${CAP_CPU:-}" ;;
       "project get user-1500 limits.memory") echo "${CAP_MEM:-}" ;;
@@ -2546,8 +2567,8 @@ case "$*" in
 esac'
 }
 # shellcheck disable=SC2016  # expands in the child shell or stub
-rs_stub timeout 'shift 4; exec /usr/bin/timeout 1 "$@"'   # a hang ends soon here
-rs_reset() { rm -rf "$RS/state" "$RS/log"; mkdir -p "$RS/state"; : >"$RS/log"; echo true >"$RS/state/service"; echo gig >"$RS/state/pool"; echo svc >"$RS/state/pool-owner"; printf 'u:15:rw\nu:1500:rw\n' >"$BOX_USER_LIST"; }
+rs_stub timeout '[[ "$*" != *"-X DELETE"* ]] || echo "$4" >"$RS/limit"; shift 4; exec /usr/bin/timeout 1 "$@"'   # a hang ends soon here
+rs_reset() { rm -rf "$RS/state" "$RS/log"; mkdir -p "$RS/state"; : >"$RS/log"; echo true >"$RS/state/service"; echo gig >"$RS/state/pool"; echo user-1500 >"$RS/state/pool-owner"; printf 'u:15:rw\nu:1500:rw\n' >"$BOX_USER_LIST"; }
 rs_revoke() { env PATH="$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" "$@"; }
 rs_log() { cat "$RS/log"; }
 only_15() { [ "$(cat "$BOX_USER_LIST")" = u:15:rw ]; }
@@ -2597,6 +2618,7 @@ check "revoke --purge: names what goes, and keeps the pool" 0 "deleting user-150
 # protection, a bucket, a volume 'a,b', one that the default profile has (#332).
 check "revoke --purge: Incus deletes the project with all in it, whatever its user made (#332)" 0 "closed,incus query --wait -X DELETE /1.0/projects/user-1500?force=1" \
   paste -sd, "$RS/log"
+check "revoke --purge: ...with time for many large boxes, as the uninstall gives (#357)" 0 "900" cat "$RS/limit"
 check "revoke --purge: the pool survives a plain purge" 1 "" grep -q "storage delete gig" "$RS/log"
 rs_reset
 check "revoke --purge --purge-pool deletes the grant pool" 0 "purge: grant pool gig removed" rs_revoke svc --purge --purge-pool
@@ -2658,6 +2680,14 @@ rs_reset; mkdir -p "$RS/sudoers.d" "$RS/shares"; echo rule >"$RS/sudoers.d/box-s
 check "revoke: a shared tenant's sudoers rule and record go with the revoke (#287)" 0 "share: removed" \
   env BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc
 check "revoke: ...the rule file is gone" 1 "" test -e "$RS/sudoers.d/box-share-svc"
+rs_reset; echo rule >"$RS/sudoers.d/box-share-old"; echo staging >"$RS/shares/old"
+# shellcheck disable=SC2016
+rs_stub getent '[ "$2" = svc ] || exit 2'
+check "revoke: the share under a name that the account had before goes too (#357)" 0 "share: that of old is removed" \
+  env BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc
+check "revoke: ...the rule with it (#357)" 1 "" test -e "$RS/sudoers.d/box-share-old"
+# shellcheck disable=SC2016
+rs_stub getent '[ "$2" = svc ]'
 rs_reset; : >"$RS/state/cert"; : >"$RS/state/alive"
 check "revoke: a command that runs in a box is said to go on (#354)" 0 "goes on until it ends" rs_revoke svc
 check "revoke: the socket is closed to them, and to nobody else (#354)" 0 "" only_15
@@ -2758,7 +2788,7 @@ echo "$*" >> "$FAKE_ROOT_LOG"
 SHIM
 chmod +x "$GSHIM/root"; root_cmds "$GSHIM" setfacl setpriv
 printf '#!/usr/bin/env bash\nexit 0\n'                > "$GSHIM/getent"
-printf '#!/usr/bin/env bash\nexit 0\n'                > "$GSHIM/systemctl"
+printf '#!/usr/bin/env bash\n[ "$*" != "is-active --quiet box-uninstall" ]\n' > "$GSHIM/systemctl"
 printf '#!/usr/bin/env bash\nexit 1\n'                > "$GSHIM/pgrep"
 chmod +x "$GSHIM/incus" "$GSHIM/getent" "$GSHIM/systemctl" "$GSHIM/pgrep"
 
@@ -2980,7 +3010,7 @@ user_down() { FAKE_EXEC_DOWN=1 runbox "$SHLOG" shell --user claude work; }
 # The real require_guest_user's passwd parse: shell field, empty field, nologin.
 RGFN="$(mktemp)"; awk '/^require_guest_user\(\) \{/,/^\}/; /^box_regular_users\(\) \{/,/^\}/' "$BOX" > "$RGFN"
 # shellcheck disable=SC2016  # expands in the child shell
-rgshell() { PWLINE="$1" bash -c '. "$0"; usage_error(){ exit 2; }; incus(){ echo "client warning: x:y" >&2; printf "%s\n" "$PWLINE"; }; require_guest_user i b u; echo "SH=$guest_shell"' "$RGFN"; }
+rgshell() { PWLINE="$1" bash -c '. "$0"; bounded(){ shift; "$@"; }; usage_error(){ exit 2; }; incus(){ echo "client warning: x:y" >&2; printf "%s\n" "$PWLINE"; }; require_guest_user i b u; echo "SH=$guest_shell"' "$RGFN"; }
 check "--user: the login shell comes from the passwd line, not from stderr noise" 0 "SH=/bin/zsh" rgshell "u:x:1000:1000::/home/u:/bin/zsh"
 check "--user: an empty shell field becomes /bin/sh" 0 "SH=/bin/sh" rgshell "u:x:1000:1000::/home/u:"
 check "--user: a nologin shell becomes /bin/sh, never \$SHELL=nologin" 0 "SH=/bin/sh" rgshell "u:x:1000:1000::/home/u:/usr/sbin/nologin"
@@ -5112,16 +5142,16 @@ check "HUP ...too (#307)" 0 "exit 129, left 0" on_group HUP "start w2" --from wo
 unset FAKE_HANGS_ON
 rm -rf "$IDQUICK"
 # Read off the source, so that a new call cannot come in without a limit: what is
-# left is the check for the name, the copy, the import and the wait for cloud-init.
+# left is the copy, the import and the wait for cloud-init.
 unlimited() {
   awk '/^(exact_list|still_ours|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|refuse_foreign_config|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import|await_box|guest_answers)\(\) \{/ { on = 1 }
        /^\}/ { on = 0 }
        on && !/^ *#/ && !/(echo|die|agent_forensics) .*incus/ && /(^|[ (])incus [a-z]/ && !/bounded [^ ]+ incus / { sub(/^ +/, ""); print }' "$BOX"
 }
 unlimited_count() { unlimited | wc -l; }
-limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |incus import |\{ said="\$\(incus exec .*cloud-init status --wait )'; }
+limits_missing() { unlimited | grep -vE '^(incus copy |incus import |\{ said="\$\(incus exec .*cloud-init status --wait )'; }
 check "new, import: every other call on the way to the handover has a limit (#307)" 1 "" limits_missing
-check "new, import: ...and those four are the ones the source has (#307)" 0 "4" unlimited_count
+check "new, import: ...and those three are the ones the source has (#357)" 0 "3" unlimited_count
 # A fixed address stays with the source (#311).
 DEVLOG="$MWORK/devices.log"
 clonedevs() { FAKE_DEVICES="$1" mintbox "$DEVLOG" new --name w2 --from work/authed "${@:2}"; }
@@ -8784,6 +8814,8 @@ case "$1 $2" in
 esac
 case "$*" in
   "project get default limits.disk.pool."*) echo "${FAKE_WALL-1}" ;;
+  "project show default") printf 'config:\n  features.images: "true"\n' ;;
+  "project edit default") [ -z "${FAKE_NOEDIT:-}" ] || { echo "Error: work has no size" >&2; exit 1; }; cat > "${FAKE_EDITED:-/dev/null}" ;;
   "storage get default source") echo "${FAKE_POOL_SOURCE:-}" ;;
   "storage get default btrfs.mount_options") echo "${FAKE_POOL_MOUNT:-user_subvol_rm_allowed,nodiscard}" ;;
   "info") printf 'environment:\n  server_version: %s\n' "${FAKE_INCUS_VERSION-7.0.2}" ;;
@@ -9093,6 +9125,16 @@ check "doctor: ...and where to look (#340)" 0 "Who holds it:  box disk" docdisk 
 check "doctor: a pool that is getting full, in the words of 'box disk' (#340)" 0 "warning: pool default is getting full: 85.0 GiB of 100.0 GiB used" docdisk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20"
 check "doctor: ...is no fault (#340)" 0 "OK    no pool has promised more" docdisk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20"
 check "doctor: a limit that Incus lacks (#340)" 0 "DIRTY Incus has no limit for pool default" docdisk FAKE_WALL=
+check "doctor: ...with what sets it (#357)" 0 "fix:  box doctor --fix" docdisk FAKE_WALL= FAKE_EDITED="$DOCSTATE/edited"
+check "doctor: ...and it does not itself, unasked (#357)" 1 "" test -e "$DOCSTATE/edited"
+# shellcheck disable=SC2163
+docwall() { ( export FAKE_WALL="" FAKE_EDITED="$DOCSTATE/edited" "$@"; rundoctor "$DFW" --fix ) | sed -n '/^Disk space/,/^$/p'; }
+check "doctor --fix: sets it (#357)" 0 "set: limits.disk.pool.default" docwall A=1
+check "doctor --fix: ...really (#357)" 0 "limits.disk.pool.default" cat "$DOCSTATE/edited"
+check "doctor --fix: ...or says why Incus does not take it (#357)" 0 "work has no size" docwall FAKE_NOEDIT=1
+docwall_locked() { local rc=0; rm "$DOCSTATE/edited"; exec 7<"$BOX_DISK_LOCK"; flock 7
+  FAKE_WALL="" FAKE_EDITED="$DOCSTATE/edited" rundoctor "$DFW" --fix 7<&- >/dev/null 2>&1 & rc=$!; sleep 3; kill "$rc"; wait "$rc"; exec 7<&-; test -e "$DOCSTATE/edited"; }
+check "doctor --fix: ...and not while another box command has the lock (#357)" 1 "" docwall_locked
 # shellcheck disable=SC2086  # two assignments
 check "doctor: a pool's file that is reserved (#340)" 0 "OK    no pool has promised more" docdisk $PF FAKE_POOL_FILE="1073741824 2097152"
 # shellcheck disable=SC2086
@@ -11317,6 +11359,7 @@ p=default; [ "$1" != --project ] || { p="$2"; shift 2; }   # drill/wipe.sh names
 # TD_DEAD never answers, TD_HANG neither and takes its time, TD_DIES stops with
 # the first delete of a profile, TD_STOPS after teardown-host.
 [ -z "${TD_HANG:-}" ] || sleep 3
+[ -z "${DISK_VOLS:-}" ] || . "$DISK_STUB"
 [ -z "${TD_DEAD:-}${TD_HANG:-}" ] || exit 1
 [ -z "${TD_DIES:-}" ] || ! grep -q '^incus profile delete' "$TD_LOG" || exit 1
 [ -z "${TD_STOPS:-}" ] || ! grep -q '^iptables ' "$TD_LOG" || exit 1
@@ -11358,11 +11401,12 @@ printf '#!/bin/sh\nshift 4; exec /usr/bin/timeout 1 "$@"\n' > "$TDW/timeout"   #
 printf '#!/bin/sh\n[ -n "${TD_LINK:-}" ]\n' > "$TDW/ip"
 chmod +x "$TDW/incus" "$TDW/sudo" "$TDW/ip" "$TDW/timeout"
 # Never the real ones: a run of this suite as root would delete them.
-mkdir "$TDW/sudoers.d" "$TDW/shares"; export BOX_SUDOERS_D="$TDW/sudoers.d" BOX_SHARE_DIR="$TDW/shares"
+mkdir "$TDW/sudoers.d" "$TDW/shares"; export BOX_SUDOERS_D="$TDW/sudoers.d" BOX_SHARE_DIR="$TDW/shares" BOX_RUN="$TDW"
 # As root, on a host without sudo (#312): what changes the host is a stub that logs.
 TDR="$TDW/nosudo"; mkdir "$TDR"; cp "$TDW/incus" "$TDW/ip" "$TDW/timeout" "$TDR"
 cat > "$TDR/nft" <<'SHIM'
 #!/bin/sh
+[ "${0##*/} $*" != "systemctl is-active --quiet box-uninstall" ] || { [ -n "${TD_UNINSTALLS:-}" ]; exit; }
 echo "${0##*/} $*" >> "$TD_LOG"
 case "${0##*/} $*" in
   "ufw show added") [ -z "${TD_BADUFW:-}" ] || exit 1; [ -n "${TD_NOUFW:-}" ] || { [ -z "${TD_KEEPUFW:-}" ] && grep -q '^ufw delete' "$TD_LOG"; } || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
@@ -11423,6 +11467,12 @@ done
 check "teardown-host: is not complete with a UFW rule left (#312)" 1 "still there: UFW rules" nosudo 0 host/teardown-host.sh TD_KEEPUFW=1
 check "teardown-host: ...or with rules of UFW that cannot be read (#312)" 1 "cannot read UFW's rules" nosudo 0 host/teardown-host.sh TD_BADUFW=1
 check "teardown-host: with another default remote, deletes on this host (#312)" 0 "" here_only teardown
+check "teardown-host: names the extra disks that stay (#357)" 0 "The extra disks stay, with their data: data (see: box disk)" teardown DISK_VOLS="default/data=7=mine default/hers=7==hand" DISK_BOXES=mine=20
+check "teardown-host: does not begin beside an uninstall (#357)" 1 "is at work on this host" teardown TD_UNINSTALLS=1
+check "teardown-host: ...before anything is asked of Incus (#357)" 0 "" test ! -s "$TDW/log"
+check "teardown-host: ...but it is a part of that one (#357)" 0 "" teardown TD_UNINSTALLS=1 BOX_EVERYTHING=1
+td_two() { : > "$TDW/two"; (flock 9; sleep 1; echo setup >> "$TDW/two") 9>"$TDW/box-setup.lock" & sleep 0.3; teardown A=1 >/dev/null; echo teardown >> "$TDW/two"; wait; paste -sd' ' "$TDW/two"; }
+check "teardown-host: waits for a host setup (#357)" 0 "setup teardown" td_two
 mv "$TDR/incus" "$TDW/away"
 check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardown complete" teardown
 check "teardown-host: ...but not from under a bridge that is still up (#312)" 1 "sudo ip link delete boxnet" teardown TD_LINK=1
@@ -11530,7 +11580,7 @@ printf '#!/bin/bash\nkill -INT $$\n' > "$TDW/sudo"
 # shellcheck disable=SC2016
 drill_int() { env --default-signal=INT setsid -w env PATH="$TDW:$PATH" bash -c '. "$1"; sudo x || true; echo went on' _ "$ROOT/drill/interrupt.sh"; }
 check "drill: a ^C at a command of sudo's ends the script (#312)" 130 "" drill_int
-unset BOX_SUDOERS_D BOX_SHARE_DIR
+unset BOX_SUDOERS_D BOX_SHARE_DIR BOX_RUN
 rm -rf "$TDW" "$INTSHIM"
 
 # ---------------------------------------------------------------------------
@@ -12042,6 +12092,9 @@ two_starts() { ue_host; exec 8>"$UE/box-uninstall.lock"; flock 8; ( ue -- --yes;
 check "uninstall --everything: two at the same moment go one after the other (#355)" 0 "another one has ended meanwhile" two_starts
 check "uninstall --everything: ...and the copy of the first is whole (#355)" 0 "the copy: first" two_starts
 check "uninstall --everything: ...as the second begins nothing (#355)" 1 "" grep -E "did not wait|began" <(two_starts)
+fresh UE_POOL=gig -- --yes >/dev/null; check "uninstall --everything: a grant's own pool goes with its user (#357)" 0 "" ue_log '^revoke ann --purge --purge-pool'
+ue_host; echo gig,user-1000 >> "$UE/h/pools"; ue -- --dry-run > "$UE/out"
+check "uninstall --everything: ...listed with the name that the user has now (#357)" 0 "made for ann by 'box grant --pool'" cat "$UE/out"
 client_was; sed -i '/^default,db,,$/d' "$UE/h/instances"; sed -i '/^own,$/d' "$UE/h/pools"; ue -- --yes > "$UE/out"
 check "uninstall --everything: a client that stays is not asked about an Incus that is gone (#355)" 1 "" grep "Error: The incus daemon" "$UE/out"
 check "uninstall --everything: ...really, as its command is there (#355)" 0 "" test -e "$UE/h/bin/incus"
@@ -13473,6 +13526,10 @@ in_url_of() { (. "$ROOT/host/disk.sh"; in_url "$1"); }
 check "a label goes into an API path as a URL has it (#356)" 0 "v1%232%25a%2Fb%C3%A9_~.-" in_url_of 'v1#2%a/bé_~.-'
 # shellcheck disable=SC2016  # the text that is looked for
 check "...no name or label is put there as it is (#356)" 1 "" grep -nE '(query|disk_get|at=|json=).*/1\.0/(instances|storage-pools|projects)/\$[^(]' "$ROOT/bin/box" "$ROOT/host/disk.sh" "$ROOT/host/gpu.sh"
+dk_moved() { rm -f "$DISK_STUB.moved"; dk DISK_MOVES=1 DISK_VOLS="default/data=7=work" DISK_SNAP=default/data -- restore work s1 --force; }
+check "restore: a disk that goes to another box while it asks (#357)" 1 "work has the extra disks: none. In 's1' it had: data" dk_moved
+check "restore: ...nothing was changed (#357)" 0 "" dk_nothing
+check "restore: ...nor can one go in between, as it waits for the lock of 'box disk' (#357)" 1 "it did not end in 10 minutes" dk PATH="$DK/held:$DK/bin:$PATH" -- restore work s1 --force
 check "restore: with the same extra disks it goes through (#340)" 0 "restored work to s1" dk DISK_VOLS="default/data=7=work" DISK_SNAP=default/data -- restore work s1 --force --no-wait
 dk_refuses "export: a box with an extra disk" 1 "First: box disk take data" DISK_STATE=Stopped DISK_VOLS="default/data=7=work" -- export work "$DK/x.tar.gz"
 check "rm: names the extra disks that are left (#340)" 0 "with nobody now, and keep their data: data" dk DISK_VOLS="default/data=7=work" -- rm work --force
@@ -14258,7 +14315,7 @@ check "gpu: an Incus that does not answer" 1 "not answering" gpu_env FAKE_DEAD=1
 check "gpu give: a sudo that refuses" 1 "needs root, by sudo. Nothing was changed" gpu_env FAKE_NO_SUDO=1 "$GT/bin/box" gpu give work
 gq gpu give work
 exec 8<"$GH/etc/box/gpu.lock"; flock 8
-printf '#!/bin/sh\nexit 1\n' > "$GB/flock"; chmod +x "$GB/flock"   # the ten seconds are over
+printf '#!/bin/sh\ncase "$*" in *"-w 10 9") exit 1 ;; esac\n' > "$GB/flock"; chmod +x "$GB/flock"   # the ten seconds for the card are over
 check "gpu take: another one at work" 1 "another box command is busy with a card" g gpu take
 cp -r "$GH/inst/work/devices" "$GH/inst/work/snaps/with"; mkdir "$GH/inst/lab/snaps/bare"
 check "gpu: ...nor does a restore beside it" 1 "another box command is busy" g restore work with --force
