@@ -83,12 +83,13 @@ show() {
 # a VM a connection of the daemon to the agent in it. One a line, "<number> <box>: a file
 # copy", with a number that the next one does not have. A client that only waits, a monitor
 # say, has neither, and no box can make one: a child of the daemon it is not, and what a VM
-# opens itself goes to the port that the daemon listens on.
+# opens itself goes to the port that the daemon listens on. The first name in the cgroup's path
+# is the host's, and what follows is of the box, whose root can write anything there.
 copies() {
   local pid id cid at
   pid="$(unit MainPID incus.service)"
   { ps -o pid=,args= --ppid "${pid:-0}" 2>/dev/null | awk '$3 == "forkfile" { print $1, $NF }' | while read -r id at; do
-      echo "$id $(sed -n 's/.*lxc\.payload\.\([^/]*\).*/\1/p' "${BOX_PROC:-/proc}/$at/cgroup" 2>/dev/null)"
+      echo "$id $(sed -n 's/^0::\/lxc\.payload\.\([A-Za-z0-9_-]*\).*/\1/p' "${BOX_PROC:-/proc}/$at/cgroup" 2>/dev/null)"
     done || true
     ss --vsock -Hanp 2>/dev/null | awk -v me="pid=$pid," '{ n = split($5, a, ":"); port = a[n]; split($6, b, ":") }
       $2 == "LISTEN" { own[port] } $2 == "ESTAB" && index($0, me) { peer[port] = b[1] } END { for (p in peer) if (!(p in own)) print p, peer[p] }' | while read -r id cid; do
@@ -100,9 +101,11 @@ copies() {
 
 # What a restart of Incus would end, or wait for while no command works: the boxes with
 # an open 'box shell', 'box exec' or console, and the tasks, an export say (#350). In
-# every project, one a line. No answer is a failure and not "none".
+# every project, one a line. No answer is a failure and not "none". The upload before an
+# import, of a box, a volume or an image, is no operation, nor is the download of an image
+# or of an export that is done: the daemon holds the file open (#355).
 running() {
-  local ops
+  local ops pid
   ops="$(timeout -k 5 60 incus operation list local: --all-projects --format yaml </dev/null)" || return 1
   # By indentation: what stands under metadata, the session's own command, is deeper.
   awk '
@@ -116,6 +119,9 @@ running() {
       name = $0; sub(/.*\/instances\//, "", name)
       if (sub(/\?project=/, " (project ", name)) name = name ")" }
     END { done() }' <<<"$ops" | sort -u
+  pid="$(unit MainPID incus.service)"
+  find "${BOX_PROC:-/proc}/${pid:-0}/fd" -regextype posix-extended -lname '/var/lib/incus/*' -printf '%l\n' 2>/dev/null |
+    awk '/^\/var\/lib\/incus\/(backups|images|isos)\// { print "the file of an import or export"; exit }' || true
 }
 
 apt=(env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600)

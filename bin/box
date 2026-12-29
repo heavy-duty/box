@@ -1168,8 +1168,9 @@ EOF
 This host updates Incus by itself, within 7.0, once a night. Boxes keep running
 through an update, but an install restarts Incus. That ends every open
 'box shell' and 'box exec', and waits minutes for a running export, import or
-copy of a box, and cuts off a file copy ('box cp', 'incus file'). So a new build
-waits for the first night on which there is none of these, in any project. One that has waited 7 days is a problem in
+copy of a box, and cuts off a file copy ('box cp', 'incus file') and the file of an
+import or export on its way. So a new build waits for the first night on which there
+is none of these, in any project. One that has waited 7 days is a problem in
 'box doctor'.
 
   box updates               on or off, the last run and how it ended, and the

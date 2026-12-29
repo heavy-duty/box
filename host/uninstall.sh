@@ -323,7 +323,9 @@ wanted() {
 }
 # What box brought and somebody has made their own since, "<package> <why>": a unit of it is
 # turned on that its scripts leave off, or a file of it under /etc is changed. Its purge
-# would take both, and of nftables that is this host's own firewall (#355).
+# would take both, and of nftables that is this host's own firewall (#355). Its live rules
+# tell nothing: those of UFW and Docker, which need no nft, look like those of a script
+# that does. The purge leaves them alone while the unit is off, and the list says that nft goes.
 own_packages() {
   local p u f link names ours files=() info="$var/lib/dpkg/info"
   # shellcheck disable=SC2046  # package names
@@ -341,11 +343,6 @@ own_packages() {
     if grep -qF "was-enabled '$u'" <<<"$f" && ! grep -qF "debian-installed '$u'" <<<"$f"; then continue; fi
     echo "$p somebody turned $link on"
   done <<<"$names"
-  # Rules that something else loads with its tool. The ones of iptables need it not.
-  if grep -qx nftables <<<"$ours" && nft -s list ruleset 2>/dev/null | awk '
-    /managed by iptables-nft/ { theirs = 1 } $1 == "table" { if (!theirs && $3 !~ /^(incus|box)$/) own = 1; theirs = 0 } END { exit !own }'; then
-    echo "nftables this host has nftables rules that are not box's"
-  fi
   # shellcheck disable=SC2016,SC2086  # dpkg-query fills it in; package names
   names="$(dpkg-query -W -f '${Package}\n${Conffiles}\n' $ours | awk '/^[^ ]/ { p = $1 } /^ / && NF == 2 { print $2 "  " $1 "\t" p }')"
   { cut -f1 <<<"$names" | md5sum -c --quiet 2>/dev/null || true; } | sed -n 's/: FAILED$//p' |
@@ -398,7 +395,8 @@ read_packages() {
     done
   fi
   while read -r p bytes; do
-    entry items package "$p" "" "$((${bytes:-0} * 1024))"
+    why=""; [ "$p" != nftables ] || why="and with it the command nft. Does a script of yours use that? Keep it first: sudo apt-mark manual nftables"
+    entry items package "$p" "" "$((${bytes:-0} * 1024))" "$why"
   done < <([ "${#packages[@]}" -eq 0 ] || dpkg-query -W -f '${Package} ${Installed-Size}\n' "${packages[@]}" 2>/dev/null | sort -u)
 }
 
@@ -689,6 +687,8 @@ decided() {
   # shellcheck disable=SC2046,SC2086
   { [ -z "$stays" ] || present incus-base $([ "$keep_incus" -eq 0 ] || echo incus) $uses | awk 'NR == FNR { ours[$1]; next } $1 in ours' <(recorded package) -
     cut -d' ' -f1 <<<"$own"; } | xargs -r apt-mark manual >/dev/null
+  # After the purge nobody can say any more which packages stay, and why.
+  [ -e "$copy/packages" ] || lines ${keep[@]+"${keep[@]}"} | sed -n "/^package$S/p" > "$copy/stay"
   lines ${packages[@]+"${packages[@]}"} > "$copy/packages"
 }
 
@@ -777,7 +777,7 @@ stuck() {   # Incus keeps something: because of what others made, or for the rea
 }
 
 everything() {
-  local e kind name left=() stay=() f
+  local e kind name left=() f
   # Not beside an install or a host setup. Those that come now see this unit, and end.
   for f in install setup; do
     exec {e}>"${BOX_RUN:-/run}/box-$f.lock"
@@ -812,8 +812,6 @@ everything() {
   shut_door; read_all
   if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
   decided
-  # After the purge nobody can say any more which packages stay, and why.
-  for e in ${keep[@]+"${keep[@]}"}; do [[ "$e" != "package$S"* ]] || stay+=("$e"); done
   rm -f "$var/lib/box/stack"
   grep -qx accounts-done "$box_record" || { cut_short_accounts | sed 's/^/made-/'; echo accounts-done; } | record
   begun="packages"; purge_packages; finished
@@ -821,7 +819,7 @@ everything() {
   step "accounts and kernel settings"; take_back
 
   # The host itself is asked, and not the steps.
-  read_all; keep+=(${stay[@]+"${stay[@]}"})
+  read_all; mapfile -t -O "${#keep[@]}" keep < "$copy/stay"
   for e in ${items[@]+"${items[@]}"}; do
     IFS="$S" read -r kind name _ <<<"$e"
     case "$kind $name" in "file $box_record"|box\ *) continue ;; esac

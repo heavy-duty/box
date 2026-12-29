@@ -118,8 +118,8 @@ From then on the host updates Incus by itself. `box-incus-update.timer` runs
 once a day, between 05:00 and 06:00 (within an hour of the next boot if the host was off then), and installs the newest 7.0 build in backports,
 Incus's own packages and nothing else. Running boxes keep running through it, but
 an install restarts Incus, and that ends every open `box shell` and `box exec`, and
-waits minutes for a running export or copy of a box, and cuts off a file copy (`box cp`,
-`incus file`). So a new build waits for the first night
+waits minutes for a running export, import or copy of a box, and cuts off a file copy
+(`box cp`, `incus file`) and the file of an import or export on its way. So a new build waits for the first night
 on which there is none of these, in any project
 ([#323](https://github.com/heavy-duty/box/issues/323)). For the half minute or so of
 the install box can change nothing, and a `box new` may fail.
@@ -1359,8 +1359,9 @@ refuses and changes nothing.
   IPv4 or IPv6 forwarding where something else, like Docker, needs it. The list
   names each and says why.
 - **What you made your own stays**: a package that came with box, of which you turned a
-  unit on or changed a file under `/etc`. A firewall of yours in `/etc/nftables.conf`, or
-  other nftables rules that are not box's, keep `nftables` so. This does not hold for
+  unit on or changed a file under `/etc`. A firewall of yours in `/etc/nftables.conf`
+  keeps `nftables` so. A script of yours that only calls `nft` does not: the list says that
+  the command goes, and `sudo apt-mark manual nftables` keeps it. This does not hold for
   Incus's own packages, nor for `apt autoremove --purge`: look at its list first.
 - **A package of yours that needs Incus stops it** too: remove that one first, or use
   `--keep-incus`.

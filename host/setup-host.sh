@@ -61,6 +61,16 @@ valid_subnet() {
   done
 }
 
+# One address as dnsmasq takes it for a server: IPv4 or IPv6, and '#<port>' if need be.
+valid_dns() {
+  local o="(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" a="$1"
+  [[ "$a" != *"#"* ]] || { [[ "$a" =~ ^([^#]+)#[0-9]{1,5}$ ]] && a="${BASH_REMATCH[1]}"; } || return 1
+  [[ ! "$a" =~ ^$o\.$o\.$o\.$o$ ]] || return 0
+  # Eight groups, or fewer with one '::' for the others.
+  [[ "$a" =~ ^([0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}$ && "$a" != *:::* && "$a" != *::*::* ]] || return 1
+  [[ "$a" == *::* || "$a" =~ ^([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}$ ]] && [[ ! "$a" =~ ^:[^:]|[^:]:$ ]]
+}
+
 # Who, other than box's own bridge, already owns an address inside $1?
 # Prints the claimant and succeeds when the subnet is claimed by a FOREIGNER;
 # stays silent and fails when it is free — or held only by boxnet, which is
@@ -183,6 +193,10 @@ choose_subnet() {
   return 1
 }
 
+read -rd '' -a dns <<<"${BOX_DNS:-}" || true
+for i in ${dns[@]+"${dns[@]}"}; do
+  valid_dns "$i" || { echo "ERROR: BOX_DNS takes addresses of DNS servers, with a space between, and '$i' is none. Nothing was changed." >&2; exit 1; }
+done
 BOX_SUBNET="$(choose_subnet "${BOX_SUBNET:-}")" || exit 1
 BOX_GW="${BOX_SUBNET%.0/24}.1"
 
@@ -717,10 +731,12 @@ fi
 # host's resolver entirely; server= pins a stable public upstream. The bridge has no key
 # of its own for that. BOX_DNS="ip ip…" names others, and a later run without it keeps
 # what is there, as with the subnet and the pool (#355).
-dns="${BOX_DNS:-}"
-if [ -z "$dns" ] && incus network show boxnet >/dev/null 2>&1; then
-  dns="$(incus network get boxnet raw.dnsmasq | sed -n 's/^server=//p' | paste -sd' ')"
-  case "$dns" in ""|"1.1.1.1 8.8.8.8") ;; *) echo "boxnet: keeps its DNS servers: $dns (the defaults: BOX_DNS=\"1.1.1.1 8.8.8.8\" box setup-host)" ;; esac
+if [ "${#dns[@]}" -eq 0 ] && incus network show boxnet >/dev/null 2>&1; then
+  # dnsmasq allows spaces around the '=', and a comment behind the value.
+  have="$(incus network get boxnet raw.dnsmasq | sed -nE 's/^[[:space:]]*server[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1/p')"
+  mapfile -t dns < <(printf '%s' "$have")
+  have="${dns[*]}"
+  case "$have" in ""|"1.1.1.1 8.8.8.8") ;; *) echo "boxnet: keeps its DNS servers: $have (the defaults: BOX_DNS=\"1.1.1.1 8.8.8.8\" box setup-host)" ;; esac
 fi
 network_input="networks:
 - name: boxnet
@@ -735,8 +751,7 @@ network_input="networks:
       dhcp-ignore-names
       no-hosts
       no-ident
-$(# shellcheck disable=SC2086  # a word a server
-  printf '      server=%s\n' ${dns:-1.1.1.1 8.8.8.8})"
+$([ "${#dns[@]}" -gt 0 ] || dns=(1.1.1.1 8.8.8.8); printf '      server=%s\n' "${dns[@]}")"
 network_try boxnet incus admin init --preseed
 
 # --- Beside other firewalls ---------------------------------------------------

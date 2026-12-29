@@ -7480,6 +7480,15 @@ check "setup-host: without BOX_DNS boxnet keeps its DNS servers, and that is sai
 check "setup-host: ...really (#355)" 0 "" test "$(kept_dns)" = "9.9.9.9 /lan/10.0.0.1"
 keepsdns BOX_DNS="1.1.1.1 8.8.8.8" >/dev/null 2>&1
 check "setup-host: ...and BOX_DNS goes back to the defaults (#355)" 0 "" test "$(kept_dns)" = "1.1.1.1 8.8.8.8"
+for v in ' server = 9.9.9.9 # home' 'server=9.9.9.9   # the one at home'; do
+  FAKE_BOXNET_DNS="$v" keepsdns >/dev/null 2>&1
+  check "setup-host: keeps a DNS server written by hand as dnsmasq reads it: $v (#355)" 0 "" test "$(kept_dns)" = 9.9.9.9
+done
+for v in 9.9.9 9.9.9.256 "1.1.1.1 dns.google" 1::2::3 1:2:3 "9.9.9.9#x"; do
+  check "setup-host: refuses BOX_DNS='$v' before it changes anything (#355)" 1 "is none. Nothing was changed" keepsdns BOX_DNS="$v"
+done
+v="2606:4700:4700::1111 1:2:3:4:5:6:7:8 9.9.9.9#5353"; keepsdns BOX_DNS="$v" >/dev/null 2>&1
+check "setup-host: ...and takes IPv6 and a port (#355)" 0 "" test "$(kept_dns)" = "$v"
 check "help setup-host: says how (#355)" 0 'BOX_DNS="1.1.1.1 8.8.8.8" box setup-host' "$BOX" help setup-host
 check "setup-host: ...saying so, with the value it replaced" 0 "converges <unset> -> 10.88.0.1/24" \
   runsetup FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="$B_88" \
@@ -7746,6 +7755,7 @@ copying() {   # copying <pid of the box> | vm <local port> <pid of the owner> [<
   else echo "  13481 /usr/libexec/incus/incusd forkfile -- 3 4 5 $1" >> "$U/ps.out"; fi; }
 mkdir -p "$U/proc/11451" "$U/proc/11452" "$U/incus-run/user-1001_vm1"
 echo '0::/lxc.payload.c/init.scope' > "$U/proc/11451/cgroup"; echo '0::/lxc.payload.user-1001_ci/init.scope' > "$U/proc/11452/cgroup"
+mkdir -p "$U/proc/11453" "$U/proc/6161/fd"; printf '0::/lxc.payload.c/lxc.payload.\033[31mevil/x\n' > "$U/proc/11453/cgroup"
 echo 'guest-cid = "2458646663"' > "$U/incus-run/user-1001_vm1/qemu.conf"
 idle() { rm -f "$U/ps.out" "$U/ss.out"; printf '%s\n' '   6300 /usr/libexec/incus/incusd forkproxy -- 1 2' > "$U/ps.out"
   echo 'v_str LISTEN 0 0 2:2930274305 *:* users:(("incusd",pid=6161,fd=24))' > "$U/ss.out"; }
@@ -7757,6 +7767,7 @@ while IFS='|' read -r who what; do
 done <<'E'
 11451|c
 11452|ci (project user-1001)
+11453|c
 -1|a stopped box, or a volume
 vm 2930274325 6161|vm1 (project user-1001)
 E
@@ -7770,6 +7781,15 @@ check "updates: ...nor what short sessions in a VM leave, a new one at each look
 fresh323; idle; copying vm 2930274325 6161; op "Executing command" Running 'vm1?project=user-1001' > "$U/ops"
 check "updates: ...and an open session in a VM is named as one alone (#355)" 1 "" grep "file copy" <(upd NEW=7.0.3-1 now)
 rm -f "$U/ps.out" "$U/ss.out"
+# Nor has it one for the file of an import on its way in, and of an export on its way out (#355).
+for f in backups/incus_backup_2237743872 images/incus_build_1/incus_post_2 isos/incus_iso_3 backups/instances/c/backup0; do
+  fresh323; ln -sfn "/var/lib/incus/$f" "$U/proc/6161/fd/21"
+  check "updates: the file of an import or export makes a build wait: $f (#355)" 3 "  the file of an import or export" upd NEW=7.0.3-1 now
+  check "updates: ...really: $f (#355)" 0 "" kept
+done
+fresh323; ln -sfn /var/lib/incus/database/global/open-1 "$U/proc/6161/fd/21"
+check "updates: ...but not Incus's own files (#355)" 0 "is installed" upd NEW=7.0.3-1 now
+rm "$U/proc/6161/fd/21"
 fresh323; check "updates: an Incus that does not answer is not 'no sessions' (#323)" 1 "does not say what runs" upd NEW=7.0.3-1 MUTE=1 now
 check "updates: ...nothing is installed (#323)" 0 "" kept
 check "updates: ...and that is a failure (#323)" 0 "problem: the last Incus update failed" upd
@@ -11943,14 +11963,13 @@ nft_host() {   # box's nftables, as Debian leaves it: its unit off, its file as 
   printf '%s\n' "if deb-systemd-helper debian-installed 'nftables.service'; then" "if deb-systemd-helper --quiet was-enabled 'nftables.service'; then" > "$i/nftables.postinst"
   echo "if deb-systemd-helper --quiet was-enabled 'lxcfs.service'; then" > "$i/lxcfs.postinst"
   ln -s /usr/lib/systemd/system/lxcfs.service "$u/"
-  printf 'table inet box {\n}\ntable inet incus {\n}\n# Warning: table ip nat is managed by iptables-nft, do not touch!\ntable ip nat {\n}\n' > "$UE/h/nft"
+  printf 'table inet box {\n}\ntable inet incus {\n}\ntable ip filter {\n}\ntable ip nat {\n}\n' > "$UE/h/nft"
 }
 own_unit() { ln -s /usr/lib/systemd/system/nftables.service "$UE/h/etc/systemd/system/multi-user.target.wants/"; }
 own_instance() { ln -s /usr/lib/systemd/system/libnft@.service "$UE/h/etc/systemd/system/multi-user.target.wants/libnft@lan.service"; }
 own_file() { echo 'table inet filter {}' >> "$UE/h/etc/nftables.conf"; }
-own_rules() { printf 'table inet filter {\n}\n' >> "$UE/h/nft"; }
 nft_host; ue -- --yes > /dev/null
-check "uninstall --everything: a package as Debian leaves it goes: units, files, rules of iptables (#355)" 0 "" ue_log '^purge box incus incus-base incus-client libnew libnft lxcfs nftables$'
+check "uninstall --everything: a package as Debian leaves it goes, whatever rules UFW and Docker have (#355)" 0 "" ue_log '^purge box incus incus-base incus-client libnew libnft lxcfs nftables$'
 while read -r k why; do
   nft_host; "own_$k"; ue -- --yes > "$UE/out"
   check "uninstall --everything: ...one that somebody made their own stays, and it says why: $k (#355)" 0 "package nftables: $why" cat "$UE/out"
@@ -11962,8 +11981,11 @@ while read -r k why; do
 done <<'E'
 unit somebody turned nftables.service on
 file somebody changed
-rules this host has nftables rules that are not box's
 E
+nft_host
+check "uninstall --everything: the list says that the command nft goes, and how to keep it (#355)" 0 "Keep it first: sudo apt-mark manual nftables" ue -- --dry-run
+echo nftables >> "$UE/h/manual"; ue -- --yes > /dev/null
+check "uninstall --everything: ...which does (#355)" 0 "" ue_log '^purge box incus incus-base incus-client libnew lxcfs$'
 nft_host; own_instance
 check "uninstall --everything: ...likewise an instance of a unit (#355)" 0 "package libnft: somebody turned libnft@lan.service on" ue -- --yes
 nft_host; own_unit; echo 'enabled nftables.service' >> "$UE/h/etc/box/host-record"; ue -- --yes > /dev/null
@@ -12074,6 +12096,8 @@ check "uninstall --everything: ...really (#332)" 1 "" grep incus "$UE/h/etc/grou
 ue_host; ue UE_NOPURGE=1 -- --yes >/dev/null; sed -i '/^box /d; /^incus /d; /^lxcfs/d' "$UE/h/packages"; rm -r "$UE/h/etc/box"; : > "$UE/log"
 check "uninstall --everything: goes on after a power cut in the purge (#332)" 0 "box is gone from this host" ue_on --work
 check "uninstall --everything: ...with the packages that are left (#332)" 0 "" ue_log '^purge incus-base incus-client libnew$'
+nft_host; own_unit; ue UE_NOPURGE=1 -- --yes >/dev/null
+check "uninstall --everything: a run that goes on names what stays, and why (#355)" 0 "package nftables: somebody turned nftables.service on" ue_on --work
 ue_host; ue UE_NOPURGE=1 -- --yes >/dev/null
 check "uninstall --everything: an Incus that stays after all is started again (#321)" 0 "systemctl start" tail -n 1 "$UE/log"
 ue_host; rm -f "$UE/h/bin/incus"; : > "$UE/h/no-incus"; sed -i /^incus-client/d "$UE/h/packages"
