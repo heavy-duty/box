@@ -28,13 +28,20 @@ no_uninstall() {   # neither an install nor a host setup beside 'box uninstall -
     { echo "ERROR: 'box uninstall --everything' is at work on this host. To follow it: sudo box uninstall --everything" >&2; exit 1; }
 }
 
+# settle <file>: stdin into it, whole or not at all, also over a power cut. A file that
+# is written in place can be empty after one, and the next run would trust that (#360).
+settle() {
+  cat > "$1.new" || return 1
+  [ ! -e "$1" ] || chmod --reference="$1" "$1.new" || return 1
+  sync "$1.new" && mv -f -- "$1.new" "$1" && sync "$(dirname "$1")"
+}
+
 # record: the lines on stdin that are not there yet. Nothing on a host without a record.
 record() {
   local new
   [ -e "$box_record" ] || { cat >/dev/null; return 0; }
   new="$(grep -vxF -f "$box_record" || true)"
-  [ -z "$new" ] || printf '%s\n' "$new" >> "$box_record"
-  sync "$box_record"
+  [ -z "$new" ] || printf '%s\n%s\n' "$(cat "$box_record")" "$new" | settle "$box_record"
 }
 present() {   # those of $@ that dpkg has on the host, whole or half
   [ "$#" -gt 0 ] || return 0
@@ -94,12 +101,17 @@ record_holds() {
   else [ -n "$(present $(recorded package))" ]; fi
 }
 
+# The packages that dpkg left halfway. Anybody may ask. An apt at work has some for a moment.
+unfinished() {
+  dpkg-query -W -f '${Package} ${db:Status-Status} ${db:Status-Eflag}\n' | awk '$2 ~ /^(unpacked|half-)/ || $3 == "reinstreq" { print $1 }' | sort -u
+}
 # After a power cut or a kill, apt wants 'dpkg --configure -a' first. dpkg does not wait
 # for another apt, as on a server in its first minutes. 'apt-get check' does: it takes the
 # lock, and fails when dpkg was cut short.
+cut_short() { ! apt-get -o DPkg::Lock::Timeout=300 check >/dev/null || [ -n "$(dpkg --audit)" ]; }
 repair_dpkg() {
   local again
-  if ! apt-get -o DPkg::Lock::Timeout=300 check >/dev/null || [ -n "$(dpkg --audit)" ]; then
+  if cut_short; then
     echo "Finishing what was cut short here before: dpkg --configure -a"
     # Nobody is asked about a changed file under /etc, whichever package stopped there:
     # the owner's stays, as in the install itself.
@@ -127,7 +139,5 @@ begin_record() {
     dpkg-query -W -f '${db:Status-Status} ${Package}\n' | sed -n 's/^installed /had-package /p'
     apt-get -s autoremove 2>/dev/null | sed -n 's/^Remv \([^ ]*\).*/orphan \1/p'
   )"
-  printf '%s\n' "$text" > "$box_record.new"
-  sync "$box_record.new"
-  mv "$box_record.new" "$box_record"
+  printf '%s\n' "$text" | settle "$box_record"
 }

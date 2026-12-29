@@ -132,7 +132,8 @@ box updates now           # install at once; with a session open or a task runni
 box updates now --force   # install at once, whatever runs
 ```
 
-`box doctor` reports an update that failed, and a build that has waited 7 days.
+`box doctor` reports an update that failed, one that a power cut left halfway, and a build
+that has waited 7 days. The next run, at night or with `now`, finishes one left halfway.
 `off` it names as a choice, not as a fault. What a night did is in
 `journalctl -u box-incus-update`. `now` runs in a unit of systemd too, so a lost
 connection does not end it: `box updates` says how it ended.
@@ -1358,6 +1359,8 @@ refuses and changes nothing.
   `--delete-others` deletes those too. `--yes` and `BOX_YES=1` answer the
   question, and are no yes to that. What somebody makes in Incus while it runs stops it
   too: it names that, says what is gone by then, and with which command it goes on.
+- **What Incus is still at work on stops it** likewise, an import or a copy say, also when
+  the command that began it is gone. It names that. An open session it just ends.
 - **A graphics card that a box has stops it** as well: `box gpu take` first, so that
   the host has it back.
 - **An Incus that was there before box stays**, with all that is in it, also where only

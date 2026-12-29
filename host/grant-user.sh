@@ -584,6 +584,7 @@ if [ -n "$share_group" ]; then
   fi
   # The record FIRST: revoke and doctor key on it, so a rule can never be live
   # without one.
+  sync -- "$tmp_record" "$tmp_rule"
   mv -f -- "$tmp_record" "$share_dir/$user"
   mv -f -- "$tmp_rule" "$sudoers_d/box-share-$user"
   echo "share: '$share_group' may act as $user through 'box --as $user …' (box only, never a shell)"

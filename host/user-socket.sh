@@ -14,7 +14,7 @@ set_connect() (   # set_connect <uid> yes|no
   [ "$2" = yes ] || [ ! -e "$user_socket" ] || setfacl -x "u:$1" "$user_socket" || exit 1
   : >> "$user_list" &&
     { awk -v u="u:$1:rw" '$0 != u' "$user_list" && { [ "$2" = no ] || echo "u:$1:rw"; }; } > "$user_list.new" &&
-    mv "$user_list.new" "$user_list" && sync "$user_list" || exit 2
+    sync "$user_list.new" && mv "$user_list.new" "$user_list" && sync "${user_list%/*}" || exit 2
   [ "$2" = no ] || [ ! -e "$user_socket" ] || setfacl -b -m g::- -M "$user_list" "$user_socket"
 )
 # For connections that are open already: what incus-user's certificate for them opens.

@@ -8,6 +8,12 @@
 set -euo pipefail
 export LC_ALL=C   # apt's and systemd's words are read below
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=SCRIPTDIR/running.sh
+. "$here/running.sh"
+# shellcheck source=SCRIPTDIR/record.sh
+. "$here/record.sh"
+
 timer=box-incus-update.timer; service=box-incus-update.service; by_hand=box-updates-now.service
 state="${BOX_UPDATE_STATE:-/var/lib/box/incus-update}"   # "last <epoch> <how it ended>", "waiting <epoch> <version>"
 
@@ -25,7 +31,6 @@ case "$#:$*" in
 esac
 
 unit_is() { systemctl "is-$1" "$timer" 2>/dev/null || true; }
-unit() { systemctl show -P "$1" "$2" 2>/dev/null || true; }
 installed() { dpkg-query -W -f '${Version}' incus 2>/dev/null || true; }
 day() { date -d "@$1" '+%F %H:%M'; }
 
@@ -39,7 +44,7 @@ waiting() {
 
 # 'box doctor' prints these lines too: "problem:" is a fault there, "fix:" its remedy.
 show() {
-  local enabled active last when how since version days
+  local enabled active last when how since version days half
   enabled="$(unit_is enabled)"; active="$(unit_is active)"
   last="$(sed -n 's/^last //p' "$state" 2>/dev/null)" || true
   case "$enabled" in
@@ -51,6 +56,13 @@ show() {
   echo "Incus:    $(installed)"
   read -r since version <<<"$(waiting)"
   [ -z "$since" ] || echo "waiting:  $version, since $(day "$since")"
+
+  # Of any package: with one halfway apt installs nothing at all (#360).
+  half="$(unfinished | paste -sd' ')"
+  if [ -n "$half" ] && ! grep -qE '^activ' <<<"$(unit ActiveState "$service"; unit ActiveState "$by_hand")"; then
+    echo "problem: an install was cut off, by a power cut say, and left these halfway: $half"
+    echo "fix: box updates now   (it finishes them. Not while an apt is still at work)"
+  fi
 
   [ "$enabled" != disabled ] || return 0
   if [ "$enabled" != enabled ]; then
@@ -99,31 +111,6 @@ copies() {
   } | sed -E 's/^([0-9]+) ([^_]+)_(.*)/\1 \3 (project \2)/; s/^([0-9]+) $/&a stopped box, or a volume/; s/$/: a file copy/' | sort
 }
 
-# What a restart of Incus would end, or wait for while no command works: the boxes with
-# an open 'box shell', 'box exec' or console, and the tasks, an export say (#350). In
-# every project, one a line. No answer is a failure and not "none". The upload before an
-# import, of a box, a volume or an image, is no operation, nor is the download of an image
-# or of an export that is done: the daemon holds the file open (#355).
-running() {
-  local ops pid
-  ops="$(timeout -k 5 60 incus operation list local: --all-projects --format yaml </dev/null)" || return 1
-  # By indentation: what stands under metadata, the session's own command, is deeper.
-  awk '
-    function done() { if (live && !token) print open ? (name == "" ? "a box that Incus does not name" : name) : (name == "" ? "" : name ": ") what; open = live = token = 0; name = "" }
-    /^- /                { done() }
-    /^(- |  )[a-z_]+:/   { part = substr($0, 3); sub(/:.*/, "", part) }
-    /^(- |  )class: token$/ { token = 1 }   # one to join with can wait for days
-    /^(- |  )description: /  { what = $0; sub(/^..description: /, "", what); open = what ~ /^(Executing command|Showing console)$/ }
-    /^(- |  )status: (Running|Pending)$/ { live = 1 }
-    part == "resources" && /- \/1.0\/instances\// {
-      name = $0; sub(/.*\/instances\//, "", name)
-      if (sub(/\?project=/, " (project ", name)) name = name ")" }
-    END { done() }' <<<"$ops" | sort -u
-  pid="$(unit MainPID incus.service)"
-  find "${BOX_PROC:-/proc}/${pid:-0}/fd" -regextype posix-extended -lname '/var/lib/incus/*' -printf '%l\n' 2>/dev/null |
-    awk '/^\/var\/lib\/incus\/(backups|images|isos)\// { print "the file of an import or export"; exit }' || true
-}
-
 apt=(env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600)
 # Only incus, and through it the Incus packages of the same build. A changed file
 # under /etc keeps the operator's version, and nothing is ever removed.
@@ -131,15 +118,14 @@ apt_incus=("${apt[@]}" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--f
 upgrade=(install -y --no-remove --only-upgrade incus)
 
 how=failed; new=""; installing=""; stopping=""   # what 'install' has found out so far
-record() {
+note() {
   local since version
   read -r since version <<<"$(waiting)"
   [ -z "$new" ] || version="$new"   # a newer build does not start the wait anew
   mkdir -p "$(dirname "$state")"
   { echo "last $(date +%s) $how"
     ! dpkg --compare-versions "${version:-0}" gt "$(installed)" || echo "waiting ${since:-$(date +%s)} $version"
-  } > "$state.new"
-  mv "$state.new" "$state"
+  } | settle "$state"
 }
 
 # A stop, as at a shutdown. Bash runs this when the command it waits for has ended, so
@@ -187,10 +173,44 @@ now() {
   exit "$rc"
 }
 
+# Unless --force was given: waits up to 25 seconds, for box's own short calls look the same
+# as a session, and then leaves with 3 when something runs in Incus.
+only_when_quiet() {
+  local open copy="" earlier="" try
+  [ -z "$force" ] || return 0
+  for try in 1 2 3 4 5 6; do
+    [ "$try" = 1 ] || sleep 5
+    open="$(running)" || die "Incus does not say what runs, so $new was not installed. --force installs without asking"
+    copy="$(copies)"
+    [ -n "$open$copy" ] || break
+    [ "$try" != 2 ] || earlier="$copy"
+  done
+  # A copy or session that has ended leaves its trace for some 10 seconds: only what was
+  # there 20 seconds ago counts. And a session in a VM has such a connection too.
+  copy="$(grep -xF -f <(echo "$earlier") <<<"$copy" | cut -d' ' -f2- | grep -vxF -f <(echo "${open//$'\n'/: a file copy$'\n'}: a file copy") | sort -u)" || true
+  open+="${open:+${copy:+$'\n'}}$copy"
+  if [ -n "$open" ]; then
+    how="waited, something ran in Incus"
+    [ "$source" -eq 0 ] || how="failed to read a package source (Incus $new waits, something ran in it)"
+    { echo "box updates: Incus $new waits. Its install would end these sessions, tasks and copies:"
+      echo "  ${open//$'\n'/$'\n'  }"
+      echo "The first night without any installs it. At once, whatever runs: box updates now --force"; } >&2
+    exit 3
+  fi
+}
+
 install() {
-  local plan open copy="" earlier="" try source=0
-  trap record EXIT; trap stop TERM
+  local plan source=0
+  trap note EXIT; trap stop TERM
   recount
+  # What a power cut left halfway: apt does nothing before that is done, and it can restart
+  # Incus (#360). An Incus that is halfway need not answer, and then nothing runs in it.
+  if cut_short; then
+    new="$(installed)"
+    ! running >/dev/null || only_when_quiet
+    installing=1; repair_dpkg || die "dpkg could not finish what was cut off, and says why above"
+    installing=""; [ -z "$stopping" ] || { how="stopped before an install"; exit 143; }
+  fi
   # A source that cannot be read is a failure, but the install goes on: it may be
   # somebody else's (#317).
   soon "${apt[@]}" -o APT::Update::Error-Mode=any update || source=$?
@@ -202,28 +222,7 @@ install() {
     new="$(sed -nE 's/^(Inst|Conf) incus (\[[^]]*\] )?\(([^ )]+).*/\3/p' <<<"$plan" | head -n 1)"
     # Before the look at what runs, so that little time is between that and the install.
     soon "${apt_incus[@]}" --download-only "${upgrade[@]}"
-    if [ -z "$force" ]; then
-      # Up to 25 seconds, for box's own short calls look the same as a session.
-      for try in 1 2 3 4 5 6; do
-        [ "$try" = 1 ] || sleep 5
-        open="$(running)" || die "Incus does not say what runs, so $new was not installed. --force installs without asking"
-        copy="$(copies)"
-        [ -n "$open$copy" ] || break
-        [ "$try" != 2 ] || earlier="$copy"
-      done
-      # A copy or session that has ended leaves its trace for some 10 seconds: only what was
-      # there 20 seconds ago counts. And a session in a VM has such a connection too.
-      copy="$(grep -xF -f <(echo "$earlier") <<<"$copy" | cut -d' ' -f2- | grep -vxF -f <(echo "${open//$'\n'/: a file copy$'\n'}: a file copy") | sort -u)" || true
-      open+="${open:+${copy:+$'\n'}}$copy"
-      if [ -n "$open" ]; then
-        how="waited, something ran in Incus"
-        [ "$source" -eq 0 ] || how="failed to read a package source (Incus $new waits, something ran in it)"
-        { echo "box updates: Incus $new waits. Its install would end these sessions, tasks and copies:"
-          echo "  ${open//$'\n'/$'\n'  }"
-          echo "The first night without any installs it. At once, whatever runs: box updates now --force"; } >&2
-        exit 3
-      fi
-    fi
+    only_when_quiet
     installing=1; "${apt_incus[@]}" "${upgrade[@]}"
     # The package's scripts do not say when the daemon stayed down.
     [ -n "$stopping" ] || running >/dev/null || die "Incus $new is installed, but does not answer. See: journalctl -u incus"

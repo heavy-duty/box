@@ -289,7 +289,7 @@ bind() {
 write_record() {   # write_record <address> [<id>]: without an id its line goes
   local new; new="$({ [ ! -e "$record" ] || awk -v a="$1" '$1 != a' "$record"; [ -z "${2:-}" ] || echo "$1 $2"; } | sort)"
   install -d -m 755 "${record%/*}"
-  if [ -n "$new" ]; then printf '%s\n' "$new" > "$record.new"; chmod 644 "$record.new"; mv "$record.new" "$record"
+  if [ -n "$new" ]; then printf '%s\n' "$new" > "$record.new"; chmod 644 "$record.new"; sync "$record.new"; mv "$record.new" "$record"
   else rm -f "$record"; fi
 }
 
@@ -307,7 +307,7 @@ claim() {
   write_record "$1" "$(id_of "$1")"
   # Before the box gets the device: after a power cut it would have that, and the
   # host's driver the card.
-  sync "$record" "${record%/*}" || true
+  sync "${record%/*}" || true
 }
 
 release() {

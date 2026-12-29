@@ -7888,6 +7888,7 @@ HANGS='case "${HANG:+$*}" in ?*) case " $* " in *"$HANG"*) echo $$ > "$U/hung"; 
 # shellcheck disable=SC2016
 { printf '#!/bin/sh\necho "apt-get $*" >> "$U/log"\n%s\n' "$HANGS"; cat <<'SHIM'
 case "$*" in
+  *" check") [ ! -s "$U/half" ] ;;
   *" update") exit "${UPDATE:-0}" ;;
   *" -s "*) [ -z "${NEW:-}" ] || printf 'Inst incus-base [7.0.2-1] (9 x [amd64])\nInst incus [7.0.2-1] (%s Debian:13 [amd64])\nConf incus (%s x)\n' "$NEW" "$NEW" ;;
   *" --download-only "*) exit "${DOWNLOAD:-0}" ;;
@@ -7898,7 +7899,8 @@ SHIM
 } > "$U/apt-get"
 # shellcheck disable=SC2016  # expands in the stubs
 {
-printf '#!/bin/sh\ncat "$U/version"\n' > "$U/dpkg-query"
+printf '#!/bin/sh\ncase "$*" in *Eflag*) cat "$U/half" 2>/dev/null || true ;; *) cat "$U/version" ;; esac\n' > "$U/dpkg-query"
+printf '#!/bin/sh\ncase "$*" in --audit) cat "$U/half" 2>/dev/null; exit 0 ;; *"--configure -a") echo "dpkg $*" >> "$U/log"; [ -z "${NOMEND:-}" ] || exit 1; rm "$U/half" ;; *) exec /usr/bin/dpkg "$@" ;; esac\n' > "$U/dpkg"
 printf '#!/bin/sh\necho "sleep $*" >> "$U/log"\n[ -z "${SHORT:-}" ] || rm -f "$U/ops"\n[ -z "${MOVES:-}" ] || sed -i "s/\\*:2/*:22/" "$U/ss.out"\n' > "$U/sleep"
 printf '#!/bin/sh\n[ "$*" != "-o pid=,args= --ppid 6161" ] || cat "$U/ps.out" 2>/dev/null\n' > "$U/ps"
 printf '#!/bin/sh\ncat "$U/ss.out" 2>/dev/null\n' > "$U/ss"
@@ -7907,7 +7909,7 @@ printf '#!/bin/sh\necho "sudo $*" >> "$U/log"\n' > "$U/sudo"
 printf '#!/bin/sh\necho "${FAKE_UID:-0}"\n' > "$U/id"
 }
 chmod +x "$U"/*
-fresh323() { rm -f "$U/ops" "$U/state"; echo 7.0.2-1 > "$U/version"; : > "$U/log"; }
+fresh323() { rm -f "$U/ops" "$U/state" "$U/half"; echo 7.0.2-1 > "$U/version"; : > "$U/log"; }
 upd() { local v=(); while [[ "${1:-}" == *=* ]]; do v+=("$1"); shift; done; : > "$U/log"
   env U="$U" BOX_RUN="$U" BOX_PROC="$U/proc" BOX_INCUS_RUN="$U/incus-run" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" "${v[@]}" bash "$BOX" updates "$@" 2>&1; }
 op() {   # op <description> <status> <instance> [<word of the command>], as Incus 7.0.2 prints it
@@ -7982,6 +7984,19 @@ fresh323; { op "Backing up instance" Success web; op "Executing command" Success
 check "updates: what has ended, and a token that waits to be used, are none (#323, #350)" 0 "is installed" upd NEW=7.0.3-1 now
 fresh323; op "Executing command" Running web > "$U/ops"
 check "updates: a short call of box's own does not cost a night (#323)" 0 "is installed" upd NEW=7.0.3-1 SHORT=1 now
+# An install that a power cut left halfway (#360).
+half() { fresh323; echo "incus-base half-configured ok" > "$U/half"; }
+half; check "updates: an install that was cut off is a problem, and named (#360)" 0 "left these halfway: incus-base" upd
+check "updates: ...also while they are off (#360)" 0 "left these halfway: incus-base" upd ENABLED=disabled ACTIVE=inactive
+check "updates: ...but not while one runs (#360)" 1 "" grep halfway <(upd BYHAND=active)
+half; check "updates: ...now finishes it (#360)" 0 "nothing new" bash -c '"$@" now >/dev/null 2>&1; exec "$@"' _ env U="$U" BOX_RUN="$U" BOX_PROC="$U/proc" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" bash "$BOX" updates
+check "updates: ...by dpkg, and asks nobody (#360)" 0 "" grep -q '^dpkg --force-confdef --force-confold --configure -a$' <(half; upd now >/dev/null; cat "$U/log")
+half; op "Executing command" Running web > "$U/ops"
+check "updates: ...not under an open session, as it can restart Incus (#360)" 3 "  web" upd now
+check "updates: ...really (#360)" 0 "" test -s "$U/half"
+check "updates: ...and at once with --force (#360)" 0 "newest build" upd now --force
+half; check "updates: ...also where Incus does not answer (#360)" 0 "Finishing what was cut short" upd MUTE=1 now
+half; check "updates: one that cannot be finished is a failure (#360)" 1 "dpkg could not finish" upd NOMEND=1 now
 # File copies, which Incus has no operation for (#355). As ps and ss print them of Incus 7.0.2.
 copying() {   # copying <pid of the box> | vm <local port> <pid of the owner> [<state>]
   if [ "$1" = vm ]; then printf 'v_str %s 0 0 *:%s 2458646663:8443 users:(("incusd",pid=%s,fd=7))\n' "${4:-ESTAB}" "$2" "$3" >> "$U/ss.out"
@@ -11862,7 +11877,7 @@ rm -rf "$TDW" "$INTSHIM"
 # revoke-user.sh and teardown-host.sh, have their own tests and are stubs here too.
 # ---------------------------------------------------------------------------
 UE="$(mktemp -d)"; mkdir "$UE/bin" "$UE/host"
-cp "$ROOT"/host/{uninstall,record,incus,as-root,gpu,disk}.sh "$UE/host/"
+cp "$ROOT"/host/{uninstall,record,running,incus,as-root,gpu,disk}.sh "$UE/host/"
 cat > "$UE/host/revoke-user.sh" <<'SHIM'
 echo "revoke $* BOX_YES=${BOX_YES:-}${BOX_EVERYTHING:+ as a part}" >> "$UE/log"
 [ -z "${UE_NOREVOKE:-}" ] || exit 1
@@ -11925,6 +11940,7 @@ case "$*" in
   "network show "*) grep -q "^$p,$3," "$h/networks" ;;
   "network delete "*) gone "^$p,$3," networks "network $3" ;;
   "image delete "*) gone "^$p,$3," images "image $3" ;;
+  "operation list local: --all-projects --format yaml") cat "$h/ops" 2>/dev/null || echo "[]" ;;
   "config trust remove "*) echo "incus: cert $4" >> "$UE/log" ;;
   *) exit 1 ;;
 esac
@@ -11954,7 +11970,7 @@ case "$me" in
   apt-get)
     case "$sim $*" in
       " check") exit "${UE_CHECK:-0}" ;;
-      "1 purge --auto-remove "*) [ -z "${UE_APTBROKEN:-}" ] || exit 100; shift 2; gone "$@" | sed 's/$/ [1]/; s/^/Purg /' ;;
+      "1 purge --auto-remove"*) [ -z "${UE_APTBROKEN:-}" ] || exit 100; shift 2; gone "$@" | sed 's/$/ [1]/; s/^/Purg /' ;;
       "1 autoremove") gone | sed 's/$/ [1]/; s/^/Remv /' ;;
       " purge -y "*|" remove -y "*) echo "$1 ${*:3}" >> "$UE/log"; [ -z "${UE_NOPURGE:-}" ] || exit 100; verb="$1"; shift 2
         for p in "$@" ${UE_NEEDS:-}; do echo "$p 1 < - **REMOVE**"; done | sh -c "$hook" || exit 100
@@ -11965,6 +11981,7 @@ case "$me" in
   apt-mark)
     if [ "$1" = showmanual ]; then awk 'NR == FNR { auto[$2] = $1 == "auto"; next } !auto[$1] { m[$1] } END { for (p in auto) if (!auto[p]) m[p]; for (p in m) print p }' "${marks:-/dev/null}" "$h/manual"
     elif [ "$1" = showhold ]; then printf '%s\n' ${UE_HOLD:-}
+    elif [ "$#" -lt 2 ]; then echo "E: No packages found" >&2; exit 100
     elif [ -n "$marks" ]; then for p in "${@:2}"; do echo "$1 $p"; done >> "$marks"
     else echo "apt-mark $*" >> "$UE/log"; fi ;;
   apt-cache) for p in incus incus-base; do printf '%s\nReverse Depends:\n' "$p"; awk -v p="$p" '$2 == p { print "  " $1 }' "$h/needs"; done ;;
@@ -12351,6 +12368,52 @@ check "uninstall --everything: goes on after a power cut in the purge (#332)" 0 
 check "uninstall --everything: ...with the packages that are left (#332)" 0 "" ue_log '^purge incus-base incus-client libnew$'
 nft_host; own_unit; ue UE_NOPURGE=1 -- --yes >/dev/null
 check "uninstall --everything: a run that goes on names what stays, and why (#355)" 0 "package nftables: somebody turned nftables.service on" ue_on --work
+# What it wrote down can be lost by a disk. That is never "nothing to remove" (#360).
+cut_purge() { ue_host; ue UE_NOPURGE=1 -- --yes >/dev/null; sed -i '/^box /d; /^incus /d; /^lxcfs/d' "$UE/h/packages"; rm -r "$UE/h/etc/box" "$UE/h/bin/box"; : > "$UE/log"; }
+for f in packages stay; do
+  for how in ": >" "sed -i '\$d'" rm; do
+    cut_purge; eval "$how \"\$UE/h/var/lib/box-uninstall/$f\""; [ "$f $how" != "packages rm" ] || continue
+    [ "$f" = stay ] && way="tee $UE/h/var/lib/box-uninstall/stay" || way="rm $UE/h/var/lib/box-uninstall/packages"
+    check "uninstall --everything: a list that is not whole is an error with a way out: $f, $how (#360)" 1 "$way; sudo bash" ue_on --work
+    check "uninstall --everything: ...and nothing is changed: $f, $how (#360)" 0 "" test ! -s "$UE/log"
+  done
+done
+echo '# whole' > "$UE/h/var/lib/box-uninstall/stay"
+check "uninstall --everything: ...the one for what stays ends it (#360)" 0 "box is gone from this host" ue_on --work
+# apt has dropped its marks by then, so all looks asked for, and some is removed and not yet purged.
+cut_purge; sed -i '/^package box$/d' "$UE/h/var/lib/box-uninstall/host-record"; printf '%s\n' incus-base libnew >> "$UE/h/manual"; echo 'box 1 config-files' >> "$UE/h/packages"; sed -i 's/^incus-base .*/incus-base 1 config-files/' "$UE/h/packages"; rm "$UE/h/var/lib/box-uninstall/packages"
+check "uninstall --everything: ...and the one for what goes too (#360)" 0 "box is gone from this host" ue_on --work
+check "uninstall --everything: ...with all that box brought (#360)" 0 "" ue_log '^purge box incus-base incus-client libnew$'
+nft_host; own_unit; ue UE_NOPURGE=1 -- --yes >/dev/null; sed -i '/^box /d' "$UE/h/packages"; rm -r "$UE/h/etc/box" "$UE/h/var/lib/box-uninstall/packages"; : > "$UE/log"; ue_on --work > "$UE/out"
+check "uninstall --everything: ...but not what is somebody's own (#360)" 0 "package nftables: somebody turned nftables.service on" cat "$UE/out"
+check "uninstall --everything: ...really (#360)" 1 "" grep -E '^purge .*nftables' "$UE/log"
+ue_host; ue UE_NOPURGE=1 -- --yes --keep-incus >/dev/null; rm -r "$UE/h/etc/box" "$UE/h/var/lib/box-uninstall/packages"; : > "$UE/log"; ue_on --work >/dev/null
+check "uninstall --keep-incus: a run that goes on keeps it, also when nobody says so again (#360)" 0 "" ue_log '^remove box$'
+ue_host; ue UE_NOPURGE=1 -- --yes >/dev/null; : > "$UE/h/var/lib/box-uninstall/host-record"
+check "uninstall --everything: an empty record is an error with a way out (#360)" 1 "sudo apt purge box" ue_on --work
+# Synced before its name, and the folder after that: else a power cut leaves an empty file (#360).
+settled() { mkdir -p "$UE/s"; printf '#!/bin/sh\necho "sync $*" >> "%s/s/log"\n' "$UE" > "$UE/s/sync"; printf '#!/bin/sh\necho mv >> "%s/s/log"; exec /usr/bin/mv "$@"\n' "$UE" > "$UE/s/mv"; chmod +x "$UE/s/"*; rm -f "$UE/s/log"
+  PATH="$UE/s:$PATH" BOX_HOST_RECORD="$UE/s/rec" bash -c '. "$1"; echo "format 1" > "$box_record"; chmod 640 "$box_record"; echo x y | record' _ "$ROOT/host/record.sh"
+  sed "s#$UE/##g" "$UE/s/log" | paste -sd' '; paste -sd' ' "$UE/s/rec"; stat -c %a "$UE/s/rec"; }
+check "record: a line goes into a file beside it, which is on the disk before it takes the name (#360)" 0 "sync s/rec.new mv sync s
+format 1 x y
+640" settled
+traced() { rm -f "$UE/s/log"; env UE="$UE" PATH="$UE/s:$PATH" bash -c "$1" _ "$ROOT/host" >/dev/null; sed "s#$UE/##g" "$UE/s/log" | paste -sd' '; }
+# shellcheck disable=SC2016  # expands in the child shell
+check "grant: ...so is the list of who may open the socket (#360)" 0 "sync s/users.acl.new mv sync s" traced 'BOX_USER_LIST="$UE/s/users.acl" BOX_USER_SOCKET="$UE/none"; . "$1/user-socket.sh"; set_connect 1500 yes'
+# shellcheck disable=SC2016
+check "gpu: ...and the record of the cards (#360)" 0 "sync s/gpus.new mv" traced 'record="$UE/s/gpus"; . <(sed -n "/^write_record()/,/^}/p" "$1/gpu.sh"); write_record 0000:01:00.0 id'
+# What Incus still works on holds the pool, also when its client is gone (#360).
+work() { printf -- '- id: a\n  class: task\n  description: %s\n  status: Running\n  resources:%s\n  may_cancel: false\n' "$1" "${2:+$'\n'    instances:$'\n'    - /1.0/instances/$2}" > "$UE/h/ops"; }
+ue_host; work "Restoring backup" one; ue -- --yes > "$UE/out"; rc=$?
+check "uninstall --everything: a running import ends it before anything goes (#360)" 0 "" test "$rc" -eq 1
+check "uninstall --everything: ...by its name, and with what to do (#360)" 0 "  one: Restoring backup" cat "$UE/out"
+check "uninstall --everything: ...really (#360)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
+check "uninstall --everything: ...and --dry-run names it too (#360)" 0 "  one: Restoring backup" ue -- --dry-run
+for what in "Executing command:one" "Updating images:" "Cleaning up expired backups:"; do
+  ue_host; work "${what%:*}" "${what##*:}"
+  check "uninstall --everything: ...but no session, and no upkeep of Incus: ${what%:*} (#360)" 0 "box is gone from this host" ue -- --yes
+done
 ue_host; ue UE_NOPURGE=1 -- --yes >/dev/null
 check "uninstall --everything: an Incus that stays after all is started again (#321)" 0 "systemctl start" tail -n 1 "$UE/log"
 ue_host; rm -f "$UE/h/bin/incus"; : > "$UE/h/no-incus"; sed -i /^incus-client/d "$UE/h/packages"

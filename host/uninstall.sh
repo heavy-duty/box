@@ -32,6 +32,7 @@ fail() { echo "box uninstall: $1" >&2; exit "${2:-1}"; }
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=SCRIPTDIR/as-root.sh
 . "$here/as-root.sh"
+[ ! -e "$here/keep-incus" ] || keep_incus=1   # the copy: as it was begun, also when nobody says it again
 as_root "$0" ${BOX_YES:+--yes} ${args[@]+"${args[@]}"}
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 # shellcheck source=SCRIPTDIR/incus.sh
@@ -40,6 +41,8 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 [ ! -e "$here/host-record" ] || BOX_HOST_RECORD="$here/host-record"
 # shellcheck source=SCRIPTDIR/record.sh
 . "$here/record.sh"
+# shellcheck source=SCRIPTDIR/running.sh
+. "$here/running.sh"
 # shellcheck source=SCRIPTDIR/disk.sh
 . "$here/disk.sh"
 run="${BOX_UNINSTALL_RUN:-/run/box-uninstall}"   # the log and how it ended; settable for the tests
@@ -94,9 +97,19 @@ if [ "$work$dry" = 00 ] && systemctl is-active --quiet "$unit" 2>/dev/null; then
 fi
 
 [ -e "$box_record" ] || fail "this host has no record of what box changed ($box_record): it was set up before box 0.12.0, or never. Nothing was changed. Without boxes, box alone goes with: sudo apt purge box"
+[ -s "$box_record" ] || fail "$box_record is empty, so nobody can say what of this host is box's. Nothing was changed. Without boxes, box alone goes with: sudo apt purge box"
 grep -qx 'format 1' "$box_record" || fail "$box_record is not in a format that this box knows. Nothing was changed."
 # The mark stands behind all that says what was here before, so that has not been cut off.
-grep -qx apt-began "$box_record" || fail "$box_record is not whole, so nobody can say what of this host is box's. Nothing was changed."
+grep -qx apt-began "$box_record" || fail "$box_record is not whole, so nobody can say what of this host is box's. Nothing was changed. Without boxes, box alone goes with: sudo apt purge box"
+# What a run that had come to the packages wrote down, whole or not at all. One without its
+# last line was lost by the disk, and is never "nothing to remove" (#360).
+whole="# whole"
+cut_off() { [ -e "$1" ] && [ "$(tail -n 1 "$1")" != "$whole" ]; }
+if cut_off "$here/stay" || { [ -e "$here/packages" ] && [ ! -e "$here/stay" ]; }; then
+  fail "$here/stay is empty or cut off, so it does not say any more which packages stay. Nothing was changed. To go on, where all goes that box brought, also what you asked apt for since: echo '$whole' | sudo tee $here/stay; $(again)"
+elif cut_off "$here/packages"; then
+  fail "$here/packages is empty or cut off, so it does not say any more which packages go. Nothing was changed. To go on by what stays, which is known: sudo rm $here/packages; $(again)"
+fi
 
 # Taken back by the operator, as that loads the host's driver.
 cards="$(bash "$here/gpu.sh" left)" || fail "cannot see whether this host still keeps a card for boxes. Nothing was removed."
@@ -143,7 +156,7 @@ read_incus() {
   has_incus=""; broken=""; granted=" "; uses=""
   # Without a database it has never run: a setup that was cut short. And when the purge had
   # begun, all this has been asked.
-  if [ -n "$stays" ] || [ ! -e "$var/lib/incus/database" ] || [ -e "$here/packages" ]; then unknown=""
+  if [ -n "$stays" ] || [ ! -e "$var/lib/incus/database" ] || [ -e "$here/stay" ]; then unknown=""
   else unknown=1; fi
   if type -P incus >/dev/null; then has_incus=1   # not 'command -v': incus is a function here
   else
@@ -354,10 +367,13 @@ own_packages() {
 read_packages() {
   local go more p left bytes held="" why opt=(-o APT::AutoRemove::RecommendsImportant=false -o APT::AutoRemove::SuggestsImportant=false)
   # Decided once: a run that goes on after its first removal cannot ask any more.
-  own=""; [ -e "$here/packages" ] || own="$(own_packages | awk '!seen[$1]++')"
+  own=""; [ -e "$here/stay" ] || own="$(own_packages | awk '!seen[$1]++')"
   # shellcheck disable=SC2046  # package names
-  if [ -e "$here/packages" ]; then mapfile -t packages < <(installed $(<"$here/packages"))
+  if [ -e "$here/packages" ]; then mapfile -t packages < <(installed $(sed '$d' "$here/packages"))
   elif [ "$keep_incus" -eq 1 ]; then packages=(box); not_held box
+  # The list was damaged and is deleted. apt's marks do not tell any more: it drops those of
+  # what it is about to remove. What stays is known, and so the rest of the record goes (#360).
+  elif [ -e "$here/stay" ]; then mapfile -t packages < <(installed box $(recorded package) | less "$(sed -n "s/^package$S\([^$S]*\).*/\1/p" "$here/stay")")
   else
     # A refused 'apt remove incus' leaves it and its parts marked as asked for. They came with
     # box, so in a copy of the marks they are dependencies again. A package that needs one
@@ -688,8 +704,8 @@ decided() {
   { [ -z "$stays" ] || present incus-base $([ "$keep_incus" -eq 0 ] || echo incus) $uses | awk 'NR == FNR { ours[$1]; next } $1 in ours' <(recorded package) -
     cut -d' ' -f1 <<<"$own"; } | xargs -r apt-mark manual >/dev/null
   # After the purge nobody can say any more which packages stay, and why.
-  [ -e "$copy/packages" ] || lines ${keep[@]+"${keep[@]}"} | sed -n "/^package$S/p" > "$copy/stay"
-  lines ${packages[@]+"${packages[@]}"} > "$copy/packages"
+  [ -e "$copy/stay" ] || { lines ${keep[@]+"${keep[@]}"} | sed -n "/^package$S/p"; echo "$whole"; } | settle "$copy/stay"
+  { lines ${packages[@]+"${packages[@]}"}; echo "$whole"; } | settle "$copy/packages"
 }
 
 purge_packages() {
@@ -706,7 +722,7 @@ purge_packages() {
     if [ "$delete_others" -eq 0 ] || { [ -n "$has_incus" ] && [ -z "$broken" ]; }; then
       new="$(find "$var/lib/incus/storage-pools" "$var/lib/incus/images" -mindepth 1 -maxdepth 1 2>/dev/null)" || true
       if [ -n "$new" ]; then
-        rm -f "$copy/packages"
+        rm -f "$copy/packages" "$copy/stay"
         fail "somebody made this in Incus while this ran, and it stays: ${new//$'\n'/ }
        $(so_far) To see it, and go on: $(again)"
       fi
@@ -770,9 +786,28 @@ look() {
   [ "$delete_others" -eq 1 ] || refuse_others
   drop_others || fail "not everything that box did not make was deleted. Incus says why above. $(so_far) Run this again: $(again)"
 }
-stuck() {   # Incus keeps something: because of what others made, or for the reason it gave
+# A task in a box or with its files, an import say, holds the pool, and goes on when its
+# client is gone. A session ends with its box, and what names no box is Incus's own upkeep.
+# Of an Incus that stays, tasks of others are no matter.
+at_work() {
+  if [ -z "$has_incus" ] || [ -n "$broken$stays" ]; then return 0; fi
+  running | grep -E ': |^the file of |^(Creating|Downloading|Restoring|Copying|Moving|Migrating) ' || true
+}
+work_text() {
+  local now
+  echo "Incus is still at work, and what it works on cannot be deleted before that ends:"
+  while IFS= read -r now; do echo "  $(plain "$now")"; done <<<"$1"
+}
+refuse_work() {
+  local now
+  now="$(at_work)"
+  [ -z "$now" ] || fail "$(work_text "$now")
+       $(so_far) Wait for it, or end it (incus operation list; incus operation delete <ID>). Then: $(again)"
+}
+stuck() {   # Incus keeps something: because of what others made or run, or for the reason it gave
   items=(); others=(); read_incus
   if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
+  refuse_work
   fail "$1 $(so_far) Run this again: $(again)"
 }
 
@@ -787,6 +822,7 @@ everything() {
   open_door
   read_incus
   if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
+  refuse_work
 
   stop_updates || fail "an update of Incus is still at work. $(so_far) Run this again when it is done."
 
@@ -819,7 +855,7 @@ everything() {
   step "accounts and kernel settings"; take_back
 
   # The host itself is asked, and not the steps.
-  read_all; mapfile -t -O "${#keep[@]}" keep < "$copy/stay"
+  read_all; mapfile -t -O "${#keep[@]}" keep < <(sed '$d' "$copy/stay")
   for e in ${items[@]+"${items[@]}"}; do
     IFS="$S" read -r kind name _ <<<"$e"
     case "$kind $name" in "file $box_record"|box\ *) continue ;; esac
@@ -836,6 +872,7 @@ everything() {
     exit 1
   fi
 
+  sync   # all of it, before what a next run would need goes
   rm -rf "$copy"
   echo
   if [ "${#keep[@]}" -gt 0 ]; then echo "Stays:"; as_text keep; fi
@@ -863,8 +900,11 @@ echo "Goes:"; as_text items
 if [ "${#others[@]}" -gt 0 ]; then echo; echo "Not made by box, and goes only with --delete-others:"; as_text others; fi
 if [ "${#keep[@]}" -gt 0 ]; then echo; echo "Stays:"; as_text keep; fi
 echo
+now="$(at_work)"
+[ -z "$now" ] || { work_text "$now"; echo; }
 if [ "$dry" -eq 1 ]; then echo "Nothing was changed (--dry-run)."; exit 0; fi
 if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
+[ -z "$now" ] || fail "$(so_far) Wait for that, or end it (incus operation list; incus operation delete <ID>). Then: $(again)"
 if [ "$yes" -eq 0 ]; then
   [ -t 0 ] || fail "refusing to run without a terminal to confirm on. --yes (or BOX_YES=1) means yes." 2
   read -rp "Delete all that goes, for good? [y/N] " a || { echo "aborted"; exit 1; }
@@ -876,9 +916,9 @@ fi
 exec 9>"${BOX_RUN:-/run}/box-uninstall.lock"; flock 9
 if systemctl is-active --quiet "$unit" 2>/dev/null; then exec 9>&-; follow; fi   # started while this one asked
 [ -e "$box_record" ] || fail "another one has ended meanwhile, and this host's record is gone with it. If that one failed: sudo bash $copy/uninstall.sh --work"
-rm -rf "$run" "$copy"; mkdir -m 0700 "$run" "$copy"
-cp "$here"/*.sh "$copy/"; cp "$box_record" "$copy/host-record"
-sync -f "$copy"
+rm -rf "$run" "$copy" "$copy.new"; mkdir -m 0700 "$run" "$copy.new"
+cp "$here"/*.sh "$copy.new/"; cp "$box_record" "$copy.new/host-record"; [ "$keep_incus" -eq 0 ] || : > "$copy.new/keep-incus"
+sync -f "$copy.new"; mv "$copy.new" "$copy"; sync "${copy%/*}"
 : > "$run/log"
 args=(--work); [ "$delete_others" -eq 0 ] || args+=(--delete-others)
 [ "$keep_incus" -eq 0 ] || args+=(--keep-incus)
