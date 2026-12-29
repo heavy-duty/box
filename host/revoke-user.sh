@@ -174,7 +174,12 @@ fi
 # session, no 'sg' and no file with the setgid bit gets past it (#354).
 had_access=0
 ! may_connect "$uid" || had_access=1
-set_connect "$uid" no || { echo "box revoke: incus-user's socket did not close for $user. Nothing else was changed (see: box doctor)" >&2; exit 1; }
+rc=0; set_connect "$uid" no || rc=$?
+case "$rc" in
+  0) ;;
+  2) echo "box revoke: incus-user's socket is closed to $user now, but $user_list could not be written, so its next start lets them in again. Nothing else was changed. Run this again once that is right" >&2; exit 1 ;;
+  *) echo "box revoke: incus-user's socket did NOT close, so $user still has access. Nothing was changed (see: box doctor)" >&2; exit 1 ;;
+esac
 if [ "$had_access" -eq 1 ]; then echo "access: incus-user's socket is closed to $user, in every session"
 else echo "access: $user had none through a grant"; fi
 # A connection that is open already loses its project.
@@ -220,7 +225,7 @@ if [ "$purge" -eq 0 ]; then
       # "restores access" would be the wrong promise here: no access was lost.
       echo "      'box revoke $user --purge' deletes them; 'box grant $user' re-converges the project"
     else
-      echo "      'box revoke $user --purge' deletes them; 'box grant $user' restores access"
+      echo "      'box revoke $user --purge' deletes them; 'box grant $([ "$service" -eq 0 ] || echo "--service ")$user' restores access"
     fi
   fi
   if [ "$admin_member" -eq 1 ]; then

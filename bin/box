@@ -1674,6 +1674,14 @@ fi
 
 # --- preconditions ---------------------------------------------------------
 
+# Incus gave no answer, or none to this user: to them it is not down (#354).
+no_answer() {   # no_answer [what it said]
+  if [ -z "$remote" ] && [ -e "${BOX_USER_SOCKET:-/var/lib/incus/unix.socket.user}" ] && [ "$(box_tier)" = none ]; then
+    die "you have no access to boxes on this host. An admin gives it: box grant $(id -un)"
+  fi
+  die "the incus daemon is not answering${1:-} — diagnose it: box doctor"
+}
+
 iname_of() { echo "$remote$1"; }   # instance name = box name
 
 # The boundary, enforced: a box is an Incus instance WE tagged. Anything else is
@@ -1686,7 +1694,7 @@ resolve_box() {
     # Once it answers it is asked again: the first question may have come too early.
     # Its own last line goes along: a mistyped --remote ends here too.
     said="$(bounded 10 incus list ${remote:+"$remote"} --format csv --columns n 2>&1 >/dev/null </dev/null)" \
-      || { said="${said##*$'\n'}"; die "the incus daemon is not answering${said:+ (${said//[[:cntrl:]]/})} — diagnose it: box doctor"; }
+      || { said="${said##*$'\n'}"; no_answer "${said:+ (${said//[[:cntrl:]]/})}"; }
     has_box_tag "$i" || die "no such box: $box (see 'box list$at_remote')"
   fi
   echo "$i"
@@ -1765,7 +1773,7 @@ require_stack() {
     # faults with different fixes — "run setup-host" at a wedged daemon
     # (the #26 shape) is wrong advice. Separate them before diagnosing.
     bounded 10 incus list >/dev/null 2>&1 </dev/null \
-      || die "the incus daemon is not answering — diagnose it: box doctor"
+      || no_answer
     if [ "$(box_tier)" = restricted ]; then
       die "your project has no box-profile profile — the restricted tier is granted per user, by an admin: box grant $(id -un)"
     fi
@@ -1904,7 +1912,7 @@ run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
   # so an unreachable remote would still come back as an empty fleet. Its
   # WORDING is, though: the two doors should say one thing about a daemon that
   # is not there.
-  rows="$(boxes_csv)" || die "the incus daemon is not answering — diagnose it: box doctor"
+  rows="$(boxes_csv)" || no_answer
   # Name AND state. Neither can contain a comma or a newline — boxes_csv says
   # so and says why — so a plain -F, split is safe here as it is there.
   fleet="$(awk -F, 'NF && $1 != "" { print $1 "," $2 }' <<<"$rows")"
@@ -3375,7 +3383,7 @@ short_type() {
 }
 
 list_all() {
-  local rows n s t snaps mark; rows="$(boxes_csv)" || die "the incus daemon is not answering — diagnose it: box doctor"
+  local rows n s t snaps mark; rows="$(boxes_csv)" || no_answer
   if [ -z "$rows" ]; then
     echo "box: no boxes yet — create one with: box new --name work$at_remote" >&2
     return 0
@@ -3403,7 +3411,7 @@ cmd_list() {
     die "list takes no box — for one box, use: box info ${args[0]}$at_remote"
   fi
   if [ "$json" -eq 1 ]; then
-    bounded 30 incus list ${remote:+"$remote"} "user.box=1" --format json </dev/null || die "the incus daemon is not answering — diagnose it: box doctor"
+    bounded 30 incus list ${remote:+"$remote"} "user.box=1" --format json </dev/null || no_answer
   else
     list_all
   fi
@@ -3477,9 +3485,9 @@ box_provenance() {
 
 cmd_info() {
   local box="${args[0]}" row rows
-  if [ "$json" -eq 1 ]; then bounded 30 incus list ${remote:+"$remote"} "^$box\$" --format json || die "the incus daemon is not answering — diagnose it: box doctor"; return; fi
+  if [ "$json" -eq 1 ]; then bounded 30 incus list ${remote:+"$remote"} "^$box\$" --format json || no_answer; return; fi
 
-  rows="$(boxes_csv)" || die "the incus daemon is not answering — diagnose it: box doctor"
+  rows="$(boxes_csv)" || no_answer
   row="$(awk -F, -v b="$box" '$1 == b { print; exit }' <<<"$rows")"
   [ -n "$row" ] || die "no such box: $box (see 'box list$at_remote')"
 
@@ -4606,7 +4614,7 @@ gpu_in() { INCUS_PROJECT="${1%%/*}" "${@:2}"; }   # gpu_in <box> <command...>
 gpu_load() {
   gpu_cards="$(gpu_host list)" || die "could not read this host's cards"
   [ -n "$gpu_cards" ] || die "this host has no NVIDIA card, and box gives no other"
-  gpu_holders="$(gpu_host holders)" || die "the incus daemon is not answering — diagnose it: box doctor"
+  gpu_holders="$(gpu_host holders)" || no_answer
 }
 
 gpu_use() {   # gpu_use <address>: sets card, model, driver, kept, dark, sound, why
@@ -5331,7 +5339,7 @@ disk_give() {
   case "$d" in root|eth0|"$SOCKET_DEV") usage_error "'$d' is a device that every box has. Take another name for the disk" ;; esac
   i="$(resolve_box "$box")"
   if [ -n "$size" ]; then { want="$(size_bytes "$size")" && [ "$want" -gt 0 ]; } || usage_error "not a size for a disk: '$size' (say 100GiB)"; fi
-  disk_read || die "the incus daemon is not answering — diagnose it: box doctor"
+  disk_read || no_answer
   disk_box_here "$box" || exit 1
   type="$(awk -F'\t' -v g="$disk_project" -v b="$box" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" { print $12 }' <<<"$disk_facts")"
   [ -n "$type" ] || die "Incus does not say where $box is. Nothing was changed"
@@ -5383,7 +5391,7 @@ disk_give() {
 
 disk_take() {
   local d="${args[1]}"
-  disk_read || die "the incus daemon is not answering — diagnose it: box doctor"
+  disk_read || no_answer
   disk_find "$d" || die "there is no disk '$d'$(awk -F'\t' '$1 == "away" { printf ", but pool %s %s", $2, $3 }' <<<"$disk_facts") (see: box disk$at_remote)"
   if [ -z "$d_box" ]; then echo "box: $d is with nobody already"; return 0; fi
   disk_off "$d" "box disk take $d$at_remote"
@@ -5392,7 +5400,7 @@ disk_take() {
 
 disk_rm() {
   local d="${args[1]}"
-  disk_read || die "the incus daemon is not answering — diagnose it: box doctor"
+  disk_read || no_answer
   disk_find "$d" || die "there is no disk '$d'$(awk -F'\t' '$1 == "away" { printf ", but pool %s %s", $2, $3 }' <<<"$disk_facts") (see: box disk$at_remote)"
   [ -z "$d_box" ] || die "$d_box has $d. Nothing was deleted. First: box disk take $d$at_remote"
   confirm "delete the disk $d ($(disk_human "$d_max") on pool $d_pool) and all its data"
@@ -5408,7 +5416,7 @@ cmd_disk() {
   [ "$word" = rm ] || [ "$force" -eq 0 ] || usage_error "--force is for 'box disk rm'"
   [ -z "$word" ] || [ "$json" -eq 0 ] || usage_error "--json is for 'box disk' without other words"
   if [ -n "$word" ]; then "disk_$word"; return; fi
-  disk_read all || die "the incus daemon is not answering — diagnose it: box doctor"
+  disk_read all || no_answer
   if [ "$json" -eq 1 ]; then disk_json; return; fi
   disk_table
   while read -r kind text; do
@@ -5511,7 +5519,7 @@ door_turns() { exec {turns}<> <(:); printf '%*s' "$DOOR_STARTS" '' >&"$turns"; }
 # error: it may be started next.
 door_check() {
   local st said rc=0
-  st="$(exact_state "$inst")" || die "the incus daemon is not answering — diagnose it: box doctor"
+  st="$(exact_state "$inst")" || no_answer
   [ "$st" = RUNNING ] || die "$box is ${st:-not running} — start it: box start $box$at_remote"
   said="$(bounded 30 incus exec "$inst" -T -- perl -e "$DOOR_JOIN" "$port" check </dev/null)" || rc=$?
   case "$rc$said" in

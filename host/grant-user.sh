@@ -164,7 +164,14 @@ grant_disk() {   # grant_disk <pool> <bytes>: false, with the reason, when the p
   fi
 }
 had_pool=""; had_limit=""
-if incus project show "user-$uid" >/dev/null 2>&1 </dev/null; then
+if shown="$(incus project show "user-$uid" 2>/dev/null </dev/null)"; then
+  owner="$(made_for <<<"$shown")"
+  if [ -n "$owner" ] && [ "$owner" != "$user" ]; then
+    echo "box grant: project user-$uid was made for '$owner', who had this uid before, and $user would get all that is in it. Nothing was changed." >&2
+    echo "  To delete it, with its boxes:  box revoke $user --purge" >&2
+    echo "  If $user is the same person with a new name:  incus project set user-$uid --property description='User restricted project for \"$user\" ($uid)'" >&2
+    exit 1
+  fi
   { had_pool="$(incus project get "user-$uid" user.box.pool </dev/null)" && had_limit="$(incus project get "user-$uid" limits.disk </dev/null)"; } ||
     { echo "box grant: Incus does not say what $user has already. Nothing was changed." >&2; exit 1; }
 fi
@@ -217,8 +224,9 @@ err="$(incus network show boxnet 2>&1 >/dev/null </dev/null)" \
 # incus-user is the mechanism under the whole tier. Debian's
 # incus package ships it; a host without it cannot hold this tier at all.
 if ! systemctl is-active --quiet incus-user.socket; then
+  : >> "$user_list"   # without it the unit fails
   systemctl enable --now incus-user.socket 2>/dev/null \
-    || { echo "box grant: incus-user.socket is not available — this Incus cannot serve the restricted tier (see #74)." >&2; exit 1; }
+    || { echo "box grant: incus-user.socket does not start, and nobody has the restricted tier without it (see: box doctor)." >&2; exit 1; }
 fi
 
 # Nothing to take back when a step fails: the access comes last. A user who has it

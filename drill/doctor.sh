@@ -903,15 +903,26 @@ if [ -n "$grants" ]; then
 fi
 
 # --- Whom incus-user's socket lets in: those of the list, each with a project (#354) ---
-if acl="$(getfacl -cnEp "$user_socket" 2>/dev/null)"; then
+if acl="$(getfacl -cnEp "$user_socket" 2>/dev/null)" || [ -s "$user_list" ]; then
   in_acl="$(sed -n 's/^user:\([0-9][0-9]*\):.*w.*/\1/p' <<<"$acl")"
   in_list="$(sed -n 's/^u:\([0-9]*\):rw$/\1/p' "$user_list" 2>/dev/null)"
   hand=""
   for u in $(getent group incus | cut -d: -f4 | tr , ' '); do
     may_connect "$(id -u "$u" 2>/dev/null)" || hand="$hand $u"
   done
-  [ -z "$in_acl$in_list$hand" ] && ! grep -qE '^(group|other):.*w' <<<"$acl" || head_ "Access to incus-user's socket"
+  odd="$(grep -nvE '^(u:[0-9]{1,10}:rw|#.*|)$' "$user_list" 2>/dev/null)"
+  [ -n "$odd" ] || [ ! -e "$user_list" ] || odd="$(setfacl --test -m g::- -M "$user_list" / 2>&1 >/dev/null)"
+  [ -z "$in_acl$in_list$hand$odd" ] && ! grep -qE '^(group|other):.*w' <<<"$acl" || head_ "Access to incus-user's socket"
   anew="fix:  sudo systemctl restart incus-user.socket   (it ends open sessions of granted users)"
+  if [ -n "$odd" ]; then
+    no "$user_list has a line that is not box's. With one that setfacl does not take, the next start of incus-user.socket locks every granted user out:"
+    while IFS= read -r u; do inf "  $u"; done <<<"$odd"
+    inf "fix:  take it out of that file, then: sudo systemctl restart incus-user.socket"
+    anew="fix:  the list first, as above"
+  fi
+  if [ -n "$in_list" ] && ! systemctl is-active --quiet incus-user.socket; then
+    no "incus-user.socket is not running, so no granted user gets in"; inf "$anew"
+  fi
   if grep -qE '^(group|other):.*w' <<<"$acl"; then
     no "a whole group may open the socket, also with what a revoked user kept: box's drop-in does not count"; inf "$anew"
   fi
@@ -925,6 +936,9 @@ if acl="$(getfacl -cnEp "$user_socket" 2>/dev/null)"; then
       inf "fix:  sudo sed -i '/^u:$g_uid:rw\$/d' $user_list && sudo systemctl restart incus-user.socket"
     elif ! grep -qx "user-$g_uid" <<<"$grants"; then
       no "$g_user has access and no project, and Incus would make one without box's limits"; inf "fix:  box revoke $g_user"
+    elif owner="$(incus project show "user-$g_uid" 2>/dev/null </dev/null | made_for)" && [ -n "$owner" ] && [ "$owner" != "$g_user" ]; then
+      no "$g_user has the access and the boxes of '$owner', who had uid $g_uid before"
+      inf "fix:  box revoke $g_user   (then 'box grant $g_user' says what to do with the project)"
     else ok "$g_user, by a grant"; fi
   done <<<"$(sort -u <<<"$in_acl"$'\n'"$in_list")"
   [ -z "$hand" ] || inf "in the group 'incus', which opens nothing on a host with box:$hand   (box grant <user>)"

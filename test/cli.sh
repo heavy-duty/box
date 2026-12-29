@@ -2123,7 +2123,7 @@ case "$*" in
   "query -X PATCH "*) log "$*" ;;
   "project show default") printf "config:\n  limits.disk.pool.gone: \"5\"\nname: default\n" ;;
   "project edit default") [ -z "${GS_NOWALL:-}" ] || { echo "Error: work has no size" >&2; exit 1; }; cat >"$GS/default" ;;
-  "project show user-1500") echo "config:"; for f in "$st"/proj.*; do [ ! -e "$f" ] || echo "  ${f##*/proj.}: \"$(cat "$f")\""; done; echo "name: user-1500" ;;
+  "project show user-1500") echo "config:"; for f in "$st"/proj.*; do [ ! -e "$f" ] || echo "  ${f##*/proj.}: \"$(cat "$f")\""; done; echo "description: ${GS_MADE:-User restricted project for \"svc\" (1500)}"; echo "name: user-1500" ;;
   "project edit user-1500") rm -f "$st"/proj.*; sed -n "s/^  \([^:]*\): \"\(.*\)\"$/\1 \2/p" | while read -r k v; do echo "$v" >"$st/proj.$k"; done; log "$*" ;;
   "profile device get default eth0 type") exit 1 ;;
   "profile device get default root pool") cat "$st/root" 2>/dev/null || echo default ;;
@@ -2190,6 +2190,13 @@ check "grant: ...so only the first contact gets past its mode, in no group (#350
 check "grant: gives their certificate back what a revoke took (#354)" 0 "" grep -qxF 'incus query -X PATCH /1.0/certificates/ab12 -d {"projects": ["user-1500"]}' "$GS/log"
 gs_reset; printf 'u:15:rw\nu:1500:rw\nu:15001:rw\n' >"$BOX_USER_LIST"; gs_grant --service svc >/dev/null 2>&1
 check "grant: again changes nothing for others, and nothing twice (#354)" 0 "u:15:rw,u:15001:rw,u:1500:rw" paste -sd, "$BOX_USER_LIST"
+# shellcheck disable=SC2016  # expands in the child shell or stub
+gs_stub systemctl '[ "$1" = enable ] && [ -e "$BOX_USER_LIST" ]'; gs_reset
+check "grant: brings back a socket that fails for want of the list (#354)" 0 "granted:" gs_grant --service svc
+gs_stub systemctl 'exit 0'; gs_reset
+check "grant: a uid that somebody else had stops it (#354)" 1 "was made for 'old'" env GS_MADE='User restricted project for "old" (1500)' bash -c "$(declare -f gs_grant); GS='$GS' ROOT='$ROOT' gs_grant --service svc"
+check "grant: ...before anything is changed (#354)" 1 "" grep . "$GS/log"
+check "grant: ...but not a project with words of an admin's (#354)" 0 "granted:" env GS_MADE=runners bash -c "$(declare -f gs_grant); GS='$GS' ROOT='$ROOT' gs_grant --service svc"
 gs_stub setfacl 'exit 1'
 check "grant: a socket that does not open is no grant (#354)" 1 "did not open for svc" gs_grant --service svc
 # shellcheck disable=SC2016  # expands in the child shell or stub
@@ -2654,8 +2661,17 @@ check "revoke: a command that runs in a box is said to go on (#354)" 0 "goes on 
 check "revoke: the socket is closed to them, and to nobody else (#354)" 0 "" only_15
 check "revoke: ...and their certificate opens nothing for a connection from before (#354)" 0 'closed,incus query -X PATCH /1.0/certificates/ab12 -d {"projects": []}' paste -sd, "$RS/log"
 rs_stub setfacl 'exit 1'; rs_reset
-check "revoke: a socket that does not close is no revoke (#354)" 1 "did not close for svc" rs_revoke svc --purge
+check "revoke: a socket that does not close is no revoke (#354)" 1 "svc still has access. Nothing was changed" rs_revoke svc --purge
 check "revoke: ...and nothing is deleted (#354)" 1 "" grep . "$RS/log"
+check "revoke: ...nor is the list changed (#354)" 0 "u:1500:rw" cat "$BOX_USER_LIST"
+# shellcheck disable=SC2016  # expands in the child shell or stub
+rs_stub setfacl 'case "$*" in *-M*) exit 1 ;; esac; echo "setfacl $*" >>"$RS/log"'; rs_reset; echo 'u:rubbish' >>"$BOX_USER_LIST"
+check "revoke: works with a list that setfacl does not take (#354)" 0 "revoked: svc" rs_revoke svc
+check "revoke: ...the user goes off the socket by themselves (#354)" 0 "setfacl -x u:1500 $BOX_USER_SOCKET" rs_log
+rs_reset; rm "$BOX_USER_LIST"; mkdir "$BOX_USER_LIST"
+check "revoke: a list that cannot be written is said, with what holds (#354)" 1 "closed to svc now, but $BOX_USER_LIST could not be written" rs_revoke svc
+rmdir "$BOX_USER_LIST"; rs_reset
+check "revoke: the way back for a service has --service (#354)" 0 "'box grant --service svc' restores access" rs_revoke svc
 # shellcheck disable=SC2016  # expands in the child shell or stub
 rs_stub setfacl 'echo "closed" >>"$RS/log"'
 rs_reset; mkdir "$RS/sudoers.d/box-share-svc"; echo staging >"$RS/shares/svc"   # a rule that rm refuses
@@ -3535,6 +3551,9 @@ for c in "rm work --force" "info work" "snapshot rm work authed --force" "down w
   check "an Incus that does not answer is not a missing box: box $c (#307)" 1 "the incus daemon is not answering" \
     env PATH="$RDIR/down:$PATH" "$BOX" $c
 done
+BOX_USER_SOCKET="$OPEN" check "list: ...also to a granted user (#354)" 1 "the incus daemon is not answering" env FAKE_GROUPS=users PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" list
+: > "$SHIMDIR/shut"; chmod 000 "$SHIMDIR/shut"
+BOX_USER_SOCKET="$SHIMDIR/shut" check "list: a user without a grant is told so (#354)" 1 "you have no access to boxes on this host. An admin gives it: box grant" env FAKE_GROUPS=users PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" list
 check "list: an Incus that does not answer is said, too (#327)" 1 "the incus daemon is not answering" env PATH="$RDIR/down:$PATH" "$BOX" list
 check "snapshot rm: one word with an Incus that does not answer is no usage error (#308)" 1 "the incus daemon is not answering" \
   env PATH="$RDIR/down:$PATH" "$BOX" snapshot rm work
@@ -8694,6 +8713,7 @@ case "$*" in
   # FAKE_DOC_BOX is a running box, as "<name>,<address> (eth0)" (#347).
   "list "*"user.box=1 status=running --format csv --columns n4") printf '%s\n' "${FAKE_DOC_BOX:-}" ;;
   "project list --format csv --columns n") printf '%b' "${FAKE_DOC_PROJECTS:-}" ;;
+  "project show user-1001") echo "description: User restricted project for \"${FAKE_DOC_OWNER:-ann}\" (1001)" ;;
   "list user.box=1 --all-projects --format csv --columns en,user.box.unfinished") printf '%s\n' "${FAKE_DOC_HALF:-}" ;;
   "list user.box=1 --format csv --columns nsN") [ -z "${FAKE_DOC_BOX:-}" ] || echo "${FAKE_DOC_BOX%%,*},RUNNING,20" ;;
   "exec "*" -- unshare -m "*) exec "$(dirname "$0")/dns" ;;
@@ -8862,6 +8882,8 @@ cat > "$DFW/acl/getent" <<'SHIM'
 #!/bin/sh
 case "$1 $2" in "passwd 1001") echo ann:x ;; "passwd 1002") echo bob:x ;; "passwd 1003") echo cas:x ;; "group incus") echo "incus:x:987:$FAKE_HAND" ;; *) exit 2 ;; esac
 SHIM
+# shellcheck disable=SC2016  # expands in the child shell or stub
+printf '#!/bin/sh\ncase "$*" in *" -m "*) ;; *) echo "Usage: setfacl" >&2; exit 2 ;; esac   # an empty list alone\n[ -z "$FAKE_BAD" ] || { echo "$FAKE_BAD" >&2; exit 1; }\n' > "$DFW/acl/setfacl"
 chmod +x "$DFW/acl"/*
 docacl() {   # docacl <the socket's ACL> <uids in the list> [VAR=val...]: that section
   local acl="$1" u; : > "$DFW/acl/list"; for u in $2; do echo "u:$u:rw" >> "$DFW/acl/list"; done; shift 2
@@ -8878,6 +8900,13 @@ check "doctor: one with access and no project (#354)" 0 "DIRTY cas has access an
 check "doctor: access that waits for the next account (#354)" 0 "DIRTY uid 1004 has access and no account" docacl "user:1004:rw-\n$SHUT" 1004
 check "doctor: a socket with Incus's own mode (#354)" 0 "DIRTY a whole group may open the socket" docacl 'group::rw-\nother::---\n' ""
 check "doctor: who is in the group 'incus' by hand (#354)" 0 "opens nothing on a host with box: dan" docacl "$SHUT" "" FAKE_HAND=dan FAKE_ID=1009
+check "doctor: an account with the uid of an earlier one (#354)" 0 "DIRTY ann has the access and the boxes of 'old'" docacl "user:1001:rw-\n$SHUT" 1001 FAKE_DOC_OWNER=old
+check "doctor: a line in the list that is not box's, by its number (#354)" 0 "2:u:bob:rw" docacl "user:1001:rw-\n$SHUT" "1001 bob"
+check "doctor: ...with the file (#354)" 0 "DIRTY $DFW/acl/list has a line that is not box's" docacl "user:1001:rw-\n$SHUT" "1001 bob"
+check "doctor: ...also a number that is no uid, which setfacl makes another one of (#354)" 0 "1:u:99999999999:rw" docacl "$SHUT" 99999999999
+check "doctor: ...and one that only setfacl knows to be wrong (#354)" 0 "Invalid argument in line 1" docacl "$SHUT" 1001 FAKE_BAD="Invalid argument in line 1"
+check "doctor: ...before it says to restart the socket (#354)" 0 "the list first, as above" docacl "$SHUT" "1001 bob"
+check "doctor: a socket that is down (#354)" 0 "DIRTY incus-user.socket is not running" docacl "$SHUT" 1001 FAKE_DOC_UNIT="is-active --quiet failed"
 mkdir "$DFW/d" "$DFW/old" "$DFW/bad"; echo 'tcp 9997' > "$DFW/d/a.conf"; printf 'tcp 1\nfoo\n' > "$DFW/bad/crew.conf"
 check "doctor: lists the drop-in ports (#279)" 0 "listed, for boxes at the gateway only: tcp 9997" docfw BOX_FIREWALL_D="$DFW/d"
 check "doctor: ...and one that is only in its file is a problem (#312)" 1 ">     tcp dport 9997 accept" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_LIVE_D="$DFW/old"
@@ -9254,7 +9283,7 @@ check "box-firewall.service: is never refused for running often (#312)" 0 "" uni
 check "box-firewall.service, incus drop-in: neither requires the other, nor does Incus want the firewall (#312, #327)" 1 "" \
   grep -E '^(Requires|BindsTo|Requisite)=|^Wants=.*box-firewall' "$SYSD/box-firewall.service" "$SYSD/incus.service.d/box.conf"
 # shellcheck disable=SC2016  # expands in the child shell or stub
-check "incus-user drop-in: a group opens nothing, and the list is set with each start of the socket (#354)" 0 "[Socket],SocketMode=0600,ExecStartPost=-/usr/bin/setfacl -M /etc/box/users.acl /var/lib/incus/unix.socket.user" \
+check "incus-user drop-in: a group opens nothing, and the list is set with each start of the socket (#354)" 0 "[Socket],SocketMode=0600,ExecStartPost=/usr/bin/setfacl -m g::- -M /etc/box/users.acl /var/lib/incus/unix.socket.user" \
   bash -c 'grep -v "^#" "$1" | paste -sd,' _ "$SYSD/incus-user.socket.d/box.conf"
 check "incus drop-in: a VM killed for lack of memory leaves Incus alone (#342)" 0 "" unit_has incus.service.d/box.conf Service "OOMPolicy=continue"
 check "docker drop-in: box's rules come back with each start of Docker (#330)" 0 "" unit_has docker.service.d/box.conf Service "ExecStartPost=-/usr/sbin/box-firewall --docker"
