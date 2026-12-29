@@ -431,8 +431,9 @@ if incus --project "$project" profile device get default eth0 type >/dev/null 2>
   echo "profile: removed the private-bridge eth0 from $project's default profile"
 fi
 
-# A pool deleted by hand leaves its limit behind (7b), and Incus refuses every
-# change of a project, 'unset' too, while one names no pool (#335).
+# box sets no limit per pool here (7b), but an admin can. One on a pool that was
+# deleted since stays, and Incus then refuses every change of the project, 'unset'
+# too (#335).
 all_pools="$(incus storage list --format csv -c n </dev/null)"
 config="$(incus project show "$project" </dev/null)"
 gone="$(sed -n 's/^  limits\.disk\.pool\.\([^:]*\): .*/\1/p' <<<"$config" | grep -vxF -e "$all_pools" || true)"
@@ -477,8 +478,8 @@ echo "snapshots: allowed"
 incus project set "$project" restricted.backups=allow </dev/null
 echo "backups: allowed ('box export' rides them, #70)"
 
-# Nothing of the project may live on another pool: Incus takes a limit of 0 under
-# it, and then refuses every later change in the project (#317). Before 6b, so
+# Nothing of the project may live on another pool: Incus closes the pool under a
+# volume, and then refuses every later change in the project (#317). Before 6b, so
 # that a refusal leaves the grant as it was.
 target="${pool:-$(incus project get "$project" user.box.pool </dev/null)}"; target="${target:-default}"
 if [ -n "$target" ]; then
@@ -506,8 +507,7 @@ fi
 # tenant and never 'default', which carries every other guest. Created as a
 # btrfs loop file of the given size, or adopted when an earlier grant of THIS
 # user made it (the user.box.grant marker); anything else is refused and never
-# resized or deleted here. Confinement is limits.disk.pool.<other>=0 for every
-# other pool, in 7b.
+# resized or deleted here. 7b confines the project to it.
 # Incus sets no limit while an instance has no size, and incus-user's profile has none.
 [ -n "$(incus --project "$project" profile device get default root size 2>/dev/null </dev/null)" ] \
   || incus --project "$project" profile device set default root size=10GiB >/dev/null 2>&1 </dev/null || true
@@ -529,11 +529,7 @@ if [ -n "$pool" ]; then
     echo "pool: created $pool ($pool_size btrfs loop file) for $user"
   fi
   pool_reserve "$pool" || { echo "box grant --pool: the pool is not reserved in full, so $user does not get it" >&2; exit 1; }
-  # Incus enforces per-pool limits ONLY when the project also sets limits.disk
-  # (AllowVolumeCreation returns early without it — measured in the
-  # rehearsal, and read in internal/server/project/permissions.go). So the
-  # pool's size is the project's total disk budget too, but for the reserve (#340);
-  # without it the zero limits of 7b would bind nothing.
+  # The pool's size is the project's disk budget too, but for the reserve (#340).
   { disk_load "" && disk_facts="$(disk_sums "")"; } || { echo "box grant --pool: Incus does not say how large '$pool' is" >&2; exit 1; }
   budget=$(($(disk_of pool "$pool" 4) - $(disk_of pool "$pool" 8)))
   if ! err="$(incus project set "$project" limits.disk="$budget" </dev/null 2>&1)"; then
@@ -605,12 +601,24 @@ incus --project "$project" profile show box-profile >/dev/null 2>&1 </dev/null \
 # read that fails ends the grant: taken for "no pool", it would put the tenant on
 # the shared one (#312).
 grant_pool="$(incus project get "$project" user.box.pool </dev/null)"
-pools="$(incus storage list --format csv -c n </dev/null)"   # for 7b, read before anything changes
-if [ -n "$grant_pool" ]; then
-  # A pool that an earlier grant moved away from still has the limit 0, and Incus 7
-  # lets no profile root there (#317).
-  incus project unset "$project" "limits.disk.pool.$grant_pool" </dev/null 2>/dev/null || true
-fi
+# 7b. The pools that the project may use, by name: its own, or 'default' (#340). Any
+# other is closed and hidden, one that is made later too, and a name whose pool is gone
+# blocks nothing (#348). Incus refuses a list without a pool that a profile roots on, and
+# a profile on a pool that is not listed (#317). So both are listed until the profiles
+# have moved, and a run that ends in between leaves no more than that open.
+only_pools() {   # only_pools <pool...>
+  local err
+  err="$(incus project set "$project" restricted.storage-pools.access="$(IFS=,; echo "$*")" 2>&1 </dev/null)" || {
+    echo "box grant: could not confine $project to pool '$1': $err" >&2
+    echo "  (something of $project's lives on another pool — move or delete it, then re-run)" >&2
+    exit 1; }
+}
+roots=()
+for prof in default box-profile; do
+  root="$(incus --project "$project" profile device get "$prof" root pool 2>/dev/null </dev/null)" || continue
+  [ -z "$root" ] || roots+=("$root")
+done
+only_pools "${grant_pool:-default}" ${roots[@]+"${roots[@]}"}
 profile_update "$project" "$(sed "s/^    pool: default\$/    pool: ${grant_pool:-default}/" "$here/profiles/box-profile.yaml")"
 if [ -n "$grant_pool" ]; then
   echo "profile: box-profile installed in $project, rooted on $grant_pool"
@@ -618,29 +626,21 @@ else
   echo "profile: box-profile installed in $project"
 fi
 
-# 7b. The confinement itself, on EVERY grant, so a pool added to the host since is
-# zeroed by a plain re-run, exactly as the help promises. Without a pool of its own a
-# project is confined to 'default' (#340): its limit is a share of that one.
-#
-# After the profiles: with one of them still rooted on a pool whose limit is 0,
-# Incus 7 refuses every change to a profile, volume or instance in the project
-# (#317). So the default profile, which incus-user roots on 'default', moves too.
 : "${grant_pool:=default}"
-if [ -n "$pools" ]; then
-  if incus --project "$project" profile device get default root pool >/dev/null 2>&1 </dev/null \
-     && ! err="$(incus --project "$project" profile device set default root pool="$grant_pool" 2>&1 </dev/null)"; then
-    echo "box grant: could not move $project's default profile to pool '$grant_pool': $err" >&2; exit 1
-  fi
-  while read -r other; do
-    if [ -z "$other" ] || [ "$other" = "$grant_pool" ]; then continue; fi
-    if ! err="$(incus project set "$project" "limits.disk.pool.$other=0" </dev/null 2>&1)"; then
-      echo "box grant: could not confine $project away from pool '$other': $err" >&2
-      echo "  (something of $project's already lives on '$other' — move or delete it, then re-run)" >&2
-      exit 1
-    fi
-  done <<<"$pools"
-  echo "pool: $project confined to $grant_pool (every other pool's limit is 0)"
+# incus-user roots the default profile on 'default'.
+if incus --project "$project" profile device get default root pool >/dev/null 2>&1 </dev/null \
+   && ! err="$(incus --project "$project" profile device set default root pool="$grant_pool" 2>&1 </dev/null)"; then
+  echo "box grant: could not move $project's default profile to pool '$grant_pool': $err" >&2; exit 1
 fi
+only_pools "$grant_pool"
+echo "pool: $project confined to $grant_pool (every other pool is closed to it)"
+# And the limits of the admin's own project: a new pool is not open to it either, and
+# one that is gone leaves no limit behind (#348).
+disk_lock; err=""
+if disk_load "" && disk_facts="$(disk_sums "")" && err="$(disk_wall 2>&1)"; then :
+else echo "WARNING: Incus did not take the disk limits of the default project (see: box doctor): ${err:-it does not say how much there is}" >&2
+fi
+disk_unlock
 
 # Prove the grant from the USER's side of the socket — the only side that
 # matters. This catches the failure the steps above cannot see one at a time:

@@ -1186,14 +1186,13 @@ of its own; later ones keep what is set.
 
 --pool NAME --pool-size SIZE gives the grant a storage pool of its own
 (#282): a btrfs loop file of SIZE, created once and marked as this user's
-(user.box.grant). The project is CONFINED to it — every other pool's
-limits.disk.pool.<name> is 0 — so a full tenant pool fails that tenant and
-never 'default'. Their box-profile roots on it, and 'box new' sizes every
+(user.box.grant). The project is CONFINED to it — any other pool is closed to
+it, also one that is made later (restricted.storage-pools.access) — so a full
+tenant pool fails that tenant and never 'default'. Their box-profile roots on it, and 'box new' sizes every
 root disk (containers too), as Incus requires under disk limits. A pool box
 did not make, a non-btrfs pool or one smaller than SIZE is refused, and so is
 the grant while the project has a box, volume or profile on another pool (#317);
-box never resizes or deletes a pool here. Re-run the grant after adding a host pool, so
-the new pool is confined too.
+box never resizes or deletes a pool here.
 
 --memory SIZE, --cpu N and --instances N cap the project (#283) with its own
 limits.memory / limits.cpu / limits.instances, so a tenant can never starve
@@ -1212,10 +1211,10 @@ never prompted, while anyone else is refused and told which group to join.
 credential inside every box of the tenant, and the grant says so. Needs box
 installed globally (/usr/local/bin/box).
 
-  box grant dev1
-  box grant --service gig
+  box grant dev1 --disk 200GiB
+  box grant --service gig --disk 200GiB
   box grant --service gig --pool gig --pool-size 200GiB --memory 16GiB --cpu 6 --instances 6
-  box grant --service stage --share staging   # then: box --as stage new --name web
+  box grant --service stage --share staging --disk 200GiB   # then: box --as stage new --name web
 EOF
 ;;
     revoke) cat <<'EOF'
@@ -4335,7 +4334,7 @@ cmd_import() {
   disk_unlock
   echo "box: importing $file as $target..."
   # A grant confined to its own pool (#282) must land there: the artifact's
-  # own pool is usually 'default', which the grant holds at zero.
+  # own pool is usually 'default', which is closed to the grant.
   local ipool; ipool="$(box_grant_pool)"
   local istore=(); [ -z "$ipool" ] || istore=(--storage "$ipool")
   # Always by the name that is checked next: which one Incus would read out of

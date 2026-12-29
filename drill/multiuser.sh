@@ -934,9 +934,13 @@ fi
 [ "$(incus storage get "$POOL" user.box.grant 2>/dev/null)" = "$US" ] \
   && ok "(r) $POOL exists and is marked $US's grant pool" \
   || no "(r) $POOL carries no user.box.grant=$US"
-[ "$(incus project get "$ps_" limits.disk.pool.default 2>/dev/null)" = 0 ] \
-  && ok "(r) $ps_ cannot place anything on 'default' (limits.disk.pool.default=0)" \
-  || no "(r) $ps_ limits.disk.pool.default = '$(incus project get "$ps_" limits.disk.pool.default 2>/dev/null)'"
+acc="$(incus project get "$ps_" restricted.storage-pools.access 2>/dev/null)"
+[ "$acc" = "$POOL" ] && ok "(r) $ps_ may use $POOL and no other pool" || no "(r) $ps_ restricted.storage-pools.access = '$acc', wanted $POOL"
+# $U1 was granted before this pool was there (#348).
+as_u "$U1" incus storage volume create "$POOL" drill-steal size=8MiB >/dev/null 2>&1 \
+  && no "(r) $U1 made a volume on $POOL, which is not theirs" \
+  || ok "(r) $U1, granted before $POOL was made, cannot use it"
+as_u "$U1" box disk 2>/dev/null | grep -qw "$POOL" && no "(r) box disk offers $POOL to $U1" || ok "(r) box disk does not offer $POOL to $U1"
 for kv in "memory 3GiB" "cpu 2" "instances 3"; do
   [ "$(incus project get "$ps_" "limits.${kv% *}" 2>/dev/null)" = "${kv#* }" ] \
     && ok "(r) $ps_ limits.${kv% *} = ${kv#* }" \
@@ -987,6 +991,8 @@ else
 fi
 incus project show "$ps_" >/dev/null 2>&1 && no "(r) $ps_ survived the purge" || ok "(r) $ps_ is gone"
 incus storage show "$POOL" >/dev/null 2>&1 && no "(r) $POOL survived --purge-pool" || ok "(r) $POOL is gone"
+incus project list -f csv -c n | sed 's/ (current)$//' | while IFS= read -r pr; do incus project show "$pr" </dev/null; done | grep -w "$POOL" \
+  && no "(r) a project still names $POOL" || ok "(r) no project names $POOL any more"
 rm -rf "$svch"
 aud "r. pool+caps: pool=$POOL, revoke under a unit rc refused, purge-pool leaves nothing"
 

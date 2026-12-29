@@ -252,6 +252,9 @@ reserve is never more than the pool. `host/disk.sh` computes that once; `box dis
   sum is never too low.
 - **The pool's file is reserved in full** (`fallocate`, and `nodiscard` so that it
   stays so). `df` is asked before, never found out by filling the host.
+- **A granted user is kept to one pool by its name**
+  (`restricted.storage-pools.access`), never by a limit of 0 on each other pool: that
+  left out every pool made later, and blocked the project once the pool was gone (#348).
 - **Btrfs can lose count** when snapshots are deleted, and then does not hold the
   size of a container. Only root can count anew, so the nightly update does, and
   box says it meanwhile. A pool that is reserved keeps the host safe in any case.

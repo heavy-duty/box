@@ -52,6 +52,7 @@ BOX="$ROOT/bin/box"
 #   DISK_SNAP    the extra disks, <pool>/<disk>, that a snapshot of a box had
 #   DISK_USER    <project>=<its limits.disk>: the caller sees only that one
 #   DISK_GRANTS  <project>=<its limits.disk> ...
+#   DISK_CONFIG  <project>=<key>=<value> ...: more of what a project has set
 #   DISK_DEAD    no answer
 export DISK_STUB; DISK_STUB="$(mktemp)"
 cat > "$DISK_STUB" <<'STUB'
@@ -81,6 +82,7 @@ disk_stub() {   # 9: not a question about disks, so the stub's own
     "/1.0/projects?recursion=1") echo '['
       for v in ${DISK_USER:-default ${DISK_GRANTS:-}}; do
         printf '\t{\n\t\t"config": {\n'; [ -z "$(field 2 "$v")" ] || printf '\t\t\t"limits.disk": "%sGiB",\n' "$(field 2 "$v")"
+        for n in ${DISK_CONFIG:-}; do [ "$(field 1 "$n")" != "$(field 1 "$v")" ] || printf '\t\t\t"%s": "%s",\n' "$(field 2 "$n")" "$(field 3 "$n")"; done
         printf '\t\t\t"user.x": "1"\n\t\t},\n\t\t"name": "%s"\n\t},\n' "$(field 1 "$v")"; done; echo ']' ;;
     "/1.0/instances?"*) echo '['
       for v in ${DISK_BOXES-$some}; do
@@ -2395,22 +2397,28 @@ if [ "$1" = query ]; then
   . "$DISK_STUB"
 fi
 p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
+# Incus looks at every profile of the project whenever one changes (#317).
+may() { local a; a="$(cat "$st/proj.restricted.storage-pools.access" 2>/dev/null)"; [ -z "$a" ] || case ",$a," in *",$1,"*) ;; *) echo "Error: Storage pool \"$1\" is not accessible from this project" >&2; exit 1 ;; esac; }
 case "$*" in
   "network show boxnet") exit 0 ;;
   "project list") exit 0 ;;
+  "project show default") printf "config:\n  limits.disk.pool.gone: \"5\"\nname: default\n" ;;
+  "project edit default") [ -z "${GS_NOWALL:-}" ] || { echo "Error: work has no size" >&2; exit 1; }; cat >"$GS/default" ;;
   "project show user-1500") echo "config:"; for f in "$st"/proj.*; do [ ! -e "$f" ] || echo "  ${f##*/proj.}: \"$(cat "$f")\""; done; echo "name: user-1500" ;;
   "project edit user-1500") rm -f "$st"/proj.*; sed -n "s/^  \([^:]*\): \"\(.*\)\"$/\1 \2/p" | while read -r k v; do echo "$v" >"$st/proj.$k"; done; log "$*" ;;
   "profile device get default eth0 type") exit 1 ;;
   "profile device get default root pool") cat "$st/root" 2>/dev/null || echo default ;;
-  "profile device set default root pool="*) log "--project $p $*"; echo "${6#pool=}" >"$st/root" ;;
+  "profile device get box-profile root pool") cat "$st/broot" 2>/dev/null || exit 1 ;;
+  "project set user-1500 restricted.storage-pools.access="*)   # no list without a pool that a profile roots on
+    for r in "$(cat "$st/root" 2>/dev/null || echo default)" $(cat "$st/broot" 2>/dev/null); do
+      case ",${4#*=}," in *",$r,"*) ;; *) echo "Error: Storage pool \"$r\" is not accessible from this project" >&2; exit 1 ;; esac
+    done ;;&
+  "profile device set default root pool="*) may "${6#pool=}"; log "--project $p $*"; echo "${6#pool=}" >"$st/root" ;;
   "profile show box-profile") exit 0 ;;
   "profile edit box-profile")
     log "--project $p $*"; cat >"$GS/profile"; echo "fed $(cksum <"$GS/profile")" >>"$GS/log"
     r="$(sed -n "s/^    pool: //p" "$GS/profile")"
-    [ "$(cat "$st/proj.limits.disk.pool.$r" 2>/dev/null)" != 0 ] || { echo "Error: Storage pool \"$r\" is not accessible from this project" >&2; exit 1; }
-    # Incus 7 looks at every profile of the project, not only at this one (#317).
-    r="$(cat "$st/root" 2>/dev/null || echo default)"
-    [ "$(cat "$st/proj.limits.disk.pool.$r" 2>/dev/null)" != 0 ] || { echo "Error: Storage pool \"$r\" is not accessible from this project" >&2; exit 1; }
+    may "$r"; may "$(cat "$st/root" 2>/dev/null || echo default)"; echo "$r" >"$st/broot"
     # GS_TIMES: how often it is refused, with GS_REASON.
     [ "$(grep -c " profile edit " "$GS/log")" -le "${GS_TIMES:-0}" ] || exit 0
     printf "Error: The following instances failed to update (profile change still saved):\n%b\n" "$GS_REASON" >&2; exit 1 ;;
@@ -2466,9 +2474,12 @@ check "grant --pool: creates the btrfs pool, marks it, confines and roots the pr
   gs_grant --service --pool gig --pool-size 200GiB svc
 check "grant --pool: the pool is created at the asked size" 0 "storage create gig btrfs size=200GiB" gs_log
 check "grant --pool: the pool is marked as this user's" 0 "user.box.grant=svc" gs_log
-check "grant --pool: every other pool is limited to 0" 0 "project set user-1500 limits.disk.pool.default=0" gs_log
+check "grant --pool: every other pool is closed, by the name of the one that is not (#348)" 0 "gig" cat "$GS/state/proj.restricted.storage-pools.access"
+gs_access() { sed -n 's/.*restricted.storage-pools.access=//p' "$GS/log" | paste -sd' '; }
+gs_access_is() { [ "$(gs_access)" = "$1" ] || { gs_access; return 1; }; }
+check "grant --pool: ...which the profiles have to leave first (#348)" 0 "" gs_access_is "gig,default gig"
 check "grant --pool: the project's default profile moves to the pool too (#317)" 0 "profile device set default root pool=gig" gs_log
-check "grant --pool: its own pool is never limited" 1 "" grep -q "limits.disk.pool.gig=0" "$GS/log"
+check "grant --pool: no pool gets a limit, which would outlive it (#335, #348)" 1 "" grep -q "limits.disk.pool" "$GS/log"
 check "grant --pool: limits.disk is the pool size less its reserve — Incus enforces per-pool limits only under it (#340)" 0 "project set user-1500 limits.disk=204010946560" gs_log
 check "grant --pool: the project carries the pool marker" 0 "project set user-1500 user.box.pool=gig" gs_log
 gs_pool() { grep -E '^ +pool:' "$GS/profile"; [ "$(grep -c ' profile edit ' "$GS/log")" = 1 ]; }   # what the ONE edit was fed
@@ -2477,13 +2488,24 @@ check "grant --pool: box-profile roots on the grant pool, in one edit (#318)" 0 
 check "grant: a re-run without --pool keeps the profile's root on the grant pool" 0 "rooted on gig" gs_grant --service svc
 check "grant: the re-run's one edit has the grant pool too (#318)" 0 "    pool: gig" gs_pool
 check "grant: the re-run creates no pool" 1 "" grep -q "storage create" "$GS/log"
-check "grant: a plain re-run re-applies the zero limits to every other pool (#282 T2)" 0 "project set user-1500 limits.disk.pool.default=0" gs_log
+rm "$GS/state/proj.restricted.storage-pools.access"
+check "grant: a plain re-run confines a project that is not (#282 T2, #348)" 0 "confined to gig" gs_grant --service svc
+check "grant: ...by name (#348)" 0 "gig" cat "$GS/state/proj.restricted.storage-pools.access"
 
 : >"$GS/log"
 check "grant --pool: re-run adopts the user's own pool" 0 "pool: gig already exists (200GiB, btrfs, svc's)" \
   gs_grant --service --pool gig --pool-size 100GiB svc
 check "grant --pool: a move to a second pool (#317)" 0 "confined to gig2" gs_grant --service --pool gig2 --pool-size 100GiB svc
-check "grant --pool: ...and back to the first, whose limit is 0 by now (#317)" 0 "confined to gig " gs_grant --service --pool gig --pool-size 100GiB svc
+check "grant --pool: ...which closes the first (#348)" 0 "" test "$(cat "$GS/state/proj.restricted.storage-pools.access")" = gig2
+echo gig >"$GS/state/proj.user.box.pool"; echo gig,gig2 >"$GS/state/proj.restricted.storage-pools.access"; echo gig >"$GS/state/broot"
+check "grant: a move that was cut off half way is finished by the next run (#348)" 0 "confined to gig " gs_grant --service svc
+check "grant: ...with one pool left (#348)" 0 "" test "$(cat "$GS/state/proj.restricted.storage-pools.access")" = gig
+gs_grant --service --pool gig2 --pool-size 100GiB svc >/dev/null 2>&1
+check "grant: the admin's own limits follow, without one for a pool that is gone (#348)" 0 "  limits.disk.pool.default:" cat "$GS/default"
+check "grant: ...really without (#348)" 1 "" grep gone "$GS/default"
+check "grant: ...and where Incus does not take them, it says so and the grant stands (#348)" 0 "WARNING: Incus did not take the disk limits of the default project (see: box doctor): Error: work has no size" \
+  env GS_NOWALL=1 PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service svc
+check "grant --pool: ...and back to the first (#317)" 0 "confined to gig " gs_grant --service --pool gig --pool-size 100GiB svc
 rm "$GS/state"/pool-gig2*
 check "grant --pool: an undersized pool is refused" 1 "smaller than 300GiB" gs_grant --service --pool gig --pool-size 300GiB svc
 echo zfs >"$GS/state/pool-gig"
@@ -2506,8 +2528,13 @@ check "grant --pool default is refused" 2 "the host's shared pool" gs_grant --po
 gs_reset; gs_grant --service --pool gig --pool-size 200GiB svc >/dev/null 2>&1
 echo 0 >"$GS/state/proj.limits.disk.pool.old"; echo 0 >"$GS/state/proj.limits.disk.pool.older"
 check "grant: limits on pools that were deleted by hand do not stop the next grant (#335)" 0 "the limits of old, older went" gs_grant --service svc
+echo 5GiB >"$GS/state/proj.limits.disk.pool.default"
+check "grant: ...nor the ones that are left (#335)" 0 "confined to gig" gs_grant --service svc
 gs_limits() { (cd "$GS/state" && echo proj.limits.disk.pool.*) | grep -v 'pool\.old'; }
 check "grant: ...they are gone, and the others are not (#335)" 0 "proj.limits.disk.pool.default" gs_limits
+echo elsewhere,gone >"$GS/state/proj.restricted.storage-pools.access"; echo gig >"$GS/state/root"
+sed -i 's/.*/gig/' "$GS/state/broot"
+check "grant: nor does a list of pools that are gone (#348)" 0 "confined to gig" gs_grant --service svc
 check "grant --pool with a bad name is refused" 2 "lower-case name" gs_grant --pool 'Gig;x' --pool-size 2GiB svc
 check "grant --pool-size must be a size" 2 "a size like 200GiB" gs_grant --pool gig --pool-size lots svc
 check "grant --pool needs a value" 2 "--pool needs a value" gs_grant --pool --pool-size 2GiB svc
@@ -2831,8 +2858,16 @@ check "revoke --purge: the pool survives a plain purge" 1 "" grep -q "storage de
 rs_reset
 check "revoke --purge --purge-pool deletes the grant pool" 0 "purge: grant pool gig removed" rs_revoke svc --purge --purge-pool
 # shellcheck disable=SC2016  # expands in the child shell
-check "revoke --purge-pool: ...after the other grants' limit on it, which would block their projects (#317)" 0 "incus project unset user-1600 limits.disk.pool.gig incus storage delete gig" \
+check "revoke --purge-pool: ...after every limit on it, which would block those projects (#317)" 0 "incus project unset user-1600 limits.disk.pool.gig incus storage delete gig" \
   bash -c 'grep -E "project unset|storage delete" "$1" | paste -sd" "' _ "$RS/log"
+# Under the lock of the box commands: one of them sets the limit of the default project anew.
+rs_locked() {
+  local rc=0; rs_reset; exec 7<"$BOX_DISK_LOCK"; flock 7
+  # shellcheck disable=SC2030
+  timeout 6 env PATH="$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" svc --purge --purge-pool </dev/null 7<&- || rc=$?
+  exec 7<&-; ! grep -E "project unset|storage delete" "$RS/log" || return 1; return "$rc"
+}
+check "revoke --purge-pool: ...and not while a box command sets one (#348)" 124 "waiting for another box command" rs_locked
 rs_reset; printf '  - /1.0/images/abc123\n  - /1.0/images/abc123?project=user-1002\n' >"$RS/state/foreign"
 check "revoke --purge-pool: image caches on the pool are not 'foreign' (rehearsal finding)" 0 "purge: grant pool gig removed" \
   rs_revoke svc --purge --purge-pool
@@ -9479,6 +9514,14 @@ check "doctor: ...and one that is not, in full (#340)" 0 "DIRTY the file of pool
 # shellcheck disable=SC2086
 check "doctor: ...or would lose it (#340)" 0 "DIRTY pool default gives the space of deleted data back" docdisk $PF FAKE_POOL_FILE="1073741824 2097152" FAKE_POOL_MOUNT=user_subvol_rm_allowed
 check "doctor: no lock file (#340)" 0 "DIRTY /nonexistent/lock is missing" docdisk BOX_DISK_LOCK=/nonexistent/lock
+# Who may use which pool (#348).
+A348="DISK_GRANTS=user-4000000001=30 user-4000000002=30"; P348="DISK_POOLS=default=100=5 p2=50=5"
+K1=user-4000000001=restricted.storage-pools.access K2=user-4000000002=restricted.storage-pools.access O2=user-4000000002=user.box.pool=p2
+check "doctor: every granted user on their own pool (#348)" 0 "OK    every granted user is kept to their own pool" docdisk "$A348" "$P348" DISK_CONFIG="$K1=default $K2=p2 $O2"
+check "doctor: one who may use somebody else's (#348)" 0 "DIRTY user-4000000001 may use pool p2, which is not theirs" docdisk "$A348" "$P348" DISK_CONFIG="$K1=default,p2 $K2=p2 $O2"
+check "doctor: one who may use them all (#348)" 0 "DIRTY user-4000000002 may use every pool" docdisk "$A348" "$P348" DISK_CONFIG="$K1=default $O2"
+check "doctor: a limit for a pool that is gone (#335, #348)" 0 "DIRTY project default names pool p3, which is gone" docdisk "$A348" "$P348" DISK_CONFIG="$K1=default $K2=p2 $O2 default=limits.disk.pool.p3=5GiB"
+check "doctor: ...and what takes it away (#348)" 0 "fix:  box setup-host" docdisk DISK_CONFIG="default=limits.disk.pool.p3=5GiB"
 check "doctor: figures that Incus does not give (#340)" 0 "DIRTY Incus does not say how much disk there is" docdisk DISK_DEAD=1
 
 # Attached: --fix must NOT renumber, and must say which key it left and why —
@@ -14127,6 +14170,9 @@ check "disk: an extra disk with nobody (#340)" 0 "(nobody) data default 0.0 GiB 
 check "disk: a box with an extra disk has a line for both (#340)" 0 "work running 4.0 GiB 27.0 GiB" dk_line ^work DISK_VOLS="default/data=7=work" -- disk
 check "disk: a volume that box did not make is said to be by hand (#340)" 0 "x (by hand)" dk DISK_VOLS="default/x=7==hand" -- disk
 check "disk: a granted user sees their own, and not what is promised (#340)" 0 "default 100.0 GiB 10.0 GiB 90.0 GiB not visible to you 5.0 GiB 10.0 GiB" dk_line ^default DK_GROUPS=users DISK_USER="user-1500=30" DISK_BOXES="work=20=4" -- disk
+dk_own() { ! dk_line ^p2 DK_GROUPS=users DISK_USER="user-1500=30" DISK_POOLS="default=100=10 p2=50=5" "$@" -- disk; }
+check "disk: ...nor a pool that their grant does not name (#348)" 0 "" dk_own DISK_CONFIG=user-1500=restricted.storage-pools.access=default
+check "disk: ...which is there without the list (#348)" 1 "" dk_own
 check "disk: ...nor the host (#340)" 1 "" dk_line ^HOST DK_GROUPS=users DISK_USER="user-1500=30" -- disk
 dk_json() { dk "$@" -- disk --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d["pools"][0]; print(p["can_be_promised"], p["promised"], len(d["disks"]), len(d["warnings"]))'; }
 check "disk --json: bytes (#340)" 0 "44023414784 57982058496 2 0" dk_json

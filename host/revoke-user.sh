@@ -48,6 +48,8 @@ bridge="incusbr-$uid"
 # What Incus does not say is not a "no" (#312).
 # shellcheck source=SCRIPTDIR/incus.sh
 . "$(dirname "$0")/incus.sh"
+# shellcheck source=SCRIPTDIR/disk.sh
+. "$(dirname "$0")/disk.sh"
 answers=1
 projects="$(incus project list -f csv -c n 2>/dev/null)" && grep -qE '^default( |$)' <<<"$projects" || answers=""
 has_project() { grep -qE "^$project( |\$)" <<<"$projects"; }
@@ -131,8 +133,6 @@ fi
 if [ "$purge" -eq 1 ]; then
   # An extra disk outlives its box, so it is easily forgotten (#340).
   if has_project; then
-    # shellcheck source=SCRIPTDIR/disk.sh
-    . "$(dirname "$0")/disk.sh"
     if disk_load ""; then
       disk_facts="$(disk_sums "")"
       while IFS=$'\t' read -r p_ name size; do
@@ -326,8 +326,10 @@ if [ -n "$grant_pool" ]; then
       fp="${ref#/1.0/images/}"; fp="${fp%%\?*}"
       incus storage volume delete "$grant_pool" "image/$fp" >/dev/null 2>&1 || true
     done < <(incus storage show "$grant_pool" | pool_refs | sort -u)
-    # The other grants' limit on this pool goes first: Incus takes no change to a
-    # project that names a pool it does not know (#317).
+    # The limits on this pool go first, box's own on the default project among them:
+    # Incus takes no change to a project that names a pool it does not know (#317).
+    # Under the lock, or another box command sets that one anew in between (#348).
+    disk_lock
     list="$(incus project list -f csv -c n)" || stopped "Incus did not list its projects"
     while IFS= read -r other; do
       other="${other% (current)}"
@@ -336,6 +338,7 @@ if [ -n "$grant_pool" ]; then
     done <<<"$list"
     incus storage delete "$grant_pool" \
       || stopped "could not delete pool $grant_pool (incus storage show $grant_pool)"
+    disk_unlock
     echo "purge: grant pool $grant_pool removed"
   else
     echo "kept: grant pool $grant_pool ('box revoke $user --purge --purge-pool' deletes it)"

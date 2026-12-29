@@ -344,7 +344,7 @@ the machine — so box layers a second tier on
 An admin hands the tier out per user, and takes it back:
 
 ```sh
-box grant dev1              # dev1 can now: box new / list / shell / snapshot / rm — their boxes only
+box grant dev1 --disk 200GiB   # dev1 can now: box new / list / shell / snapshot / rm — their boxes only
 box revoke dev1             # tier removed; their boxes survive (grant again restores).
                             #   a session they already hold keeps the socket until it
                             #   ends — revoke warns and names the loginctl command
@@ -363,7 +363,7 @@ shipped profile is installed into their project. Re-run
 `box grant <user>` after upgrading box to refresh the profile, like
 `setup-host` for the stack.
 
-**Services get the same tier** (#281). `box grant --service gig` grants a
+**Services get the same tier** (#281). `box grant --service gig --disk 200GiB` grants a
 no-login system account a daemon runs as: its project is fenced exactly like a
 person's, plus managed disks only (`restricted.devices.disk=managed`, so a
 service never mounts host paths into an instance) and the
@@ -416,7 +416,7 @@ One box per owner is the default. Two ways to share, and which to pick:
   ```
   sudo groupadd staging; sudo usermod -aG staging alice
   sudo useradd --system --no-create-home --shell /usr/sbin/nologin stage
-  box grant --service stage --share staging
+  box grant --service stage --share staging --disk 200GiB
   box --as stage new --name web      # alice, from her own shell
   ```
 

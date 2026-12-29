@@ -128,6 +128,7 @@ disk_sums() {
       if (a[2] == "name") { proj[++ng] = v; gi[i] = v }
       if (a[2] == "config" && a[3] == "limits.disk") lim[i] = bytes(v)
       if (a[2] == "config" && a[3] == "user.box.pool") own[i] = v
+      if (a[2] == "config" && a[3] == "restricted.storage-pools.access") { gsub(/ /, "", v); open_[i] = "," v "," }
       if (a[2] == "config" && a[3] ~ /^limits\.disk\.pool\./) { q = a[3]; sub(/^limits\.disk\.pool\./, "", q); plim[i, q] = bytes(v) }
     }
     $1 == "inst" {
@@ -160,7 +161,7 @@ disk_sums() {
         }
       }
       for (i in pi) driver[pi[i]] = drv[i]
-      for (i in gi) { g = gi[i]; if (g != "default" && lim[i] != "") limit[g] = lim[i]; home[g] = own[i]; for (q in driver) if ((i, q) in plim) pl[g, q] = plim[i, q] }
+      for (i in gi) { g = gi[i]; if (g != "default" && lim[i] != "") limit[g] = lim[i]; home[g] = own[i]; if (g == me) only = open_[i]; for (q in driver) if ((i, q) in plim) pl[g, q] = plim[i, q] }
       for (n = 1; n <= nv; n++) {
         j = vol[n]; p = vpool[j]; g = vproj[j]
         if (vtype[j] == "image") continue
@@ -188,7 +189,8 @@ disk_sums() {
       }
       for (n = 1; n <= np; n++) {
         p = pool[n]; if (!((p, "total") in space)) continue
-        if (!admin && (me, p) in pl && pl[me, p] == 0) continue   # closed to this user
+        # Closed to this user. Incus hides it only from a question that names a project.
+        if (!admin && ((only != "" && index(only, "," p ",") == 0) || ((me, p) in pl && pl[me, p] == 0))) continue
         total = space[p, "total"]; used = space[p, "used"]
         # Images, metadata and what btrfs sets aside for it. A dir pool shares the file
         # system of the host, and so its reserve.
@@ -252,6 +254,31 @@ disk_verdict() {
   awk -F'\t' '$1 == "disk" && $9 == "root" && $6 == "error" {
     print "note " $4 " is in state ERROR: the VM is paused after an error, most often because its pool or its host is full. Make room, then: " ($3 == "default" ? "box incus " $4 " -- resume {}" : "incus resume --project " $3 " " $4) }' <<<"$disk_facts"
   if [ "$disk_admin" -eq 1 ] && [ -z "$disk_remote" ]; then disk_host_short | sed 's/^/note /'; fi
+}
+
+# Who may use what (#348), for an admin, from disk_raw:
+#   open <project> <a pool that is not its own, or '*': also every later one>
+#   gone <project> <a pool that it has a limit for, or may use, and that is not there>
+disk_access() {
+  awk -F'\t' -v OFS='\t' '
+    { split($2, a, "/"); i = a[1] }
+    $1 == "pool" && a[2] == "name" { has[$3] = 1 }
+    $1 == "project" && a[2] == "name" { name[i] = $3 }
+    $1 == "project" && a[2] == "config" {
+      if (a[3] == "user.box.pool") own[i] = $3
+      if (a[3] == "restricted.storage-pools.access") may[i] = $3
+      if (sub(/^limits\.disk\.pool\./, "", a[3])) lim[i, a[3]] = $3
+    }
+    END {
+      for (k in lim) { split(k, b, SUBSEP); if (!(b[2] in has)) print "gone", name[b[1]], b[2] }
+      for (i in name) {
+        if (name[i] !~ /^user-[0-9]+$/) continue
+        mine = own[i] == "" ? "default" : own[i]
+        if (may[i] == "") { print "open", name[i], "*"; continue }
+        n = split(may[i], m, / *, */)
+        for (j = 1; j <= n; j++) if (m[j] != mine) print (m[j] in has ? "open" : "gone"), name[i], m[j]
+      }
+    }' <<<"$disk_raw" | sort -u
 }
 
 # --- the wall in Incus --------------------------------------------------------

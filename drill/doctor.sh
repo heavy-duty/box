@@ -751,6 +751,25 @@ if [ -n "$POOL_SHOW" ]; then
       [ -e "$DISK_LOCK" ] || { no "$DISK_LOCK is missing: two box commands at once can promise the same space"; inf "fix:  box setup-host"; }
     fi
     [ "$bad" -ne "$disk_bad" ] || ok "no pool has promised more than it has"
+    if [ "$disk_admin" -eq 1 ]; then
+      disk_bad=$bad
+      while IFS=$'\t' read -r kind gp p; do
+        [ -n "$kind" ] || continue
+        g_user=""; case "$gp" in user-*) g_user="$(getent passwd "${gp#user-}" 2>/dev/null | cut -d: -f1)" ;; esac
+        case "$kind,$p" in
+          open,'*') no "${g_user:-$gp} may use every pool, also one that is made for somebody else" ;;
+          open,*) no "${g_user:-$gp} may use pool $p, which is not theirs" ;;
+          gone,*) no "project $gp names pool $p, which is gone. Incus can refuse every change of a project like that" ;;
+        esac
+        if [ -n "$g_user" ]; then
+          [ "$(incus project get "$gp" user.box.service 2>/dev/null </dev/null)" != true ] || g_user="--service $g_user"
+          inf "fix:  box grant $g_user"
+        elif [ "$gp" = default ]; then inf "fix:  box setup-host"
+        else inf "fix:  take pool $p out of its configuration:  incus project edit $gp"
+        fi
+      done <<<"$(disk_access)"
+      [ "$bad" -ne "$disk_bad" ] || ok "every granted user is kept to their own pool"
+    fi
   else
     no "Incus does not say how much disk there is, and box makes nothing new then"
   fi
