@@ -13,6 +13,10 @@ for u in $units box-gpu.service; do
 done
 [ -d /run/systemd/system ] || exit 0
 systemctl daemon-reload || true
+# The socket of granted users is there already. Not a restart, which would end sessions (#354).
+mkdir -p /etc/box; : >> /etc/box/users.acl
+[ ! -e /var/lib/incus/unix.socket.user ] ||
+  setfacl -b -m g::- -M /etc/box/users.acl /var/lib/incus/unix.socket.user || true
 # Loads this version's rules, in one step; boxes and sessions go on. On a new install
 # Incus has waited for them, and starts now (#327). Rules that do not load are no reason
 # to leave the package half installed: the old ones stay, and setup-host and doctor say so.

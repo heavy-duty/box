@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # multiuser.sh — the restricted-tier rehearsal (#74): does 'box grant' give a
-# plain incus-group user their own boxes, on the hardened boxnet, with no view
+# plain user their own boxes, on the hardened boxnet, with no view
 # of anyone else's — measured live, from both sides of the socket?
 #
 #   sudo BOX_MULTIUSER_REHEARSAL=1 bash drill/multiuser.sh --yes
@@ -8,14 +8,14 @@
 # It creates two throwaway system users, grants them the tier through the real
 # 'box grant', mints real boxes as them, probes the isolation contract from
 # INSIDE those boxes, revokes one user, and deletes everything it made. Root
-# only, and opt-in twice (the env gate and the prompt): it edits the group
+# only, and opt-in twice (the env gate and the prompt): it edits the user
 # database and the daemon's project list, which is nothing to do casually.
 #
 # Criteria (a)-(f) are issue #74's acceptance gate, kept under their letters;
 # (g)-(l) are what the Task-0 findings added: the network CONTRACT is the
 # tier's whole point, so it is measured, never assumed.
 #
-#   a. an incus-group user is auto-confined to their own project
+#   a. a granted user is auto-confined to their own project
 #   b. they can box new / list / exec / snapshot / restore / clone their own box
 #   c. they cannot see another user's boxes
 #   d. the same box name in two projects does not collide
@@ -26,12 +26,13 @@
 #   h. the private incusbr-<uid> escape hatch is closed (boxnet is the ONLY network)
 #   i. (folded into b: snapshot / restore / clone)
 #   k. the grant survives an incus-user restart
-#   l. box revoke --purge removes the user's world and touches nobody else's
+#   l. box revoke counts at once, whatever the user kept (#354); --purge removes the
+#      user's world and touches nobody else's
 #   m. a RAW attach to boxnet (no box-profile profile) keeps every network- and
 #      host-owned control — the scoped guarantee, measured (#75 review)
-#   n. a grant that fails is fail-closed: a fresh user gets no group,
-#      pre-existing member warned loudly, re-run converges (#75 review)
-#   o. an incus-admin-ONLY member is provisioned for real: the group step
+#   n. a grant that fails is fail-closed: a fresh user gets no access,
+#      one with an earlier grant is warned loudly, re-run converges (#75 review)
+#   o. an incus-admin-ONLY member is provisioned for real: the grant
 #      opens incus-user's socket, the lazy project appears, and dropping
 #      incus-admin lands them in it with no re-grant (#99, #101 review)
 #   p. the fleet word 'all' stops at the tier boundary, in BOTH directions: a
@@ -61,7 +62,7 @@ for a in "$@"; do
 done
 
 [ "${BOX_MULTIUSER_REHEARSAL:-}" = 1 ] || {
-  echo "multiuser.sh: this rehearsal creates system users and edits the group database." >&2
+  echo "multiuser.sh: this rehearsal creates system users and edits the user database." >&2
   echo "opt in explicitly:  sudo BOX_MULTIUSER_REHEARSAL=1 bash drill/multiuser.sh --yes" >&2
   exit 2
 }
@@ -235,6 +236,7 @@ cleanup() {
     # nobody — and doctor's leftover check keys on the USER existing. Keep
     # the user when the purge fails, and name what survived.
     if BOX_YES=1 box revoke "$u" --purge >/dev/null 2>&1; then
+      pkill -KILL -u "$u"; timeout 10 pidwait -u "$u"   # userdel refuses while they run
       userdel -r "$u" >/dev/null 2>&1
       id "$u" >/dev/null 2>&1 && echo "  WARNING: user $u still exists" || echo "  removed $u (tier, boxes, account)"
     else
@@ -758,19 +760,33 @@ acc="$(incus project get "$p1" restricted.networks.access 2>/dev/null)"
 aud "k. incus-user re-sync: convergence intact (matches its source: setup runs only at project creation)"
 
 phase "l. revoke — one user out, the other untouched"
-# Revocation's hard case is a user who is LOGGED IN: groups are read at
-# login, so a held session keeps the socket — and after a purge it could
-# touch incus-user and recreate the project with stock, unhardened defaults.
-# Hold a session open across the purge and demand it dies with the tier.
+# Revocation's hard case is what a user keeps (#354): a session, and a copy of the client
+# with the setgid bit, from a time when they were in the group 'incus'. Any user can run it.
+sock=/var/lib/incus/unix.socket.user
+usermod -aG incus "$U2"
+# shellcheck disable=SC2016  # expands in the child shell
+as_u "$U2" sh -c 'cp "$(command -v incus)" ~/keep && chgrp incus ~/keep && chmod 2755 ~/keep && chmod 755 ~'
+gpasswd -d "$U2" incus >/dev/null
+keep="$(getent passwd "$U2" | cut -d: -f6)/keep"
+[ "$(stat -c '%a %G' "$keep")" = "2755 incus" ] || no "(l) the copy with the setgid bit is not staged, so what follows proves nothing"
 runuser -u "$U2" -- sleep 300 </dev/null >/dev/null 2>&1 &
-sleep 1
+useradd -m boxdrillm 2>/dev/null
+locked_out() {   # locked_out <when>
+  local u
+  for u in "$U2" boxdrillm; do
+    as_u "$u" env INCUS_SOCKET="$sock" "$keep" project list >/dev/null 2>&1 \
+      && no "(l) $1: $u gets in with the copy" || ok "(l) $1: $u is refused with the copy"
+  done
+  as_u "$U2" incus list >/dev/null 2>&1 && no "(l) $1: $U2 still reaches the daemon" || ok "(l) $1: $U2 is locked out"
+}
+box revoke "$U2" >/dev/null 2>&1 && ok "(l) box revoke $U2 exits 0" || no "(l) revoke failed"
+locked_out "revoked"
+systemctl restart incus-user.socket; locked_out "...and the socket made anew"
+box grant "$U2" >/dev/null 2>&1; as_u "$U2" incus list >/dev/null 2>&1 \
+  && ok "(l) box grant lets $U2 in again, at once" || no "(l) $U2 is still out after a new grant"
 BOX_YES=1 box revoke "$U2" --purge >/dev/null 2>&1 && ok "(l) box revoke $U2 --purge exits 0" || no "(l) revoke failed"
-pgrep -u "$U2" >/dev/null 2>&1 \
-  && no "(l) $U2 still has live processes after the purge — a stale session could recreate their project, unhardened" \
-  || ok "(l) the purge terminated $U2's held session (no stale-group path back in)"
-as_u "$U2" incus list >/dev/null 2>&1 \
-  && no "(l) $U2 still reaches the daemon after revoke" \
-  || ok "(l) $U2 is locked out"
+locked_out "purged"
+userdel -r boxdrillm >/dev/null 2>&1
 incus project show "$p2" >/dev/null 2>&1 \
   && no "(l) $U2's project survived the purge" \
   || ok "(l) $U2's project, boxes and bridge are gone"
@@ -785,7 +801,7 @@ BOXROOT="$(dirname "$(dirname "$(readlink -f "$(command -v box)")")")"
 
 # Flavor 1: a FRESH user, fault injected at the LAST mutation (the profile
 # edit), after every earlier one has landed. The contract: nonzero exit, no
-# group, which comes last (#350), and a clean re-run
+# access, which comes last (#350), and a clean re-run
 # converges the partial state (which is what makes re-run-to-repair real).
 useradd -m -s /bin/bash "$U3" 2>/dev/null
 badroot="$(mktemp -d)"
@@ -793,46 +809,38 @@ cp -r "$BOXROOT/." "$badroot/"
 echo 'devices: {' > "$badroot/profiles/box-profile.yaml"   # yaml that cannot load
 out="$(bash "$badroot/host/grant-user.sh" "$U3" "${SHARE[@]}" 2>&1)"; rc=$?
 rm -rf "$badroot"
-if [ "$rc" -ne 0 ] && ! id -nG "$U3" | tr ' ' '\n' | grep -qx incus; then
-  ok "(n) fresh-user grant failed at the last mutation → the user is not in the group (rc=$rc)"
+if [ "$rc" -ne 0 ] && ! as_u "$U3" test -w "$sock"; then
+  ok "(n) fresh-user grant failed at the last mutation → the socket is closed to them (rc=$rc)"
 else
-  no "(n) injected failure: rc=$rc, in-group=$(id -nG "$U3" | tr ' ' '\n' | grep -cx incus) — not fail-closed:"
+  no "(n) injected failure: rc=$rc — not fail-closed, or no failure:"
   printf '%s\n' "$out" | tail -3 | sed 's/^/        /'
 fi
-printf '%s' "$out" | grep -q "gave them no access" \
+printf '%s' "$out" | grep -q "gave $U3 no access" \
   && ok "(n) ...and is told that this gave no access" \
   || no "(n) the message does not say that this gave no access"
 box grant "$U3" "${SHARE[@]}" >/dev/null 2>&1 \
   && ok "(n) a clean re-run converges the partial state left by the failure" \
   || no "(n) re-run after injected failure did NOT converge"
 
-# Flavor 2: a PRE-EXISTING member (hand-added before box, the review's named
-# scenario) with an instance parked on the private bridge by an
-# instance-local NIC — narrowing must fail, the grant must fail LOUDLY
-# saying they retain socket access, and must NOT strip the membership this
-# run did not add. Unblock, re-run, converge.
+# Flavor 2: a user with an EARLIER grant, and an instance on the private bridge from a
+# time when their project was open to it: narrowing must fail, and the grant must say
+# LOUDLY that they still have access, and leave it. Unblock, re-run, converge.
 useradd -m -s /bin/bash "$U4" 2>/dev/null
-usermod -aG incus "$U4"
-as_u "$U4" incus project list >/dev/null 2>&1   # materialize their project
-# Stage the blocker with an INSTANCE-LOCAL NIC, the shape that actually
-# blocks narrowing (a profile-inherited NIC is detached by grant's own
-# eth0 removal — no conflict). An Incus may refuse a raw --network flag to a
-# restricted cert (see criterion m); 'device override' lifts their own stock
-# profile NIC into the instance — their instance, their config, always permitted —
-# same resulting state.
-stage="$(as_u "$U4" incus launch images:debian/13 blocker 2>&1)"; stagerc=$?
-[ "$stagerc" -eq 0 ] && { stage="$(as_u "$U4" incus config device override blocker eth0 2>&1)"; stagerc=$?; }
+box grant "$U4" --disk 11GiB >/dev/null 2>&1
+p4="user-$(id -u "$U4")"; br4="incusbr-$(id -u "$U4")"
+stage="$(incus project set "$p4" restricted.networks.access="boxnet,$br4" 2>&1 \
+  && as_u "$U4" incus launch images:debian/13 blocker --network "$br4" -d root,size=5GiB 2>&1)"; stagerc=$?
 if [ "$stagerc" -eq 0 ]; then
   out="$(box grant "$U4" --disk 11GiB 2>&1)"; rc=$?
-  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "still holding socket access"; then
+  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "still holding the access of an earlier grant"; then
     ok "(n) blocked narrowing fails LOUDLY, naming the retained access (rc=$rc)"
   else
     no "(n) blocked narrowing: rc=$rc — the loud contract is missing:"
     printf '%s\n' "$out" | tail -3 | sed 's/^/        /'
   fi
-  id -nG "$U4" | tr ' ' '\n' | grep -qx incus \
-    && ok "(n) the pre-existing membership was NOT stripped by the failed re-grant" \
-    || no "(n) the failed grant stripped a membership it did not add"
+  as_u "$U4" test -w "$sock" \
+    && ok "(n) the access from before was NOT stripped by the failed re-grant" \
+    || no "(n) the failed grant stripped an access it did not give"
   as_u "$U4" incus delete -f blocker >/dev/null 2>&1
   box grant "$U4" --disk 11GiB >/dev/null 2>&1 \
     && ok "(n) unblocked re-run converges" \
@@ -841,28 +849,18 @@ else
   no "(n) could not stage the private-bridge blocker — the blocked-narrowing contract went unmeasured:"
   printf '%s\n' "$stage" | tail -3 | sed 's/^/        /'
 fi
-aud "n. fail-closed injections: a fresh user gets no group; pre-existing member warned, not stripped; re-runs converge"
+aud "n. fail-closed injections: a fresh user gets no access; one with an earlier grant warned, not stripped; re-runs converge"
 
 phase "o. an incus-admin-ONLY member — #99's canonical user, on real Incus"
-# The case the shim suite structurally cannot reach: the fake 'incus' in
-# test/cli.sh ignores INCUS_SOCKET and file permissions, so a grant that could
-# never connect() still logged a clean run there. This is the same path over
-# the real daemon, where the socket is a real file with a real owning group.
-#
-# The blocker it exists to catch (#101 review): incus-user's socket is
-# /var/lib/incus/unix.socket.user, group 'incus', mode 0660. incus-admin opens
-# the ADMIN socket and not that one, so an incus-admin-only member without an
-# 'incus' membership takes EACCES on grant's pinned touch — swallowed by its
-# '|| true' — no project is created, and the grant dies blaming a perfectly
-# healthy incus-user. Every assertion below is dead under that implementation.
+# incus-admin opens the ADMIN socket and not incus-user's, so grant has to reach that one
+# for them, or no project is ever made (#101). The stubs of test/cli.sh cannot show it.
 U5=boxdrill5
 useradd -m -s /bin/bash "$U5" 2>/dev/null
 usermod -aG incus-admin "$U5"
-gpasswd -d "$U5" incus >/dev/null 2>&1 || true   # stage the ONLY, exactly
 uid5="$(id -u "$U5")"; p5="user-$uid5"
-id -nG "$U5" | tr ' ' '\n' | grep -qx incus \
-  && no "(o) $U5 is already in 'incus' — the admin-ONLY precondition is not staged, so this phase proves nothing" \
-  || ok "(o) $U5 staged in 'incus-admin' only (the precondition the blocker needed)"
+as_u "$U5" test -w "$sock" \
+  && no "(o) $U5 may open incus-user's socket already, so this phase proves nothing" \
+  || ok "(o) $U5 staged in 'incus-admin' only"
 
 out="$(box grant "$U5" --disk 5GiB 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ]; then
@@ -871,28 +869,21 @@ else
   no "(o) box grant FAILED for the admin-only member (rc=$rc) — #99 is still closed:"
   printf '%s\n' "$out" | tail -4 | sed 's/^/        /'
 fi
-id -nG "$U5" | tr ' ' '\n' | grep -qx incus \
-  && ok "(o) the grant put them in 'incus' — the group that owns unix.socket.user" \
-  || no "(o) still not in 'incus': the pinned touch cannot connect() to incus-user's socket"
 incus project show "$p5" >/dev/null 2>&1 \
   && ok "(o) $p5 exists — the lazy touch really reached incus-user AS them" \
   || no "(o) $p5 was never created — the touch never reached incus-user (the EACCES this phase is for)"
 
 # The socket, directly: the connect() that used to fail, measured as them.
-# Resolved by incus's own directory rule, not hardcoded.
-sockdir=/var/lib/incus; [ -e /run/incus/unix.socket ] && sockdir=/run/incus
-as_u "$U5" env INCUS_SOCKET="$sockdir/unix.socket.user" incus --project "$p5" profile show box-profile >/dev/null 2>&1 \
+as_u "$U5" env INCUS_SOCKET="$sock" incus --project "$p5" profile show box-profile >/dev/null 2>&1 \
   && ok "(o) they can open unix.socket.user and read $p5's box-profile profile" \
-  || no "(o) EACCES/unreachable on $sockdir/unix.socket.user — the #101 blocker is back"
+  || no "(o) EACCES/unreachable on $sock — the #101 blocker is back"
 acc5="$(incus project get "$p5" restricted.networks.access 2>/dev/null)"
 [ "$acc5" = boxnet ] \
   && ok "(o) $p5 is narrowed to boxnet like any other granted project" \
   || no "(o) $p5 restricted.networks.access = '$acc5' — the admin-only grant converged half a project"
 
 # Grant's own closing promise, measured: "gpasswd -d <user> incus-admin (no
-# re-grant needed; the project is ready)". True only because they were left in
-# 'incus' — under the old no-op this drop left them in NEITHER group, box_tier
-# 'none', and a ready project they could not open. So drop it and look.
+# re-grant needed; the project is ready)". So drop it and look.
 gpasswd -d "$U5" incus-admin >/dev/null 2>&1
 projects5="$(as_u "$U5" incus project list --format csv 2>/dev/null | cut -d, -f1)"
 if [ "$(printf '%s\n' "$projects5" | grep -c .)" = 1 ] && printf '%s' "$projects5" | grep -q "$p5"; then
@@ -900,7 +891,7 @@ if [ "$(printf '%s\n' "$projects5" | grep -c .)" = 1 ] && printf '%s' "$projects
 else
   no "(o) after dropping incus-admin they see: '$(printf '%s' "$projects5" | tr '\n' ' ')' — grant's no-re-grant promise is false"
 fi
-aud "o. incus-admin-only grant: in-'incus'=$(id -nG "$U5" 2>/dev/null | tr ' ' '\n' | grep -cx incus), project '$p5' access='$acc5', post-drop projects='$(printf '%s' "$projects5" | tr '\n' ' ')'"
+aud "o. incus-admin-only grant: project '$p5' access='$acc5', post-drop projects='$(printf '%s' "$projects5" | tr '\n' ' ')'"
 
 phase "q. a service grant — no home, managed disks, fenced like a person (#281)"
 # A real service account: --system, no home, no login shell. A person's grant
@@ -920,9 +911,6 @@ else
   no "(q) box grant --service FAILED (rc=$rc):"
   printf '%s\n' "$out" | tail -4 | sed 's/^/        /'
 fi
-printf '%s' "$out" | grep -q "NOW start (or restart) the service" \
-  && ok "(q) the grant states the grant-then-start contract" \
-  || no "(q) the grant never told the operator to start the service after it"
 [ "$(incus project get "$ps_" user.box.service 2>/dev/null)" = true ] \
   && ok "(q) $ps_ is marked user.box.service=true" \
   || no "(q) $ps_ carries no service marker"

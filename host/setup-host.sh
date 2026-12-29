@@ -13,13 +13,15 @@ here="$(dirname "$(dirname "$self")")"
 . "$here/host/record.sh"
 # shellcheck source=SCRIPTDIR/disk.sh
 . "$here/host/disk.sh"
+# shellcheck source=SCRIPTDIR/user-socket.sh
+. "$here/host/user-socket.sh"
 
 # The restricted tier has nothing to do on a host that an admin has set up. On one
 # that nobody has, sudo says whether this user may.
 groups=" $(id -nG) "
-if [ "$(id -u)" -ne 0 ] && [[ "$groups" == *" incus "* && "$groups" != *" incus-admin "* ]] \
+if [ "$(id -u)" -ne 0 ] && [ -w "$user_socket" ] && [[ "$groups" != *" incus-admin "* ]] \
    && ip link show boxnet >/dev/null 2>&1; then
-  echo "You are in the 'incus' group (restricted tier): you manage your own boxes," >&2
+  echo "You have a grant (restricted tier): you manage your own boxes," >&2
   echo "and an admin has set this host up already. Nothing for you to do here." >&2
   exit 0
 fi

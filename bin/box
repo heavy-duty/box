@@ -34,13 +34,12 @@ version() { echo "box $(box_version) ($root)"; }
 # (#284).
 BOX_STAMP_SCHEMA=1
 
-# Which tier is THIS PROCESS? Decided from live credentials (argless 'id -nG':
-# what the kernel will present when incus opens the socket), never from the
-# group database — the two disagree for exactly as long as a re-login is
-# pending, and that window is where every wrong answer lives.
-#   UID 0 / incus-admin  -> admin       (the full daemon socket)
-#   incus (only)         -> restricted  (incus-user: your own project, nothing else)
-#   neither              -> none        (no socket at all)
+# Which tier is THIS PROCESS? Decided from what the kernel will say when incus opens
+# the socket: this process's groups (argless 'id -nG'), never the group database, and
+# access to incus-user's socket, which 'box grant' gives by user (#354).
+#   UID 0 / incus-admin        -> admin       (the full daemon socket)
+#   may open incus-user's own  -> restricted  (your own project, nothing else)
+#   neither                    -> none        (no socket at all)
 # The pool a restricted caller's grant confines them to (#282): the
 # user.box.pool marker box grant --pool stamps on user-<uid>. Empty for an
 # admin, an unpooled grant, or a project the caller cannot read.
@@ -82,8 +81,7 @@ box_tier() {
   local groups; groups="$(id -nG 2>/dev/null)"
   case " $groups " in
     *" incus-admin "*) printf 'admin\n' ;;
-    *" incus "*)       printf 'restricted\n' ;;
-    *)                 printf 'none\n' ;;
+    *) if [ -w "${BOX_USER_SOCKET:-/var/lib/incus/unix.socket.user}" ]; then printf 'restricted\n'; else printf 'none\n'; fi ;;
   esac
 }
 
@@ -1198,16 +1196,13 @@ What it converges, idempotently (safe to re-run, and re-run after upgrades):
   · allows snapshots and backups (incus-user blocks both; the clone workflow
     rides snapshots, 'box export' rides backups — #70)
   · installs the box-profile profile into their project
-  · puts the user in the 'incus' group (not incus-admin — that is the point),
-    last: a grant that ends before that gives no access, and the same command
-    finishes it
+  · lets the user open incus-user's socket, last: a grant that ends before that
+    gives no access, and the same command finishes it. It counts at once, without
+    a new login, and only for this user: the group 'incus' opens nothing on a host
+    with box (#354)
 
-An incus-admin member is provisioned too, not refused (#99): they are added
-to 'incus' like anyone else — not a new privilege, since incus-admin already
-opens the daemon, but the key to a FILE, because incus-user's socket is group
-'incus' mode 0660. Everything
-else converges, so they finally have a project of their own. What it is not
-is a confinement:
+An incus-admin member is provisioned too, not refused (#99), so they have a
+project of their own. What it is not is a confinement:
 incus-admin wins at the socket, so the restrictions are a default placement
 they can step outside at will, and their own client keeps resolving to the
 admin socket (and the default project) until incus-admin is taken away. The
@@ -1225,9 +1220,7 @@ CI runner manager, say), fenced to its own project like any person (#281):
   · the project is marked user.box.service=true
   · refused for an incus-admin member: nothing could fence it
 A service reaches its project through incus-user's socket (unix.socket.user)
-with project=user-<uid>. Grant FIRST, then start the service: a service reads
-its groups once, at start, and one that touches incus-user before the grant
-creates an unhardened project.
+with project=user-<uid>. Before the grant that socket refuses it.
 
 --disk SIZE is all the disk that the user can have, in boxes, extra disks,
 snapshots and images together. It counts in full from now on, so it is refused
@@ -1268,24 +1261,17 @@ installed globally (/usr/bin/box).
 EOF
 ;;
     revoke) cat <<'EOF'
-Take the restricted tier back from a user. Without --purge, this removes
-them from the 'incus' group: their project and boxes stay (still running!)
-and 'box grant' restores access untouched. Group membership is read at
-LOGIN, so a session they already hold keeps the socket until it ends —
-revoke says so and names the loginctl command when it happens. With
---purge, their sessions are terminated first (a stale session could quietly
-recreate the project, unhardened, afterwards — measured, not theoretical),
-then their boxes, images, project, private bridge and trust-store
-certificate are removed — irreversible, so it asks first; --yes or BOX_YES=1
-skips the question.
+Take the restricted tier back from a user. Without --purge, this closes
+incus-user's socket to them: their project and boxes stay (still running!)
+and 'box grant' restores access untouched. It counts at once, also in sessions
+that they hold (#354). Only a 'box shell' or 'box exec' that is open goes on
+until it ends: revoke names the loginctl command. With --purge, their boxes,
+images, project, private bridge and trust-store certificate are removed too —
+irreversible, so it asks first; --yes or BOX_YES=1 skips the question.
 
-On an incus-admin member a bare revoke takes back the 'incus' membership that
-grant added — reported as 'partial:', because it ends no access: incus-admin
-still opens every project on this host. (One who was never granted is a named
-no-op instead.) Mind what that leaves behind: with 'incus' gone, a later
-'gpasswd -d <user> incus-admin' drops them into NEITHER group and their ready
-project becomes unreachable — grant's "no re-grant needed" holds only while
-they still hold 'incus'. --purge unmakes the provisioning the same way. Only
+On an incus-admin member a bare revoke takes back what grant gave — reported
+as 'partial:', because it ends no access: incus-admin still opens every project
+on this host. (One who was never granted is a named no-op instead.) Only
 'gpasswd -d <user> incus-admin' ends their access, and revoke says so.
 
 A SERVICE grant (#281) is revoked so its daemon can drain (#285): revoke
@@ -1297,7 +1283,7 @@ pool (#282) is kept unless --purge-pool is given, which is refused before
 anything is deleted while anything outside the project uses the pool.
 
   box revoke dev1            # take the tier; their boxes keep running
-  box revoke dev1 --purge    # ...or end their sessions and delete everything
+  box revoke dev1 --purge    # ...or delete everything they had too
   box revoke gig --purge --purge-pool   # a stopped service, its pool too
 EOF
 ;;

@@ -296,11 +296,19 @@ they read once more who has the card. An interruption is put right by the next `
 
 The daemon socket is binary — `incus-admin` holds everything on the machine —
 so a shared host needs a second tier, and Incus ships one: **incus-user**
-confines an `incus`-group member to an auto-created project `user-<uid>`,
+confines each user of its socket to an auto-created project `user-<uid>`,
 behind a restricted certificate that cannot name any other project. The tier
-is decided once, from the process's live credentials (`box_tier()`: UID 0 or
-`incus-admin` → admin; `incus` alone → restricted; neither → none), and every
-tier-aware verb reads that one function.
+is decided once, from what the process may do (`box_tier()`: UID 0 or
+`incus-admin` → admin; may open incus-user's socket → restricted; neither → none),
+and every tier-aware verb reads that one function.
+
+**The socket goes by user, not by group** (#354). Incus gives it to the group `incus`,
+and a group cannot be taken back: a file of the user's with the setgid bit has it for
+ever, and any other user can run that file. So a drop-in of `incus-user.socket` takes the
+group's access away, and sets an ACL from `/etc/box/users.acl`, one line for each granted
+user, whenever systemd makes the socket. Without the list nobody gets in. incus-user
+itself goes by the uid of its caller and asks for no group. The same trick works with
+`incus-admin`, but whoever is or was in it is root's equal anyway.
 
 What incus-user does *not* do is honor box's contract (#74):
 
@@ -312,9 +320,8 @@ What incus-user does *not* do is honor box's contract (#74):
 - the `box-profile` profile lives in the default project, invisible to theirs.
 
 So the tier is an **admin-run convergence** (`box grant <user>`), not a
-group membership: put them in `incus`, touch incus-user once as them (the
-project is created lazily; nothing exists to converge until it does), then
-rewire the project — network access narrowed to `boxnet` **and only
+group membership: touch incus-user once as them (the project is created lazily;
+nothing exists to converge until it does), then rewire the project — network access narrowed to `boxnet` **and only
 `boxnet`**, snapshots allowed, graphics cards blocked, the shipped profile installed. Narrowing is
 the load-bearing decision: granting `boxnet,incusbr-<uid>` (the obvious fix)
 would leave an unhardened NAT bridge one `--network` flag away from any box
@@ -340,17 +347,17 @@ tables) — losing only the redundant per-NIC L2 layer.** Scoped, and measured:
 probes egress, RFC1918, both sibling directions and name enumeration from
 inside it. Defense in depth, every layer measured (criteria a–n).
 
-`box revoke` is two strengths: bare, it removes the group — their boxes keep
-*running* (revoking a person does not kill their workloads), `grant` restores
-everything, and because supplementary groups are read at login, revoke warns
-when live sessions keep the socket until they end (and names the `loginctl`
-command). `--purge` terminates those sessions *first* — a stale-group process
-could otherwise touch incus-user after the purge and lazily recreate the
-project with stock, unhardened defaults, undoing the grant's whole point —
-then deletes their world (boxes, images, project, private bridge, trust-store
-certificate) and asserts the absence afterwards. `grant` adds the
-group last for the same reason (#350): a run that ends anywhere before, by `kill -9`
-or a power cut too, leaves no user holding an un-narrowed socket.
+`box revoke` is two strengths: bare, it closes the socket to them — their boxes keep
+*running* (revoking a person does not kill their workloads), and `grant` restores
+everything. A connection that is open already goes past the socket, so revoke takes
+the project out of their certificate too; only a command that runs in a box goes on
+until it ends. `--purge` then deletes their world (boxes, images, project, private
+bridge, trust-store certificate) and asserts the absence afterwards. It has no need to
+end their processes: none can touch incus-user again, which would make the project anew
+with stock, unhardened defaults. `grant` opens the socket last for the same reason
+(#350): a run that ends anywhere before, by `kill -9` or a power cut too, leaves no user
+holding an un-narrowed one. Its own first contact runs as the user, with
+`CAP_DAC_OVERRIDE` to get past the socket's mode, and a home of root's.
 
 ## box is a Debian package (#332)
 

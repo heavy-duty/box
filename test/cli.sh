@@ -510,6 +510,8 @@ rm -rf "$IR"
 # A shim `id` on PATH: a canned uid and group output.
 # ---------------------------------------------------------------------------
 SHIMDIR="$(mktemp -d)"
+# incus-user's socket, for those who may open it (#354). By default nobody may.
+export BOX_USER_SOCKET=/nonexistent/socket; OPEN="$SHIMDIR/open"; : > "$OPEN"
 cat > "$SHIMDIR/id" <<'SHIM'
 #!/usr/bin/env bash
 # Fake `id`: -u prints $FAKE_UID, -nG prints $FAKE_GROUPS.
@@ -1948,9 +1950,10 @@ tier() { # tier <uid> <groups...>
 }
 check "box_tier: uid 0 → admin"                    0 "admin"      tier 0
 check "box_tier: incus-admin → admin"              0 "admin"      tier 1000 "users incus-admin"
-check "box_tier: incus only → restricted"          0 "restricted" tier 1000 "users incus"
-check "box_tier: both groups → admin (membership wins at the socket)" \
-                                                    0 "admin"      tier 1000 "users incus incus-admin"
+BOX_USER_SOCKET="$OPEN" check "box_tier: may open incus-user's socket → restricted (#354)" 0 "restricted" tier 1000 "users"
+check "box_tier: the group 'incus' alone → none (#354)" 0 "none"  tier 1000 "users incus"
+BOX_USER_SOCKET="$OPEN" check "box_tier: a granted admin → admin (membership wins at the socket)" \
+                                                    0 "admin"      tier 1000 "users incus-admin"
 check "box_tier: neither → none"                   0 "none"       tier 1000 "users dialout"
 # More than a pipe holds: the reader stopped at the match and the answer was lost.
 check "box_tier: incus-admin among thousands of groups → admin" 0 "admin" tier 1000 "incus-admin $(seq -s ' ' 20000)"
@@ -1996,10 +1999,10 @@ check "as_root: ...with a umask that others can read (#331)" 0 "0022" as_root_is
 # so would be a first run that does nothing and succeeds (#63).
 # shellcheck disable=SC2016  # expands in the child shell or stub
 printf '#!/bin/sh\n[ -z "${NOLINK:-}" ]\n' > "$AR/ip"; chmod +x "$AR/ip"
-check "setup-host: a restricted user has nothing to do (#74)" 0 "Nothing for you to do here" as_user setup-host.sh FAKE_GROUPS="users incus" --
+check "setup-host: a restricted user has nothing to do (#74)" 0 "Nothing for you to do here" as_user setup-host.sh BOX_USER_SOCKET="$OPEN" --
 check "setup-host: ...but on a host that is not set up yet, sudo decides (#63, #331)" 1 "a password is required" \
-  as_user setup-host.sh FAKE_GROUPS="users incus" NOLINK=1 REFUSES=1 --
-check "setup-host: ...as for an admin who was granted, too (#331)" 0 "sudo [-H]" as_user setup-host.sh FAKE_GROUPS="users incus incus-admin" --
+  as_user setup-host.sh BOX_USER_SOCKET="$OPEN" NOLINK=1 REFUSES=1 --
+check "setup-host: ...as for an admin who was granted, too (#331)" 0 "sudo [-H]" as_user setup-host.sh BOX_USER_SOCKET="$OPEN" FAKE_GROUPS="users incus-admin" --
 rm -rf "$AR"
 
 # The tier scripts parse and refuse bad usage without a daemon — drive them.
@@ -2009,7 +2012,7 @@ check "grant: --service alone is a usage error"  2 "usage: box grant [--service 
 check "grant: two users is a usage error"        2 "usage: box grant"  bash "$ROOT/host/grant-user.sh" a b
 check "help grant documents --service (#281)"    0 "box grant --service gig" "$BOX" help grant
 check "help grant: a service gets managed disks only" 0 "restricted.devices.disk=managed" "$BOX" help grant
-check "help grant: grant first, then start the service" 0 "Grant FIRST, then start the service" "$BOX" help grant
+check "help grant: before the grant a service is refused (#354)" 0 "Before the grant that socket refuses it" "$BOX" help grant
 check "revoke: no argument is a usage error"     2 "usage: box revoke" bash "$ROOT/host/revoke-user.sh"
 check "revoke: two users is a usage error"       2 "usage: box revoke" bash "$ROOT/host/revoke-user.sh" a b
 check "box grant with no user exits 2 (via the CLI table)"  2 "usage: box grant"  "$BOX" grant
@@ -2024,8 +2027,8 @@ check "help revoke names --purge"             0 "purge"  "$BOX" help revoke
 # superseded design — these pins are why that cannot happen silently again.
 # Both directions: the current sentence must be present, and the superseded
 # one must be gone.
-check "help grant: the admin member's group step is a real add, not a no-op" \
-  0 "like anyone else" "$BOX" help grant
+check "help grant: an admin member is provisioned too, not refused" \
+  0 "is provisioned too, not refused" "$BOX" help grant
 check "help revoke: a bare revoke of a granted admin member is 'partial:'" \
   0 "partial:" "$BOX" help revoke
 check "help grant no longer calls the admin group step a no-op" 0 "" \
@@ -2079,16 +2082,16 @@ check "grant: the old swallowing touch is gone" 1 "" \
   grep -qF 'incus project list >/dev/null 2>&1 || true' "$ROOT/host/grant-user.sh"
 check "grant: the throwaway home is removed on every exit" 0 "" \
   grep -qF "trap 'trap \"\" INT; cleanup_home; cleanup_share_tmp; failed' EXIT" "$ROOT/host/grant-user.sh"
-check "grant: the throwaway home lives under /tmp, never root's TMPDIR" 0 "" \
-  grep -qF 'mktemp -d /tmp/box-grant.XXXXXX' "$ROOT/host/grant-user.sh"
+# What gets past file modes writes there, so a link of the user's must have no way in (#354).
+check "grant: ...and stays root's" 1 "" grep chown "$ROOT/host/grant-user.sh"
 
 # --- grant, driven (#282, #283): a stubbed host --------------------------------
-# A fake root host: id/getent/usermod/runuser/systemctl/pgrep/chown/timeout and
+# A fake root host: id/getent/setfacl/systemctl/timeout and
 # an incus whose storage and project config live in files under $GS/state. Every
 # mutating call lands in $GS/log, so the pool and caps logic is asserted on what
 # it DID, not on what the file says.
 GS="$(mktemp -d)"; mkdir -p "$GS/bin" "$GS/state" "$GS/dir"; : >"$GS/dir/unix.socket.user"
-export INCUS_DIR="$GS/dir"
+export BOX_USER_SOCKET="$GS/dir/unix.socket.user" BOX_USER_LIST="$GS/dir/users.acl"
 gs_stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$GS/bin/$1"; chmod +x "$GS/bin/$1"; }
 # The stubs are single-quoted scripts: their $-expressions expand when they RUN.
 # shellcheck disable=SC2016
@@ -2097,16 +2100,14 @@ gs_stub id 'case "$*" in
   "-u") echo 0 ;; "-u svc"|"-g svc") echo 1500 ;; "-nG svc") cat "$GS/state/groups" 2>/dev/null || echo svc ;;
   *) echo "fake id: $*" >&2; exit 2 ;; esac'
 gs_stub getent '[ "$2" = svc ]'
-gs_stub usermod 'echo "usermod $*" >>"$GS/log"; echo "svc incus" >"$GS/state/groups"'
+gs_stub setfacl 'echo "setfacl $*" >>"$GS/log"'
 gs_stub systemctl 'exit 0'
-gs_stub pgrep 'exit 1'
-gs_stub chown 'exit 0'
 gs_stub timeout 'while [[ "$1" = -* || "$1" =~ ^[0-9]+$ ]]; do shift; done; exec "$@"'
 gs_stub sleep 'echo "sleep $*" >>"$GS/log"'
 gs_stub setpriv 'echo "setpriv $*" >>"$GS/log"; while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 gs_stub incus '[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 st="$GS/state"; log() { echo "incus $*" >>"$GS/log"; }
-if [ "$1" = query ]; then
+if [ "$1" = query ] && [ "$2" != -X ]; then
   DISK_POOLS="${GS_POOLS:-default=1000}"; for f in "$st"/pool-*.size; do [ ! -e "$f" ] || { n="${f##*/pool-}"; DISK_POOLS+=" ${n%.size}=$(tr -dc 0-9 <"$f")"; }; done
   DISK_GRANTS="user-1500=$(sed "s/GiB//" "$st/proj.limits.disk" 2>/dev/null)"; DISK_BOXES="${DISK_BOXES-}"
   [ "$*" != "${GS_NOREAD:-}" ] || exit 1
@@ -2118,6 +2119,8 @@ may() { local a; a="$(cat "$st/proj.restricted.storage-pools.access" 2>/dev/null
 case "$*" in
   "network show boxnet") exit 0 ;;
   "project list") exit 0 ;;
+  "config trust list --format csv --columns nf") echo "other,ff00"; echo "incus-user-1500,ab12" ;;
+  "query -X PATCH "*) log "$*" ;;
   "project show default") printf "config:\n  limits.disk.pool.gone: \"5\"\nname: default\n" ;;
   "project edit default") [ -z "${GS_NOWALL:-}" ] || { echo "Error: work has no size" >&2; exit 1; }; cat >"$GS/default" ;;
   "project show user-1500") echo "config:"; for f in "$st"/proj.*; do [ ! -e "$f" ] || echo "  ${f##*/proj.}: \"$(cat "$f")\""; done; echo "name: user-1500" ;;
@@ -2159,10 +2162,10 @@ esac'
 }
 cp "$DISK_DF" "$GS/bin/df"
 # With a limit for disk from an earlier grant: the first one has to say it (#340).
-gs_reset() { rm -rf "$GS/state" "$GS/log"; mkdir -p "$GS/state"; : >"$GS/log"; echo 300GiB >"$GS/state/proj.limits.disk"; }
+gs_reset() { rm -rf "$GS/state" "$GS/log" "$BOX_USER_LIST"; mkdir -p "$GS/state"; : >"$GS/log"; echo 300GiB >"$GS/state/proj.limits.disk"; }
 gs_grant() { env PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" "$@"; }
 gs_log() { cat "$GS/log"; }
-# The group comes last (#350): what ends a grant before, a kill -9 too, leaves the user
+# The access comes last (#350): what ends a grant before, a kill -9 too, leaves the user
 # with no access. Cut at an early call of incus, one in the middle, and the last.
 mkdir "$GS/int"
 # shellcheck disable=SC2016  # expands in the stub
@@ -2170,20 +2173,27 @@ printf '#!/bin/bash\nn=$(($(cat "$GS/calls" 2>/dev/null || echo 0) + 1)); echo "
 chmod +x "$GS/int/incus"
 gs_cut() { rm -f "$GS/calls"; env --default-signal=INT setsid -w env PATH="$GS/int:$GS/bin:$PATH" GS="$GS" GS_SIG="$1" GS_CUT="$2" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 200GiB svc; }
 gs_reset
-check "grant: ^C half way says that it gave no access (#312, #350)" 130 "svc was not put in 'incus'" gs_cut INT 12
+check "grant: ^C half way says that it gave no access (#312, #350)" 130 "this gave svc no access" gs_cut INT 12
 gs_reset; gs_cut INT 0 >/dev/null 2>&1; gs_calls="$(cat "$GS/calls")"
-gs_killed() {   # the user is not in the group, and the same command finishes it
+gs_killed() {   # the socket is closed to the user, and the same command finishes it
   local n; [ "$gs_calls" -gt 30 ] || return 1
   for n in 5 "$((gs_calls / 2))" "$gs_calls"; do
     gs_reset; gs_cut KILL "$n" >/dev/null 2>&1
-    ! grep usermod "$GS/log" || { echo "call $n"; return 1; }
+    ! grep -h . "$BOX_USER_LIST" 2>/dev/null || { echo "call $n"; return 1; }
   done
-  gs_grant --service --pool gig --pool-size 200GiB svc && grep -x "usermod -aG incus svc" "$GS/log"
+  gs_grant --service --pool gig --pool-size 200GiB svc && cat "$BOX_USER_LIST"
 }
-check "grant: a kill leaves the user out of the group (#350)" 0 "usermod -aG incus svc" gs_killed
+check "grant: a kill leaves the socket closed to the user (#350)" 0 "u:1500:rw" gs_killed
 gs_reset; gs_grant --service svc >/dev/null 2>&1
-check "grant: the group is the last thing that changes (#350)" 0 "usermod -aG incus svc" tail -n 1 "$GS/log"
-check "grant: ...so the first contact has it in its own process only (#350)" 0 "setpriv --reuid=1500 --regid=1500 --groups=incus -- env" gs_log
+check "grant: the socket opens as the last thing, to the users of the list alone (#350, #354)" 0 "setfacl -b -m g::- -M $BOX_USER_LIST $BOX_USER_SOCKET" tail -n 1 "$GS/log"
+check "grant: ...so only the first contact gets past its mode, in no group (#350, #354)" 0 "setpriv --reuid=1500 --regid=1500 --clear-groups --inh-caps=+dac_override --ambient-caps=+dac_override -- env" gs_log
+check "grant: gives their certificate back what a revoke took (#354)" 0 "" grep -qxF 'incus query -X PATCH /1.0/certificates/ab12 -d {"projects": ["user-1500"]}' "$GS/log"
+gs_reset; printf 'u:15:rw\nu:1500:rw\nu:15001:rw\n' >"$BOX_USER_LIST"; gs_grant --service svc >/dev/null 2>&1
+check "grant: again changes nothing for others, and nothing twice (#354)" 0 "u:15:rw,u:15001:rw,u:1500:rw" paste -sd, "$BOX_USER_LIST"
+gs_stub setfacl 'exit 1'
+check "grant: a socket that does not open is no grant (#354)" 1 "did not open for svc" gs_grant --service svc
+# shellcheck disable=SC2016  # expands in the child shell or stub
+gs_stub setfacl 'echo "setfacl $*" >>"$GS/log"'
 
 # The scripts that change or delete act on this host's Incus, also where the client
 # has another default remote (#312). The stubs write what they are asked with.
@@ -2316,7 +2326,7 @@ check "grant --share: the sudoers rule allows box only, as the service, for the 
 # shellcheck disable=SC2016  # the $-strings expand in the stub
 gs_stub visudo 'echo "$PATH:" >"$GS/path"'
 env BOX_SHARE_BIN="$GS/box" BOX_SHARE_DIR="$GS/shares" BOX_SUDOERS_D="$GS/sudoers.d" PATH="$GS/bin:$NOSUDO" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --share staging svc >/dev/null 2>&1
-check "grant: finds usermod and visudo from a PATH without sbin (#312)" 0 "" grep -q ':/usr/sbin:' "$GS/path"
+check "grant: finds visudo from a PATH without sbin (#312)" 0 "" grep -q ':/usr/sbin:' "$GS/path"
 # shellcheck disable=SC2016  # the $-strings expand in the child shell or stub, by design
 gs_stub visudo '[ -z "${GS_VISUDO_FAIL:-}" ] || exit 1; grep -q "^%[a-z_][a-z0-9_-]* ALL=([a-z_][a-z0-9_-]*) NOPASSWD: /" "$2"'
 check "grant --share: the rule is 0440" 0 "440" stat -c %a "$GS/sudoers.d/box-share-svc"
@@ -2486,17 +2496,16 @@ check "help grant documents --pool and the caps" 0 "--pool NAME --pool-size SIZE
 rm -rf "$GS"
 
 # --- revoke of a SERVICE grant, driven (#285) --------------------------------
-RS="$(mktemp -d)"; mkdir -p "$RS/bin" "$RS/state"
+RS="$(mktemp -d)"; mkdir -p "$RS/bin" "$RS/state"; : >"$RS/socket"
+export BOX_USER_SOCKET="$RS/socket" BOX_USER_LIST="$RS/users.acl"
 rs_stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$RS/bin/$1"; chmod +x "$RS/bin/$1"; }
 # shellcheck disable=SC2016  # stub bodies expand when they run
 {
-rs_stub id 'case "$*" in "-u") echo 0 ;; "-u svc") echo 1500 ;; "-nG svc") echo "svc incus" ;; *) exit 2 ;; esac'
+rs_stub id 'case "$*" in "-u") echo 0 ;; "-u svc") echo 1500 ;; "-nG svc") echo svc ;; *) exit 2 ;; esac'
 rs_stub getent '[ "$2" = svc ]'
-rs_stub gpasswd 'echo "gpasswd $*" >>"$RS/log"'
+rs_stub setfacl 'echo "closed" >>"$RS/log"'
 rs_stub pgrep '[ -e "$RS/state/alive" ]'
-rs_stub systemctl 'echo "systemctl $*" >>"$RS/log"; [ "$1" != stop ] || [ ! -e "$RS/state/deaf" ] || { rm "$RS/state/deaf"; exit 124; }'
-rs_stub pkill 'echo "pkill $*" >>"$RS/log"; [ ! -e "$RS/state/alive" ] || [ -e "$RS/state/stays" ] || rm "$RS/state/alive"'
-rs_stub pidwait 'echo "pidwait $*" >>"$RS/log"; exit 1'
+rs_stub systemctl 'echo "systemctl $*" >>"$RS/log"'
 rs_stub ps 'cat "$RS/state/units" 2>/dev/null; exit 0'
 rs_stub incus '[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 st="$RS/state"; log() { echo "incus $*" >>"$RS/log"; }
@@ -2522,15 +2531,17 @@ case "$*" in
   "storage volume delete "*) log "--project $p $*" ;;
   "query --wait -X DELETE /1.0/projects/user-1500?force=1") log "$*"; : >"$st/project-gone" ;;
   "network delete "*) exit 1 ;;
-  "config trust list --format csv --columns nf") : ;;
+  "config trust list --format csv --columns nf") [ ! -e "$st/cert" ] || printf "other,ff00\nincus-user-1500,ab12\n" ;;
+  "query -X PATCH "*) log "$*" ;;
   *) echo "STUB: unexpected incus ${p:+--project $p }$*" >&2; exit 3 ;;
 esac'
 }
 # shellcheck disable=SC2016  # expands in the child shell or stub
-rs_stub timeout 'case "$3" in pidwait|systemctl) shift 2; exec "$@" ;; esac; shift 4; exec /usr/bin/timeout 1 "$@"'   # a hang ends soon here
-rs_reset() { rm -rf "$RS/state" "$RS/log"; mkdir -p "$RS/state"; : >"$RS/log"; echo true >"$RS/state/service"; echo gig >"$RS/state/pool"; echo svc >"$RS/state/pool-owner"; }
+rs_stub timeout 'shift 4; exec /usr/bin/timeout 1 "$@"'   # a hang ends soon here
+rs_reset() { rm -rf "$RS/state" "$RS/log"; mkdir -p "$RS/state"; : >"$RS/log"; echo true >"$RS/state/service"; echo gig >"$RS/state/pool"; echo svc >"$RS/state/pool-owner"; printf 'u:15:rw\nu:1500:rw\n' >"$BOX_USER_LIST"; }
 rs_revoke() { env PATH="$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" "$@"; }
 rs_log() { cat "$RS/log"; }
+only_15() { [ "$(cat "$BOX_USER_LIST")" = u:15:rw ]; }
 
 # ^C (#312): a signal to the whole group, as a terminal sends it, during a call
 # that takes it for itself and exits 1, as Incus's client does for some. The
@@ -2575,7 +2586,7 @@ rs_reset
 check "revoke --purge: names what goes, and keeps the pool" 0 "deleting user-1500 and all that is in it, with the boxes r1" rs_revoke svc --purge
 # One by one a delete stops at what a granted user can make: a box with delete
 # protection, a bucket, a volume 'a,b', one that the default profile has (#332).
-check "revoke --purge: Incus deletes the project with all in it, whatever its user made (#332)" 0 "gpasswd -d svc incus,incus query --wait -X DELETE /1.0/projects/user-1500?force=1" \
+check "revoke --purge: Incus deletes the project with all in it, whatever its user made (#332)" 0 "closed,incus query --wait -X DELETE /1.0/projects/user-1500?force=1" \
   paste -sd, "$RS/log"
 check "revoke --purge: the pool survives a plain purge" 1 "" grep -q "storage delete gig" "$RS/log"
 rs_reset
@@ -2616,7 +2627,8 @@ for k in down hang; do
   check "revoke --purge: an Incus that does not answer ends it: $k (#312)" 1 "Nothing was purged" rs_revoke svc --purge
   check "revoke --purge: ...before anything is changed: $k (#312)" 1 "" grep . "$RS/log"
   check "revoke: ...without --purge the access still ends: $k (#312)" 0 "revoked: svc no longer has" rs_revoke svc
-  check "revoke: ...really: $k (#312)" 0 "gpasswd -d svc incus" rs_log
+  check "revoke: ...really, and nobody else's: $k (#312, #354)" 0 "" only_15
+  check "revoke: ...at the socket: $k (#354)" 0 "closed" rs_log
   check "revoke: ...and what was not looked at is said: $k (#312)" 0 "did not look whether svc is a service" rs_revoke svc
 done
 rs_dies() { rs_reset; echo "$1" >"$RS/state/dies"; rs_revoke svc --purge --purge-pool; }
@@ -2637,23 +2649,15 @@ rs_reset; mkdir -p "$RS/sudoers.d" "$RS/shares"; echo rule >"$RS/sudoers.d/box-s
 check "revoke: a shared tenant's sudoers rule and record go with the revoke (#287)" 0 "share: removed" \
   env BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc
 check "revoke: ...the rule file is gone" 1 "" test -e "$RS/sudoers.d/box-share-svc"
-# A purge that stops at processes it cannot end has taken the rule that lets
-# members start them (#318).
-rs_reset; : >"$RS/state/service"; : >"$RS/state/pool"; echo rule >"$RS/sudoers.d/box-share-svc"; echo staging >"$RS/shares/svc"
-: >"$RS/state/alive"; : >"$RS/state/stays"
-check "revoke --purge: refuses under processes that stay (#318)" 1 "refusing to purge under them" \
-  env BOX_YES=1 BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc --purge
-check "revoke --purge: ...with the share rule gone already (#318)" 1 "" test -e "$RS/sudoers.d/box-share-svc"
-rm -f "$RS/sudoers.d/box-share-svc"
-rs_reset; : >"$RS/state/alive"
-check "revoke --purge: ends the user's processes and waits for that (#331)" 0 "everything the tier created is gone" rs_revoke svc --purge --purge-pool
+rs_reset; : >"$RS/state/cert"; : >"$RS/state/alive"
+check "revoke: a command that runs in a box is said to go on (#354)" 0 "goes on until it ends" rs_revoke svc
+check "revoke: the socket is closed to them, and to nobody else (#354)" 0 "" only_15
+check "revoke: ...and their certificate opens nothing for a connection from before (#354)" 0 'closed,incus query -X PATCH /1.0/certificates/ab12 -d {"projects": []}' paste -sd, "$RS/log"
+rs_stub setfacl 'exit 1'; rs_reset
+check "revoke: a socket that does not close is no revoke (#354)" 1 "did not close for svc" rs_revoke svc --purge
+check "revoke: ...and nothing is deleted (#354)" 1 "" grep . "$RS/log"
 # shellcheck disable=SC2016  # expands in the child shell or stub
-check "revoke --purge: ...logins and their manager first, then what is left, without a TERM (#331)" 0 \
-  "gpasswd -d svc incus,systemctl stop user-1500.slice,pkill -KILL -u svc,pidwait -u svc" bash -c 'head -n 4 "$1" | paste -sd,' _ "$RS/log"
-rs_reset; : >"$RS/state/alive"; : >"$RS/state/deaf"; rs_revoke svc --purge >/dev/null 2>&1
-# shellcheck disable=SC2016  # expands in the child shell or stub
-check "revoke --purge: ...and a login that ignores the TERM gets a KILL, not systemd's 90 seconds (#331)" 0 \
-  "systemctl stop user-1500.slice,systemctl kill -s KILL user-1500.slice,systemctl stop user-1500.slice,pkill" bash -c 'sed -n 2,5p "$1" | paste -sd,' _ "$RS/log"
+rs_stub setfacl 'echo "closed" >>"$RS/log"'
 rs_reset; mkdir "$RS/sudoers.d/box-share-svc"; echo staging >"$RS/shares/svc"   # a rule that rm refuses
 check "revoke: a share rule that cannot be removed fails the revoke (#318)" 1 "" \
   env BOX_SUDOERS_D="$RS/sudoers.d" BOX_SHARE_DIR="$RS/shares" PATH="$RS/bin:$PATH" RS="$RS" bash "$ROOT/host/revoke-user.sh" svc
@@ -2663,25 +2667,12 @@ check "revoke: --force on a person's grant is refused" 2 "for service grants" rs
 printf 'something.service\n' >"$RS/state/units"
 check "revoke: a person's grant ignores running units (unchanged)" 0 "revoked: svc no longer has the restricted tier" rs_revoke svc
 rm -rf "$RS"
-check "revoke: group removal is the lockout" 0 "" \
-  grep -qF 'gpasswd -d' "$ROOT/host/revoke-user.sh"
-# Group membership is read at login: purge must terminate live sessions (a
-# stale-group process could recreate the project unhardened AFTER the purge),
-# and a bare revoke must say the socket survives in held sessions.
+export BOX_USER_SOCKET=/nonexistent/socket; unset BOX_USER_LIST
 check "revoke --purge: restarts incus-user after removing a uid's state (it caches it; rehearsal finding)" 0 "" \
   grep -qF 'systemctl stop incus-user.service' "$ROOT/host/revoke-user.sh"
 check "revoke --purge: ...the service, never the socket" 1 "" grep -qF 'stop incus-user.socket' "$ROOT/host/revoke-user.sh"
-# shellcheck disable=SC2016  # a literal in the target file
-check "revoke: purge terminates live sessions first" 0 "" \
-  grep -qF 'systemctl stop "user-$uid.slice"' "$ROOT/host/revoke-user.sh"
-check "revoke: purge refuses under unkillable sessions" 0 "" \
-  grep -qF 'refusing to purge under them' "$ROOT/host/revoke-user.sh"
-check "revoke: bare revoke warns about held sessions" 0 "" \
-  grep -qF 'live sessions' "$ROOT/host/revoke-user.sh"
 check "revoke: the purge asserts the certificate's absence too" 0 "" \
   bash -c 'awk "/Assert absence/,0" "'"$ROOT"'/host/revoke-user.sh" | grep -q "config trust list"'
-check "grant: a failed re-grant warns the pre-existing member is untouched" 0 "" \
-  grep -qF 'still holding socket access' "$ROOT/host/grant-user.sh"
 # The scoped guarantee (raw --network boxnet) is measured, not prose:
 check "rehearsal: measures the raw boxnet attach (criterion m)" 0 "" \
   grep -qF -- '--network boxnet' "$ROOT/drill/multiuser.sh"
@@ -2689,21 +2680,21 @@ check "rehearsal: measures the raw boxnet attach (criterion m)" 0 "" \
 check "rehearsal: injects grant failures (criterion n)" 0 "" \
   grep -qF 'grant-user.sh" "$U3"' "$ROOT/drill/multiuser.sh"
 # Criterion o is the real-Incus half of #101: the shim cannot model an EACCES
-# on the user socket, so the admin-only grant is measured where the socket has
-# a real owning group. Pinned so it cannot quietly leave the rehearsal.
+# on the user socket, so the admin-only grant is measured where the socket is
+# a real one. Pinned so it cannot quietly leave the rehearsal.
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "rehearsal: grants an incus-admin-ONLY member on real Incus (criterion o)" 0 "" \
   grep -qF 'usermod -aG incus-admin "$U5"' "$ROOT/drill/multiuser.sh"
 # shellcheck disable=SC2016  # ditto
 check "rehearsal: ...and opens the user socket as them, not just the daemon" 0 "" \
-  grep -qF 'INCUS_SOCKET="$sockdir/unix.socket.user"' "$ROOT/drill/multiuser.sh"
+  grep -qF 'INCUS_SOCKET="$sock"' "$ROOT/drill/multiuser.sh"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "revoke: purge removes the trust-store certificate" 0 "" \
   grep -qF 'config trust remove' "$ROOT/host/revoke-user.sh"
 
 # ---------------------------------------------------------------------------
 # #99: an incus-admin member is PROVISIONED, not refused. The distinction the
-# old refusal missed is permission (the 'incus' group — theirs already, and
+# old refusal missed is permission (theirs already, and
 # stronger) versus provisioning (the user-<uid> project, the boxnet narrowing,
 # snapshots, backups, the box-profile profile — theirs not at all). Grepping the
 # new prose would prove only that the prose exists, so both tier scripts are
@@ -2747,22 +2738,19 @@ cat > "$GSHIM/root" <<'SHIM'
 #!/bin/sh
 echo "$*" >> "$FAKE_ROOT_LOG"
 SHIM
-chmod +x "$GSHIM/root"; root_cmds "$GSHIM" usermod gpasswd setpriv runuser
-printf '#!/bin/sh\n' > "$GSHIM/chown"; chmod +x "$GSHIM/chown"
+chmod +x "$GSHIM/root"; root_cmds "$GSHIM" setfacl setpriv
 printf '#!/usr/bin/env bash\nexit 0\n'                > "$GSHIM/getent"
 printf '#!/usr/bin/env bash\nexit 0\n'                > "$GSHIM/systemctl"
 printf '#!/usr/bin/env bash\nexit 1\n'                > "$GSHIM/pgrep"
 chmod +x "$GSHIM/incus" "$GSHIM/getent" "$GSHIM/systemctl" "$GSHIM/pgrep"
 
-# The pinned incus-user socket. box grant resolves it through INCUS_DIR (the
-# client's own first choice), so a directory here is the whole seam.
 mkdir -p "$W99/incusdir"; : > "$W99/incusdir/unix.socket.user"
 
 rungrant() { # rungrant <groups> <state-dir> [VAR=val ...] — the real grant, shimmed
   local groups="$1" state="$2"; shift 2
   mkdir -p "$state"
   env FAKE_UID=0 FAKE_ID=1000 FAKE_GROUPS="$groups" FAKE_STATE="$state" \
-      FAKE_HAVE_BOXNET=1 FAKE_PROJECT_LAZY=1 INCUS_DIR="$W99/incusdir" \
+      FAKE_HAVE_BOXNET=1 FAKE_PROJECT_LAZY=1 BOX_USER_SOCKET="$W99/incusdir/unix.socket.user" BOX_USER_LIST="$state/users.acl" \
       FAKE_INCUS_LOG="$state/incus.log" FAKE_ROOT_LOG="$state/root.log" \
       PATH="$GSHIM:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/grant-user.sh" --disk 200GiB dev1
 }
@@ -2772,23 +2760,13 @@ check "grant: says why Incus does not show boxnet (#312)" 1 "Error: daemon is do
 A="$W99/admin"
 check "grant: an incus-admin member CONVERGES (exit 0, no refusal)" 0 "granted:" \
   rungrant "users incus-admin" "$A"
-check "grant: ...and the group step is a real convergence, named as one" 0 "added dev1 to 'incus'" \
-  rungrant "users incus-admin" "$W99/a2"
-check "grant: ...saying WHY (the socket is a file, group 'incus', not a privilege)" 0 "mode 0660" \
-  rungrant "users incus-admin" "$W99/a2b"
 check "grant: ...the caveat calls it a default placement, not a confinement" 0 "DEFAULT PLACEMENT" \
   rungrant "users incus-admin" "$W99/a3"
 check "grant: ...and names the group that has to go for it to bind" 0 "gpasswd -d dev1 incus-admin" \
   rungrant "users incus-admin" "$W99/a4"
 # The logs: what the run actually did to the machine.
-# #101's decision, pinned at the seam that broke: an incus-admin member IS
-# usermod'ed into 'incus'. It buys them no API privilege they lack — but
-# incus-user's socket is a FILE, group 'incus' mode 0660, and without the
-# membership their own client takes EACCES the day incus-admin goes. The shim
-# cannot model that EACCES (it ignores permissions entirely), so the decision
-# is pinned here and MEASURED on real Incus in drill/multiuser.sh criterion o.
-check "grant: the admin member IS added to 'incus' — the user socket's group (#101)" 0 "" \
-  grep -qF 'usermod -aG incus dev1' "$A/root.log"
+# Without it their own client takes EACCES the day incus-admin goes (#101).
+check "grant: the user socket opens to the admin member too (#101, #354)" 0 "u:1000:rw" cat "$A/users.acl"
 check "grant: their project is still narrowed to boxnet" 0 "" \
   grep -qF 'project set user-1000 restricted.networks.access=boxnet' "$A/incus.log"
 check "grant: their project still gets snapshots" 0 "" \
@@ -2810,38 +2788,36 @@ check "grant: the user-side proof names their project (an unqualified show prove
 
 # --- the restricted user ----------------------------------------------------
 R="$W99/restricted"
-check "grant: a plain user is still added to 'incus'" 0 "added dev1 to 'incus'" \
+check "grant: a plain user may open the socket, without a new login (#354)" 0 "It counts at once" \
   rungrant "users" "$R"
-check "grant: ...via usermod (the log, not the prose)" 0 "" \
-  grep -qF 'usermod -aG incus dev1' "$R/root.log"
+check "grant: ...really (#354)" 0 "u:1000:rw" cat "$R/users.acl"
 
-# --- the failure path: the group comes last, so there is nothing to take back --
+# --- the failure path: the access comes last, so there is nothing to take back --
 F="$W99/failed"
 check "grant: a failed grant for an admin member exits 1" 1 "FAILED" \
   rungrant "users incus-admin" "$F" FAKE_FAIL_NARROW=1
 check "grant: ...and says what they keep all the same" 1 "keeps full access through that:  gpasswd -d dev1 incus-admin" \
   rungrant "users incus-admin" "$W99/f2" FAKE_FAIL_NARROW=1
-no_group() { ! grep -E 'usermod|gpasswd' "$1/root.log" 2>/dev/null; }
-check "grant: ...and never put them in 'incus' (#350)" 0 "" no_group "$F"
-check "grant: a member from before keeps the group when a grant fails, and is named" 1 "still holding socket access" \
-  rungrant "users incus" "$W99/f3" FAKE_FAIL_NARROW=1
-check "grant: ...really" 0 "" no_group "$W99/f3"
+check "grant: ...and the socket stays closed (#350)" 1 "" test -s "$F/users.acl"
+mkdir "$W99/f3"; echo u:1000:rw > "$W99/f3/users.acl"
+check "grant: the access of an earlier grant stays when a new one fails, and is named" 1 "still holding the access of an earlier grant" \
+  rungrant "users" "$W99/f3" FAKE_FAIL_NARROW=1
+check "grant: ...really" 0 "u:1000:rw" cat "$W99/f3/users.acl"
 
 # --- revoke, the mirror: it cannot take what it never gave ------------------
 # BOX_YES=1 throughout: --purge is destructive and refuses without a terminal
 # to confirm on, and this suite has none. It changes nothing for a bare revoke.
-runrevoke() { # runrevoke <groups> <state-dir> [script args...]
-  local groups="$1" state="$2"; shift 2
-  mkdir -p "$state"
+runrevoke() { # runrevoke <granted|not> <state-dir> [script args...]: of an admin member
+  local groups="users incus-admin" granted="$1" state="$2"; shift 2
+  mkdir -p "$state"; : > "$state/users.acl"; [ "$granted" = not ] || echo u:1000:rw > "$state/users.acl"
   env FAKE_UID=0 FAKE_ID=1000 FAKE_GROUPS="$groups" FAKE_STATE="$state" BOX_YES=1 \
+      BOX_USER_SOCKET="$W99/incusdir/unix.socket.user" BOX_USER_LIST="$state/users.acl" \
       FAKE_HAVE_PROJECT=1 FAKE_INCUS_LOG="$state/incus.log" FAKE_ROOT_LOG="$state/root.log" \
       PATH="$GSHIM:$SHIMDIR:$PATH" bash "$ROOT/host/revoke-user.sh" dev1 "$@"
 }
-# The granted admin member is in BOTH groups — that is what 'box grant' leaves
-# behind now (#101) — so revoke has a real membership to take back. It takes
-# it, and still refuses to call the result a lockout: 'incus-admin' holds the
-# daemon and is not this script's to remove.
-GRANTED="users incus incus-admin"
+# A granted admin member has access to take back, and the result is still no lockout:
+# 'incus-admin' holds the daemon and is not this script's to remove.
+GRANTED=granted
 V="$W99/revoke"
 check "revoke: a bare revoke of a granted admin member is 'partial', not 'revoked'" 0 "partial:" \
   runrevoke "$GRANTED" "$V"
@@ -2849,23 +2825,14 @@ check "revoke: ...and refuses to call it a lockout" 0 "is NOT locked out" \
   runrevoke "$GRANTED" "$W99/v2"
 check "revoke: ...naming the group that would actually lock them out" 0 "gpasswd -d dev1 incus-admin" \
   runrevoke "$GRANTED" "$W99/v3"
-# The mirror of grant's flip: there IS a privileged call now, and it is the
-# membership grant added — asserted against the log, not the prose.
-check "revoke: ...having actually dropped the 'incus' membership (the log)" 0 "" \
-  grep -qF 'gpasswd -d dev1 incus' "$V/root.log"
-check "revoke: ...calling that key incus-user's, not their daemon access" 0 "NOT their daemon access" \
-  runrevoke "$GRANTED" "$W99/v4"
+check "revoke: ...having closed the socket to them (#354)" 1 "" test -s "$V/users.acl"
 # An admin member who was never granted: nothing to take, and it still says so
 # rather than reporting a revocation it did not perform.
 N="$W99/revoke-ungranted"
 check "revoke: an UNgranted admin member is still a named no-op" 0 "no-op:" \
-  runrevoke "users incus-admin" "$N"
-check "revoke: ...saying their access is incus-admin's, untouched here" 0 "which this does not touch" \
-  runrevoke "users incus-admin" "$W99/n2"
-# Absence of the LOG, not of a line in it: an ungranted admin member's bare
-# revoke makes no privileged call whatsoever, so the file is never created.
-check "revoke: ...having made NO privileged call at all (no membership to drop)" 1 "" \
-  test -e "$N/root.log"
+  runrevoke not "$N"
+check "revoke: ...saying their access is incus-admin's" 0 "keeps FULL access" \
+  runrevoke not "$W99/n2"
 P="$W99/purge"
 check "revoke --purge: still unmakes the provisioning" 0 "purged:" \
   runrevoke "$GRANTED" "$P" --purge
@@ -2875,7 +2842,7 @@ check "revoke --purge: ...the project really was deleted (the log, not the summa
   grep -qF -- '-X DELETE /1.0/projects/user-1000?force=1' "$P/incus.log"
 rm -rf "$GSHIM" "$W99"
 # dnsmasq-base (#280): Incus needs it to serve boxnet. nftables: the firewall (#327).
-for p in dnsmasq-base nftables 'incus (>= 7.0)' 'incus (<< 7.1~)'; do
+for p in dnsmasq-base nftables acl 'incus (>= 7.0)' 'incus (<< 7.1~)'; do
   check "package: brings $p (#280, #332)" 0 "" grep -qxF "$p" <(sed -n 's/^Depends: //p' "$ROOT/deb/DEBIAN/control" | sed 's/, /\n/g')
 done
 check "setup-host: enables incus-user.socket for the tier" 0 "" \
@@ -4192,8 +4159,8 @@ done
 check "socket: a name with dots is a path like any other (#309)" 0 "/srv/..c/.d in work" sk_add "$SKDIR/s:/srv/..c/.d"
 mkdir "$SKDIR/tier"
 # shellcheck disable=SC2016  # expands in the stub
-printf '#!/bin/sh\n[ "$1" = -u ] && echo 1000 || echo "ann incus"\n' > "$SKDIR/tier/id"; chmod +x "$SKDIR/tier/id"
-check "socket: the restricted tier is refused (#309)" 1 "ask an incus-admin" sk_with PATH="$SKDIR/tier:$PATH" socket work "$SKDIR/s:/srv/c.sock"
+printf '#!/bin/sh\n[ "$1" = -u ] && echo 1000 || echo ann\n' > "$SKDIR/tier/id"; chmod +x "$SKDIR/tier/id"
+BOX_USER_SOCKET="$OPEN" check "socket: the restricted tier is refused (#309)" 1 "ask an incus-admin" sk_with PATH="$SKDIR/tier:$PATH" socket work "$SKDIR/s:/srv/c.sock"
 check "socket: what Incus says is shown (#309)" 1 "Proxy devices are forbidden" sk_with FAKE_REFUSES=1 socket work "$SKDIR/s:/srv/c.sock"
 check "socket: not over --remote (#309)" 1 "run 'box socket' there" sk socket work "$SKDIR/s:/srv/c.sock" --remote lab
 check "socket: no path is a usage error (#309)" 2 "usage: box socket" sk socket work
@@ -6717,13 +6684,12 @@ check "import: ...and no invented mint version either (#131)" 1 "" \
 RESTRICTED="$(mktemp -d)"
 cat > "$RESTRICTED/id" <<'SHIM'
 #!/usr/bin/env bash
-# A non-root user in 'incus' and NOT in 'incus-admin' — box_tier()'s restricted
-# arm, decided from live credentials exactly as it is on a real host.
+# A non-root user NOT in 'incus-admin': with the socket open, box_tier()'s restricted arm.
 case "${1:-}" in
   -u)  echo 1000 ;;
-  -nG) echo "boxuser incus" ;;
+  -nG) echo "boxuser" ;;
   -un) echo boxuser ;;
-  *)   echo "uid=1000(boxuser) gid=1000(boxuser) groups=1000(boxuser),988(incus)" ;;
+  *)   echo "uid=1000(boxuser) gid=1000(boxuser) groups=1000(boxuser)" ;;
 esac
 SHIM
 chmod +x "$RESTRICTED/id"
@@ -6850,7 +6816,7 @@ again="config.update({'user.box.imported': 'x', 'user.box.imported.count': '1', 
 check "import: a box that was imported comes in again" 0 "imported work" carries "$again"
 # A granted user's: judged in their own project.
 granted() { instance_json virtual-machine "$1" > "$IWORK/instance.json"
-            SHIM_PREFIX="$RESTRICTED" FAKE_PROJECT=user-1000 FAKE_INSTANCE="$IWORK/instance.json" \
+            BOX_USER_SOCKET="$OPEN" SHIM_PREFIX="$RESTRICTED" FAKE_PROJECT=user-1000 FAKE_INSTANCE="$IWORK/instance.json" \
               importbox "$CLOG" ""; }
 check "import: a granted user's box comes in (#351)" 0 "imported work" granted ""
 check "import: ...read in their project" 0 "" grep -q '^incus query /1.0/instances/work?recursion=1&project=user-1000 ' "$CLOG"
@@ -8727,6 +8693,7 @@ case "$*" in
   "delete "*)             echo "$*" >> "$FAKE_NET_STATE/deleted" ;;
   # FAKE_DOC_BOX is a running box, as "<name>,<address> (eth0)" (#347).
   "list "*"user.box=1 status=running --format csv --columns n4") printf '%s\n' "${FAKE_DOC_BOX:-}" ;;
+  "project list --format csv --columns n") printf '%b' "${FAKE_DOC_PROJECTS:-}" ;;
   "list user.box=1 --all-projects --format csv --columns en,user.box.unfinished") printf '%s\n' "${FAKE_DOC_HALF:-}" ;;
   "list user.box=1 --format csv --columns nsN") [ -z "${FAKE_DOC_BOX:-}" ] || echo "${FAKE_DOC_BOX%%,*},RUNNING,20" ;;
   "exec "*" -- unshare -m "*) exec "$(dirname "$0")/dns" ;;
@@ -8885,6 +8852,32 @@ done
 check "doctor: ...and it shows them (#330)" 1 "<     tcp dport 22 accept" docfw FAKE_DOC_LIVE='s/tcp dport 53 accept/&\n    tcp dport 22 accept/'
 check "doctor: rules that it cannot compare are not called good (#330)" 1 "the live ones were NOT checked" docfw FAKE_DOC_NONS=1
 check "doctor: ...and it says why (#330)" 1 "unshare: refused" docfw FAKE_DOC_NONS=1
+# Whom incus-user's socket lets in (#354): ann 1001 and bob 1002 have a project, cas none.
+mkdir "$DFW/acl"
+cat > "$DFW/acl/getfacl" <<'SHIM'
+#!/bin/sh
+printf "user::rw-\n$FAKE_ACL"
+SHIM
+cat > "$DFW/acl/getent" <<'SHIM'
+#!/bin/sh
+case "$1 $2" in "passwd 1001") echo ann:x ;; "passwd 1002") echo bob:x ;; "passwd 1003") echo cas:x ;; "group incus") echo "incus:x:987:$FAKE_HAND" ;; *) exit 2 ;; esac
+SHIM
+chmod +x "$DFW/acl"/*
+docacl() {   # docacl <the socket's ACL> <uids in the list> [VAR=val...]: that section
+  local acl="$1" u; : > "$DFW/acl/list"; for u in $2; do echo "u:$u:rw" >> "$DFW/acl/list"; done; shift 2
+  docfw PATH="$DFW/acl:$PATH" BOX_USER_LIST="$DFW/acl/list" FAKE_ACL="$acl" FAKE_DOC_PROJECTS='default\nuser-1001\nuser-1002\n' "$@" | sed -n "/^Access to/,/^\$/p"
+}
+SHUT='group::---\nmask::rw-\nother::---\n'
+check "doctor: a granted user (#354)" 0 "OK    ann, by a grant" docacl "user:1001:rw-\n$SHUT" 1001
+# shellcheck disable=SC2016  # expands in the child shell or stub
+check "doctor: ...is no problem (#354)" 1 "" bash -c 'grep DIRTY <<<"$1"' _ "$(docacl "user:1001:rw-\n$SHUT" 1001)"
+check "doctor: nothing where nobody was granted (#354)" 0 "" test -z "$(docacl "$SHUT" "")"
+check "doctor: a revoked user whom the socket lets in (#354)" 0 "DIRTY the socket lets bob in, who is revoked" docacl "user:1001:rw-\nuser:1002:rw-\n$SHUT" 1001
+check "doctor: a granted one whom it refuses (#354)" 0 "DIRTY bob is granted, but the socket refuses them" docacl "user:1001:rw-\n$SHUT" "1001 1002"
+check "doctor: one with access and no project (#354)" 0 "DIRTY cas has access and no project" docacl "user:1003:rw-\n$SHUT" 1003
+check "doctor: access that waits for the next account (#354)" 0 "DIRTY uid 1004 has access and no account" docacl "user:1004:rw-\n$SHUT" 1004
+check "doctor: a socket with Incus's own mode (#354)" 0 "DIRTY a whole group may open the socket" docacl 'group::rw-\nother::---\n' ""
+check "doctor: who is in the group 'incus' by hand (#354)" 0 "opens nothing on a host with box: dan" docacl "$SHUT" "" FAKE_HAND=dan FAKE_ID=1009
 mkdir "$DFW/d" "$DFW/old" "$DFW/bad"; echo 'tcp 9997' > "$DFW/d/a.conf"; printf 'tcp 1\nfoo\n' > "$DFW/bad/crew.conf"
 check "doctor: lists the drop-in ports (#279)" 0 "listed, for boxes at the gateway only: tcp 9997" docfw BOX_FIREWALL_D="$DFW/d"
 check "doctor: ...and one that is only in its file is a problem (#312)" 1 ">     tcp dport 9997 accept" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_LIVE_D="$DFW/old"
@@ -9260,6 +9253,9 @@ check "box-firewall.service: keeps the file for Incus through a restart (#327)" 
 check "box-firewall.service: is never refused for running often (#312)" 0 "" unit_has box-firewall.service Unit "StartLimitIntervalSec=0"
 check "box-firewall.service, incus drop-in: neither requires the other, nor does Incus want the firewall (#312, #327)" 1 "" \
   grep -E '^(Requires|BindsTo|Requisite)=|^Wants=.*box-firewall' "$SYSD/box-firewall.service" "$SYSD/incus.service.d/box.conf"
+# shellcheck disable=SC2016  # expands in the child shell or stub
+check "incus-user drop-in: a group opens nothing, and the list is set with each start of the socket (#354)" 0 "[Socket],SocketMode=0600,ExecStartPost=-/usr/bin/setfacl -M /etc/box/users.acl /var/lib/incus/unix.socket.user" \
+  bash -c 'grep -v "^#" "$1" | paste -sd,' _ "$SYSD/incus-user.socket.d/box.conf"
 check "incus drop-in: a VM killed for lack of memory leaves Incus alone (#342)" 0 "" unit_has incus.service.d/box.conf Service "OOMPolicy=continue"
 check "docker drop-in: box's rules come back with each start of Docker (#330)" 0 "" unit_has docker.service.d/box.conf Service "ExecStartPost=-/usr/sbin/box-firewall --docker"
 # nftables.service calls it whenever it has removed every rule: also when it is turned
@@ -13908,7 +13904,7 @@ gpu_sound() {   # gpu_sound on|off: a program of the host with the card's sound 
   if [ "$1" = on ]; then gpu_user 70 pipewire /dev/snd/controlC1; echo x > "$GH/sound-open"; echo 1; else rm -r "$GH/proc/70" "$GH/sound-open"; echo 0; fi > "$GH/sys/bus/pci/drivers/snd_hda_intel/module/refcnt"
 }
 gpu_user() { mkdir -p "$GH/proc/$1/fd"; echo "$2" > "$GH/proc/$1/comm"; ln -s "$3" "$GH/proc/$1/fd/5"; }
-gpu_env() { env BOX_GPU_ROOT="$GH" FAKE_UID="${UID_NOW-1000}" FAKE_GROUPS="${GROUPS_NOW-incus-admin}" PATH="$GB:$SHIMDIR:$NOSUDO" NO_COLOR=1 "$@" </dev/null; }
+gpu_env() { env BOX_USER_SOCKET="$OPEN" BOX_GPU_ROOT="$GH" FAKE_UID="${UID_NOW-1000}" FAKE_GROUPS="${GROUPS_NOW-incus-admin}" PATH="$GB:$SHIMDIR:$NOSUDO" NO_COLOR=1 "$@" </dev/null; }
 # The waits have checks of their own, and this Incus has no guest that answers.
 g() { : > "$GH/log"; case " $* " in " start "*|" restart "*|" restore "*|" gpu "*" --restart "*) set -- "$@" --no-wait ;; esac; gpu_env "$GT/bin/box" "$@"; }
 gq() { g "$@" >/dev/null 2>&1; }

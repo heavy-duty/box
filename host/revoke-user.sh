@@ -2,9 +2,8 @@
 # box revoke <user> [--purge] — take the restricted tier back (#74).
 #
 # Two strengths, deliberately:
-#   · bare revoke removes the user from the 'incus' group. That closes the
-#     socket — the only path their certificate can travel — so access ends at
-#     their next login, while their project and boxes stay intact (and their
+#   · bare revoke closes incus-user's socket to the user — the only path their
+#     certificate can travel — while their project and boxes stay intact (and their
 #     boxes stay RUNNING: revoking a person does not kill their workloads).
 #     'box grant' restores everything untouched.
 #   · --purge also deletes what the tier created: their boxes, their images,
@@ -50,6 +49,8 @@ bridge="incusbr-$uid"
 . "$(dirname "$0")/incus.sh"
 # shellcheck source=SCRIPTDIR/disk.sh
 . "$(dirname "$0")/disk.sh"
+# shellcheck source=SCRIPTDIR/user-socket.sh
+. "$(dirname "$0")/user-socket.sh"
 answers=1
 projects="$(incus project list -f csv -c n 2>/dev/null)" && grep -qE '^default( |$)' <<<"$projects" || answers=""
 has_project() { grep -qE "^$project( |\$)" <<<"$projects"; }
@@ -81,7 +82,7 @@ if [ -z "$answers" ]; then
     exit 1
   fi
   echo "NOTE: Incus does not answer, so this did not look whether $user is a service with running" >&2
-  echo "      units, or what $user has in Incus. The group is taken all the same." >&2
+  echo "      units, or what $user has in Incus. Their access is taken all the same." >&2
 fi
 # Not where the project is gone or unknown: that may be a second run (#312).
 if [ -n "$answers" ] && has_project && [ "$service" -eq 0 ] && [ "$force" -eq 1 ]; then
@@ -169,37 +170,25 @@ if [ "$purge" -eq 1 ]; then
   fi
 fi
 
-# An incus-admin member is the mirror of grant's #99 case. 'box grant' DOES
-# put them in 'incus' — not for privilege, but because incus-user's socket is
-# a file owned by that group (#101) — so revoke has a real membership to take
-# back here. What it does not have is a lockout: 'incus-admin' opens the
-# daemon and is not this script's to remove, so "revoked" would still be the
-# script claiming something it did not perform. Recorded here, spoken below.
+# The socket, first — access ends even if a purge step below trips. By user, so no old
+# session, no 'sg' and no file with the setgid bit gets past it (#354).
+had_access=0
+! may_connect "$uid" || had_access=1
+set_connect "$uid" no || { echo "box revoke: incus-user's socket did not close for $user. Nothing else was changed (see: box doctor)" >&2; exit 1; }
+if [ "$had_access" -eq 1 ]; then echo "access: incus-user's socket is closed to $user, in every session"
+else echo "access: $user had none through a grant"; fi
+# A connection that is open already loses its project.
+if [ -n "$answers" ]; then user_cert "$uid" '[]'; else false; fi ||
+  echo "WARNING: Incus did not take $user's certificate back. A connection of theirs that is open goes on until it ends" >&2
+
+# 'incus-admin' opens the daemon and is not this script's to remove (#99).
 admin_member=0
-groups="$(id -nG "$user")"
-if [[ " $groups " == *" incus-admin "* ]]; then
+if [[ " $(id -nG "$user") " == *" incus-admin "* ]]; then
   admin_member=1
 fi
 
-# The group, first — access ends even if a purge step below trips.
-dropped_group=0
-if [[ " $groups " == *" incus "* ]]; then
-  gpasswd -d "$user" incus >/dev/null
-  dropped_group=1
-  if [ "$admin_member" -eq 1 ]; then
-    echo "group: removed $user from 'incus' — that membership was incus-user's socket key, which"
-    echo "       'box grant' added. It is NOT their daemon access: 'incus-admin' is untouched here"
-  else
-    echo "group: removed $user from 'incus'"
-  fi
-elif [ "$admin_member" -eq 1 ]; then
-  echo "group: $user is not in 'incus' — nothing here to take; their socket access is 'incus-admin', which this does not touch"
-else
-  echo "group: $user was not in 'incus'"
-fi
-
 # Say it once, plainly, before either path's summary: for an admin member the
-# group step above closed nothing, so nothing this script does — including
+# step above closed nothing, so nothing this script does — including
 # --purge — ends their access to the daemon. Only the admin group itself does.
 if [ "$admin_member" -eq 1 ]; then
   echo "NOTE: $user is in 'incus-admin' and keeps FULL access to every project on this host"
@@ -219,33 +208,9 @@ if [ -e "$share_dir/$user" ]; then
   echo "share: removed — 'box --as $user' refuses everyone now"
 fi
 
-# Supplementary groups are fixed AT LOGIN: the database change above does
-# nothing to a session the user already holds — a leftover tmux keeps the
-# socket until it dies. For a bare revoke that is an honest warning. For
-# --purge it is a hole: a stale-group process can touch incus-user AFTER the
-# purge and lazily recreate the project with incus-user's stock defaults —
-# the unhardened NAT bridge, un-narrowed — which is strictly worse than the
-# granted state this script is unwinding. So --purge terminates the user's
-# sessions first (it is already the destructive, confirmed path), and a bare
-# revoke says out loud what it did not do.
-if pgrep -u "$user" >/dev/null 2>&1; then
-  if [ "$purge" -eq 1 ]; then
-    echo "sessions: $user has live processes — terminating them (a stale session could recreate the project, unhardened, after the purge)"
-    # Their logins and their manager. systemd gives those that ignore a TERM 90 seconds.
-    timeout --foreground 10 systemctl stop "user-$uid.slice" ||
-      { systemctl kill -s KILL "user-$uid.slice" && systemctl stop "user-$uid.slice"; } || true
-    pkill -KILL -u "$user" || true                       # what root started as them
-    timeout --foreground 10 pidwait -u "$user" || true   # until that has ended
-    if pgrep -u "$user" >/dev/null 2>&1; then
-      echo "box revoke: could not terminate $user's processes — refusing to purge under them" >&2
-      echo "            (they retain the socket until those sessions end, and could recreate the project)" >&2
-      exit 1
-    fi
-  else
-    echo "WARNING: $user has live sessions, and group membership is read at login —"
-    echo "         those sessions keep the socket until they end. To end them now:"
-    echo "         sudo loginctl terminate-user $user"
-  fi
+if [ "$purge" -eq 0 ] && pgrep -u "$user" >/dev/null 2>&1; then
+  echo "NOTE: $user has live processes. A 'box shell' or 'box exec' among them goes on until it ends. To end them now:"
+  echo "      sudo loginctl terminate-user $user"
 fi
 
 if [ "$purge" -eq 0 ]; then
@@ -253,21 +218,18 @@ if [ "$purge" -eq 0 ]; then
     echo "kept: project $project and its boxes (still running — revoking a person does not kill their workloads)"
     if [ "$admin_member" -eq 1 ]; then
       # "restores access" would be the wrong promise here: no access was lost.
-      echo "      'box revoke $user --purge' deletes them; 'box grant $user' re-converges the project and the membership"
+      echo "      'box revoke $user --purge' deletes them; 'box grant $user' re-converges the project"
     else
       echo "      'box revoke $user --purge' deletes them; 'box grant $user' restores access"
     fi
   fi
   if [ "$admin_member" -eq 1 ]; then
-    # Not "revoked", still: what came back is the 'incus' membership grant
-    # added for incus-user's socket, and their access to this host was never
-    # riding on it. The project is kept. So say exactly what was taken and
-    # name the two real options, instead of a summary that reads as a lockout.
-    if [ "$dropped_group" -eq 1 ]; then
-      echo "partial: took $user out of 'incus' — incus-user's socket key, which 'box grant' added."
+    # Not "revoked": their access to this host was never riding on incus-user's socket.
+    if [ "$had_access" -eq 1 ]; then
+      echo "partial: closed incus-user's socket to $user, which 'box grant' opened."
       echo "         $user is NOT locked out: 'incus-admin' still opens every project on this host."
     else
-      echo "no-op: $user was not in 'incus' and holds the admin tier via 'incus-admin' — nothing was taken."
+      echo "no-op: $user had no grant's access and holds the admin tier via 'incus-admin' — nothing was taken."
     fi
     echo "       to remove their access:      gpasswd -d $user incus-admin"
     echo "       to remove the project 'box grant' provisioned for them:  box revoke $user --purge"

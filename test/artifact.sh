@@ -97,7 +97,7 @@ check "said: no script by a name that only a checkout has" 1 "" grep -nE "$bare"
 
 # --- its scripts ---
 B="$WORK/bin"; mkdir "$B"
-for c in deb-systemd-helper deb-systemd-invoke systemctl nft; do
+for c in deb-systemd-helper deb-systemd-invoke systemctl nft setfacl; do
   # shellcheck disable=SC2016  # expands in the stub
   printf '#!/bin/sh\necho "%s $*" >> "$LOG"\ncase "$*" in *was-enabled*) [ -z "${DISABLED:-}" ] ;; *) [ -z "${FAILS:-}" ] ;; esac\n' "$c" > "$B/$c"
 done
@@ -125,6 +125,11 @@ host; mkdir -p "$H/usr/local/bin"; ln -s /nowhere "$H/usr/local/bin/box"
 check "preinst: ...also a link that leads nowhere" 1 "box uninstall --all --purge-host" script preinst install
 
 host; check "postinst: turns the units on, and loads this version's rules" 0 "" script postinst configure
+check "postinst: ...with a list of who may open incus-user's socket, and nobody in it (#354)" 0 "0" stat -c %s "$H/etc/box/users.acl"
+mkdir -p "$H/var/lib/incus"; : > "$H/var/lib/incus/unix.socket.user"; echo u:1500:rw > "$H/etc/box/users.acl"; script postinst configure 0.12.0
+check "postinst: ...which an upgrade keeps, and sets without a restart (#354)" 0 "setfacl -b -m g::- -M $H/etc/box/users.acl $H/var/lib/incus/unix.socket.user" grep setfacl "$LOG"
+check "postinst: ...as it was (#354)" 0 "u:1500:rw" cat "$H/etc/box/users.acl"
+host; script postinst configure
 check "postinst: ...a card in use is not touched" 1 "" grep 'invoke.*box-gpu' "$LOG"
 check "postinst: ...these" 0 "" grep -qx 'deb-systemd-invoke restart box-firewall.service box-incus-update.timer' "$LOG"
 check "postinst: ...enabled, with the one for cards" 0 "3" grep -c '^deb-systemd-helper enable ' "$LOG"
@@ -142,8 +147,8 @@ check "prerm: goes from one that is not" 0 "" script prerm remove
 check "prerm: ...and stops its units" 0 "" grep -qx 'deb-systemd-invoke stop box-incus-update.timer box-firewall.service' "$LOG"
 
 host; check "postrm: takes the rules along" 0 "" script postrm remove
-check "postrm: ...after systemd has forgotten its drop-ins, and failures of its units (#327, #332)" 0 "systemctl daemon-reload,systemctl reset-failed box-firewall.service,systemctl reset-failed box-gpu.service,systemctl reset-failed box-incus-update.service,systemctl reset-failed box-incus-update.timer,nft delete table inet box,nft delete table bridge box" paste -sd, "$LOG"
-touch "$H/etc/box/host-record" "$H/etc/box/disk.lock" "$H/etc/box/gpu.lock" "$H/var/lib/box/incus-update" "$H/etc/apt/sources.list.d/box-backports.sources" "$H/var/lib/systemd/timers/stamp-box-incus-update.timer"
+check "postrm: ...after systemd has forgotten its drop-ins, and failures of its units (#327, #332)" 0 "systemctl daemon-reload,systemctl reset-failed box-firewall.service,systemctl reset-failed box-gpu.service,systemctl reset-failed box-incus-update.service,systemctl reset-failed box-incus-update.timer,systemctl try-restart incus-user.socket,nft delete table inet box,nft delete table bridge box" paste -sd, "$LOG"
+touch "$H/etc/box/host-record" "$H/etc/box/disk.lock" "$H/etc/box/gpu.lock" "$H/etc/box/users.acl" "$H/var/lib/box/incus-update" "$H/etc/apt/sources.list.d/box-backports.sources" "$H/var/lib/systemd/timers/stamp-box-incus-update.timer"
 check "postrm: a purge" 0 "" script postrm purge
 left() { ( cd "$H" && find etc var -type f -o -type d -name '*box*' ); }
 check "postrm: ...leaves nothing of box" 0 "" test -z "$(left)"

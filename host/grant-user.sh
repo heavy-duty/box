@@ -10,7 +10,7 @@
 #
 # So granting is a per-user CONVERGENCE, and it must be run by an admin:
 #   1. touch incus-user AS the user, so the lazy project exists to converge. That
-#      process alone has the group 'incus', which owns incus-user's socket
+#      process alone may open incus-user's socket
 #   2. unpin the private bridge (drop eth0 from the project's default profile)
 #   3. restrict the project's network access to boxnet and ONLY boxnet —
 #      "boxnet,incusbr-<uid>" would leave an unhardened NAT bridge one
@@ -21,8 +21,8 @@
 #   6. block graphics cards (incus-user allows them all), but for a project that
 #      has one of 'box gpu' (#346)
 #   7. limit the disk and the pool, and install the shipped box-profile profile
-#   8. put the user in the 'incus' group (not incus-admin — that is the tier), LAST:
-#      a run that ends anywhere before leaves them with no access at all (#350)
+#   8. let the user open incus-user's socket (#354), LAST: a run that ends anywhere
+#      before leaves them with no access at all (#350)
 #
 # Idempotent: every step converges, so re-running (including after a box
 # upgrade, to refresh the profile) is safe. incus-user never rewrites a
@@ -37,6 +37,8 @@ here="$(dirname "$(dirname "$self")")"
 . "$here/host/profile-update.sh"
 # shellcheck source=SCRIPTDIR/disk.sh
 . "$here/host/disk.sh"
+# shellcheck source=SCRIPTDIR/user-socket.sh
+. "$here/host/user-socket.sh"
 
 usage() {
   echo "usage: box grant [--service [--share GROUP | --unshare]] [--disk SIZE | --pool NAME --pool-size SIZE] [--memory SIZE|none] [--cpu N|none] [--instances N|none] <user>" >&2
@@ -45,13 +47,9 @@ usage() {
 
 # --service (#281): the user is a SERVICE, not a person — a no-login system
 # account a daemon runs as (gig or crew, heavy-duty/handbook proposal 0011).
-# Two things differ, each bought by how a person's grant would break it:
-#   · no host paths: incus-user's default lets a user attach disks under its
-#     home, which for a service means its own secrets mounted into an untrusted
-#     instance — the project is pinned to restricted.devices.disk=managed;
-#   · grant-then-start: a systemd service reads its groups once, at start, and
-#     a service that touches incus-user before the grant creates an unhardened
-#     project — the grant says so, and warns if the user already runs.
+# No host paths: incus-user's default lets a user attach disks under its home, which
+# for a service means its own secrets mounted into an untrusted instance — the project
+# is pinned to restricted.devices.disk=managed.
 service=0
 user=""
 # --pool/--pool-size (#282) and the caps (#283) converge only when given: a
@@ -126,16 +124,17 @@ as_root "$self" "${args[@]}"
 # This host's Incus, in its default project, whatever the client has saved (#312).
 export INCUS_PROJECT=default INCUS_REMOTE=local
 
-# The incus CLI as the granted user, on incus-user's socket and with the group that
-# opens it, which only this process has (#350). The socket is named because the CLI
-# takes the admin's where it may, and incus-user would never hear of it (#99). The home
-# is a throwaway one: a --system account has none, and the CLI wants one before it
-# connects (#281). stdin pinned: with a terminal the CLI can ask, and wait for ever.
+# The incus CLI as the granted user, whom incus-user knows by uid alone. The socket is
+# open to root only, so this process gets root's way past file modes, which the user
+# cannot take from it (#350, #354). With that it must not write where the user can put a
+# link: its home is a throwaway one of root's. A --system account has none anyway (#281).
+# The socket is named because the CLI takes the admin's where it may, and incus-user would
+# never hear of it (#99). stdin pinned: with a terminal the CLI can ask, and wait for ever.
 tmp_home=""
 run_as_incus() {   # run_as_incus <seconds> <arguments of incus...>
   local t="$1"; shift
   # Their own project is Incus's choice, and 'default' is closed to them.
-  setpriv --reuid="$uid" --regid="$(id -g "$user")" --groups=incus -- \
+  setpriv --reuid="$uid" --regid="$(id -g "$user")" --clear-groups --inh-caps=+dac_override --ambient-caps=+dac_override -- \
     env -u INCUS_PROJECT INCUS_REMOTE=local INCUS_SOCKET="$user_socket" HOME="$tmp_home" INCUS_CONF="$tmp_home/incus" \
     timeout --foreground "$t" incus "$@" </dev/null
 }
@@ -194,8 +193,7 @@ if [ "$unshare" -eq 1 ]; then
 fi
 
 # An incus-admin member gets the full convergence anyway (#99): a project of their own,
-# which nothing else provisions, and the group 'incus' for its socket. That is no new
-# privilege, and no confinement either: the end says so.
+# which nothing else provisions. That is no confinement: the end says so.
 admin_member=0
 groups="$(id -nG "$user")"
 if [[ " $groups " == *" incus-admin "* ]]; then
@@ -208,10 +206,6 @@ fi
 if [ "$service" -eq 1 ] && [ "$admin_member" -eq 1 ]; then
   echo "box grant --service: $user is in 'incus-admin', which no grant can fence; remove it first:  gpasswd -d $user incus-admin" >&2
   exit 1
-fi
-if [ "$service" -eq 1 ] && pgrep -u "$user" >/dev/null 2>&1; then
-  echo "box grant --service: WARNING — processes owned by $user are running; they hold the groups they" >&2
-  echo "           started with. Restart the service after this grant (a service reads its groups at start)." >&2
 fi
 
 # The stack the tier converges ONTO must exist first. Checked via the daemon,
@@ -227,40 +221,30 @@ if ! systemctl is-active --quiet incus-user.socket; then
     || { echo "box grant: incus-user.socket is not available — this Incus cannot serve the restricted tier (see #74)." >&2; exit 1; }
 fi
 
-# Nothing to take back when a step fails: the group comes last. A user who has it
-# already, from an earlier grant or by hand, keeps it, and is told.
-was_member=0
-[[ " $groups " != *" incus "* ]] || was_member=1
+# Nothing to take back when a step fails: the access comes last. A user who has it
+# from an earlier grant keeps it, and is told.
+had_access=0
+! may_connect "$uid" || had_access=1
 failed() {
-  if [ "$was_member" -eq 1 ]; then
-    echo "box grant: FAILED with $user still holding socket access (their membership of 'incus' predates this run)." >&2
+  if [ "$had_access" -eq 1 ]; then
+    echo "box grant: FAILED with $user still holding the access of an earlier grant." >&2
     echo "           their project may be part-converged; a re-run converges the rest." >&2
     echo "           if their access is not acceptable while you fix the cause:  box revoke $user" >&2
   else
-    echo "box grant: FAILED — $user was not put in 'incus', so this gave them no access; fix the cause and re-run" >&2
+    echo "box grant: FAILED — this gave $user no access; fix the cause and re-run" >&2
   fi
   [ "$admin_member" -eq 0 ] || echo "box grant: NOTE — $user is in 'incus-admin', and keeps full access through that:  gpasswd -d $user incus-admin" >&2
 }
-# The throwaway home, owned by the user (the CLI writes its config there).
-# Under /tmp explicitly: root's own $TMPDIR may be a 0700 per-user dir
-# (libpam-tmpdir's /tmp/user/0) the user could never enter. The trap is set first.
 cleanup_home() { [ -z "$tmp_home" ] || rm -rf -- "$tmp_home" || true; }
 # The share's two files are written under these names, and moved into place last
 # (step 7c). sudo skips a name with a dot, so the rule is not live before that.
 tmp_record="$share_dir/.$user.tmp"; tmp_rule="$sudoers_d/.box-share-$user.tmp"
 cleanup_share_tmp() { [ -z "$share_group" ] || rm -f -- "$tmp_record" "$tmp_rule" || true; }
 trap 'trap "" INT; cleanup_home; cleanup_share_tmp; failed' EXIT
-tmp_home="$(mktemp -d /tmp/box-grant.XXXXXX)"
-chown "$user" "$tmp_home"
+tmp_home="$(mktemp -d)"
 
 project="user-$uid"
 
-# In incus's own order: the client would look for it in the same directory.
-incus_dir="${INCUS_DIR:-}"
-if [ -z "$incus_dir" ]; then
-  incus_dir="/var/lib/incus"; [ ! -e /run/incus/unix.socket ] || incus_dir="/run/incus"
-fi
-user_socket="$incus_dir/unix.socket.user"
 [ -e "$user_socket" ] \
   || { echo "box grant: incus-user is active but $user_socket is not there — nothing can provision $project (journalctl -u incus-user)" >&2; exit 1; }
 
@@ -543,6 +527,8 @@ else echo "WARNING: Incus did not take the disk limits of the default project (s
 fi
 disk_unlock
 
+# A revoke has taken their project out of the certificate.
+user_cert "$uid" "[\"$project\"]" || { echo "box grant: Incus did not open $project to $user's certificate" >&2; exit 1; }
 # Prove the grant from the USER's side of the socket — the only side that
 # matters. This catches the failure the steps above cannot see one at a time:
 # a converged project the user still cannot reach.
@@ -586,22 +572,13 @@ fi
 trap - EXIT   # converged and verified: the grant stands
 cleanup_home
 
-# 8. The group (#350). From here on, and not before, the user reaches their project.
-if [ "$was_member" -eq 1 ]; then echo "group: $user already in 'incus'"
-else
-  usermod -aG incus "$user" || { echo "box grant: all is set, but $user did not get into the group 'incus', so they have no access. Fix the cause and re-run" >&2; exit 1; }
-  if [ "$admin_member" -eq 1 ]; then
-    echo "group: added $user to 'incus' — NOT a new privilege ('incus-admin' already opens the daemon),"
-    echo "       but the key to a FILE: incus-user's socket is group 'incus' mode 0660"
-  else
-    echo "group: added $user to 'incus' (it counts from their next login)"
-  fi
-fi
+# 8. The socket (#350, #354). From here on, and not before, the user reaches their project.
+set_connect "$uid" yes || { echo "box grant: all is set, but incus-user's socket did not open for $user (see: box doctor). Fix the cause and re-run" >&2; exit 1; }
+echo "access: $user may open incus-user's socket. It counts at once, without a new login"
 if [ "$service" -eq 1 ]; then
   echo "granted: service $user has its own project $project (boxnet-only, managed disks, box-profile)."
   echo "         It reaches it through incus-user's socket (unix.socket.user) with project=$project;"
   echo "         a Go client needs no config directory."
-  echo "         NOW start (or restart) the service: a service reads its groups when it starts."
   exit 0
 fi
 if [ "$admin_member" -eq 1 ]; then
@@ -620,22 +597,17 @@ if [ "$admin_member" -eq 1 ]; then
   #     admins' until they either drop incus-admin — at which point this
   #     project becomes their automatic home, no re-run needed — or pin
   #     INCUS_SOCKET at incus-user by hand.
-  # That "no re-run needed" is a real promise only because the group step
-  # above put them in 'incus' (#101): dropping incus-admin leaves them a
-  # plain 'incus' member, which is exactly the tier whose client falls back
-  # to unix.socket.user and lands in $project. Under the old no-op they would
-  # have been left in NEITHER group — box_tier 'none', no socket at all, and
-  # a converged project they could not open.
+  # That "no re-run needed" is a real promise because step 8 opened incus-user's socket
+  # to them (#101): without incus-admin their client falls back to it.
   echo "granted: $user has their own converged project $project (boxnet-only, snapshots, backups, box-profile)."
   echo "         CAVEAT — $user is in 'incus-admin', which wins at the socket: this is a"
   echo "         DEFAULT PLACEMENT, not a confinement. They can reach the default project and"
   echo "         every other user's instances whenever they choose to."
   echo "         And until incus-admin goes, their own 'box' commands keep landing in the DEFAULT"
   echo "         project — the admin socket is the one their client picks. To make $project theirs"
-  echo "         for real:  gpasswd -d $user incus-admin   (no re-grant needed: they keep 'incus', so"
+  echo "         for real:  gpasswd -d $user incus-admin   (no re-grant needed:"
   echo "         their client falls straight back to incus-user and $project is already ready)."
-  echo "         'box revoke $user' unwinds this provisioning and takes the 'incus' membership back;"
-  echo "         it cannot touch their admin access."
+  echo "         'box revoke $user' unwinds this; it cannot touch their admin access."
 else
   echo "granted: $user has the restricted tier — their 'box new' lands on the hardened boxnet."
   echo "         (their boxes are theirs alone; 'box revoke $user' takes the tier back)"

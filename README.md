@@ -260,7 +260,7 @@ the machine — so box layers a second tier on
 | tier           | who                              | what they hold                                                    |
 | -------------- | -------------------------------- | ----------------------------------------------------------------- |
 | **admin**      | root, or the `incus-admin` group | everything: all boxes, the stack, `setup-host`, `grant`           |
-| **restricted** | the `incus` group                | their **own** boxes only, on the same hardened network            |
+| **restricted** | each user with a `box grant`     | their **own** boxes only, on the same hardened network            |
 | none           | everyone else                    | no socket, nothing                                                |
 
 An admin hands the tier out per user, and takes it back:
@@ -268,10 +268,13 @@ An admin hands the tier out per user, and takes it back:
 ```sh
 box grant dev1 --disk 200GiB   # dev1 can now: box new / list / shell / snapshot / rm — their boxes only
 box revoke dev1             # tier removed; their boxes survive (grant again restores).
-                            #   a session they already hold keeps the socket until it
-                            #   ends — revoke warns and names the loginctl command
-box revoke dev1 --purge     # ...or end their sessions and delete everything they had
+                            #   it counts at once, also in sessions they hold
+box revoke dev1 --purge     # ...or delete everything they had, too
 ```
+
+Incus gives its socket for users to the group `incus`. box gives it to each granted user
+by name instead, since a program with the setgid bit keeps a group for ever (#354). So
+the group `incus` opens nothing on a host with box: who is in it needs a `box grant`.
 
 `grant` is an idempotent convergence, not a flag flip, because incus-user's
 defaults miss box's contract four ways (see [the plan
@@ -293,10 +296,9 @@ service never mounts host paths into an instance) and the
 `user.box.service=true` marker. The grant needs no home for the account, and
 it refuses an `incus-admin` member, whom nothing could fence. The service
 reaches its project through incus-user's socket (`unix.socket.user`) with
-`project=user-<uid>`. **Grant first, then start the service:** a service reads
-its groups once at start, and one that reaches incus-user before the grant
-creates an unhardened project. This is how other tools mint instances under
-box's contract without admin rights (heavy-duty/handbook proposal 0011).
+`project=user-<uid>`, which refuses it before the grant. This is how other tools
+mint instances under box's contract without admin rights (heavy-duty/handbook
+proposal 0011).
 
 **A grant's disk** (#340). `box grant ann --disk 100GiB` is all that ann can have,
 in boxes, extra disks, snapshots and images together. It counts in full at once,

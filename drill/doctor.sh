@@ -43,6 +43,8 @@ esac
 
 # shellcheck source=SCRIPTDIR/../host/disk.sh
 . "$(dirname "$0")/../host/disk.sh"
+# shellcheck source=SCRIPTDIR/../host/user-socket.sh
+. "$(dirname "$0")/../host/user-socket.sh"
 # shellcheck source=SCRIPTDIR/interrupt.sh
 . "$(dirname "$0")/interrupt.sh"
 # shellcheck source=SCRIPTDIR/ask-dns.sh
@@ -361,7 +363,7 @@ unfinished() {
 }
 
 if [ "$TIER" = restricted ]; then
-  head_ "Access tier — restricted (the incus group: your own boxes, nothing else)"
+  head_ "Access tier — restricted (a grant: your own boxes, nothing else)"
   inf "the host stack (network, firewall, kernel state) is admin-owned;"
   inf "this doctor judges only what is yours to see"
   if [ "$FIX" = 1 ] || [ "$PIN" = 1 ]; then
@@ -868,6 +870,7 @@ if [ -n "$grants" ]; then
       [ -z "$v" ] || caps="$caps${caps:+, }$k $v"
     done
     inf "$line"
+    may_connect "$g_uid" || inf "  no access: revoked, or the grant did not finish (box grant)"
     if [ -n "$caps" ]; then
       inf "  caps: $caps"
       # Current use beside the caps (#283): incus's own resource table.
@@ -897,6 +900,34 @@ if [ -n "$grants" ]; then
       inf "  shared with group: $(cat "$share_dir/$g_user") (box --as $g_user)"
     fi
   done <<<"$grants"
+fi
+
+# --- Whom incus-user's socket lets in: those of the list, each with a project (#354) ---
+if acl="$(getfacl -cnEp "$user_socket" 2>/dev/null)"; then
+  in_acl="$(sed -n 's/^user:\([0-9][0-9]*\):.*w.*/\1/p' <<<"$acl")"
+  in_list="$(sed -n 's/^u:\([0-9]*\):rw$/\1/p' "$user_list" 2>/dev/null)"
+  hand=""
+  for u in $(getent group incus | cut -d: -f4 | tr , ' '); do
+    may_connect "$(id -u "$u" 2>/dev/null)" || hand="$hand $u"
+  done
+  [ -z "$in_acl$in_list$hand" ] && ! grep -qE '^(group|other):.*w' <<<"$acl" || head_ "Access to incus-user's socket"
+  anew="fix:  sudo systemctl restart incus-user.socket   (it ends open sessions of granted users)"
+  if grep -qE '^(group|other):.*w' <<<"$acl"; then
+    no "a whole group may open the socket, also with what a revoked user kept: box's drop-in does not count"; inf "$anew"
+  fi
+  while IFS= read -r g_uid; do
+    [ -n "$g_uid" ] || continue
+    g_user="$(getent passwd "$g_uid" | cut -d: -f1)"
+    if ! grep -qx "$g_uid" <<<"$in_list"; then no "the socket lets ${g_user:-uid $g_uid} in, who is revoked or was never granted"; inf "$anew"
+    elif ! grep -qx "$g_uid" <<<"$in_acl"; then no "${g_user:-uid $g_uid} is granted, but the socket refuses them"; inf "$anew"
+    elif [ -z "$g_user" ]; then
+      no "uid $g_uid has access and no account: the next account with that uid gets it"
+      inf "fix:  sudo sed -i '/^u:$g_uid:rw\$/d' $user_list && sudo systemctl restart incus-user.socket"
+    elif ! grep -qx "user-$g_uid" <<<"$grants"; then
+      no "$g_user has access and no project, and Incus would make one without box's limits"; inf "fix:  box revoke $g_user"
+    else ok "$g_user, by a grant"; fi
+  done <<<"$(sort -u <<<"$in_acl"$'\n'"$in_list")"
+  [ -z "$hand" ] || inf "in the group 'incus', which opens nothing on a host with box:$hand   (box grant <user>)"
 fi
 
 # --- Cards of 'box gpu': said only where one is kept, or a box has one -------

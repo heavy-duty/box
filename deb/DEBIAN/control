@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: all
 Maintainer: heavy-duty box maintainers <box@heavy-duty.invalid>
 Installed-Size: @SIZE@
-Depends: incus (>= 7.0), incus (<< 7.1~), nftables, dnsmasq-base, btrfs-progs, iproute2, procps, systemd
+Depends: incus (>= 7.0), incus (<< 7.1~), nftables, dnsmasq-base, btrfs-progs, iproute2, procps, systemd, acl
 Recommends: sudo
 Section: admin
 Priority: optional
