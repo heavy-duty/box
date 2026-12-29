@@ -511,10 +511,11 @@ a2="$(incus --project "$p2" list mine --format csv --columns s 2>/dev/null | hea
 { [ "$a1" = RUNNING ] && [ "$ac1" = RUNNING ] && [ "$a2" = RUNNING ]; } \
   && ok "(p) ...and reached no restricted project" \
   || no "(p) the admin's 'all' crossed into a user project: $U1 mine=$a1 c1=$ac1, $U2 mine=$a2"
-# Two files for (x) while it is there: the box as it is, and with a folder of this host.
+# Two files for (x) while it is there: the box as it is, and with a folder of this host. That one
+# plain Incus makes, as box export refuses it (#358).
 box export "$ADMINBOX" "$FILES/admin" --instance-only >/dev/null 2>&1
 incus config device add "$ADMINBOX" hostdir disk source=/etc path=/host >/dev/null 2>&1
-box export "$ADMINBOX" "$FILES/hostdir" --instance-only >/dev/null 2>&1
+incus export "$ADMINBOX" "$FILES/hostdir" --instance-only >/dev/null 2>&1
 chmod a+r "$FILES"/* 2>/dev/null
 # Removed here rather than left to cleanup: later phases measure a host whose
 # 'default' project is empty, and this box is (p)'s scaffolding, not a fixture.

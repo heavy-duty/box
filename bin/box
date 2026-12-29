@@ -68,6 +68,7 @@ check_grant_caps() {
   fi
   if [ -z "$disk$size${BOX_DISK:-}" ] && [ -n "$d" ] \
      && [ "$(size_bytes "$d" || echo 0)" -gt 0 ] && [ "$(size_bytes "$d")" -le "$(size_bytes "$T_DISK" || echo 0)" ]; then
+    d="$(disk_human "$(size_bytes "$d")")"   # the grant sets it in bytes
     # -le, not -lt: limits.disk counts images too, so a root equal to the
     # budget is refused by Incus (measured) — refuse it here, loudly, first.
     over="$over disk $d in total (default root $T_DISK),"; fit="$fit --disk <less than $d>"
@@ -763,14 +764,16 @@ and an existing file stays as it is. So --force needs room for both. A folder of
 that name is what an export left that was killed: delete it.
 
 Refused while the box has an extra disk, which would not be in the file: 'box disk
-take' it first. The box must be stopped ('box down <box>'). Incus can back up a running
+take' it first. Refused too with what 'box import' would refuse, a setting or device that
+box did not give it. The box must be stopped ('box down <box>'). Incus can back up a running
 instance, but a live root disk is a moving target — and this artifact's whole
 job is to be trusted later, on a host that no longer has the box.
 
 THE FILE IS A CREDENTIAL. A box's disk carries everything inside it — agent
 logins, git PATs, SSH keys, shell history. Export scrubs nothing (a
 "scrubbed" disk image is a promise tarball surgery cannot keep) and says so
-loudly instead. Store and move the file like the secret it is.
+loudly instead. A new file is for its owner alone (0600). Store and move it like the
+secret it is.
 
 The upgrade flow this unblocks (#66):
 
@@ -1701,11 +1704,20 @@ fi
 
 # --- preconditions ---------------------------------------------------------
 
-# Incus gave no answer, or none to this user: to them it is not down (#354).
-no_answer() {   # no_answer [what it said]
-  if [ -z "$remote" ] && [ -e "${BOX_USER_SOCKET:-/var/lib/incus/unix.socket.user}" ] && [ "$(box_tier)" = none ]; then
-    die "you have no access to boxes on this host. An admin gives it: box grant $(id -un)"
+# Why this host's Incus is closed to this user, or false: to them it is not down (#354).
+no_access() {
+  [ "$(box_tier)" = none ] || return 1
+  # The group is in the database at once, and in a login only from its start (#358).
+  if [[ " $(id -nG "$(id -un)" 2>/dev/null) " == *" incus-admin "* ]]; then
+    echo "you are in the group incus-admin, and this login began before that. Log out and in again, or for this terminal alone: newgrp incus-admin"
+  elif [ -e "${BOX_USER_SOCKET:-/var/lib/incus/unix.socket.user}" ]; then
+    echo "you have no access to boxes on this host. An admin gives it: box grant $(id -un)"
+  else return 1
   fi
+}
+no_answer() {   # no_answer [what it said]
+  local why
+  if [ -z "$remote" ] && why="$(no_access)"; then die "$why"; fi
   die "the incus daemon is not answering${1:-} — diagnose it: box doctor"
 }
 
@@ -1959,6 +1971,20 @@ run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
     # on a normalised copy rather than on Incus's current habit.
     stu="$(printf '%s' "$st" | tr '[:lower:]' '[:upper:]')"
     op="$(fleet_op "$sub" "$stu")"
+    # Not a box yet, and no failure of this run: a 'box new' may be at it right now.
+    # Also when it runs already, or it would be called ready (#358).
+    mark=""
+    if [ "$sub" != stop ] && ! { mark="$(mark_of "$(iname_of "$n")")" && { [ -n "$mark" ] || [ -z "$op" ] || gpu_ready "$(iname_of "$n")"; }; } 2>"$err"; then
+      failed=$((failed + 1)); rc=1
+      echo "box: $n FAILED to $cmd:" >&2
+      sed 's/^/  /' "$err" >&2
+      continue
+    fi
+    if [ -n "$mark" ]; then
+      ran=$((ran - 1))
+      echo "box: left out: $(half_made "$n" "$mark")" >&2
+      continue
+    fi
     # Already where it was asked to be: a success that calls nothing, counted
     # as one in the aggregate, and said on stdout because it is an outcome and
     # not a complaint. The state names itself, so this line cannot fall silent
@@ -1977,19 +2003,6 @@ run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
     # the graceful path (#236 D1).
     opflag=""
     if [ "$op" = "$sub" ]; then opflag="$fflag"; fi
-    mark=""
-    if [ "$op" != stop ] && ! { mark="$(mark_of "$(iname_of "$n")")" && { [ -n "$mark" ] || gpu_ready "$(iname_of "$n")"; }; } 2>"$err"; then
-      failed=$((failed + 1)); rc=1
-      echo "box: $n FAILED to $cmd:" >&2
-      sed 's/^/  /' "$err" >&2
-      continue
-    fi
-    # Not a box yet, and no failure of this run: a 'box new' may be at it right now.
-    if [ -n "$mark" ]; then
-      ran=$((ran - 1))
-      echo "box: left out: $(half_made "$n" "$mark")" >&2
-      continue
-    fi
     case "$op$opflag" in stop|restart) wake_for_stop "$(iname_of "$n")" ;; esac
     # </dev/null per box: without it the first incus call drains the 'while'
     # loop's stdin and the fleet silently stops after one box.
@@ -3568,7 +3581,7 @@ cmd_info() {
     [ -n "$sname" ] || continue
     # A name out of a stranger's file goes into a command only when it is plain.
     [ -n "$first" ] || ! [[ "$sname" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || first="$sname"
-    printf '  %-14s%s\n' "$sname" "$taken"
+    printf '  %-14s %s\n' "$sname" "$taken"
   done < <(bounded 60 incus snapshot list "$inst" --format csv --columns Tn 2>/dev/null | strip_ansi)
   echo
   echo "Clone one:  box new --name <new> --from $box/${first:-<snapshot>}$at_remote"
@@ -4070,7 +4083,6 @@ cmd_snapshot() {
 # only in 'box import', before the first start.
 cmd_rm() {
   local err first now said="" last="" why="" end=$((SECONDS + 30)) d hardware how=(-f)
-  [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
   first="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
   # An absence counts only for a box that was seen.
   [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list$at_remote')"
@@ -4176,6 +4188,20 @@ cmd_export() {
   [ -z "$card" ] || echo "box: $card" >&2
   [ -z "$disks" ] || die "$box has an extra disk, whose data would not be in the file, and 'box import' takes no box with one: $disks. First: box disk take ${disks%% *}$at_remote"
   [ -z "$card" ] || exit 1
+  # Now, and not when the file is all that is left of the box (#358).
+  local found
+  found="$(brought_along "$inst")" || die "could not read what $box is made of, so nothing was exported"
+  found="$(sed '/^lacks /d' <<<"$found")"   # that, the import adds
+  [ "$instance_only" -ne 1 ] || found="$(sed '/^snapshot /d' <<<"$found")"
+  if [ -n "$found" ]; then
+    {
+      echo "box: $box has what 'box import' refuses, so nothing was exported:"
+      printf '  %s\n' "${found//$'\n'/$'\n  '}"
+      echo "box: take it off first: box incus $box$at_remote -- config unset {} <key>, or: config device remove {} <device>"
+      case "$found" in *"snapshot "*) echo "box: and delete the snapshots named (box snapshot rm $box <label>$at_remote), or leave all of them out: --instance-only" ;; esac
+    } >&2
+    exit 1
+  fi
   # Default filename: the box's name plus a UTC stamp. Sortable, never
   # colliding across repeated exports, and it answers the question you will
   # actually ask the file six months from now — WHEN is this state from?
@@ -4205,6 +4231,7 @@ cmd_export() {
   [ "$force" -ne 1 ] || extra+=(--force)
   incus export "$inst" "$to" "${extra[@]}"
   if [ -n "$final" ]; then
+    chmod 600 -- "$to" || exit 1   # it holds the box's logins (#358)
     # Whoever could not read the old one cannot read this one.
     if [ -e "$final" ]; then chown --reference="$final" -- "$to" 2>/dev/null || true; chmod --reference="$final" -- "$to" || exit 1; fi
     mv -fT -- "$to" "$final" || exit 1
@@ -4586,7 +4613,7 @@ cmd_doctor() {
   # The doctor's verdict depends on who is asking: a restricted user cannot
   # see the nft tables or the kernel's bridge state, and telling them the
   # host is broken because THEY cannot read it would be a wrong diagnosis.
-  export BOX_TIER; BOX_TIER="$(box_tier)"
+  export BOX_TIER BOX_NO_ACCESS; BOX_TIER="$(box_tier)"; BOX_NO_ACCESS="$(no_access)" || true
   go_to bash "$script" "${args[@]}"
 }
 
@@ -5285,8 +5312,10 @@ disk_warn() {   # disk_warn <instance, or '' for all of them>
 }
 
 # Incus writes into a container's own disk before a start, so one that is full does not
-# start again, and Incus does not say why.
-disk_full_hint() {
+# start again, and Incus does not say why: mostly it "failed to create credentials
+# directory" (measured with 7.0.2). Any other reason of Incus's is the reason (#358).
+disk_full_hint() {   # disk_full_hint <box> <what Incus said>
+  case "$2" in *"credentials directory"*|*[Nn]"o space left"*|*"quota exceeded"*) ;; *) return 0 ;; esac
   disk_read 2>/dev/null || return 0
   # Incus says only what the box has to itself. With all that is shared on the pool, that
   # is the most it can have.
@@ -5433,11 +5462,12 @@ disk_pools() {   # one line for each pool, for a refusal
 }
 
 disk_give() {
-  local box="${args[1]}" d="${args[2]}" i type want="" again at=() made="" n now run
+  local box="${args[1]}" d="${args[2]}" i type want="" again at=() made="" n now run said
   # A name for Incus and for a directory. The first three are devices that a box has.
   [[ "$d" =~ ^[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?$ ]] || usage_error "not a name for a disk: '$d' (small letters, digits and '-', at most 15)"
   case "$d" in root|eth0|"$SOCKET_DEV") usage_error "'$d' is a device that every box has. Take another name for the disk" ;; esac
   i="$(resolve_box "$box")"
+  refuse_half_made "$i" "$box"
   if [ -n "$size" ]; then { want="$(size_bytes "$size")" && [ "$want" -gt 0 ]; } || usage_error "not a size for a disk: '$size' (say 100GiB)"; fi
   # From here to the attach, so that two gives at once do not both find it free (#356).
   disk_remote="$remote"; disk_lock || exit 1
@@ -5457,10 +5487,14 @@ disk_give() {
   else
     [ -n "$size" ] || usage_error "there is no disk '$d'$([ "$disk_project" = default ] || echo " in your project"). To make one, say how large: $again --size 100GiB"
     ! grep -qx "$d" <<<"$(bounded 60 incus config device list "$i" </dev/null)" || die "$box has another device named '$d'. Nothing was changed"
-    n="$(grep -c '^pool' <<<"$disk_facts" || true)"
+    # Without the pools of grants, which are for their users alone (#358).
+    n="$(awk -F'\t' -v me="$disk_project" '
+      NR == FNR { if ($1 == "pool") { split($2, a, "/"); if (a[2] == "name") name[a[1]] = $3; if (a[3] == "user.box.grant" && $3 != "" && $3 != me) theirs[a[1]] }; next }
+      FNR == 1 { for (i in theirs) skip[name[i]] }
+      $1 == "pool" && !($2 in skip) { print $2 }' <(echo "$disk_raw") <(echo "$disk_facts"))"
     if [ -n "$pool" ]; then
       [ -n "$(disk_of pool "$pool" 2)" ] || { echo "box: there is no pool '$pool'$([ "$disk_admin" -eq 1 ] || echo " for you"). Nothing was made. The pools:" >&2; disk_pools >&2; exit 1; }
-    elif [ "$n" -eq 1 ]; then pool="$(awk -F'\t' '$1 == "pool" { print $2 }' <<<"$disk_facts")"
+    elif [ -n "$n" ] && [[ "$n" != *$'\n'* ]]; then pool="$n"
     else echo "box: there is more than one pool, so say which: $again --size $size --pool <pool>" >&2; disk_pools >&2; exit 1
     fi
     disk_room "$pool" "$want" "$d asks for $(disk_human "$want")" || exit 1
@@ -5469,8 +5503,9 @@ disk_give() {
     d_pool="$pool"; made=1
   fi
   inst="$i" run="$(incus_run)" || run=""
-  if ! bounded 60 incus config device add "$i" "$d" disk pool="$d_pool" source="$d" ${at[@]+"${at[@]}"} </dev/null >/dev/null; then
-    ! incus_stayed "$run" || disk_full_hint "$box"
+  if ! said="$(bounded 60 incus config device add "$i" "$d" disk pool="$d_pool" source="$d" ${at[@]+"${at[@]}"} </dev/null 2>&1 >/dev/null)"; then
+    printf '%s\n' "$said" >&2
+    ! incus_stayed "$run" || disk_full_hint "$box" "$said"
     # Incus can fail after it noted the device, in a container that is full say.
     if bounded 60 incus config device get "$i" "$d" source </dev/null >/dev/null 2>&1; then now="could not give $d to $box completely, and said why above. $box has it on record: box disk take $d$at_remote"
     elif [ -z "$made" ]; then now="did not give $d to $box, and said why above. The disk is with nobody now, and keeps its data"
@@ -5818,6 +5853,20 @@ cmd_socket() {
 row="$(cmd_row "$cmd")" || unknown_command "$cmd"
 IFS='^' read -r _ _ pre _ action ok cnf <<<"$row"
 
+# A word too many is refused, before anything is asked or done: Incus takes further names,
+# of what is no box too, and a dropped one nobody notices (#358). Not here is what counts
+# its words itself, or has any number of them.
+most=""
+case "$cmd" in
+  new) most=0 ;;
+  info|checkup|shell|root|import|down|start|restart|rm|help) most=1 ;;
+  restore|export|rename) most=2 ;;
+  snapshot) most=2; [ "${args[0]:-}" != rm ] || most=3 ;;
+esac
+if [ -n "$most" ] && [ "${#args[@]}" -gt "$most" ]; then
+  usage_error "one word too many: '${args[$most]}'. usage: $(synopsis_of "$cmd")"
+fi
+
 # The reserved word, refused before anything is asked of the daemon — the same
 # order 'new' and 'import' put it in, where the guard precedes require_stack, so
 # the refusal never depends on a reachable Incus. Ahead of the 'box'
@@ -5866,14 +5915,6 @@ case ",$pre," in *,box,*)
   case ",$pre," in
     *,fleet,*) if [ "${args[0]}" = "$FLEET_WORD" ]; then fleet=1; fi ;;
   esac
-  # The single-box path forwards everything after the name to incus; the fleet
-  # path cannot, because "this flag, once" and "this flag, to each of six
-  # boxes" are different acts and no lifecycle row asks for the second. Refuse
-  # rather than drop: a trailing word that silently vanishes is the one outcome
-  # with no way for the operator to notice.
-  if [ "$fleet" -eq 1 ] && [ "${#args[@]}" -gt 1 ]; then
-    usage_error "'$cmd $FLEET_WORD' takes nothing else — got '${args[1]}'. usage: $(synopsis_of "$cmd")"
-  fi
   [ "$fleet" -eq 1 ] || inst="$(resolve_box "${args[0]}")"
   ;;
 esac
@@ -5949,12 +5990,16 @@ case "$action" in
         refuse_other_disks "${args[0]}" "${args[1]}"; restore_note ;; esac
       case "$sub$force_flag" in stop|restart) wake_for_stop "$inst" ;; esac
       run="$(incus_run)" || run=""
+      said="" rc=0
       # word-split intentionally: a subcommand may carry a flag ("delete -f"),
       # and $force_flag is one word or the empty string (#236 D1)
       # shellcheck disable=SC2086
-      incus $sub $force_flag "$inst" "${args[@]:1}" || {
-        rc=$?
-        case "$cmd" in start|restart) ! incus_stayed "$run" || disk_full_hint "${args[0]}" ;; esac
+      case "$cmd" in
+        start|restart) { said="$(incus $sub "$inst" 2>&1 >&3)" || rc=$?; } 3>&1; [ -z "$said" ] || printf '%s\n' "$said" >&2 ;;
+        *) incus $sub $force_flag "$inst" "${args[@]:1}" || rc=$? ;;
+      esac
+      [ "$rc" -eq 0 ] || {
+        case "$cmd" in start|restart) ! incus_stayed "$run" || disk_full_hint "${args[0]}" "$said" ;; esac
         case "$cmd" in down|start|restart) say_error "${args[0]}" ;; restore) restore_failed ;; esac
         exit "$rc"
       }

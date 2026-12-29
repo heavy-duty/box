@@ -86,7 +86,7 @@ disk_stub() {   # 9: not a question about disks, so the stub's own
   }
   case "$at" in
     "/1.0/storage-pools?recursion=1") echo '['
-      for v in ${DISK_POOLS:-default=1000}; do printf '\t{\n\t\t"driver": "btrfs",\n\t\t"name": "%s",\n\t\t"status": "%s"\n\t},\n' "$(field 1 "$v")" "$([ "$(field 1 "$v")" = "${DISK_AWAY:-}" ] && echo Unavailable || echo Created)"; done; echo ']' ;;
+      for v in ${DISK_POOLS:-default=1000}; do printf '\t{\n\t\t"config": {\n\t\t\t"user.box.grant": "%s"\n\t\t},\n\t\t"driver": "btrfs",\n\t\t"name": "%s",\n\t\t"status": "%s"\n\t},\n' "$(field 4 "$v")" "$(field 1 "$v")" "$([ "$(field 1 "$v")" = "${DISK_AWAY:-}" ] && echo Unavailable || echo Created)"; done; echo ']' ;;
     "/1.0/projects?recursion=1") echo '['
       for v in ${DISK_USER:-default ${DISK_GRANTS:-}}; do
         printf '\t{\n\t\t"config": {\n'; [ -z "$(field 2 "$v")" ] || printf '\t\t\t"limits.disk": "%sGiB",\n' "$(field 2 "$v")"
@@ -522,8 +522,8 @@ cat > "$SHIMDIR/id" <<'SHIM'
 case "${1:-}" in
   -u)  [ -z "${2:-}" ] || { printf '%s\n' "${FAKE_ID:-${FAKE_UID:-1000}}"; exit; }   # somebody else's
        printf '%s\n' "${FAKE_UID:-1000}" ;;
-  -nG) printf '%s\n' "${FAKE_GROUPS:-}" ;;
-  -nu) exec /usr/bin/id "$@" ;;
+  -nG) printf '%s\n' "${2:+${FAKE_DB_GROUPS-}}${FAKE_GROUPS:-}" ;;   # with a name: from the database
+  -un|-nu) exec /usr/bin/id "$@" ;;
   *)   exit 0 ;;
 esac
 SHIM
@@ -2488,7 +2488,7 @@ rm -rf "$PT"
 # whose defaults exceed the grant's caps refuses BEFORE minting and names the
 # sizes that fit; a resource the caller chose is never second-guessed.
 CLFN="$(mktemp)"
-awk '/^size_bytes\(\) \{/,/^\}/; /^check_grant_caps\(\) \{/,/^\}/' "$ROOT/host/disk.sh" "$BOX" > "$CLFN"
+awk '/^size_bytes\(\) \{/,/^\}/; /^disk_human\(\)/; /^check_grant_caps\(\) \{/,/^\}/' "$ROOT/host/disk.sh" "$BOX" > "$CLFN"
 # shellcheck disable=SC2016  # $-strings expand in the child shell, by design
 capcheck() { env "$@" bash -c '
   . "$0"
@@ -2504,11 +2504,12 @@ capcheck() { env "$@" bash -c '
   T_CPU=2 T_MEMORY=2GiB T_DISK=20GiB name=web
   check_grant_caps
   printf "MINT CPU=%s MEM=%s DISK=%s\n" "$T_CPU" "$T_MEMORY" "$T_DISK"' "$CLFN"; }
-check "caps: defaults above the caps refuse (exit 2), naming every one" 2 "your grant caps cpu 1 (default 2), memory 1GiB (default 2GiB), disk 3GiB in total (default root 20GiB)" \
+check "caps: defaults above the caps refuse (exit 2), naming every one" 2 "your grant caps cpu 1 (default 2), memory 1GiB (default 2GiB), disk 3.0 GiB in total (default root 20GiB)" \
   capcheck CAP_CPU=1 CAP_MEM=1GiB CAP_DISK=3GiB cpu= memory= disk= size=
-check "caps: ...and print the line that fits, leaving disk room for images" 2 "box new --name web --cpu 1 --memory 1GiB --disk <less than 3GiB>" \
+check "caps: ...and print the line that fits, leaving disk room for images" 2 "box new --name web --cpu 1 --memory 1GiB --disk <less than 3.0 GiB>" \
   capcheck CAP_CPU=1 CAP_MEM=1GiB CAP_DISK=3GiB cpu= memory= disk= size=
-check "caps: a disk budget EQUAL to the default root refuses too (images count)" 2 "disk 20GiB in total" \
+check "caps: ...in GiB, though the grant has it in bytes (#358)" 2 "disk 3.0 GiB in total" capcheck CAP_DISK=3221225472 cpu= memory= disk= size=
+check "caps: a disk budget EQUAL to the default root refuses too (images count)" 2 "disk 20.0 GiB in total" \
   capcheck CAP_DISK=20GiB cpu= memory= disk= size=
 caps_never_mint() { ! capcheck CAP_CPU=1 cpu= memory= disk= size= 2>&1 | grep -q MINT; }
 check "caps: ...and never mint anything adjusted" 0 "" caps_never_mint
@@ -3586,6 +3587,17 @@ done
 BOX_USER_SOCKET="$OPEN" check "list: ...also to a granted user (#354)" 1 "the incus daemon is not answering" env FAKE_GROUPS=users PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" list
 : > "$SHIMDIR/shut"; chmod 000 "$SHIMDIR/shut"
 BOX_USER_SOCKET="$SHIMDIR/shut" check "list: a user without a grant is told so (#354)" 1 "you have no access to boxes on this host. An admin gives it: box grant" env FAKE_GROUPS=users PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" list
+# In the group since this login began, as right after the install (#358).
+stale() { env FAKE_GROUPS=users FAKE_DB_GROUPS="incus-admin " PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" "$@"; }
+for c in "list" "info work" "new --name w" "disk"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "a login that is older than its group is told so: box $c (#358)" 1 "this login began before that. Log out and in again, or for this terminal alone: newgrp incus-admin" stale $c
+done
+check "...and with --remote it is not about this host (#358)" 1 "the incus daemon is not answering" stale list --remote lab
+check "doctor: ...there too (#358)" 1 "doctor: you are in the group incus-admin, and this login began before that" stale doctor
+stale_kills() { stale doctor | grep pkill; }
+check "doctor: ...without a word on killing Incus (#358)" 1 "" stale_kills
+BOX_USER_SOCKET="$SHIMDIR/shut" check "doctor: ...and a user without a grant hears of that (#358)" 1 "doctor: you have no access to boxes on this host" env FAKE_GROUPS=users PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" doctor
 check "list: an Incus that does not answer is said, too (#327)" 1 "the incus daemon is not answering" env PATH="$RDIR/down:$PATH" "$BOX" list
 check "snapshot rm: one word with an Incus that does not answer is no usage error (#308)" 1 "the incus daemon is not answering" \
   env PATH="$RDIR/down:$PATH" "$BOX" snapshot rm work
@@ -3599,7 +3611,7 @@ for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work" "i
 done
 check "rm: Incus's reason is the last line it wrote, not a warning before it (#307)" 0 'incus said "Error: busy"' \
   rms FAKE_REFUSE=1 FAKE_REASON=$'a warning\nError: busy' -- work --force
-check "rm: a second name is refused, never deleted unchecked (#307)" 2 "takes one box" rms -- work other --force
+check "rm: a second name is refused, never deleted unchecked (#307)" 2 "one word too many: 'other'" rms -- work other --force
 check "rm: ...and nothing was deleted (#307)" 0 "" grep -qx 0 "$RDIR/tries"
 rm -rf "$RDIR"
 
@@ -3903,6 +3915,7 @@ case "$*" in
   "list "*"--columns s") echo "${FAKE_STATE:-RUNNING}" ;;
   "list "*"--columns nstS,user.box.unfinished") printf 'one,RUNNING,VIRTUAL-MACHINE,0\ntwo,RUNNING,VIRTUAL-MACHINE,0\n' ;;
   "list "*volatile.uuid) echo "work,u1" ;;
+  "query /1.0/instances/"*"?recursion=1&"*) printf '{\n\t"config": {\n\t\t"user.box": "1"\n\t}\n}\n' ;;
   "exec "*"getent passwd"*) echo "ann:x:1000:1000::/home/ann:/bin/bash" ;;
   "exec "*"echo d; else echo f"*) echo f ;;
   "exec "*mktemp*) echo /root/.box-cp.x ;;
@@ -4272,6 +4285,7 @@ cat > "$EXDIR/incus" <<'SHIM'
 case "$*" in
   "config get --expanded work user.box") echo 1 ;;
   "list "*) echo STOPPED ;;
+  "query /1.0/instances/"*"?recursion=1&"*) printf '{\n\t"config": {\n\t\t"user.box": "1"\n\t}\n}\n' ;;
   "export "*) if [ -e "$3" ] && [[ " $* " != *" --force "* ]]; then echo "Error: Target path \"$3\" already exists" >&2; exit 1; fi
               if [ -n "${FAKE_HALF:-}" ]; then echo half > "$3"; : > "$EXDIR/half"; [ -z "${FAKE_HANGS:-}" ] || exec sleep 30; exit 1; fi
               echo "$3 new" > "$EXDIR/target"; echo new > "$3" ;;
@@ -4279,6 +4293,8 @@ esac
 SHIM
 chmod +x "$EXDIR/incus"; echo old > "$EXDIR/a.tar.gz"
 exwork() { env PATH="$EXDIR:$PATH" "$BOX" export work "$@"; }
+ex_new() { rm -f "$EXDIR/n"; (umask 002; exwork "$EXDIR/n") >/dev/null 2>&1; stat -c %a "$EXDIR/n"; rm "$EXDIR/n"; }
+check "export: the file is for its owner alone (#358)" 0 "600" ex_new
 check "export: a file that is there is refused (#317)" 1 "already exists" exwork "$EXDIR/a.tar.gz"
 check "export --force: replaces it (#317)" 0 "exported work" exwork "$EXDIR/a.tar.gz" --force
 check "export --force: ...really (#317)" 0 "new" cat "$EXDIR/a.tar.gz"
@@ -4374,7 +4390,7 @@ unread_snaps() { export FAKE_LIST_DEAD=1; snap rm work gone --force; local rc=$?
 check "snapshot rm --force: an unreadable list is not 'already gone' (#308)" 1 "could not read" unread_snaps
 check "snapshot rm: somebody else's instance is refused (#308)" 1 "no such box: vm" snap rm vm authed
 check "snapshot rm: ...untouched (#308)" 1 "" snap_deleted
-check "snapshot rm: a fourth word is a usage error (#308)" 2 "usage: box snapshot rm" snap rm work a b
+check "snapshot rm: a fourth word is a usage error (#308)" 2 "one word too many: 'b'" snap rm work a b
 check "snapshot: a box called 'rm' is still snapshotted (#308)" 0 "l1" snap rm l1
 check "snapshot: ...under that label (#308)" 0 "" grep -qxF 'snapshot create rm l1' "$SDIR/log"
 check "snapshot: the ordinary form is unchanged (#308)" 0 "l1" snap work l1
@@ -6177,6 +6193,9 @@ check "info: surfaces the mint time and the box that minted it (#103)" \
 check "info: surfaces the image alias AND what it resolved to (#103)" \
   0 "IMAGE      images:debian/13/cloud @ 8a2f1c9d4e5b" infobox "$STAMPED"
 check "info: surfaces the origin (#103)" 0 "ORIGIN     mint" infobox "$STAMPED"
+mkdir "$MWORK/labels"; printf '#!/bin/sh\ncase "$*" in "snapshot list "*) echo "2026/12/29 14:59 UTC,before-the-upgrade" ;; *) exec "%s/incus" "$@" ;; esac\n' "$MSHIM" > "$MWORK/labels/incus"; chmod +x "$MWORK/labels/incus"
+infolabel() { env FAKE_INCUS_LOG=/dev/null FAKE_CFG="$STAMPED" FAKE_ROW='work,RUNNING,VIRTUAL-MACHINE,1' PATH="$MWORK/labels:$MSHIM:$PATH" "$BOX" info work </dev/null 2>&1; }
+check "info: a long label does not run into its date (#358)" 0 "  before-the-upgrade 2026/12/29" infolabel
 
 # The identity reads back in the HEADER, not in the provenance block (#181).
 # The block below answers how this box came to BE; the id answers which box it
@@ -6215,7 +6234,7 @@ info_has_mode() { infobox "$1" | grep -q '^MODE'; }
 info_snaps() { FAKE_SNAPS="$1" bash -c "$(declare -f infobox | sed 's/MACHINE,0/MACHINE,2/'); MSHIM='$MSHIM' BOX='$BOX'; infobox '$STAMPED'"; }
 check "info: a snapshot's name goes into the command to copy" 0 "--from work/authed" info_snaps $'2026/01/01,authed\n2026/01/01,b\n'
 check "info: ...but none with shell text, out of a stranger's file" 0 "--from work/b" info_snaps $'2026/01/01,a;reboot\n2026/01/01,b\n'
-check "info: ...and one with a comma is one name (#332)" 0 "  a,b           2026/01/01" info_snaps $'2026/01/01,"a,b"\n'
+check "info: ...and one with a comma is one name (#332)" 0 "  a,b            2026/01/01" info_snaps $'2026/01/01,"a,b"\n'
 info_esc() { info_snaps $'2026/01/01,a\033]0;x\007\n' | od -An -c | grep -c '033\|007'; }
 check "info: ...and escape codes are not printed" 1 "0" info_esc
 check "info: a clone prints no MODE line — nobody asked IT anything (#103)" 1 "" \
@@ -6940,6 +6959,23 @@ check "import: ...not started, and removed again (#356)" 0 "" bash -c '! grep "^
 check "import: ...one of the right size keeps it as written (#356)" 0 "" sized
 check "import: a box that goes when it stops is refused" 1 "  ephemeral: true" carries "i['ephemeral'] = True"
 check "import: ...and one that would start from saved memory" 1 "snapshot authed: stateful: true" carries "s2['stateful'] = True"
+# What 'box import' would refuse, 'box export' says before it writes a file (#358).
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\ncase "$*" in "config get --expanded "*) echo 1 ;; "list "*) echo STOPPED ;; "query "*recursion=1*) [ -z "${FAKE_MUTE:-}" ] || exit 1; cat "$FAKE_INSTANCE" ;; "export "*) echo x > "$3" ;; esac\n' > "$IWORK/incus"; chmod +x "$IWORK/incus"
+exports() {   # exports <python that changes i, s1 or s2> [<option...>]
+  instance_json container "$1" > "$IWORK/instance.json"; shift; rm -f "$IWORK/out"
+  FAKE_INSTANCE="$IWORK/instance.json" PATH="$IWORK:$PATH" "$BOX" export work "$IWORK/out" "$@" </dev/null 2>&1
+}
+check "export: all that box and Incus put on a box goes along (#358)" 0 "exported work" exports ""
+for c in "config['limits.cpu.allowance'] = '50%'|config limits.cpu.allowance" "config['boot.autostart.delay'] = '5'|config boot.autostart.delay" \
+         "devices['etc'] = {'type': 'disk', 'source': '/etc', 'path': '/hostetc'}|device etc: path=/hostetc source=/etc type=disk" "s2['config']['raw.lxc'] = 'x'|snapshot authed: config raw.lxc"; do
+  check "export: refuses what the import would: ${c#*|} (#358)" 1 "  ${c#*|}" exports "${c%%|*}"
+  check "export: ...with no file made: ${c#*|} (#358)" 1 "" test -e "$IWORK/out"
+done
+check "export: ...a snapshot can be left out (#358)" 0 "exported work" exports "s2['config']['raw.lxc'] = 'x'" --instance-only
+check "export: ...and limits that the import adds are no reason (#358)" 0 "exported work" exports "del i['config']['limits.cpu']; i['config'] = dict(i['config'])"
+FAKE_MUTE=1 check "export: ...an Incus that does not say is one (#358)" 1 "so nothing was exported" exports ""
+rm "$IWORK/incus"
 # The name in the file. Incus reads the one at the top level.
 named_art() { printf '%b' "$1"'optimized: false\ntype: container\nconfig:\n  container:\n    devices:\n      root:\n        size: 20GiB\n' > "$IWORK/profile-art/backup/index.yaml"; tar -czf "$IWORK/named.tar.gz" -C "$IWORK/profile-art" backup/index.yaml; }
 decoy() { named_art 'x-note:\n  name: decoy\nname: evil\npool: default\n'
@@ -7278,6 +7314,8 @@ W80="$(mktemp -d)"
 READY=(FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET='5: boxnet    inet 10.88.0.1/24 scope global boxnet'
        FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_HAVE_PROFILE=1)
 check "setup-host: says that the one who ran it was added to the group, by name (#331)" 0 "added ann to incus-admin" \
+  runsetup "${READY[@]}" SUDO_USER=ann FAKE_GROUPS=users FAKE_ROOT_LOG="$W80/ann.log"
+check "setup-host: ...and in the last line what that takes (#358)" 0 "box new --name <box> (first log out and in again: ann is in the group" \
   runsetup "${READY[@]}" SUDO_USER=ann FAKE_GROUPS=users FAKE_ROOT_LOG="$W80/ann.log"
 check "setup-host: ...really, and never root (#331)" 0 "usermod -aG incus-admin ann" grep '^usermod' "$W80/ann.log"
 for u in "SUDO_USER=" "SUDO_USER=root"; do
@@ -9111,6 +9149,7 @@ for k in "FAKE_DOC_UNIT=is-active box-firewall.service failed" BOX_FIREWALL_RUN=
   dochold_pkill() { dochold "$k" | grep pkill; }
   check "doctor: ...and not those of #26: $k (#327)" 1 "" dochold_pkill
 done
+check "doctor: ...which counts more than a login without access (#358)" 1 "box's firewall is why" dochold BOX_NO_ACCESS=x BOX_FIREWALL_RUN=/nonexistent
 check "doctor: ...on the restricted tier too (#327)" 1 "box's firewall is why" dochold BOX_TIER=restricted BOX_FIREWALL_RUN=/nonexistent
 check "doctor: ...and one that box does not hold back still gets those (#26, #327)" 1 "sudo pkill -9 -f 'incusd shutdown'" dochold A=1
 docnoincus() { env NO_COLOR=1 PATH="$SHIMDIR:$NOSUDO" bash "$ROOT/drill/doctor.sh"; }
@@ -12314,6 +12353,10 @@ check "info: ...there too (#349)" 0 "UNFINISHED two is not finished" cutbox info
 check "start all: it is left out, and that is no failure (#349)" 0 "left out: two is not finished" cutbox start all --no-wait
 check "start all: ...the other is started (#349)" 0 "1" acted_on one
 check "start all: ...and it is not (#349)" 1 "0" acted_on two
+cutruns() { env FAKE_CUT=two FAKE_INCUS_LOG="$FLOG" FAKE_BOXES="one two" PATH="$FSHIM:$PATH" "$BOX" start all --no-wait </dev/null 2>&1; }
+check "start all: ...also when it runs already (#358)" 0 "left out: two is not finished" cutruns
+cutruns_said() { cutruns | grep "two is already"; }
+check "start all: ...and is not called running (#358)" 1 "" cutruns_said
 for c in down restart; do
   check "$c: a VM in state ERROR, and the way out of it (#349)" 1 "box incus work -- resume {}" mixedbox "work=ERROR" "work" "work" $c work
   check "$c all: ...there too (#349)" 1 "box incus work -- resume {}" mixedbox "work=ERROR" "work" "work" $c all
@@ -12484,11 +12527,9 @@ check "rm's row carries no 'fleet' token" 1 "" \
   grep -qE '^  "rm\^[^^]*\^[^^]*fleet' "$ROOT/bin/box"
 
 # --- the fleet form takes nothing after the word ----------------------------
-# The single-box path forwards everything after the name to incus. The fleet
-# path cannot — "this flag once" and "this flag to each of six boxes" are
-# different acts — so it refuses instead of dropping the word in silence, which
-# is the one outcome the operator has no way to notice.
-check "all: a trailing word is a usage error, not a silent drop" 2 "takes nothing else" \
+# Nor does any other (#358): Incus takes further names, also of what is no box, and a word
+# that is dropped nobody notices.
+check "all: a trailing word is a usage error, not a silent drop" 2 "one word too many" \
   fleetbox "one two" "" down all extra
 check "all: ...and it names the word it refused" 2 "'extra'" \
   fleetbox "one two" "" down all extra
@@ -12496,12 +12537,15 @@ check "all: ...having touched no box" 1 "" grep -qE '^incus stop ' "$FLOG"
 # The reachable spelling of a flag: box rejects an unknown --flag at parse
 # time, so anything flag-shaped arrives after '--'. It is refused on the fleet
 # form too, rather than being forwarded to every box or dropped.
-check "all: a flag passed through '--' is refused as well" 2 "takes nothing else" \
+check "all: a flag passed through '--' is refused as well" 2 "one word too many" \
   fleetbox "one two" "" down all -- --force
-check "all: the single-box path still forwards its extras" 0 "stopped one" \
-  fleetbox "one" "" down one extra
-check "all: ...to incus, exactly as before" 0 "" \
-  grep -qE '^incus stop one extra$' "$FLOG"
+for c in "down one" "down one --force" "start one" "restart one" "rm one --force" "info one" "info one --json" "shell one" "root one" "checkup one" "rename one new" \
+         "restore one s1 --force" "export one f.tar.gz" "import f.tar.gz" "new --name w" "snapshot one a" "snapshot rm one a" "help new"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "a word too many is refused: box $c extra (#358)" 2 "one word too many: 'extra'" fleetbox "one extra" "" $c extra
+  check "...and Incus not even asked: box $c extra (#358)" 1 "" test -s "$FLOG"
+done
+check "a box that is called rm keeps its snapshots (#308, #358)" 0 "a" fleetbox "rm" "" snapshot rm a
 
 # --- D6: 'all' over zero boxes is success with a message --------------------
 check "all: no boxes at all exits 0" 0 "nothing to restart" \
@@ -13393,6 +13437,7 @@ case "$*" in
   "project edit default") cat > "$DK/project"; exit "${DK_EDIT_RC:-0}" ;;
   "config get --expanded plain user.box") exit ;;
   "config get "*" user.box") echo 1; exit ;;
+  "config get "*" user.box.unfinished") echo "${DK_CUT:-}"; exit ;;
   "config device list "*) printf 'eth0\nroot\n'; exit ;;
   "config device get work data source") [ -n "${DK_ADD_HALF:-}" ]; exit ;;
   "config show old") exit 1 ;;
@@ -13402,7 +13447,7 @@ case "$*" in
   "list "*"-c n"*|"list "*"columns n"*) for b in ${DISK_BOXES:-}; do echo "${b%%=*}"; done; exit ;;
   "list "*"-c t"*|"list "*"columns t"*) echo CONTAINER; exit ;;
   "start "*) [ -z "${DK_GONE:-}" ] || ln -sfn two "$DK/run"
-             [ -z "${DK_START_FAIL:-}" ] || { echo "Error: no" >&2; exit 1; } ;;
+             [ -z "${DK_START_FAIL:-}" ] || { echo "Error: $DK_START_FAIL" >&2; exit 1; } ;;
   "config device add"*) [ -z "${DK_ADD_FAIL:-}" ] || { echo "$*" >> "$DK/log"; echo "Error: no" >&2; exit 1; }
     left=""; for v in ${DISK_VOLS:-}; do [ "${v%%=*}" = "${7#pool=}/${8#source=}" ] || left+=" $v"; done
     printf 'DISK_VOLS=%q\n' "$left ${7#pool=}/${8#source=}=5=$4${DK_RACE:+,$DK_RACE}" > "$DK/gave" ;;
@@ -13563,14 +13608,17 @@ check "warning: from 85% on (#340)" 0 "box: warning: pool default is getting ful
 check "warning: ...the command has done its work (#340)" 0 "start work" dk_did
 no_warning() { ! grep "warning" <<<"$(dk "$@")"; }
 check "warning: not below (#340)" 0 "" no_warning DISK_POOLS="default=100=84" DISK_BOXES="work=20=20 web=30=60" -- start work --no-wait
+DK_FULL="Failed to create credentials directory: chown /var/lib/incus/containers/work/credentials: no such file or directory"
 dk_no_hint() {
   local o rc=0
   sed "s|^INCUS_RUN=.*|INCUS_RUN=$DK/run|; s|^\\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$DK/gone"; chmod +x "$DK/gone"; ln -sfn one "$DK/run"
-  o="$(BOX="$DK/gone" dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL=1 DK_GONE=1 -- start work --no-wait)" || rc=$?
+  o="$(BOX="$DK/gone" dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL="$DK_FULL" DK_GONE=1 -- start work --no-wait)" || rc=$?
   echo "$rc $o"; [ "$rc" -eq 1 ] && [[ "$o" != *"may be full"* ]]
 }
-check "start: a container that is full does not start, and box says why (#340)" 1 "the disk of work may be full" dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL=1 -- start work --no-wait
-check "start: ...but not when it was Incus that went away (#349)" 0 "Error: no" dk_no_hint
+check "start: a container that is full does not start, and box says why (#340)" 1 "the disk of work may be full" dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL="$DK_FULL" -- start work --no-wait
+dk_other() { local o; o="$(dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL='Failed add validation for device "eth0": MAC address already defined' -- start work --no-wait)"; echo "$o"; [[ "$o" != *"may be full"* ]]; }
+check "start: ...and Incus's own reason stands alone where it has another (#358)" 0 "MAC address already defined" dk_other
+check "start: ...but not when it was Incus that went away (#349)" 0 "Error: Failed" dk_no_hint
 # shellcheck disable=SC2016  # bin/box's
 sed 's/rest=$((30 - /rest=$((1 - /; '"s|^\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$DK/box"; chmod +x "$DK/box"
 dk_error() { BOX="$DK/box" dk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20 web=30=60" DISK_STATE="ERROR,1," -- start work; }
@@ -13588,6 +13636,9 @@ check "incus: ...so Incus's limit is set before (#340)" 0 'limits.disk.pool.defa
 # --- extra disks ---
 dk_refuses "disk give: a new one needs a size" 2 "say how large: box disk give work data --size 100GiB" -- disk give work data
 dk_refuses "disk give: two pools and none named" 1 "there is more than one pool" DISK_POOLS="default=100 fast=50" -- disk give work data --size 5GiB
+dk_refuses "disk give: a box that is not finished" 1 "work is not finished" DK_CUT=import -- disk give work data --size 5GiB
+check "disk give: the pool of a grant is none to choose (#358)" 0 "work has the disk data" dk DISK_POOLS="default=100 gig=50==user-1500" -- disk give work data --size 5GiB
+check "disk give: ...so it is made on the other (#358)" 0 "storage volume create default data" dk_did
 check "disk give: ...lists them with what is left (#340)" 1 "fast   46.5 GiB can be promised" dk DISK_POOLS="default=100 fast=50" -- disk give work data --size 5GiB
 dk_refuses "disk give: a pool that is not there" 1 "there is no pool 'nope'" -- disk give work data --size 5GiB --pool nope
 dk_refuses "disk give: more than is left" 1 "data asks for 42.0 GiB, and 41.0 GiB can still be promised" -- disk give work data --size 42GiB
@@ -14088,6 +14139,7 @@ json() {   # without a process of its own for each file: this is asked often
 a=(); for n; do [ "$n" = local: ] || a+=("${n#local:}"); done; set -- "${a[@]}"
 case "$*" in
   "query /1.0/instances?recursion=1&all-projects=true") json ;;
+  "query /1.0/instances/"*"?recursion=1&"*) printf '{\n\t"config": {\n\t\t"user.box": "1"\n\t}\n}\n' ;;
   "query /1.0/instances/"*"?project="*)   # of one, or of a snapshot of it
     p="${2##*project=}"; n="${2#/1.0/instances/}"; n="${n%%\?*}"; i="$R/inst/${n%%/*}"; [ "$p" = default ] || i="$R/proj/$p/inst/${n%%/*}"
     [ -e "$i" ] || { echo "Error: Instance not found" >&2; exit 1; }

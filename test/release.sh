@@ -88,7 +88,7 @@ case "$me $*" in
 esac
 SHIM
 # shellcheck disable=SC2016
-printf '#!/bin/sh\necho "${FAKE_UID:-1000}"\n' > "$B/id"
+printf '#!/bin/sh\n[ "$1" != -nG ] || { echo "${FAKE_GROUPS:-users incus-admin}"; exit; }\necho "${FAKE_UID:-1000}"\n' > "$B/id"
 chmod +x "$B"/{curl,stub,id}; for c in apt-get apt-mark dpkg dpkg-query systemctl systemd-run sudo box getent; do ln -s stub "$B/$c"; done
 printf 'ID=debian\nVERSION_ID="13"\n' > "$WORK/debian13"
 
@@ -114,6 +114,8 @@ nothing() { [ ! -e "$WORK/installed.deb" ] && [ ! -e "$WORK/record" ] && [ -z "$
 
 # --- from where ---
 check "install: takes the latest release" 0 "installed: box 9" inst
+check "install: ...and what to try" 0 "Try: box new --name test" inst
+check "install: a login that is older than its group has to be renewed first (#358)" 0 "First log out and in again: you are in the group incus-admin only from the next login on. Then: box new --name test" inst FAKE_GROUPS=users
 check "install: ...its package" 0 "heavy-duty/box@9.9.9" from
 # shellcheck disable=SC2016  # expands in the child shell
 check "install: ...the checksum first" 0 "releases/latest box_9.9.9_all.deb.sha256 box_9.9.9_all.deb" bash -c 'sed -E "s#.*/(box_|releases/latest)#\1#" "$1" | xargs' _ "$WORK/urls"

@@ -117,7 +117,9 @@ main() {
   if [ -n "${BOX_SKIP_SETUP_HOST:-}" ] || ! confirm "Set this host up for boxes now: storage pool, network, profile?"; then
     log "installed: $(box --version). Before the first box: box setup-host"
   elif box setup-host </dev/null; then
-    log "installed: $(box --version). Try: box new --name test"
+    have="Try:"
+    if [ "$(id -u)" -ne 0 ] && [[ " $(id -nG) " != *" incus-admin "* ]]; then have="First log out and in again: you are in the group incus-admin only from the next login on. Then:"; fi
+    log "installed: $(box --version). $have box new --name test"
   else
     log "box is installed, and the host is not set up. Fix the error above, then run: box setup-host" >&2
     exit 3

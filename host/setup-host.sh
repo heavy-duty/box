@@ -286,11 +286,13 @@ fi
 # While this is here the package does not let itself be removed (prerm).
 install -D -m 644 /dev/null "$stack"
 
+first=""   # for the last line
 # Root needs no group. Whoever ran this does, for box's other commands.
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [[ " $(id -nG "$SUDO_USER") " != *" incus-admin "* ]]; then
   echo "group $SUDO_USER incus-admin" | record
   usermod -aG incus-admin "$SUDO_USER"
-  echo "added $SUDO_USER to incus-admin — log out and back in for your shell to pick it up"
+  echo "added $SUDO_USER to incus-admin"
+  first=" (first log out and in again: $SUDO_USER is in the group incus-admin only from the next login on)"
 fi
 
 # Storage pool + base config (safe to re-run: skipped once the pool exists).
@@ -810,4 +812,4 @@ if [ -n "${BOXNET_IPV4_DRIFT:-}" ]; then
   echo "         for why, and for the single command that converges it." >&2
 fi
 
-echo "Host ready. Launch with: box new --name <box>"
+echo "Host ready. Launch with: box new --name <box>$first"

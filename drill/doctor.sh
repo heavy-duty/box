@@ -320,6 +320,8 @@ timeout --foreground 10 incus list >/dev/null 2>&1 || {
     fi
     ok "box-firewall.service has loaded box's rules, so this is not why"
   fi
+  # From bin/box: then it may be well, and only closed to this user (#358).
+  if [ -n "${BOX_NO_ACCESS:-}" ]; then echo "doctor: $BOX_NO_ACCESS"; exit 1; fi
   echo "doctor: the incus daemon is not answering (see issue #26 for recovery):"
   echo "  sudo pkill -9 -f 'incusd shutdown'"
   echo "  sudo systemctl stop incus.service incus.socket"

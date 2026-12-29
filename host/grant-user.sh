@@ -430,7 +430,7 @@ if [ -n "$pool" ]; then
   if err="$(disk_away "$pool")"; then echo "box grant --pool: $err" >&2; exit 1; fi
   budget=$(($(disk_of pool "$pool" 4) - $(disk_of pool "$pool" 8)))
   if ! err="$(incus project set "$project" limits.disk="$budget" </dev/null 2>&1)"; then
-    echo "box grant --pool: could not set limits.disk=$budget on $project: $err" >&2; exit 1
+    echo "box grant --pool: could not set limits.disk=$(disk_human "$budget") on $project: $err" >&2; exit 1
   fi
   incus project set "$project" user.box.pool="$pool" </dev/null
   echo "disk: $user's boxes and disks may take $(disk_human "$budget") on $pool. The rest is for images and metadata"
