@@ -153,4 +153,4 @@ if [ -n "$left" ]; then
   say "NOT clean — still present:$left"
   exit 1
 fi
-say "clean — no instance, profile, network, nftables table or UFW rule of box is left. The drill will rebuild them."
+say "clean — no instance, profile, network or UFW rule of box is left. The drill will rebuild them."

@@ -485,14 +485,12 @@ check "help: names 119 (#337)" 0 "119 " "$BOX" help
 rm -rf "$IR"
 
 # ---------------------------------------------------------------------------
-# A shim `id` on PATH: lets us drive install.sh's DEST branch with a canned uid +
-# group output, exactly the way rig drives assert_runner_repo against fixtures.
+# A shim `id` on PATH: a canned uid and group output.
 # ---------------------------------------------------------------------------
 SHIMDIR="$(mktemp -d)"
 cat > "$SHIMDIR/id" <<'SHIM'
 #!/usr/bin/env bash
-# Fake `id`: -u prints $FAKE_UID, -nG prints $FAKE_GROUPS. Just enough for
-# install.sh's DEST branch, which only ever asks these two.
+# Fake `id`: -u prints $FAKE_UID, -nG prints $FAKE_GROUPS.
 case "${1:-}" in
   -u)  [ -z "${2:-}" ] || { printf '%s\n' "${FAKE_ID:-${FAKE_UID:-1000}}"; exit; }   # somebody else's
        printf '%s\n' "${FAKE_UID:-1000}" ;;
@@ -509,165 +507,10 @@ root_cmds() { local d="$1" c; shift
   for c; do printf '#!/bin/sh\nexec "%s/root" %s "$@"\n' "$d" "$c" > "$d/$c"; chmod +x "$d/$c"; done; }
 
 # ---------------------------------------------------------------------------
-# install.sh — #71 global/root install. bash -n first, then drive the actual
-# DEST/BINDIR branch with the shim id (the functional proof the contract asks
-# for), then grep the root-only pieces that a daemon-free run cannot exercise.
-# ---------------------------------------------------------------------------
-check "install.sh is valid bash" 0 "" bash -n "$ROOT/install.sh"
-# Extract EXACTLY the DEST/BINDIR if/else/fi (the first `id -u -eq 0` block) and
-# print what it resolved — the same "run the pure block in isolation" trick rig
-# uses for its embedded dump script. Fail closed: a mangled extraction is caught
-# by the /opt/box grep below before any resolution is trusted.
-# Written as functions because the drill's own preflight is checked against this
-# same block 6,000 lines below, and $DBLOCK does not survive that far (it is
-# removed the moment this section is done with it). Two spellings of one
-# extraction is the thing that drifts, so there is one spelling.
-extract_dest_block() {   # → path to a runnable copy of install.sh's uid block
-  local f; f="$(mktemp)"
-  awk '/id -u.*-eq 0/{f=1} f{print} f&&/^fi$/{exit}' "$ROOT/install.sh" > "$f"
-  # The $DEST/$BINDIR here are LITERAL text appended into the extracted block —
-  # they must expand when that block RUNS, not when this printf writes it. Hence
-  # single quotes; SC2016 is the intent.
-  # shellcheck disable=SC2016
-  printf '\nprintf "DEST=%%s BINDIR=%%s\\n" "$DEST" "$BINDIR"\n' >> "$f"
-  printf '%s' "$f"
-}
-run_dest_block() {   # run_dest_block <block> <uid> [extra env assignments...]
-  local block="$1" uid="$2"; shift 2
-  FAKE_UID="$uid" HOME=/home/tester PATH="$SHIMDIR:$PATH" env "$@" bash "$block"
-}
-DBLOCK="$(extract_dest_block)"
-check "install.sh: DEST block extracted (guards the awk)" 0 "/opt/box" cat "$DBLOCK"
-check "install.sh: the extracted DEST block is valid bash" 0 "" bash -n "$DBLOCK"
-
-dest() { # dest <uid> [extra env assignments...] — resolve DEST/BINDIR
-  run_dest_block "$DBLOCK" "$@"
-}
-# Root: the global path — a system tree other users can read (#71).
-check "install.sh: root → DEST=/opt/box"           0 "DEST=/opt/box"          dest 0
-check "install.sh: root → BINDIR=/usr/local/bin"   0 "BINDIR=/usr/local/bin"  dest 0
-# Non-root: unchanged, the solo path.
-check "install.sh: non-root → DEST=\$HOME/.local"  0 "DEST=/home/tester/.local/share/box" dest 1000
-check "install.sh: non-root → BINDIR=\$HOME/.local" 0 "BINDIR=/home/tester/.local/bin"    dest 1000
-# BOX_HOME / BOX_BIN still win on BOTH branches — the scripting override.
-check "install.sh: BOX_HOME overrides the root default" 0 "DEST=/srv/box"     dest 0    BOX_HOME=/srv/box
-check "install.sh: BOX_BIN overrides the root default"  0 "BINDIR=/srv/bin"    dest 0    BOX_BIN=/srv/bin
-check "install.sh: BOX_HOME overrides the non-root default" 0 "DEST=/srv/box"  dest 1000 BOX_HOME=/srv/box
-rm -f "$DBLOCK"
-# The root-only world-readable chmod (#71): the tree is EXECUTED by other users,
-# so root must open read+traverse. Grep it, and that it is root-guarded so the
-# per-user install stays byte-identical to before.
-# $DEST is a LITERAL in the grep pattern (install.sh's own variable) — single
-# quotes intended.
-# shellcheck disable=SC2016
-check "install.sh: root makes the tree world-readable (a+rX)" 0 "" \
-  grep -qF 'chmod -R a+rX "$DEST"' "$ROOT/install.sh"
-check "install.sh: the a+rX is root-guarded" 0 "" \
-  bash -c 'grep -B2 "chmod -R a+rX" "'"$ROOT"'/install.sh" | grep -q "id -u.*-eq 0"'
-# #66's flow, preserved: confirm-before-download, and no-op if already installed.
-check "install.sh: still confirms before downloading (#66)" 0 "" \
-  grep -qF 'confirm "Install box from' "$ROOT/install.sh"
-check "install.sh: still no-ops on an existing install (#66)" 0 "" \
-  grep -qF 'already installed' "$ROOT/install.sh"
-
-# ---------------------------------------------------------------------------
-# Self-extracting installer builder — #249's offline transport contract. Drive
-# it with a throwaway product so a box-specific source/provenance variable, path
-# or entrypoint cannot hide behind this repository's own happy path.
-# ---------------------------------------------------------------------------
-MAKE_INSTALLER="$ROOT/dist/make-installer.sh"
-ARTWORK="$(mktemp -d)"
-ARTTREE="$ARTWORK/widget-tree"
-ARTIFACT="$ARTWORK/widget-1.2.3.sh"
-ARTLOG="$ARTWORK/installed"
-mkdir -p "$ARTTREE"
-printf '1.2.3\n' > "$ARTTREE/VERSION"
-cat > "$ARTTREE/install-widget.sh" <<'WIDGET'
-#!/usr/bin/env bash
-set -euo pipefail
-: "${WIDGET_INSTALL_SOURCE:?}"
-: "${WIDGET_INSTALLED_FROM:?}"
-printf 'source=%s\nprovenance=%s\n' \
-  "$WIDGET_INSTALL_SOURCE" "$WIDGET_INSTALLED_FROM" > "$WIDGET_OUTPUT"
-WIDGET
-chmod +x "$ARTTREE/install-widget.sh"
-
-check "self-installer: builder is valid bash (#249)" 0 "" \
-  bash -n "$MAKE_INSTALLER"
-for product_arg in --name --version --root --out --entrypoint --srcvar; do
-  check "self-installer: help names $product_arg (#249)" 0 "$product_arg" \
-    "$MAKE_INSTALLER" --help
-done
-# shellcheck disable=SC2016  # $1 expands in the inner bash, by design
-check "self-installer: help carries no box-specific product fact (#249)" 1 "" \
-  bash -c '"$1" --help | grep -qi box' _ "$MAKE_INSTALLER"
-
-check "self-installer: builds a differently named throwaway tree (#249)" 0 \
-  "make-installer: wrote $ARTIFACT" \
-  "$MAKE_INSTALLER" --name widget --version 1.2.3 --root "$ARTTREE" \
-  --out "$ARTIFACT" --entrypoint install-widget.sh
-check "self-installer: generated artifact is executable (#249)" 0 "" \
-  test -x "$ARTIFACT"
-# shellcheck disable=SC2016  # $1 expands in the inner bash, by design
-check "self-installer: widget stub carries no box string (#249)" 1 "" \
-  bash -c 'sed "/^__SELF_INSTALLER_PAYLOAD__$/q" "$1" | grep -qi box' \
-  _ "$ARTIFACT"
-
-check "self-installer: --version identifies without installing (#249)" 0 \
-  "widget 1.2.3" env WIDGET_OUTPUT="$ARTLOG" bash "$ARTIFACT" --version
-check "self-installer: --version touches no install output (#249)" 1 "" \
-  test -e "$ARTLOG"
-check "self-installer: --check verifies without installing (#249)" 0 \
-  "payload intact" env WIDGET_OUTPUT="$ARTLOG" bash "$ARTIFACT" --check
-check "self-installer: --check touches no install output (#249)" 1 "" \
-  test -e "$ARTLOG"
-
-check "self-installer: artifact installs the throwaway tree (#249)" 0 \
-  "installing widget 1.2.3" env WIDGET_OUTPUT="$ARTLOG" bash "$ARTIFACT"
-check "self-installer: source variable is derived from product name (#249)" 0 \
-  "source=" grep -F 'source=' "$ARTLOG"
-check "self-installer: provenance variable is derived from product name (#249)" 0 \
-  "provenance=artifact:widget-1.2.3.sh sha256:" \
-  grep -F 'provenance=artifact:widget-1.2.3.sh sha256:' "$ARTLOG"
-
-# Damage the payload while keeping the complete shell stub. The checksum must
-# refuse it before the execution path creates an unpack directory or runs the
-# throwaway entrypoint.
-ARTSIZE="$(wc -c < "$ARTIFACT" | tr -d ' ')"
-TRUNCATED="$ARTWORK/widget-truncated.sh"
-head -c "$((ARTSIZE - 1))" "$ARTIFACT" > "$TRUNCATED"
-chmod +x "$TRUNCATED"
-rm -f "$ARTLOG"
-ARTTMP="$ARTWORK/exec-tmp"
-mkdir -p "$ARTTMP"
-check "self-installer: truncated payload is refused by --check (#249)" 1 \
-  "payload checksum MISMATCH" env TMPDIR="$ARTTMP" WIDGET_OUTPUT="$ARTLOG" \
-  bash "$TRUNCATED" --check
-check "self-installer: truncated install is refused before unpacking (#249)" 1 \
-  "payload checksum MISMATCH" env TMPDIR="$ARTTMP" WIDGET_OUTPUT="$ARTLOG" \
-  bash "$TRUNCATED"
-check "self-installer: refusal runs no entrypoint (#249)" 1 "" \
-  test -e "$ARTLOG"
-# shellcheck disable=SC2016  # $1 expands in the inner bash, by design
-check "self-installer: refusal unpacks nothing (#249)" 1 "" \
-  bash -c 'find "$1" -mindepth 1 -print -quit | grep -q .' _ "$ARTTMP"
-
-# The issue's box-shaped smoke command is intentionally check-only: the
-# throwaway tree above is the stronger proof that the builder logic is generic.
-BOX_ARTIFACT="$ARTWORK/box-0.0.0-test.sh"
-check "self-installer: repository tree builds with the documented command (#249)" 0 \
-  "make-installer: wrote $BOX_ARTIFACT" \
-  "$MAKE_INSTALLER" --name box --version 0.0.0-test --root "$ROOT" \
-  --out "$BOX_ARTIFACT"
-check "self-installer: repository artifact passes --check (#249)" 0 \
-  "payload intact" bash "$BOX_ARTIFACT" --check
-rm -rf "$ARTWORK"
-
-# ---------------------------------------------------------------------------
 # The seed. The
 # box.env parse is proven against the REAL allowlist: load_seed is
 # extracted from bin/box and DRIVEN — the same
-# source-the-pure-function trick install.sh's DEST block and box_tier get
+# source-the-pure-function trick box_tier gets
 # below — so an unknown key, a missing BOX_IMAGE/BOX_USER, or a line that is
 # not KEY="value" fails HERE, not at mint time on a host.
 # ---------------------------------------------------------------------------
@@ -2258,7 +2101,7 @@ as_user() {   # as_user <script> [VAR=val ...] -- <args...>: all that it does, w
   env FAKE_UID=1000 FAKE_GROUPS=users PATH="$AR:$SHIMDIR:$NOSUDO" "${e[@]+"${e[@]}"}" bash "$ROOT/host/$f" "$@" </dev/null 2>&1; }
 as_user_is() { local want="$1" got; shift; got="$(as_user "$@")"; [ "$got" = "$want" ] || { echo "$got"; return 1; }; }
 SUDOS='sudo [-H] [--preserve-env=BOX_SUBNET,BOX_DNS,BOX_STORAGE_SOURCE,BOX_STORAGE_SIZE] [--] [bash]'
-for c in "setup-host.sh" "teardown-host.sh --purge-incus" "grant-user.sh --service --cpu 2 gig" "revoke-user.sh gig --purge" "uninstall.sh --dry-run -- /a"; do
+for c in "setup-host.sh" "teardown-host.sh --yes" "grant-user.sh --service --cpu 2 gig" "revoke-user.sh gig --purge" "uninstall.sh --dry-run"; do
   # shellcheck disable=SC2086  # words of a command line
   set -- $c; f="$1"; shift
   words="$(printf ' [%s]' "$ROOT/host/$f" "$@")"
@@ -2672,10 +2515,10 @@ AS="$(mktemp -d)"; mkdir -p "$AS/bin" "$AS/shares"
 # shellcheck disable=SC2016  # stub body expands when it runs
 printf '#!/usr/bin/env bash\necho "sudo $*" >>"%s/log"\ncase "$*" in *" -l "*) [ -n "${AS_ALLOWED:-}" ] ;; *) exit 0 ;; esac\n' "$AS" >"$AS/bin/sudo"
 chmod +x "$AS/bin/sudo"
-asbox() { env PATH="$AS/bin:$PATH" BOX_SHARE_BIN=/usr/local/bin/box BOX_SHARE_DIR="$AS/shares" "$BOX" "$@"; }
+asbox() { env PATH="$AS/bin:$PATH" BOX_SHARE_BIN=/usr/bin/box BOX_SHARE_DIR="$AS/shares" "$BOX" "$@"; }
 : >"$AS/log"
 check "box --as: a member re-runs the command as the tenant" 0 "" env AS_ALLOWED=1 bash -c "$(declare -f asbox); AS='$AS' BOX='$BOX'; asbox --as stage list"
-check "box --as: ...through sudo -n, as the tenant, with its home, running box only" 0 "sudo -n -u stage -H -- /usr/local/bin/box list" cat "$AS/log"
+check "box --as: ...through sudo -n, as the tenant, with its home, running box only" 0 "sudo -n -u stage -H -- /usr/bin/box list" cat "$AS/log"
 echo staging >"$AS/shares/stage"
 check "box --as: a non-member is refused (exit 2), told which group to join" 2 "shared with the group 'staging'" asbox --as stage list
 check "box --as: no share at all says so" 2 "is not a shared tenant on this host" asbox --as other list
@@ -3184,16 +3027,10 @@ check "revoke --purge: ...the project really was deleted (the log, not the summa
 check "revoke --purge: ...deleting the contract" 0 "" \
   grep -qF 'profile delete box-profile' "$P/incus.log"
 rm -rf "$GSHIM" "$W99"
-# dnsmasq-base (#280): installed when missing, skipped once there,
-# and BEFORE the bridge is created (Incus needs it to serve boxnet).
-check "setup-host: installs dnsmasq-base when it is missing" 0 "" \
-  grep -qF 'apt_install dnsmasq-base' "$ROOT/host/setup-host.sh"
-check "setup-host: ...only when /usr/sbin/dnsmasq is absent" 0 "" \
-  grep -qF '[ -x /usr/sbin/dnsmasq ] || apt_install' "$ROOT/host/setup-host.sh"
-# shellcheck disable=SC2016  # the $-strings expand in the child shell, by design
-check "setup-host: ...before boxnet is created" 0 "" bash -c '
-  f="'"$ROOT"'/host/setup-host.sh"
-  [ "$(grep -n "apt_install dnsmasq-base" "$f" | cut -d: -f1)" -lt "$(grep -n "network_try boxnet" "$f" | head -1 | cut -d: -f1)" ]'
+# dnsmasq-base (#280): Incus needs it to serve boxnet. nftables: the firewall (#327).
+for p in dnsmasq-base nftables 'incus (>= 7.0)' 'incus (<< 7.1~)'; do
+  check "package: brings $p (#280, #332)" 0 "" grep -qxF "$p" <(sed -n 's/^Depends: //p' "$ROOT/deb/DEBIAN/control" | sed 's/, /\n/g')
+done
 check "setup-host: enables incus-user.socket for the tier" 0 "" \
   grep -qF 'incus-user.socket' "$ROOT/host/setup-host.sh"
 check "doctor: honors BOX_TIER" 0 "" \
@@ -4194,7 +4031,7 @@ got_stdin() {   # got_stdin <box args...>: the calls that got the caller's stdin
   sed -n 's/ < pipe$//p' "$HS/log"
 }
 # Every verb of the table is here: one that takes no input, or one that passes it on.
-NO_INPUT="new list info checkup snapshot restore export import rename down start restart wait-ready rm socket gpu versions use help"
+NO_INPUT="new list info checkup snapshot restore export import rename down start restart wait-ready rm socket gpu help"
 TAKES_INPUT="exec shell root cp incus expose disk doctor setup-host updates teardown-host grant revoke uninstall"
 all_verbs() { sed -n '/^CMDS=(/,/^)/s/^  "\([a-z-]*\)^.*/\1/p' "$BOX" | sort | paste -sd' '; }
 # shellcheck disable=SC2086  # two lists of words
@@ -7597,7 +7434,7 @@ esac
 proj=default
 if [ "${1:-}" = --project ]; then proj="$2"; shift 2; fi
 case "$*" in
-  "info local:")                  [ "${FAKE_INCUS_VERSION:-7.0.2}" != none ] && [ ! -e "${FAKE_HELD:-/nonexistent}" ] || exit 1
+  "info local:")                  [ "${FAKE_INCUS_VERSION:-7.0.2}" != none ] && [ ! -e "${FAKE_HELD:-/nonexistent}" ] && [ ! -e "${FAKE_DEAF:-/nonexistent}" ] || exit 1
                                   printf 'environment:\n  server: incus\n  server_version: %s\n' "${FAKE_INCUS_VERSION:-7.0.2}" ;;
   "storage show default")         [ -n "${FAKE_HAVE_STORAGE:-}" ] || exit 1 ;;
   # The live pool's placement (#180): FAKE_POOL_SOURCE unset answers the way a
@@ -7628,9 +7465,6 @@ cat > "$SETUPSHIM/root" <<'SHIM'
 # What root would do: logs to $FAKE_ROOT_LOG and does nothing — the driven
 # setup-host must never mutate the machine running this suite.
 case "$*" in
-  "apt-get indextargets "*) printf '%s\n' trixie trixie-updates ${FAKE_SUITES:-}; exit ;;
-  # How the nightly update of Incus stands before the run (#323).
-  "systemctl is-enabled box-incus-update.timer") echo "${FAKE_UPDATES:-not-found}"; exit ;;
   "systemctl is-enabled "*) exit 1 ;;
 esac
 [ -n "${FAKE_ROOT_LOG:-}" ] && printf '%s\n' "$*" >> "$FAKE_ROOT_LOG"
@@ -7644,6 +7478,7 @@ case "$*" in
   "ufw status") [ -z "${FAKE_UFW_ON:-}" ] || echo "Status: active" ;;
   "stat -L -c %s %b "*) echo "${FAKE_POOL_FILE:-0 0}" ;;
   "stat -L -c %s "*) echo "${FAKE_POOL_FILE:-0 0}" | cut -d' ' -f1 ;;
+  "systemctl restart incus.socket incus.service") /usr/bin/rm -f "${FAKE_DEAF:-/nonexistent}" ;;
   "systemctl restart incus") [ -n "${FAKE_RACE_LOST:-}" ] || /usr/bin/rm -f "${FAKE_FLUSHED:-/nonexistent}" ;;
 esac
 exit 0
@@ -7662,16 +7497,11 @@ dev="${*: -1}"
 [ "$dev" = "${FAKE_DEV_UUID_FOR:-/dev/sdb}" ] || exit 32
 printf '%s\n' "$FAKE_DEV_UUID"
 SHIM
-# Which 'incus' package the host has: Debian's, unless FAKE_INCUS_PKG says otherwise (#317).
-# shellcheck disable=SC2016  # expands in the stub
-printf '#!/bin/sh\n[ "${FAKE_INCUS_PKG:-}" != none ] || exit 1\nprintf %%s "${FAKE_INCUS_PKG:-7.0.2-1~bpo13+1}"\n' > "$SETUPSHIM/dpkg-query"
 cp "$DISK_DF" "$SETUPSHIM/df"
-chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/root" "$SETUPSHIM/lsblk" "$SETUPSHIM/dpkg-query"
+chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/root" "$SETUPSHIM/lsblk"
 SETUPCMDS=(install rm usermod nft systemctl apt-get apt-mark box-firewall stat fallocate btrfs); root_cmds "$SETUPSHIM" "${SETUPCMDS[@]}"
 echo accounts-done > "$SETUPSHIM/record"   # a host that has its record
-# The host these runs are on: Debian 13, whatever this machine is (#317).
-printf 'ID=debian\nVERSION_ID="13"\n' > "$SETUPSHIM/os-release"
-export BOX_OS_RELEASE="$SETUPSHIM/os-release"
+export BOX_VAR="$SETUPSHIM/var" BOX_RUN="$SETUPSHIM"
 
 runsetup() { # runsetup [VAR=val ...] — the real setup-host, under shims
   env FAKE_UID=0 FAKE_GROUPS="users incus-admin" SUDO_USER= BOX_HOST_RECORD="$SETUPSHIM/record" \
@@ -7922,42 +7752,36 @@ check "setup-host: ...so the address is left alone" 1 "" \
   grep -qF ' ipv4.address: 10' "$W227/blind.log"
 check "setup-host: ...and the run still completes" 0 "Host ready" "${RUNBLIND[@]}"
 
-# --- a complete run, and the note of an installer (#313) --------------------
+# --- a complete run ----------------------------------------------------------
 W313="$(mktemp -d)"
-# An installed copy, with the note its installer left beside versions/.
-mkdir -p "$W313/i/versions/1"; cp -r "$ROOT/host" "$ROOT/VERSION" "$ROOT/profiles" "$W313/i/versions/1/"
-installed() { env FAKE_UID=0 SUDO_USER= BOX_HOST_RECORD="$SETUPSHIM/record" FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
-  "${READY[@]}" "$@" bash "$W313/i/versions/1/host/setup-host.sh"; }
-check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_ROOT_LOG="$W313/done" FAKE_INCUS_LOG="$W313/done.incus"
-check "setup-host: ...and takes the installer's note away (#313)" 0 "" \
-  grep -qxF "rm -f $W313/i/host-setup-incomplete" "$W313/done"
-ln -s versions/1 "$W313/i/current"
-env FAKE_UID=0 SUDO_USER= BOX_HOST_RECORD="$SETUPSHIM/record" FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" "${READY[@]}" FAKE_ROOT_LOG="$W313/linked" \
-  bash "$W313/i/current/host/setup-host.sh" >/dev/null 2>&1
-check "setup-host: ...also when run through the 'current' symlink (#313)" 0 "" \
-  grep -qxF "rm -f $(cd "$W313" && pwd -P)/i/host-setup-incomplete" "$W313/linked"
-check "setup-host: a run that does not complete leaves the note (#313)" 1 "" installed FAKE_ROOT_FAIL="restart box-firewall" FAKE_ROOT_LOG="$W313/undone"
-check "setup-host: ...not touched at all (#313)" 1 "" grep -q host-setup-incomplete "$W313/undone"
-check "setup-host: enables box-firewall for the next boot (#312)" 0 "" grep -qxF "systemctl enable box-firewall.service" "$W313/done"
-check "setup-host: ...and starts it now (#312)" 0 "" grep -qxF "systemctl restart box-firewall.service" "$W313/done"
-for u in nftables docker incus; do
-  check "setup-host: ...with the drop-in of $u.service (#312, #327, #330)" 0 "" grep -qE "install .*/$u-box.conf /etc/systemd/system/$u.service.d/box.conf\$" "$W313/done"
-done
-# Incus is told to wait for the rules only once they have loaded (#327).
+check "setup-host: completes (#313)" 0 "Host ready" runsetup "${READY[@]}" FAKE_ROOT_LOG="$W313/done" FAKE_INCUS_LOG="$W313/done.incus"
+check "setup-host: loads the firewall again, as the package tells nobody when it did not load (#332)" 0 "" grep -qxF "systemctl restart box-firewall.service" "$W313/done"
+check "setup-host: brings no package and no unit (#332)" 1 "" grep -E '^apt|^systemctl (enable|daemon).*box-|/etc/(systemd|apt)' "$W313/done"
+# While this is there the package refuses to go.
+check "setup-host: leaves the mark that box's package looks at (#332)" 0 "" grep -qxF "install -D -m 644 /dev/null $BOX_VAR/lib/box/stack" "$W313/done"
 in_order() {   # in_order <log> <line...>: they stand there in this order, the first of each
   local f="$1" at last=0 l; shift
   for l; do at="$(grep -nm1 -- "$l" "$f" | cut -d: -f1)"; [ "${at:-0}" -gt "$last" ] || { echo "not in order: $l (${at:-missing})"; return 1; }; last="$at"; done
 }
-check "setup-host: loads the firewall, and then has Incus wait for it (#327)" 0 "" \
-  in_order "$W313/done" 'systemctl restart box-firewall.service' 'incus-box.conf' 'systemctl enable --now incus-user.socket'
-# A host that box itself keeps Incus down on is repaired by the same command (#327).
-mkdir -p "$W313/etc/systemd/system/incus.service.d"; : > "$W313/etc/systemd/system/incus.service.d/box.conf"; : > "$W313/held"
+check "setup-host: loads the firewall before it asks Incus for anything (#327)" 0 "" \
+  in_order "$W313/done" 'systemctl restart box-firewall.service' 'systemctl enable --now incus-user.socket'
+: > "$W313/held"
 check "setup-host: brings back an Incus that box's firewall held (#327)" 0 "Host ready" \
-  runsetup "${READY[@]}" BOX_ETC="$W313/etc" BOX_HOST_RECORD="$W313/norecord" FAKE_HELD="$W313/held" FAKE_ROOT_LOG="$W313/heldlog"
-: > "$W313/held"; : > "$W313/down"
-check "setup-host: ...and touches nothing for one that is down by itself (#327)" 1 "Nothing was changed" \
-  runsetup "${READY[@]}" BOX_ETC="$W313/none" FAKE_HELD="$W313/held" FAKE_ROOT_LOG="$W313/down"
-check "setup-host: ...really (#327)" 1 "" grep -E 'install|systemctl' "$W313/down"
+  runsetup "${READY[@]}" FAKE_HELD="$W313/held" FAKE_ROOT_LOG="$W313/heldlog"
+for v in 6.0.4 7.1 none; do
+  check "setup-host: refuses a server that is not 7.0: $v (#317)" 1 "box needs an Incus 7.0 server" runsetup "${READY[@]}" FAKE_INCUS_VERSION="$v" FAKE_INCUS_LOG="$W313/old"
+  check "setup-host: ...before it writes to it: $v (#317)" 1 "" grep -E 'preseed|edit|set' "$W313/old"
+done
+touch "$W313/deaf"
+check "setup-host: an Incus that does not answer is restarted once (#332)" 0 "Host ready" runsetup "${READY[@]}" FAKE_DEAF="$W313/deaf" FAKE_ROOT_LOG="$W313/deaf.log"
+check "setup-host: ...its socket too, which an older one left deaf (#332)" 0 "1" grep -c '^systemctl restart incus.socket incus.service$' "$W313/deaf.log"
+two_setups() { : > "$W313/two"; (flock 9; sleep 1; echo first >> "$W313/two") 9>"$SETUPSHIM/box-setup.lock" & sleep 0.3
+  runsetup "${READY[@]}" >/dev/null 2>&1; echo second >> "$W313/two"; wait; paste -sd' ' "$W313/two"; }
+check "setup-host: a second one at the same time waits for the first (#332)" 0 "first second" two_setups
+check "setup-host: takes 7.0 as Incus writes a bare one (#317)" 0 "incus: server 7.0" runsetup "${READY[@]}" FAKE_INCUS_VERSION='"7.0"'
+check "setup-host: a host that install.sh did not set up is told that there is no record (#321)" 0 "does not work here" \
+  runsetup "${READY[@]}" BOX_HOST_RECORD="$W313/norecord"
+check "setup-host: ...and gets none (#321)" 1 "" test -e "$W313/norecord"
 # UFW gets its two rules once, whether it is on or off (#330).
 mkdir "$W313/ufw"; ln -s "$SETUPSHIM/root" "$W313/ufw/root"; root_cmds "$W313/ufw" ufw
 withufw() { runsetup "${READY[@]}" "$@" PATH="$SETUPSHIM:$SHIMDIR:$W313/ufw:$PATH"; }
@@ -7986,136 +7810,38 @@ rm -f "$W313/flushed"
 check "setup-host: ...and none where they are there (#312)" 1 "" grep -q 'restart incus' "$W313/done"
 nofw() { runsetup "${READY[@]}" FAKE_ROOT_FAIL="systemctl restart box-firewall"; }
 check "setup-host: a firewall that could not be applied is a failure (#313)" 1 "the host firewall could not be applied" nofw
-runsetup "${READY[@]}" FAKE_ROOT_FAIL="systemctl restart box-firewall" FAKE_ROOT_LOG="$W313/nofw" >/dev/null 2>&1
-check "setup-host: ...and Incus is not told to wait for it (#327)" 1 "" grep 'incus-box.conf' "$W313/nofw"
 notready() { local o; o="$(nofw 2>&1)"; ! grep -q "Host ready" <<<"$o"; }
 check "setup-host: ...and the host is not called ready (#313)" 0 "" notready
 rm -rf "$W313"
 
-# What host setup writes down for 'box uninstall --everything' (#321). What root
-# runs there does nothing, and Incus is there once apt has "installed" it.
-REC="$(mktemp -d)"; mkdir "$REC/bin" "$REC/etc" "$REC/sys" "$REC/box"
-cp "$SETUPSHIM"/{lsblk,dpkg-query,df} "$REC/bin/"
-cat > "$REC/bin/root" <<'SHIM'
-#!/usr/bin/env bash
-case "$*" in
-  "apt-get -s autoremove") echo "Remv dusty [1]"; exit ;;
-  *" -s install incus="*) printf 'Inst lxcfs (6 Debian:13 [amd64])\nInst libold [1.0] (1.1 Debian:13 [amd64])\nInst incus (7 Debian:13 [amd64]) []\nConf incus (7 Debian:13 [amd64])\n'; exit ;;
-  *" -s install "*) printf 'Inst %s (1 Debian:13 [amd64])\n' "${@: -1}"; exit ;;
-  *" install -y incus="*) cp "$BOX_HOST_RECORD" "$REC/at-install"; [ -z "${REC_CUT:-}" ] || exit 1
-    ln -s "$SETUPSHIM/incus" "$REC/bin/incus"; echo 'incus:x:987:' >> "$REC/etc/group"; echo 'dnsmasq:x:999:65534::' >> "$REC/etc/passwd"; echo 1 > "$REC/sys/net/ipv4/ip_forward" ;;
-  "usermod -aG "*) cp "$BOX_HOST_RECORD" "$REC/at-usermod" ;;
-esac
-exec "$SETUPSHIM/root" "$@"
-SHIM
-# shellcheck disable=SC2016
-printf '#!/bin/sh\n[ "$*" != "link show boxnet" ] || [ -n "$FAKE_IP_LINK" ] || exit 1\nexec "$SHIMDIR/ip" "$@"\n' > "$REC/bin/ip"
-chmod +x "$REC/bin/"*; root_cmds "$REC/bin" "${SETUPCMDS[@]}"
-rec_host() { rm -rf "$REC/bin/incus" "$REC/box/"* "$REC/sys/net"; mkdir -p "$REC/sys/net/ipv4"; echo 0 > "$REC/sys/net/ipv4/ip_forward"
-  echo root:x:0: > "$REC/etc/group"; printf 'root:x:0:0::\nann:x:1000:1000::\n' > "$REC/etc/passwd"; echo ann:100000:65536 | tee "$REC/etc/subuid" > "$REC/etc/subgid"; }
-recsetup() { env REC="$REC" SHIMDIR="$SHIMDIR" SETUPSHIM="$SETUPSHIM" BOX_HOST_RECORD="$REC/box/host-record" BOX_ETC="$REC/etc" BOX_PROC_SYS="$REC/sys" \
-  FAKE_UID=0 SUDO_USER= FAKE_GROUPS="users incus-admin" FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" \
-  PATH="$REC/bin:$SHIMDIR:$NOSUDO" "$@" bash "$ROOT/host/setup-host.sh" 2>&1; }
-has() { grep -qx "$1" "$REC/box/host-record"; }
-rec_host
-check "setup-host: goes through with a record (#321)" 0 "Host ready" recsetup
-for k in 'format 1' 'sysctl net/ipv4/ip_forward 0' 'package incus' 'package lxcfs' 'orphan dusty' 'made-subid subuid' 'made-user dnsmasq' 'made-group incus' \
-         'incus-init pool' 'incus-init profile' 'enabled incus-user.socket'; do
-  check "setup-host: ...that has: $k (#321)" 0 "" has "$k"
+# What host setup writes down for 'box uninstall --everything' (#321). What was there
+# before apt brought Incus is in the record by then: see test/release.sh.
+REC="$(mktemp -d)"
+recsetup() { rm -f "$REC/log"; runsetup BOX_HOST_RECORD="$REC/record" FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_ROOT_LOG="$REC/log" "$@"; }
+printf '%s\n' 'format 1' 'package incus' accounts-done > "$REC/record"
+check "setup-host: goes through with a record (#321)" 0 "Host ready" recsetup SUDO_USER=ann FAKE_GROUPS=users
+for k in 'package incus' 'incus-init pool' 'incus-init profile' 'enabled incus-user.socket' 'group ann incus-admin'; do
+  check "setup-host: ...that has: $k (#321)" 0 "" grep -qx "$k" "$REC/record"
 done
-for k in 'package libold' incus-was-here 'made-user root' 'had-user ann'; do check "setup-host: ...and not: $k (#321)" 1 "" has "$k"; done
-check "setup-host: ...the packages before apt brings them (#321)" 0 "package lxcfs" grep -x 'package lxcfs' "$REC/at-install"
-cp "$REC/box/host-record" "$REC/first"
-recsetup > /dev/null; check "setup-host: ...a second run changes nothing in it (#321)" 0 "" cmp "$REC/first" "$REC/box/host-record"
-rec_host; recsetup REC_CUT=1 > /dev/null; recsetup FAKE_ROOT_LOG="$REC/log" > /dev/null
-check "setup-host: ...nor does one after a run that was cut short, though Incus is in by then (#321)" 0 "sysctl net/ipv4/ip_forward 0" grep ^sysctl "$REC/box/host-record"
-check "setup-host: ...which still notes the accounts (#321)" 0 "" has 'made-group incus'
-check "setup-host: ...and marks what apt had no time to mark (#321)" 0 "" grep -qx 'apt-mark auto lxcfs' "$REC/log"
-rec_host; recsetup SUDO_USER=ann FAKE_GROUPS=users > /dev/null
-check "setup-host: ...a membership before it is given (#321)" 0 "group ann incus-admin" grep ^group "$REC/at-usermod"
-rec_host; ln -s "$SETUPSHIM/incus" "$REC/bin/incus"; recsetup FAKE_HAVE_STORAGE=1 > /dev/null
-check "setup-host: an Incus that was there is noted as such (#321)" 0 "" has incus-was-here
-check "setup-host: ...and its pool is not box's (#321)" 1 "" grep incus-init "$REC/box/host-record"
-rec_host; ln -s "$SETUPSHIM/incus" "$REC/bin/incus"
-check "setup-host: a host that box set up without a record gets none (#321)" 0 "does not work here" recsetup FAKE_HAVE_STORAGE=1 FAKE_IP_LINK=1
-check "setup-host: ...really (#321)" 1 "" test -e "$REC/box/host-record"
+cp "$REC/record" "$REC/first"
+recsetup > /dev/null; check "setup-host: ...a second run changes nothing in it (#321)" 0 "" cmp "$REC/first" "$REC/record"
+printf '%s\n' 'format 1' incus-was-here > "$REC/record"; recsetup FAKE_HAVE_STORAGE=1 > /dev/null
+check "setup-host: the pool of an Incus that was there is not box's (#321)" 1 "" grep incus-init "$REC/record"
 rm -rf "$REC"
 
-# --- the host: Debian 13 with Incus 7.0, or none yet (#317) ------------------
 W317="$(mktemp -d)"
-sh317() { : > "$W317/root"; : > "$W317/incus"
-  runsetup "${READY[@]}" FAKE_ROOT_LOG="$W317/root" FAKE_INCUS_LOG="$W317/incus" "$@"; }
-untouched() {   # nothing but the version was asked for
-  [ ! -s "$W317/root" ] && ! grep -vxF 'incus info local:' "$W317/incus"; }
-for os in 'ubuntu 24.04' 'debian 12' 'debian 14' 'debian '; do
-  printf 'ID=%s\nVERSION_ID="%s"\n' "${os% *}" "${os#* }" > "$W317/os"
-  check "setup-host: refuses a host that is '$os' (#317)" 1 "Debian 13 hosts only, and this one says '$os'" sh317 BOX_OS_RELEASE="$W317/os"
-  check "setup-host: ...with nothing changed (#317)" 0 "" untouched
-done
-check "setup-host: ...and one that does not say (#317)" 1 "says 'nothing'" sh317 BOX_OS_RELEASE="$W317/none"
-for v in 6.0.4 6.23 7.1 7.8.0 70.0; do
-  check "setup-host: refuses a host with Incus $v (#317)" 1 "this host runs Incus $v, and box needs Incus 7.0" sh317 FAKE_INCUS_VERSION="$v"
-  check "setup-host: ...before the pin or anything else is written (#317)" 0 "" untouched
-done
-check "setup-host: ...and says to recreate the host (#317)" 1 "recreate the host as a fresh Debian 13" sh317 FAKE_INCUS_VERSION=6.0.4
-check "setup-host: an Incus that does not answer is refused too (#317)" 1 "does not say which version" sh317 FAKE_INCUS_VERSION=none
-check "setup-host: ...with nothing changed (#317)" 0 "" untouched
-for p in 1:7.0.2-debian13-202612181624 none; do
-  check "setup-host: refuses an Incus 7.0 that is not Debian's package: $p (#317)" 1 "not Debian's 'incus' package (found: $p)" sh317 FAKE_INCUS_PKG="$p"
-  check "setup-host: ...with nothing changed (#317)" 0 "" untouched
-done
-check "setup-host: takes 7.0 as Incus writes a bare one (#317)" 0 "incus: server 7.0" sh317 FAKE_INCUS_VERSION='"7.0"'
-check "setup-host: completes on Incus 7.0.2 (#317)" 0 "Host ready" sh317
-installs() { grep -qE "^install .*/host/$1 .*$2\$" "$W317/root"; }
-check "setup-host: ...with the pin (#317)" 0 "" installs box-incus.pref /etc/apt/preferences.d/box-incus.pref
-check "setup-host: ...Debian's backports, which this host lacked (#317)" 0 "" \
-  installs box-backports.sources /etc/apt/sources.list.d/box-backports.sources
-check "setup-host: ...the guard for running boxes (#317)" 0 "" \
-  installs incus-startup-box.conf /etc/systemd/system/incus-startup.service.d/box.conf
-check "setup-host: ...the update (#317)" 0 "" installs box-incus-update.service /etc/systemd/system/
-check "setup-host: ...its timer (#317)" 0 "" installs box-incus-update.timer /etc/systemd/system/
-check "setup-host: ...and what it runs (#323)" 0 "" installs box-incus-update.sh /usr/local/sbin/box-incus-update
-check "setup-host: ...and its timer on (#317)" 0 "" grep -qxF 'systemctl enable --now box-incus-update.timer' "$W317/root"
-check "setup-host: updates that are on stay on (#323)" 0 "Host ready" sh317 FAKE_UPDATES=enabled
-check "setup-host: ...really (#323)" 0 "" grep -qxF 'systemctl enable --now box-incus-update.timer' "$W317/root"
-check "setup-host: updates that are off stay off, and it says so (#323)" 0 "updates of Incus stay off, as you chose" sh317 FAKE_UPDATES=disabled
-check "setup-host: ...really (#323)" 1 "" grep -q 'enable.*box-incus-update' "$W317/root"
-check "setup-host: a host that has backports gets no second source (#317)" 0 "Host ready" sh317 FAKE_SUITES=trixie-backports
-check "setup-host: ...really (#317)" 1 "" grep -q box-backports.sources "$W317/root"
-# A host with no Incus: 'root' puts it there when apt is asked for it.
-mkdir "$W317/fresh"; cp "$SETUPSHIM/lsblk" "$W317/fresh/"
-cat > "$W317/fresh/root" <<SHIM
-#!/usr/bin/env bash
-case "\$*" in *"apt-get "*"install -y incus=7.0.*") [ -n "\${FAKE_NO_70:-}" ] && exit 100; cp "$SETUPSHIM/incus" "$W317/fresh/" ;; esac
-exec "$SETUPSHIM/root" "\$@"
-SHIM
-chmod +x "$W317/fresh/root"; root_cmds "$W317/fresh" "${SETUPCMDS[@]}"
-fresh317() { rm -f "$W317/fresh/incus"; : > "$W317/root"
-  env FAKE_UID=0 SUDO_USER= BOX_HOST_RECORD="$SETUPSHIM/record" FAKE_GROUPS="users incus-admin" PATH="$W317/fresh:$SHIMDIR:$PATH" \
-    "${READY[@]}" FAKE_ROOT_LOG="$W317/root" "$@" bash "$ROOT/host/setup-host.sh"; }
-# Where the machine that runs this suite has an Incus of its own, there is no
-# such host to play.
-if ! command -v incus >/dev/null; then
-  check "setup-host: installs Incus on a host without it (#317)" 0 "Host ready" fresh317
-  # shellcheck disable=SC2016  # expands in the child shell
-  check "setup-host: ...source, update, pin, install, in that order (#317)" 0 "source update pin install" bash -c '
-    grep -oE "box-backports.sources|apt-get .* update|box-incus.pref|install -y incus=7.0.\*" "$1" | uniq \
-      | sed "s/box-back.*/source/;s/.* update/update/;s/box-incus.*/pin/;s/install -y.*/install/" | tail -n 4 | paste -sd" "' _ "$W317/root"
-  check "setup-host: stops where apt has no 7.0 any more (#317)" 100 "" fresh317 FAKE_NO_70=1
-  check "setup-host: ...and an install that brought another version is an error (#317)" 1 \
-    "box needs an Incus 7.0 server, and this one says '6.0.4'" fresh317 FAKE_INCUS_VERSION=6.0.4
-fi
+SYSD="$ROOT/deb/usr/lib/systemd/system"
 # The guard for running boxes, driven: the stop command of the drop-in.
 stops() { local d="$W317/stop"; mkdir -p "$d"
   printf '#!/bin/sh\necho %s\n' "$1" > "$d/systemctl"; printf '#!/bin/sh\necho SHUTDOWN\n' > "$d/shutdown"; chmod +x "$d"/*
-  PATH="$d:$PATH" sh -c "$(sed -n "s/^ExecStop=\/bin\/sh -c '\(.*\)'\$/\1/p" "$ROOT/host/incus-startup-box.conf" | sed "s#/usr/libexec/incus/#$d/#")"; }
+  PATH="$d:$PATH" sh -c "$(sed -n "s/^ExecStop=\/bin\/sh -c '\(.*\)'\$/\1/p" "$SYSD/incus-startup.service.d/box.conf" | sed "s#/usr/libexec/incus/#$d/#")"; }
 for st in running degraded starting; do
   check "incus-startup: an update on a host that is $st leaves the boxes up (#317)" 1 "" grep -q SHUTDOWN <(stops $st)
 done
 for st in stopping maintenance ""; do
   check "incus-startup: a host that is '${st:-unknown}' shuts its boxes down (#317)" 0 "SHUTDOWN" stops "$st"
 done
-check "incus-startup: ...and it replaces Debian's own command (#317)" 0 "" grep -qxF 'ExecStop=' "$ROOT/host/incus-startup-box.conf"
+check "incus-startup: ...and it replaces Debian's own command (#317)" 0 "" grep -qxF 'ExecStop=' "$SYSD/incus-startup.service.d/box.conf"
 # 'box updates' and the service that runs the same script, driven (#323).
 U="$W317/updates"; mkdir "$U"
 cat > "$U/systemctl" <<'SHIM'
@@ -8127,7 +7853,15 @@ case "$*" in
   *" SubState "*) echo "${SUBSTATE:-dead}" ;;
   *" Result "*) echo "${RESULT:-success}" ;;
   *" NextElapse"*) echo "Tue 2026-12-29 05:12:00 UTC" ;;
+  *" ActiveState box-updates-now.service") echo "${BYHAND:-inactive}" ;;
 esac
+SHIM
+# Runs what it is given, into the file that it is given, as the unit would.
+cat > "$U/systemd-run" <<'SHIM'
+#!/usr/bin/env bash
+echo "systemd-run $*" >> "$U/log"
+while [ "$1" != bash ]; do case "$1" in StandardOutput=append:*) out="${1#*:}" ;; esac; shift; done
+exec "$@" >> "$out" 2>&1
 SHIM
 # The host has 7.0.2-1; apt has $NEW, if anything.
 cat > "$U/apt-get" <<'SHIM'
@@ -8152,7 +7886,7 @@ printf '#!/bin/sh\necho "${FAKE_UID:-0}"\n' > "$U/id"
 chmod +x "$U"/*
 fresh323() { rm -f "$U/ops" "$U/state"; echo 7.0.2-1 > "$U/version"; : > "$U/log"; }
 upd() { local v=(); while [[ "${1:-}" == *=* ]]; do v+=("$1"); shift; done; : > "$U/log"
-  env U="$U" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" "${v[@]}" bash "$BOX" updates "$@" 2>&1; }
+  env U="$U" BOX_RUN="$U" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" "${v[@]}" bash "$BOX" updates "$@" 2>&1; }
 op() {   # op <description> <status> <instance> [<word of the command>], as Incus 7.0.2 prints it
   printf -- '- id: ed147255\n  class: websocket\n  description: %s\n  status: %s\n  status_code: 103\n  resources:\n    instances:\n      - /1.0/instances/%s\n  metadata:\n    command:\n      - bash\n      - %s\n  may_cancel: true\n  err: ""\n' "$1" "$2" "$3" "${4:--l}"; }
 did() { grep -qx installed "$U/log"; }
@@ -8167,6 +7901,14 @@ check "updates: a pool where btrfs lost count is counted anew, once what is dele
   test "$(grep '^btrfs' "$U/log" | paste -sd' ')" = "btrfs subvolume sync $U/pools/p btrfs quota rescan -w $U/pools/p"
 echo 0 > "$U/sys/u/qgroups/inconsistent"; upd BOX_BTRFS_SYS="$U/sys" BOX_POOLS="$U/pools" now >/dev/null
 check "updates: ...and no other (#340)" 1 "" grep '^btrfs' "$U/log"
+fresh323; check "updates: 'now' does the work in a unit of its own, so that a lost ssh session ends nothing (#332)" 0 "is installed" upd NEW=7.0.3-1 now
+for o in --wait --unit=box-updates-now.service "KillMode=process" "TimeoutStopSec=900" "/host/box-incus-update.sh install\$"; do
+  check "updates: ...with $o (#332)" 0 "" grep -qE -- "^systemd-run .*$o" "$U/log"
+done
+check "updates: ...and dpkg's output goes to a file, not to the caller (#332)" 0 "" grep -qE 'StandardOutput=append:[^ ]*/box-updates\.[^ ]+ .*StandardError=append:[^ ]*/box-updates' "$U/log"
+fresh323; check "updates: one 'now' at a time (#332)" 1 "is running already" upd NEW=7.0.3-1 BYHAND=active now
+check "updates: ...and nothing is installed (#332)" 0 "" kept
+
 fresh323; check "updates: nothing new (#323)" 0 "Incus 7.0.2-1 is the newest build" upd now
 check "updates: ...is remembered (#323)" 0 "nothing new" upd
 check "updates: ...and no session is asked for (#323)" 1 "" grep -q '^incus' <(upd now; cat "$U/log")
@@ -8225,7 +7967,7 @@ check "updates: ...turns the timer on (#323)" 0 "" grep -qx 'systemctl enable --
 for v in on off now; do
   check "updates: $v asks for root (#323)" 0 "" upd FAKE_UID=1000 $v
   check "updates: ...through sudo, with nothing done before: $v (#323)" 0 "sudo -- bash $ROOT/host/box-incus-update.sh $v" cat "$U/log"
-  check "updates: $v on a host without the timer names setup-host (#323)" 1 "box setup-host" upd ENABLED=not-found $v
+  check "updates: $v on a host without the timer says to install box again (#323)" 1 "Install box again" upd ENABLED=not-found $v
 done
 upd FAKE_UID=1000 now --force >/dev/null; check "updates: ...--force goes along (#323)" 0 "now --force" cat "$U/log"
 check "updates: anybody may look (#323)" 0 "updates:  on" upd FAKE_UID=1000 show
@@ -8233,19 +7975,12 @@ for a in "maybe" "on --force" "now --forse" "now now"; do
   # shellcheck disable=SC2086  # words
   check "updates: refuses '$a' (#323)" 2 "usage: box updates" upd $a
 done
-check "updates: the service runs the same script (#323)" 0 "" grep -qx 'ExecStart=/usr/local/sbin/box-incus-update now' "$ROOT/host/box-incus-update.service"
-check "updates: ...and a night that waits is no failure to it (#323)" 0 "" grep -qx 'SuccessExitStatus=3' "$ROOT/host/box-incus-update.service"
-check "updates: ...nor does a broken source mean tries without end (#323)" 0 "" grep -qx 'StartLimitBurst=4' "$ROOT/host/box-incus-update.service"
+check "updates: the service runs the same script, and the same verb as 'now' (#323)" 0 "" grep -qx 'ExecStart=/usr/share/box/host/box-incus-update.sh install' "$SYSD/box-incus-update.service"
+check "updates: ...and a night that waits is no failure to it (#323)" 0 "" grep -qx 'SuccessExitStatus=3' "$SYSD/box-incus-update.service"
+check "updates: ...nor does a broken source mean tries without end (#323)" 0 "" grep -qx 'StartLimitBurst=4' "$SYSD/box-incus-update.service"
 # shellcheck disable=SC2016  # expands in the child shell
 check "pin: the five Incus packages, 7.0 only (#317)" 0 "" bash -c '
-  grep -qxF "Package: incus incus-agent incus-base incus-client incus-extra" "$1" && grep -qxF "Pin: version 7.0.*" "$1" && grep -qxF "Pin-Priority: 990" "$1"' _ "$ROOT/host/box-incus.pref"
-for f in /etc/apt/sources.list.d/box-backports.sources /etc/apt/preferences.d/box-incus.pref \
-         /etc/systemd/system/box-incus-update.service /etc/systemd/system/box-incus-update.timer \
-         /usr/local/sbin/box-incus-update /var/lib/box/incus-update \
-         /etc/systemd/system/incus-startup.service.d/box.conf; do
-  check "teardown-host: removes $f (#317)" 0 "" grep -qF "$f" "$ROOT/host/teardown-host.sh"
-done
-check "teardown-host: stops the update timer (#317)" 0 "" grep -qF 'disable --now box-incus-update.timer' "$ROOT/host/teardown-host.sh"
+  grep -qxF "Package: incus incus-agent incus-base incus-client incus-extra" "$1" && grep -qxF "Pin: version 7.0.*" "$1" && grep -qxF "Pin-Priority: 990" "$1"' _ "$ROOT/deb/etc/apt/preferences.d/box-incus.pref"
 rm -rf "$W317"
 
 # --- Where the pool LIVES (#180) -------------------------------------------
@@ -8733,6 +8468,8 @@ rm -f "$W180/sized.log"
 check "setup-host: more than the host can give (#340)" 1 "You asked for 90GiB" sized BOX_STORAGE_SIZE=90GiB FAKE_HOST="200 100"
 check "setup-host: ...is refused before anything is changed (#340)" 1 "" test -e "$W180/sized.log"
 check "setup-host: a host with no room for a pool (#340)" 1 "Nothing was changed" sized FAKE_HOST="40 22"
+mkdir -p "$W180/inc/disks"   # as Incus's package leaves it
+check "setup-host: ...also with Incus there and no pool in it yet (#332)" 1 "Nothing was changed" sized FAKE_HOST="40 22" BOX_INCUS_DISKS="$W180/inc/disks"
 check "setup-host: BOX_STORAGE_SIZE with BOX_STORAGE_SOURCE (#340)" 1 "so take one. Nothing was changed" sized BOX_STORAGE_SIZE=60GiB BOX_STORAGE_SOURCE=/dev/sdb
 check "setup-host: a BOX_STORAGE_SIZE that is no size (#340)" 1 "must be a size such as 200GiB" sized BOX_STORAGE_SIZE=lots
 check "setup-host: ...or for a pool that is there with another (#340)" 1 "is there already" sized BOX_STORAGE_SIZE=60GiB FAKE_HAVE_STORAGE=1
@@ -8783,21 +8520,20 @@ rm -rf "$W180"
 # ---------------------------------------------------------------------------
 rm -rf "$W80" "$SETUPSHIM"; unset BOX_OS_RELEASE
 
-# The decision must be the FIRST effective act — before the incus install, the
-# usermod, every apt call. Line order, fail-closed on either grep missing.
+# The decision must be the FIRST effective act — before the firewall is
+# loaded, the usermod, every call of Incus. Line order, fail-closed on either grep missing.
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "setup-host: the subnet decision precedes the first mutation" 0 "" bash -c '
   guard="$(grep -n "^BOX_SUBNET=\"\$(choose_subnet " "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^{ command -v incus && command -v nft; } >/dev/null || apt_get update" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^if ! systemctl restart box-firewall" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # The placement gate says "Nothing was changed" too, and that is only true
-# ABOVE the apt calls — the suite's shim pre-installs incus, so no driven check
-# can tell the difference on a FRESH host. Held by line order, like the one
+# above the first change. Held by line order, like the one
 # above it.
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
 check "setup-host: the placement gate precedes the first mutation too (#180)" 0 "" bash -c '
   guard="$(grep -n "^case \"\$BOX_STORAGE_SOURCE\" in" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^{ command -v incus && command -v nft; } >/dev/null || apt_get update" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^if ! systemctl restart box-firewall" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # The drill's probes derive the prefix from the network — a
 # BOX_SUBNET host must not fail its own rehearsals.
@@ -9701,7 +9437,7 @@ check "box-firewall: ...left where Incus loads them from (#327)" 0 "" cmp "$WFW/
 fwsteps() { sed "s|$WFW/run/||g; s/nft\.[0-9]*\$/nft.new/" "$WFW/$1" | paste -sd,; }
 check "box-firewall: ...checked first, and then loaded from there in one call (#312, #327)" 0 "nft -c -f firewall.nft.new,nft -f firewall.nft" fwsteps plain
 check "box-firewall: ...and nothing else is done, to UFW or Docker (#330)" 0 "2" grep -c . "$WFW/plain"
-check "box-firewall: the drop-in of Incus loads that same file (#327)" 0 "/usr/sbin/nft -f /run/box/firewall.nft" cat "$ROOT/host/incus-box.conf"
+check "box-firewall: the drop-in of Incus loads that same file (#327)" 0 "/usr/sbin/nft -f /run/box/firewall.nft" cat "$SYSD/incus.service.d/box.conf"
 # Where the kernel lets us: nft itself, in a network namespace of its own.
 if command -v nft >/dev/null 2>&1 && unshare -rn nft list tables >/dev/null 2>&1; then
   # shellcheck disable=SC2016  # expands in the child shell
@@ -9763,7 +9499,7 @@ check "box-firewall: an unknown flag is a usage error" 2 "usage: box-firewall" b
 
 # --- the unit and the drop-ins --------------------------------------------------
 unit_has() {   # unit_has <file in host/> <section> <line>: systemd ignores a line in another section
-  awk -v s="[$2]" -v l="$3" '/^\[/ { in_s = ($0 == s) } in_s && $0 == l { f = 1 } END { exit !f }' "$ROOT/host/$1"
+  awk -v s="[$2]" -v l="$3" '/^\[/ { in_s = ($0 == s) } in_s && $0 == l { f = 1 } END { exit !f }' "$SYSD/$1"
 }
 check "unit_has: a line in another section does not count (#312)" 1 "" unit_has box-firewall.service Service "StartLimitIntervalSec=0"
 check "box-firewall.service: runs before Incus (#312)" 0 "" unit_has box-firewall.service Unit "Before=incus.service incus-startup.service"
@@ -9771,34 +9507,34 @@ check "box-firewall.service: ...and after what replaces rules when it starts (#3
 # With a socket in its order, a drop-in with After=incus.service kept sockets.target,
 # and so sshd, from ever being reached.
 check "box-firewall.service: nothing that the whole boot waits for waits for it (#330)" 1 "" \
-  grep -E '^(Before=.*(\.socket|\.target)|DefaultDependencies=)' "$ROOT/host/box-firewall.service"
+  grep -E '^(Before=.*(\.socket|\.target)|DefaultDependencies=)' "$SYSD/box-firewall.service"
 check "box-firewall.service: its restart brings back the Incus and the boxes that it held (#327)" 0 "" unit_has box-firewall.service Service \
   "ExecStartPost=-/usr/bin/systemctl --no-block start incus.service incus-startup.service incus-user.socket"
 check "box-firewall.service: ...not before their failures are reset, which would fail incus.socket again (#327)" 1 "" \
-  grep -E '^Wants=' "$ROOT/host/box-firewall.service"
+  grep -E '^Wants=' "$SYSD/box-firewall.service"
 check "box-firewall.service: ...but after it (#327)" 0 "reset-failed,start" \
-  sh -c "sed -nE 's/^ExecStartPost=.*(reset-failed|start) .*/\\1/p' '$ROOT/host/box-firewall.service' | paste -sd,"
+  sh -c "sed -nE 's/^ExecStartPost=.*(reset-failed|start) .*/\\1/p' '$SYSD/box-firewall.service' | paste -sd,"
 check "box-firewall.service: ...also right after refused starts of Incus (#327)" 0 "" unit_has box-firewall.service Service \
   "ExecStartPost=-/usr/bin/systemctl reset-failed incus.service incus.socket incus-startup.service incus-user.service incus-user.socket"
 check "box-firewall.service: keeps the file for Incus through a restart (#327)" 0 "" unit_has box-firewall.service Service "RuntimeDirectoryPreserve=yes"
 check "box-firewall.service: is never refused for running often (#312)" 0 "" unit_has box-firewall.service Unit "StartLimitIntervalSec=0"
 check "box-firewall.service, incus drop-in: neither requires the other, nor does Incus want the firewall (#312, #327)" 1 "" \
-  grep -E '^(Requires|BindsTo|Requisite)=|^Wants=.*box-firewall' "$ROOT/host/box-firewall.service" "$ROOT/host/incus-box.conf"
-check "incus drop-in: a VM killed for lack of memory leaves Incus alone (#342)" 0 "" unit_has incus-box.conf Service "OOMPolicy=continue"
-check "docker drop-in: box's rules come back with each start of Docker (#330)" 0 "" unit_has docker-box.conf Service "ExecStartPost=-/usr/local/sbin/box-firewall --docker"
+  grep -E '^(Requires|BindsTo|Requisite)=|^Wants=.*box-firewall' "$SYSD/box-firewall.service" "$SYSD/incus.service.d/box.conf"
+check "incus drop-in: a VM killed for lack of memory leaves Incus alone (#342)" 0 "" unit_has incus.service.d/box.conf Service "OOMPolicy=continue"
+check "docker drop-in: box's rules come back with each start of Docker (#330)" 0 "" unit_has docker.service.d/box.conf Service "ExecStartPost=-/usr/sbin/box-firewall --docker"
 # nftables.service calls it whenever it has removed every rule: also when it is turned
 # on for the first time, or stopped, which the unit itself cannot see.
 for when in ExecStartPost ExecReload ExecStopPost; do
   check "nftables drop-in: box's rules are loaded again on $when, and nftables does not wait (#312)" 0 "" \
-    unit_has nftables-box.conf Service "$when=-/usr/bin/systemctl --no-block restart box-firewall.service"
+    unit_has nftables.service.d/box.conf Service "$when=-/usr/bin/systemctl --no-block restart box-firewall.service"
 done
 if command -v systemd-analyze >/dev/null 2>&1; then
   UV="$(mktemp -d)"
   # The script is not installed here, and a missing ExecStart is all this changes.
-  sed 's#^ExecStart=.*#ExecStart=/bin/true#' "$ROOT/host/box-firewall.service" > "$UV/box-firewall.service"
+  sed 's#^ExecStart=.*#ExecStart=/bin/true#' "$SYSD/box-firewall.service" > "$UV/box-firewall.service"
   for u in nftables incus docker; do
     mkdir "$UV/$u.service.d"; printf '[Service]\nType=oneshot\nExecStart=/bin/true\n' > "$UV/$u.service"
-    sed 's#=-/usr/local/sbin/box-firewall#=-/bin/true#' "$ROOT/host/$u-box.conf" > "$UV/$u.service.d/box.conf"
+    sed 's#=-/usr/sbin/box-firewall#=-/bin/true#' "$SYSD/$u.service.d/box.conf" > "$UV/$u.service.d/box.conf"
   done
   units_verify() { systemd-analyze verify "$UV"/*.service 2>&1 | grep -F "$UV"; }
   check "systemd takes every line of the unit and the drop-ins (#312)" 1 "" units_verify
@@ -9818,9 +9554,9 @@ check "drill: a stack whose tables have no drop is incomplete (#312)" 0 "missing
 check "drill: ...and one with them is not (#312, #330)" 0 "" test "$(drill_missing 'meta ibrname "boxnet" meta obrname "boxnet" drop
 iifname "boxnet" ip daddr { 10.0.0.0/8 } drop')" = missing:
 # ...and what it says of an install.sh that ends in 3.
-awk '/^  BOX_INSTALL_SOURCE="\$CHECKOUT" bash/,/^  }$/' "$ROOT/drill/drill.sh" > "$STD/install"
+awk '/^  BOX_INSTALL_SOURCE="\$deb" bash/,/^  }$/' "$ROOT/drill/drill.sh" > "$STD/install"
 # shellcheck disable=SC2016  # expands in the child shell
-drill_install() { printf 'exit %s\n' "$1" > "$STD/install.sh"; CHECKOUT="$STD" bash -c '. "$1"; echo went on' _ "$STD/install"; }
+drill_install() { printf 'exit %s\n' "$1" > "$STD/install.sh"; deb=x CHECKOUT="$STD" bash -c '. "$1"; echo went on' _ "$STD/install"; }
 check "drill: install.sh's exit 3 is a host setup that did not finish (#313)" 1 "host setup did not finish" drill_install 3
 check "drill: ...any other failure is the install's (#313)" 1 "install failed" drill_install 1
 check "drill: ...and 0 goes on (#313)" 0 "went on" drill_install 0
@@ -10157,13 +9893,9 @@ RECGITSHA="$(git -C "$RECGIT" rev-parse --short=7 HEAD)"
 RECGITREF="$(git -C "$RECGIT" rev-parse --abbrev-ref HEAD)"
 
 RECNOTGIT="$RECWORK/not-a-checkout"; mkdir -p "$RECNOTGIT"
-RECINST="$RECWORK/install-root"; mkdir -p "$RECINST/current"
-printf '9.9.9\n' > "$RECINST/current/VERSION"
+RECINST="$RECWORK/install-root"; mkdir -p "$RECINST"
+printf '9.9.9\n' > "$RECINST/VERSION"
 
-# The install root is an ARGUMENT because it is resolved by uid: a root install
-# lands in /opt/box and a per-user one under $HOME, and a reader hard-coding
-# either reports 'unknown' for half the hosts that run it — silently, which is
-# how the uid defect stayed invisible until a root run was attempted.
 check "drill record: the version is read from the install root it is given" 0 \
   "[9.9.9]" rec "printf '[%s]' \"\$(record_version '$RECINST')\""
 check "drill record: ...and an install root with no tree is 'unknown', not blank" 0 \
@@ -10711,47 +10443,6 @@ check "drill preflight: the extracted block is valid bash" 0 "" bash -n "$PREFN"
 # script composes it and never in isolation.
 pre() { bash -c "set -u; . '$RECFN'; . '$PREFN'; $1"; }
 
-# The install destination, resolved by uid the way install.sh resolves it. This
-# is the defect the issue reproduced: install.sh picks by uid (install.sh:39-45)
-# and drill.sh wiped and then verified the per-user path unconditionally, so a
-# root run installed to /opt/box, read a verification file that never existed,
-# and fired a FATAL diagnosing a STALE LOCAL SCRIPT — confidently, and wrongly.
-paths() {   # paths <uid> [env...] — what the drill resolves for that uid
-  local uid="$1"; shift
-  HOME=/home/tester env "$@" bash -c ". '$PREFN'
-    resolve_install_paths \"\$1\"
-    printf 'DEST=%s BINDIR=%s\n' \"\$BOX_SHARE\" \"\$BOX_BINDIR\"" _ "$uid"
-}
-check "drill preflight: root resolves the global tree, as install.sh does" 0 \
-  "DEST=/opt/box BINDIR=/usr/local/bin" paths 0
-check "drill preflight: non-root resolves the per-user tree" 0 \
-  "DEST=/home/tester/.local/share/box BINDIR=/home/tester/.local/bin" paths 1000
-check "drill preflight: BOX_HOME wins here too, or the drill verifies a path" \
-  0 "DEST=/srv/box" paths 1000 BOX_HOME=/srv/box
-check "drill preflight: ...and BOX_BIN, the same way" 0 "BINDIR=/srv/bin" \
-  paths 0 BOX_BIN=/srv/bin
-# ...and the two resolvers AGREE, which is the actual contract: "the same way
-# install.sh resolves it" is a claim about two files, so both are run and their
-# answers compared. A copy that drifts is what put the drill one directory away
-# from the installer in the first place.
-# The same extraction the install.sh section ran, through the same function —
-# its $DBLOCK was removed up there, so this needs its own copy, not its own
-# spelling of how to make one.
-DBLOCK2="$(extract_dest_block)"
-resolvers_agree() {   # resolvers_agree <uid> [env...]
-  local uid="$1"; shift
-  local a b
-  a="$(run_dest_block "$DBLOCK2" "$uid" "$@")"
-  b="$(paths "$uid" "$@")"
-  [ "$a" = "$b" ] || { echo "install.sh says [$a], drill.sh says [$b]"; return 1; }
-}
-check "drill preflight: the drill and install.sh resolve root identically" 0 "" \
-  resolvers_agree 0
-check "drill preflight: ...and non-root identically" 0 "" resolvers_agree 1000
-check "drill preflight: ...and agree about BOX_HOME on both branches" 0 "" \
-  resolvers_agree 0 BOX_HOME=/srv/box
-rm -f "$DBLOCK2"
-
 # The root refusal. "Either completes or refuses with a message about the uid" —
 # and it refuses, because no phase below has ever been run as root: the sg
 # re-exec, the sudo calls and the tier box reports for uid 0 all assume the
@@ -11009,7 +10700,7 @@ guard_brackets_install() {
   # shellcheck disable=SC2016  # the install line is literal text in drill.sh
   ( set -u
     local ins pre post
-    ins="$(grep -nF 'BOX_INSTALL_SOURCE="$CHECKOUT" bash "$CHECKOUT/install.sh"' \
+    ins="$(grep -nF 'BOX_INSTALL_SOURCE="$deb" bash "$CHECKOUT/install.sh"' \
            "$ROOT/drill/drill.sh" | head -1 | cut -d: -f1)"
     [ -n "$ins" ] || { echo "the install is never run"; exit 1; }
     pre="$(grep -nE '^[^#]*tree_ident_verify .* \|\| exit 1' "$ROOT/drill/drill.sh" \
@@ -11039,270 +10730,42 @@ check "drill window: the install header names the latched SHA, not a live read" 
 # free to move, so a second stage holding it could only refuse something legal.
 check "drill window: the witness does not cross the re-exec" 1 "" \
   grep -qE 'DRILL_TREE_IDENT' "$ROOT/drill/drill.sh"
-# The first guard runs ABOVE the rm -rf that wipes the previous install, because
-# its whole claim is that it refuses with the host still untouched (round 4,
-# #225). Below it, a refusal had already destroyed the operator's install.
-guard_precedes_wipe() {
-  # shellcheck disable=SC2016  # both patterns are literal text in drill.sh
-  ( set -u
-    local v w
-    v="$(grep -nF 'tree_ident_verify "$CHECKOUT" "between its measurement' \
-         "$ROOT/drill/drill.sh" | head -1 | cut -d: -f1)"
-    w="$(grep -nF 'rm -rf "$BOX_SHARE" "$BOX_BINDIR/box"' \
-         "$ROOT/drill/drill.sh" | head -1 | cut -d: -f1)"
-    [ -n "$v" ] || { echo "the pre-install guard is gone"; exit 1; }
-    [ -n "$w" ] || { echo "the wipe is gone"; exit 1; }
-    [ "$v" -lt "$w" ] || { echo "the guard at $v refuses after the wipe at $w"; exit 1; } )
-}
-check "drill window: the pre-install guard refuses before the install is wiped" 0 "" \
-  guard_precedes_wipe
-
 # --- the bytes that landed (round 4, #225) -----------------------------------
-# Everything above watches the SOURCE, and two equal endpoints do not make a
-# constant interval: install.sh reads the checkout BETWEEN the two verifies, so a
-# change made after the first and undone before the second is copied into the box
-# and then made invisible to the only thing looking. codex reproduced exactly
-# that with a `tar` shim — both witnesses matched, INSTALLED_FROM was right, the
-# checkout ended clean, and the installed README.md carried a marker.
-#
-# The subject of the record is the COPY, so the copy is what is attested. These
-# drive the attestation against fixtures, and then run codex's reproduction for
-# real through install.sh, which is the only way to prove the guard catches a
-# mutation nobody arranged inside the extracted block.
-PAYWORK="$RECWORK/payload"; mkdir -p "$PAYWORK"
-PAYTAR="$(command -v tar)"
-pay() { bash -c "set -u; . '$RECFN'; . '$PREFN'; $1"; }
-mk_tree() {   # mk_tree <dir> — the smallest tree install.sh will install
-  mkdir -p "$1/bin" "$1/sub"
-  printf '9.9.9\n'                         > "$1/VERSION"
-  printf '#!/usr/bin/env bash\necho stub\n' > "$1/bin/box"; chmod +x "$1/bin/box"
-  printf 'readme\n'                        > "$1/README.md"
-  printf 'nested\n'                        > "$1/sub/nested.txt"
+# Two equal endpoints do not make a constant interval: a change made and undone while the
+# package is built is in it, and both guards above see nothing. The same tree gives the
+# same package, so the drill builds it again and compares, and dpkg answers for the files.
+PAYWORK="$RECWORK/payload"; mkdir -p "$PAYWORK/bin" "$PAYWORK/a" "$PAYWORK/b"
+pay() { PATH="$PAYWORK/bin:$PATH" bash -c "set -u; . '$RECFN'; . '$PREFN'; $1"; }
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\necho "$*" > "%s/asked"\nprintf "%%s" "${VERIFY:-}"\nexit "${VERIFY_RC:-0}"\n' "$PAYWORK" > "$PAYWORK/bin/sudo"; chmod +x "$PAYWORK/bin/sudo"
+mk_git_tree() {   # mk_git_tree <dir> [<ignore pattern>] — the parts that a package is built from, committed
+  mkdir -p "$1"; cp -R "$ROOT"/{bin,deb,dist,guest,host,profiles,seed,VERSION,LICENSE,README.md} "$1/"
+  mkdir "$1/drill"; cp "$ROOT"/drill/{ask-dns,doctor,interrupt}.sh "$1/drill/"
+  [ -z "${2:-}" ] || printf '%s\n' "$2" > "$1/.gitignore"
+  git -C "$1" init -q -b main; git -C "$1" add -A; git -C "$1" -c user.name=t -c user.email=t@example.com commit -q -m tree
 }
-mk_git_tree() {   # mk_git_tree <dir> [gitignore-line] — the same, as a checkout
-  mk_tree "$1"
-  git init -q "$1"
-  git -C "$1" symbolic-ref HEAD refs/heads/trunk
-  git -C "$1" config user.email drill@example.invalid
-  git -C "$1" config user.name drill
-  git -C "$1" config commit.gpgsign false
-  git -C "$1" remote add origin https://github.com/heavy-duty/box.git
-  [ -n "${2:-}" ] && printf '%s\n' "$2" > "$1/.gitignore"
-  git -C "$1" add -A
-  git -C "$1" commit -q -m 'the commit a record names'
-}
-pay_install() {   # pay_install <src> <root> [shim-dir] — a real isolated install
-  local src="$1" root="$2" shim="${3:-}"
-  PATH="${shim:+$shim:}$PATH" BOX_YES=1 BOX_SKIP_SETUP_HOST=1 \
-    BOX_HOME="$root/share" BOX_BIN="$root/bin" BOX_INSTALL_SOURCE="$src" \
-    bash "$ROOT/install.sh" >/dev/null 2>&1
-}
-
-PAYSRC="$PAYWORK/src"; mk_tree "$PAYSRC"
-PAYDST="$PAYWORK/dst"; mkdir -p "$PAYDST"; cp -a "$PAYSRC/." "$PAYDST/"
-check "drill payload: a faithful copy attests" 0 "" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-# The two exclusions, each because it is not payload. install.sh excludes .git
-# (install.sh:213) and WRITES INSTALLED_FROM into the version dir, so a check
-# that compared either would fail on every honest install there has ever been.
-mkdir -p "$PAYSRC/.git"; printf 'vcs state\n' > "$PAYSRC/.git/config"
-printf 'local:%s\n' "$PAYSRC" > "$PAYDST/INSTALLED_FROM"
-check "drill payload: ...with .git on one side and INSTALLED_FROM on the other" 0 "" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-# THE case: same paths, one file's content differs. This is the ABA reduced to
-# its consequence — the source is irrelevant by now, the installed bytes are not
-# the checkout's, and no reading of the source can say so.
-printf 'readme-with-marker\n' > "$PAYDST/README.md"
-check "drill payload: a file whose CONTENT differs is refused" 1 \
-  "the installed tree is not the tree this checkout holds" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-check "drill payload: ...and the refusal names the file, both sides" 1 "README.md" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-printf 'readme\n' > "$PAYDST/README.md"
-# A file the install has and the checkout does not, and its converse. Neither is
-# a content change, and both mean the box holds a tree the record cannot name.
-printf 'stray\n' > "$PAYDST/extra.txt"
-check "drill payload: a file only the install has is refused" 1 "extra.txt" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-rm -f "$PAYDST/extra.txt"
-rm -f "$PAYDST/sub/nested.txt"
-check "drill payload: a file missing from the install is refused" 1 "nested.txt" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-printf 'nested\n' > "$PAYDST/sub/nested.txt"
-check "drill payload: ...and the pair attests again once restored" 0 "" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-# A mode is not a byte the drill runs, and install.sh chmods bin/box +x on
-# purpose — so the attestation must not red on one, or it reds on every install.
-chmod -x "$PAYSRC/bin/box"
-check "drill payload: a mode difference is not a payload difference" 0 "" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-chmod +x "$PAYSRC/bin/box"
-# An empty listing is the reader failing, not two trees agreeing — the shape
-# that would make this guard pass on a checkout it could not read at all.
-check "drill payload: an unreadable checkout is a FATAL, not a pass" 1 \
-  "holds no files to attest" pay "payload_attest '$PAYWORK/nonexistent' '$PAYDST'"
-# Symlinks are compared as their TARGETS: 'current' is one, and a link that
-# moved is a different tree even when every file behind it is identical.
-ln -sfn sub "$PAYSRC/link"; ln -sfn bin "$PAYDST/link"
-check "drill payload: a symlink pointing elsewhere is refused" 1 "link ->" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-rm -f "$PAYSRC/link" "$PAYDST/link"
-
-# --- the manifest cannot be forged by a path (round 5, #225) -----------------
-# codex's construction, built here. A newline is legal in a path, so a
-# '<path> <hash>' LINE cannot say where a record ends: a source whose only file
-# sits under a directory named `a <hash-of-alpha>` + newline + `.` prints the
-# same two lines as a destination holding top-level `a` and `b`. Different
-# payloads, one verdict, on the check whose whole claim is byte identity.
-PAYNL="$PAYWORK/newline"; mkdir -p "$PAYNL/src" "$PAYNL/dst"
-PAYNLA="$(printf alpha | git hash-object --stdin)"
-PAYNLDIR="$(printf './a %s\n.' "$PAYNLA")"     # the forged record boundary
-mkdir -p "$PAYNL/src/$PAYNLDIR"
-printf beta  > "$PAYNL/src/$PAYNLDIR/b"
-printf alpha > "$PAYNL/dst/a"
-printf beta  > "$PAYNL/dst/b"
-check "drill payload: codex's forged-boundary pair is REFUSED" 1 \
-  "the installed tree is not the tree this checkout holds" \
-  pay "payload_attest '$PAYNL/src' '$PAYNL/dst'"
-# ...and the delta says so readably: the path is escaped for display, so the
-# operator reads one line per record even when a file name holds a newline.
-check "drill payload: ...and the delta escapes the forged path, not the verdict" 1 \
-  "\$'./a $PAYNLA\\n./b'" pay "payload_attest '$PAYNL/src' '$PAYNL/dst'"
-# The converse, which is what stops the fix being 'reds on anything with a
-# newline in it': the same awkward path on both sides is still a faithful copy.
-PAYNL2="$PAYWORK/newline-ok"; mkdir -p "$PAYNL2/src" "$PAYNL2/dst"
-mkdir -p "$PAYNL2/src/$PAYNLDIR" "$PAYNL2/dst/$PAYNLDIR"
-printf beta > "$PAYNL2/src/$PAYNLDIR/b"
-printf beta > "$PAYNL2/dst/$PAYNLDIR/b"
-check "drill payload: a newline path copied faithfully still attests" 0 "" \
-  pay "payload_attest '$PAYNL2/src' '$PAYNL2/dst'"
-# The encoding itself, so a regression to lines reds on its own rather than
-# waiting for someone to rebuild the collision: three NUL-terminated fields per
-# file, and a manifest that is a FILE because bash drops NUL from a $( ).
-check "drill payload: the manifest is NUL-delimited, three fields per file" 0 "[3n]" \
-  bash -c "set -u; . '$RECFN'; . '$PREFN'
-    m=\"\$(mktemp)\"; payload_list '$PAYSRC' \"\$m\"
-    nul=\$(tr -dc '\\0' < \"\$m\" | wc -c)
-    f=\$(cd '$PAYSRC' && find . -name .git -prune -o -path ./INSTALLED_FROM -prune -o \\
-          \\( -type f -o -type l \\) -print | wc -l)
-    [ \"\$f\" -gt 0 ] && [ \"\$nul\" -eq \$((f * 3)) ] && printf '[3n]'"
-check "drill payload: ...and nothing in it is separated by a newline" 0 "[0nl]" \
-  bash -c "set -u; . '$RECFN'; . '$PREFN'
-    m=\"\$(mktemp)\"; payload_list '$PAYSRC' \"\$m\"
-    [ \"\$(tr -dc '\\n' < \"\$m\" | wc -c)\" -eq 0 ] && printf '[0nl]'"
-# The verdict is taken from the MANIFESTS, not from a rendering of them. Both
-# happen to be unambiguous today, so no fixture can tell the two apart — this is
-# the wiring check that keeps the rendering a view: it may be made prettier, or
-# lossy, without anyone discovering that the verdict was riding on it.
-check "drill payload: the verdict is cmp on the manifests, not on the view" 0 "" \
-  bash -c "grep -qF 'cmp -s \"\$a\" \"\$b\"' '$PREFN' \
-        && ! grep -qE 'payload_render.*=.*payload_render' '$PREFN'"
-# A symlink target may end in a newline, which \$( ) would eat — so the two
-# targets below differ by exactly the byte a careless reader drops.
-ln -sfn $'sub\n' "$PAYSRC/nlink"
-ln -sfn 'sub'    "$PAYDST/nlink"
-check "drill payload: a symlink target's trailing bytes are compared, not trimmed" 1 \
-  "nlink ->" pay "payload_attest '$PAYSRC' '$PAYDST'"
-rm -f "$PAYSRC/nlink" "$PAYDST/nlink"
-check "drill payload: ...and the pair attests again once both links are gone" 0 "" \
-  pay "payload_attest '$PAYSRC' '$PAYDST'"
-
-# codex's reproduction, RUN. A tar shim appends a marker to the source's
-# README.md immediately before the real tar reads it and restores the file the
-# moment tar returns, which is the mutation-during-copy the two-instant guards
-# cannot see. Everything else about the install is honest, and that is the point.
-PAYABA="$PAYWORK/aba"; mk_git_tree "$PAYABA"
-PAYSHIM="$PAYWORK/shim"; mkdir -p "$PAYSHIM"
-cat > "$PAYSHIM/tar" <<EOF
-#!/usr/bin/env bash
-# Only the create side (-C <src>) mutates; the extract side passes straight
-# through, so the install is otherwise exactly the one install.sh performs.
-if [ "\$1" = "-C" ] && [ "\$2" = "$PAYABA" ]; then
-  printf 'readme-during-copy\n' > "$PAYABA/README.md"
-  "$PAYTAR" "\$@"; rc=\$?
-  printf 'readme\n' > "$PAYABA/README.md"
-  exit \$rc
-fi
-exec "$PAYTAR" "\$@"
-EOF
-chmod +x "$PAYSHIM/tar"
-PAYABAROOT="$PAYWORK/aba-root"
-# The witness is latched before the install and verified after it, the way the
-# drill does it, so the two guards get their real chance at this run.
-PAYABAIDENT="$(bash -c "set -u; . '$RECFN'; record_tree_ident '$PAYABA'")"
-pay_install "$PAYABA" "$PAYABAROOT" "$PAYSHIM"
-PAYABACUR="$PAYABAROOT/share/current"
-check "drill payload: the ABA install SUCCEEDED, as codex reported" 0 "9.9.9" \
-  cat "$PAYABACUR/VERSION"
-check "drill payload: ...and INSTALLED_FROM names the checkout, correctly" 0 \
-  "local:$PAYABA" cat "$PAYABACUR/INSTALLED_FROM"
-check "drill payload: ...and the marker really did land in the installed tree" 0 \
-  "readme-during-copy" cat "$PAYABACUR/README.md"
-check "drill payload: ...while the checkout it came from ends with no marker" 1 "" \
-  grep -qF 'readme-during-copy' "$PAYABA/README.md"
-# THE discriminator. The window guard is not weakened by this scenario — it is
-# blind to it, because its subject is the source and the source is restored.
-check "drill payload: ...so the window guard passes the run it cannot see" 0 "[same]" \
-  bash -c "set -u; . '$RECFN'
-    now=\"\$(record_tree_ident '$PAYABA')\"
-    [ \"\$now\" = '$PAYABAIDENT' ] && printf '[same]'"
-# ...and the attestation refuses it, which is the whole of round 4's blocking
-# point: the bytes that landed are not the bytes the record names.
-check "drill payload: ...and the attestation refuses the tree that landed" 1 \
-  "the installed tree is not the tree this checkout holds" \
-  pay "payload_attest '$PAYABA' '$PAYABACUR'"
-check "drill payload: ...naming the file that was copied mid-edit" 1 "README.md" \
-  pay "payload_attest '$PAYABA' '$PAYABACUR'"
-# The control: the same tree, the same installer, no shim. A guard that refused
-# here would refuse every drill, which is a worse failure than the one above.
-PAYOKROOT="$PAYWORK/ok-root"
-pay_install "$PAYABA" "$PAYOKROOT"
-check "drill payload: an honest real install attests, end to end" 0 "" \
-  pay "payload_attest '$PAYABA' '$PAYOKROOT/share/current'"
-
-# --- the two sides agree about .git and about filters (round 5, #225) --------
-# `tar --exclude=.git` is UNANCHORED: it matches any path component, so a
-# vendored repository is not copied either. A prune of the top-level .git alone
-# would red this install — which is faithful — after the wipe, the install and
-# the host setup had already been spent (claude, round 5).
-PAYNEST="$PAYWORK/nested"; mk_git_tree "$PAYNEST"
-mkdir -p "$PAYNEST/vendor"; git init -q "$PAYNEST/vendor"
-printf 'lib\n' > "$PAYNEST/vendor/lib.txt"
-PAYNESTROOT="$PAYWORK/nested-root"
-pay_install "$PAYNEST" "$PAYNESTROOT"
-check "drill payload: install.sh copied the vendored tree's FILES" 0 "lib" \
-  cat "$PAYNESTROOT/share/current/vendor/lib.txt"
-check "drill payload: ...and not the vendored .git, which it excludes by name" 1 "" \
-  test -e "$PAYNESTROOT/share/current/vendor/.git"
-check "drill payload: ...so a nested repository attests, it does not FATAL" 0 "" \
-  pay "payload_attest '$PAYNEST' '$PAYNESTROOT/share/current'"
-# hash-object reads .gitattributes on the checkout side and CANNOT on the
-# install side, which is under no repository. A `text` attribute would hash the
-# same bytes two ways and red every honest install, in the voice of the defect
-# this guard exists to catch — so both sides read --no-filters (claude, round 5).
-PAYATTR="$PAYWORK/attrs"; mk_git_tree "$PAYATTR"
-printf '* text=auto\n' > "$PAYATTR/.gitattributes"
-printf 'crlf\r\nlines\r\n' > "$PAYATTR/crlf.txt"
-git -C "$PAYATTR" add -A 2>/dev/null   # `text=auto` warns about the CRLF; that
-git -C "$PAYATTR" commit -q -m 'attributes and a CRLF file'   # warning IS the point
-PAYATTRROOT="$PAYWORK/attrs-root"
-pay_install "$PAYATTR" "$PAYATTRROOT"
-check "drill payload: the CRLF bytes really did land unconverted" 0 "" \
-  cmp -s "$PAYATTR/crlf.txt" "$PAYATTRROOT/share/current/crlf.txt"
-check "drill payload: ...and a .gitattributes text filter does not red the install" 0 "" \
-  pay "payload_attest '$PAYATTR' '$PAYATTRROOT/share/current'"
+PAYSRC="$PAYWORK/src"; mk_git_tree "$PAYSRC"
+PAYDEB="$(bash "$PAYSRC/dist/build-deb.sh" "$PAYWORK/a" "local:$PAYSRC")"
+check "drill payload: the package of this checkout, installed whole, is fine" 0 "" pay "payload_attest '$PAYSRC' '$PAYDEB'"
+check "drill payload: ...which dpkg is asked about" 0 "dpkg --verify box" cat "$PAYWORK/asked"
+check "drill payload: a file that dpkg finds changed is a failure, by name" 1 "??5?????? /usr/share/box/bin/box" \
+  pay "VERIFY='??5?????? /usr/share/box/bin/box' VERIFY_RC=1 payload_attest '$PAYSRC' '$PAYDEB'"
+check "drill payload: ...as is a box that dpkg does not know" 1 "not those of box's package" pay "VERIFY_RC=1 payload_attest '$PAYSRC' '$PAYDEB'"
+# codex's reproduction: an edit during the build, undone before the second guard looks.
+printf 'x\n' >> "$PAYSRC/seed/box.env"
+PAYABA="$(bash "$PAYSRC/dist/build-deb.sh" "$PAYWORK/b" "local:$PAYSRC")"
+git -C "$PAYSRC" checkout -q -- seed/box.env
+check "drill payload: an edit that was undone again is caught" 1 "not the one this checkout gives" pay "payload_attest '$PAYSRC' '$PAYABA'"
 
 # --- the files git hides and install.sh copies (round 4, #225) ---------------
-# `tar -C "$SRC" --exclude=.git` excludes the VCS state and NOTHING else, so an
-# ignored file is installed like a tracked one while `git status` reports a clean
-# tree — and this repository's ignore list is secrets.env and *.agekey. The gap
-# is proved by a real install before anything is asserted about the refusal.
+# The package takes whole directories, so an ignored file in one is installed like a
+# tracked one while `git status` reports a clean tree. The gap is proved by a real
+# build before anything is asserted about the refusal.
 PAYIGN="$PAYWORK/ignored"; mk_git_tree "$PAYIGN" 'secrets.env'
-printf 'TOKEN=hunter2\n' > "$PAYIGN/secrets.env"
-PAYIGNROOT="$PAYWORK/ignored-root"
-pay_install "$PAYIGN" "$PAYIGNROOT"
+printf 'TOKEN=hunter2\n' > "$PAYIGN/secrets.env"; cp "$PAYIGN/secrets.env" "$PAYIGN/host/"
+dpkg-deb -x "$(bash "$PAYIGN/dist/build-deb.sh" "$PAYWORK/b")" "$PAYWORK/ignored-root"; rm "$PAYIGN/host/secrets.env"
 check "drill ignored: install.sh really does copy an ignored file into the box" 0 \
-  "TOKEN=hunter2" cat "$PAYIGNROOT/share/current/secrets.env"
+  "TOKEN=hunter2" cat "$PAYWORK/ignored-root/usr/share/box/host/secrets.env"
 # ...and git says the tree is clean, which is why every reader in the record
 # block was blind to it: the two subjects disagreed, and the copy is the one
 # that gets drilled.
@@ -11409,22 +10872,15 @@ attest_follows_install() {
   # shellcheck disable=SC2016  # both patterns are literal text in drill.sh
   ( set -u
     local ins att
-    ins="$(grep -nF 'BOX_INSTALL_SOURCE="$CHECKOUT" bash "$CHECKOUT/install.sh"' \
+    ins="$(grep -nF 'BOX_INSTALL_SOURCE="$deb" bash "$CHECKOUT/install.sh"' \
            "$ROOT/drill/drill.sh" | head -1 | cut -d: -f1)"
-    att="$(grep -nF 'payload_attest "$CHECKOUT" "$BOX_SHARE/current" || exit 1' \
+    att="$(grep -nF 'payload_attest "$CHECKOUT" "$deb" || exit 1' \
            "$ROOT/drill/drill.sh" | head -1 | cut -d: -f1)"
     [ -n "$att" ] || { echo "the payload is never attested, or the verdict is dropped"; exit 1; }
     [ "$att" -gt "$ins" ] || { echo "the attestation at $att runs before the install at $ins"; exit 1; } )
 }
 check "drill payload: the attestation runs after the install, and exits" 0 "" \
   attest_follows_install
-# It attests the INSTALL ROOT, not the staging tree or the checkout twice — a
-# comparison of the checkout with itself passes forever and proves nothing.
-# shellcheck disable=SC2016  # the call is literal text in drill.sh
-check "drill payload: ...against what landed, not against the source twice" 0 \
-  'payload_attest "$CHECKOUT" "$BOX_SHARE/current"' \
-  grep -F 'payload_attest "$CHECKOUT"' "$ROOT/drill/drill.sh"
-
 # All three run before the consent prompt and before the first phase, for the
 # reason the record-path guard does: an operator who cannot run this must find
 # out in the first second, not in the summary forty minutes on.
@@ -11878,300 +11334,11 @@ check "help setup-host names the refusal" 0 "REFUSES" "$BOX" help setup-host
 check "help doctor names the #80 signature" 0 "#80" "$BOX" help doctor
 check "README documents BOX_SUBNET" 0 "" grep -qF 'BOX_SUBNET' "$ROOT/README.md"
 
-# ---------------------------------------------------------------------------
-# The versioned install (#66 → 0.7.0). BOX_INSTALL_SOURCE bypasses the network,
-# so these are REAL runs of install.sh against throwaway BOX_HOME/BOX_BIN
-# roots — layout, symlink chain, flat-tree migration, symlink healing, use and
-# uninstall are all DRIVEN, not grepped. A fake `incus` on PATH answers the
-# existing-boxes gate ($FAKE_BOXES names them), so the #66 refusals — refuse
-# to flip, refuse to switch, refuse to uninstall under boxes — run for real
-# too, with no daemon anywhere near this suite.
-# ---------------------------------------------------------------------------
-VER="$(cat "$ROOT/VERSION")"
-WORK="$(mktemp -d)"
-FAKEHOME="$WORK/home"; mkdir -p "$FAKEHOME"
-
-ISHIM="$WORK/ishim"; mkdir -p "$ISHIM"
-cat > "$ISHIM/incus" <<'SHIM'
-#!/usr/bin/env bash
-. "$DISK_STUB"
-# Fake incus: 'list' prints $FAKE_BOXES (whitespace-separated names, one per
-# line); everything else succeeds silently. Just enough for the existing-boxes
-# gate that guards version flips.
-case " $* " in
-  *" list "*) for b in ${FAKE_BOXES:-}; do printf '%s\n' "$b"; done ;;
-esac
-exit 0
-SHIM
-chmod +x "$ISHIM/incus"
-
-# A fabricated "newer release": the same CLI, a different VERSION — what an
-# upgrade actually is, from the installer's point of view.
-SRC9="$WORK/src-9.9.9"; mkdir -p "$SRC9/bin" "$SRC9/host"
-mkdir -p "$SRC9/host"; cp "$ROOT/host/disk.sh" "$SRC9/host/"; cp "$ROOT/bin/box" "$SRC9/bin/box"; chmod +x "$SRC9/bin/box"
-echo "9.9.9-drill" > "$SRC9/VERSION"
-# A stub host/setup-host.sh that only announces itself: enough to prove WHETHER
-# the installer ran host setup, and from WHICH version's tree, with no Incus and
-# no root. The real script builds the isolation stack; this one echoes (#115).
-cat > "$SRC9/host/setup-host.sh" <<'STUB'
-#!/usr/bin/env bash
-echo "SETUP-HOST-RAN-FROM 9.9.9-drill"
-STUB
-chmod +x "$SRC9/host/setup-host.sh"
-SRC8="$WORK/src-8.8.8"; mkdir -p "$SRC8/bin"
-mkdir -p "$SRC8/host"; cp "$ROOT/host/disk.sh" "$SRC8/host/"; cp "$ROOT/bin/box" "$SRC8/bin/box"; chmod +x "$SRC8/bin/box"
-echo "8.8.8-drill" > "$SRC8/VERSION"
-
-inst() {  # inst <box_home> <box_bin> [VAR=val ...] — run install.sh for real
-  local h="$1" b="$2"; shift 2
-  env HOME="$FAKEHOME" PATH="$ISHIM:$PATH" FAKE_BOXES= \
-      BOX_HOME="$h" BOX_BIN="$b" BOX_YES=1 BOX_SKIP_SETUP_HOST=1 \
-      BOX_INSTALL_SOURCE="$ROOT" "$@" bash "$ROOT/install.sh"
-}
-inst_setup() {  # like inst, but WITHOUT BOX_SKIP_SETUP_HOST — host setup is the
-  # thing under test, so the switch that suppresses it has to come off. Safe
-  # offline: the only setup-host on these fabricated sources is the echo stub
-  # above, and BOX_YES=1 answers its prompt.
-  local h="$1" b="$2"; shift 2
-  env HOME="$FAKEHOME" PATH="$ISHIM:$PATH" FAKE_BOXES= \
-      BOX_HOME="$h" BOX_BIN="$b" BOX_YES=1 \
-      BOX_INSTALL_SOURCE="$ROOT" "$@" bash "$ROOT/install.sh"
-}
-ibox() {  # ibox [VAR=val ...] <cmd...> — run an installed box under the shim
-  env HOME="$FAKEHOME" PATH="$ISHIM:$PATH" FAKE_BOXES= "$@"
-}
-
-# --- fresh install: the layout and the chain --------------------------------
-H1="$WORK/h1"; B1="$WORK/b1"
-check "install: a fresh install runs clean" 0 "done" inst "$H1" "$B1"
-check "install: the tree lands in versions/<v>" 0 "" test -x "$H1/versions/$VER/bin/box"
-check "install: the guest checkup probe lands executable beside the CLI" 0 "" \
-  test -x "$H1/versions/$VER/guest/checkup.sh"
-check "install: 'current' points at versions/<v>" 0 "versions/$VER" readlink "$H1/current"
-check "install: the PATH symlink rides the chain" 0 "$H1/current/bin/box" readlink "$B1/box"
-check "install: box --version answers through the whole chain" 0 "box $VER" ibox "$B1/box" --version
-check "install: INSTALLED_FROM records the local source" 0 "local:" cat "$H1/versions/$VER/INSTALLED_FROM"
-
-# --- BOX_INSTALLED_FROM: the provenance override (#250) ---------------------
-# The scp-able artifact stub unpacks its payload to a temp directory, hands
-# THAT to BOX_INSTALL_SOURCE, and deletes it on its own trap — so without the
-# override every artifact install writes 'local:/tmp/tmp.XXXX/tree' into the
-# one file whose job is to name the source. These are REAL installs on their
-# own roots, so nothing here perturbs the H1 chain the rest of this section
-# walks. Equality, not a substring: the contract is that the file holds EXACTLY
-# the value, and a substring check passes on a file that also holds the path.
-installed_from_is() {  # <version-dir> <string> — the file holds EXACTLY <string>
-  [ "$(cat "$1/INSTALLED_FROM")" = "$2" ]
-}
-
-HP1="$WORK/hp1"; BP1="$WORK/bp1"
-check "provenance: an install with BOX_INSTALLED_FROM set runs clean" 0 "done" \
-  inst "$HP1" "$BP1" BOX_INSTALLED_FROM='artifact:box-installer.sh sha256:deadbeef'
-check "provenance: ...and INSTALLED_FROM holds exactly that value" 0 "" \
-  installed_from_is "$HP1/versions/$VER" 'artifact:box-installer.sh sha256:deadbeef'
-check "provenance: ...so the source path appears nowhere in it" 1 "" \
-  grep -qF "$ROOT" "$HP1/versions/$VER/INSTALLED_FROM"
-
-# Unset is the regression that matters most: this file is what the drill reads,
-# so every existing install path must keep the exact string it wrote before.
-HP2="$WORK/hp2"; BP2="$WORK/bp2"
-check "provenance: unset, the install still runs clean" 0 "done" inst "$HP2" "$BP2"
-check "provenance: ...and the recorded source is 'local:\$SRC', byte for byte" 0 "" \
-  installed_from_is "$HP2/versions/$VER" "local:$ROOT"
-
-# A newline would make the one-line contract false and leave `cat` readers
-# seeing only the first line, so it dies before the run touches anything.
-check "provenance: a newline-bearing value is REFUSED (#250 D4)" 1 "must not contain a newline" \
-  inst "$WORK/hp3" "$WORK/bp3" BOX_INSTALLED_FROM=$'artifact:one\nsha256:two'
-check "provenance: ...and the refusal installed nothing" 1 "" test -e "$WORK/hp3/versions"
-
-# --- converge, don't clobber ------------------------------------------------
-touch "$H1/versions/$VER/CANARY"
-check "install: a same-version re-run is a no-op that says so (#66)" 0 "already installed" inst "$H1" "$B1"
-check "install: the no-op left the tree untouched" 0 "" test -e "$H1/versions/$VER/CANARY"
-check "install: BOX_REINSTALL=1 replaces that version's tree" 0 "reinstalled" inst "$H1" "$B1" BOX_REINSTALL=1
-check "install: the reinstall really replaced it (canary gone)" 1 "" test -e "$H1/versions/$VER/CANARY"
-
-# --- a second version: side-by-side, and the no-boxes flip ------------------
-check "install: a second version installs side-by-side" 0 "" inst "$H1" "$B1" BOX_INSTALL_SOURCE="$SRC9"
-check "install: ...into its own versions dir" 0 "" test -x "$H1/versions/9.9.9-drill/bin/box"
-check "install: ...and the old version stays" 0 "" test -d "$H1/versions/$VER"
-check "install: with no boxes, the default flips to the new version" 0 "box 9.9.9-drill" ibox "$B1/box" --version
-
-# --- box versions -----------------------------------------------------------
-check "versions: lists the installed versions" 0 "$VER" ibox "$B1/box" versions
-check "versions: marks the current default" 0 "(current)" ibox "$B1/box" versions
-check "versions: marks the running one" 0 "(running)" ibox "$B1/box" versions
-
-# --- box use ----------------------------------------------------------------
-check "use: no argument is a usage error" 2 "usage: box use" ibox "$B1/box" use
-check "use: an unknown version is refused by name" 1 "no such version" ibox "$B1/box" use 1.2.3
-# A version is a directory NAME — a crafted one must die at the gate, never
-# reach the ln (current pointing outside the root) or an rm -rf.
-check "use: a path-traversal version dies at the gate" 1 "not a sane version name" \
-  ibox "$B1/box" use '../../tmp/evil'
-check "use: refuses under existing boxes, naming them (#66)" 1 "wedged" \
-  ibox FAKE_BOXES="wedged stuck" "$B1/box" use "$VER"
-check "use: the refusal points at the remedy (box rm, then re-run)" 1 "box rm" \
-  ibox FAKE_BOXES=wedged "$B1/box" use "$VER"
-check "use: with no boxes, flips the default" 0 "switched to $VER" ibox "$B1/box" use "$VER"
-check "use: the flip is effective through the PATH chain" 0 "box $VER" ibox "$B1/box" --version
-check "install: an installed-but-not-current version is a no-op too" 0 "already installed" \
-  inst "$H1" "$B1" BOX_INSTALL_SOURCE="$SRC9"
-check "install: ...and does not move the default" 0 "box $VER" ibox "$B1/box" --version
-
-# --- the upgrade-under-boxes refusal, driven end to end ---------------------
-H2="$WORK/h2"; B2="$WORK/b2"
-check "refusal drill: baseline install" 0 "done" inst "$H2" "$B2"
-check "upgrade under boxes: REFUSES the default flip (#66)" 0 "refusing to change the default box version" \
-  inst "$H2" "$B2" BOX_INSTALL_SOURCE="$SRC9" FAKE_BOXES=work
-check "upgrade under boxes: the new version IS installed side-by-side" 0 "" \
-  test -d "$H2/versions/9.9.9-drill"
-check "upgrade under boxes: the default stayed put" 0 "box $VER" ibox "$B2/box" --version
-check "upgrade under boxes: the blocking boxes are NAMED" 0 "· work" \
-  inst "$H2" "$B2" BOX_INSTALL_SOURCE="$SRC8" FAKE_BOXES=work
-check "upgrade under boxes: the refusal names the deliberate flip" 0 "" \
-  bash -c 'grep -q "then flip the default:  box use" "'"$ROOT"'/install.sh"'
-
-H4="$WORK/h4"; B4="$WORK/b4"
-check "install: host setup runs on a first install" 0 "SETUP-HOST-RAN-FROM 9.9.9-drill" \
-  inst_setup "$H4" "$B4" BOX_INSTALL_SOURCE="$SRC9"
-vers_out="$WORK/versioned-upgrade-out.txt"
-inst_setup "$H4" "$B4" >"$vers_out" 2>&1 || true
-check "versioned upgrade: an existing install SKIPS host setup" 0 "already had a box install" \
-  cat "$vers_out"
-check "versioned upgrade: ...and the stub did NOT run" 1 "" \
-  grep -qF "SETUP-HOST-RAN-FROM" "$vers_out"
-
-# "Has a box install" is not "has a ready host" (#313): a host setup that was
-# asked for and FAILED is said in the exit code, and offered again next time.
-SRCF="$WORK/src-fails"; cp -r "$SRC9" "$SRCF"
-# shellcheck disable=SC2016  # the stub expands it
-printf '#!/usr/bin/env bash\necho "SETUP-HOST-RAN"\n[ -z "${FAKE_SETUP_FAIL:-}" ] || exit 1\n' > "$SRCF/host/setup-host.sh"
-HF="$WORK/hf"; BF="$WORK/bf"
-check "install: a host setup that fails ends in exit 3 (#313)" 3 "did not complete" \
-  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF" FAKE_SETUP_FAIL=1
-check "install: ...with box itself installed (#313)" 0 "box 9.9.9-drill" ibox "$BF/box" --version
-check "install: ...and the next run sets the host up (#313)" 0 "SETUP-HOST-RAN" \
-  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF"
-check "install: ...once: a finished host is left alone again (#313)" 0 "already had a box install" \
-  inst_setup "$HF" "$BF" BOX_INSTALL_SOURCE="$SRCF"
-inst_nosudo() { env HOME="$FAKEHOME" PATH="$ISHIM:$SHIMDIR:$NOSUDO" FAKE_UID=1000 FAKE_BOXES= BOX_HOME="$WORK/hf3" BOX_BIN="$WORK/bf3" \
-  BOX_YES=1 BOX_INSTALL_SOURCE="$SRCF" "$@" bash "$ROOT/install.sh"; }
-check "install: a user without sudo, whose host setup refuses, gets exit 3 too (#313)" 3 "did not complete" inst_nosudo FAKE_SETUP_FAIL=1
-check "install: ...and is offered it again (#313)" 0 "SETUP-HOST-RAN" inst_nosudo
-check "install: declining host setup stays exit 0 (#313)" 0 "skipping host setup" \
-  inst "$WORK/hf2" "$WORK/bf2" BOX_INSTALL_SOURCE="$SRCF" FAKE_SETUP_FAIL=1
-# A broken current must halt the single-version path BEFORE any decision: the
-# CURRENT guard keys off what current resolves to, and a dangling link makes
-# that answer a lie. Drive the version tree's own binary — the current chain
-# is exactly what is broken. H4 has two versions; heal current afterwards.
-ln -sfn "versions/gone" "$H4/current"
-check "uninstall: refuses while current is dangling (heal before delete)" 1 "dangling" \
-  ibox "$H4/versions/$VER/bin/box" uninstall 9.9.9-drill --force
-check "uninstall: ...and both version trees survived the refusal" 0 "" \
-  bash -c "[ -d '$H4/versions/$VER' ] && [ -d '$H4/versions/9.9.9-drill' ]"
-ln -sfn "versions/9.9.9-drill" "$H4/current"
-
-# --- healing: a wedged \$BINDIR/box must never block an install -------------
-H5="$WORK/h5"; B5="$WORK/b5"; mkdir -p "$B5"
-ln -s "$WORK/nowhere/box" "$B5/box"                    # dangling
-check "heal: a DANGLING \$BINDIR/box does not wedge the install" 0 "done" inst "$H5" "$B5"
-check "heal: ...and got repointed" 0 "box $VER" ibox "$B5/box" --version
-H6="$WORK/h6"; B6="$WORK/b6"; mkdir -p "$B6"
-ln -s /bin/true "$B6/box"                              # another program's, not dangling
-check "install: does not replace a link to another program (#312)" 1 "may be another program" inst "$H6" "$B6"
-check "install: ...which still leads there (#312)" 0 "/bin/true" readlink "$B6/box"
-
-# --- box uninstall: one version ---------------------------------------------
-check "uninstall: refuses to remove the CURRENT version" 1 "CURRENT" \
-  ibox "$B1/box" uninstall "$VER" --force
-check "uninstall: an unknown version is refused by name" 1 "no such version" \
-  ibox "$B1/box" uninstall 5.5.5 --force
-check "uninstall: a path-traversal version dies at the gate (never an rm -rf)" 1 "not a sane version name" \
-  ibox "$B1/box" uninstall '../../../../etc' --force
-check "uninstall: a version plus --all is ambiguous (usage error)" 2 "" \
-  ibox "$B1/box" uninstall 9.9.9-drill --all --force
-check "uninstall: removes a non-current version" 0 "removed version" \
-  ibox "$B1/box" uninstall 9.9.9-drill --force
-check "uninstall: that version dir is gone" 1 "" test -e "$H1/versions/9.9.9-drill"
-check "uninstall: the current version still answers" 0 "box $VER" ibox "$B1/box" --version
-
-# --- what is not box's stays (#312) ---
-mkdir -p "$WORK/hx" "$WORK/bx"; echo other >"$WORK/bx/box"
-check "install: does not replace another program named box (#312)" 1 "may be another program" inst "$WORK/hx" "$WORK/bx"
-check "install: ...which is still there (#312)" 0 "other" cat "$WORK/bx/box"
-rm "$WORK/bx/box"
-check "install: goes through once it is moved (#312)" 0 "installing" inst "$WORK/hx" "$WORK/bx"
-check "install: ...and again over its own link (#312)" 0 "already installed" inst "$WORK/hx" "$WORK/bx"
-
-# --- box uninstall: everything, in the safe order ---------------------------
-check "uninstall: refuses while boxes exist, naming them" 1 "wedged" \
-  ibox FAKE_BOXES=wedged "$B1/box" uninstall --all --force
-check "uninstall: the refusal offers --purge-host" 1 "purge-host" \
-  ibox FAKE_BOXES=wedged "$B1/box" uninstall --all --force
-check "uninstall: refuses without --force when no terminal" 2 "refusing" \
-  ibox bash -c "'$B1/box' uninstall --all </dev/null"
-check "uninstall --all: removes the whole install" 0 "uninstalled" \
-  ibox "$B1/box" uninstall --all --force
-check "uninstall --all: ZERO residue — root and symlinks" 0 "" bash -c "
-  [ ! -e '$H1' ] && [ ! -L '$H1' ] &&
-  [ ! -e '$B1/box' ] && [ ! -L '$B1/box' ]"
-# The last word is a re-check: a survivor must turn into a loud INCOMPLETE,
-# never a cheerful "uninstalled". (Root ignores file modes, so this drill is
-# meaningful — and runnable — for a non-root runner only.)
-if [ "$(id -u)" -ne 0 ]; then
-  H7="$WORK/h7"; B7="$WORK/b7"
-  inst "$H7" "$B7" >/dev/null 2>&1
-  mkdir -p "$H7/versions/$VER/stuck"; touch "$H7/versions/$VER/stuck/pin"
-  chmod 555 "$H7/versions/$VER/stuck"
-  check "uninstall: a survivor makes it scream INCOMPLETE (exit 1)" 1 "INCOMPLETE" \
-    ibox "$B7/box" uninstall --all --force
-  chmod -R u+w "$H7" 2>/dev/null
-fi
-
-# --- the versioned verbs from a working tree: refuse, don't guess -----------
-check "uninstall: refuses from a working tree" 1 "not a versioned install" "$BOX" uninstall --all --force
-check "versions: refuses from a working tree" 1 "not a versioned install" "$BOX" versions
-check "use: refuses from a working tree" 1 "not a versioned install" "$BOX" use 1.0.0
-
-# The existing-boxes gate must be ONE decision: install.sh and bin/box carry
-# byte-identical copies (the installer runs before any tree exists), and a
-# drifted copy is two #66 stances pretending to be one.
-EBBIN="$(mktemp)"; EBINST="$(mktemp)"
-awk '/^existing_boxes\(\) \{/,/^\}/' "$ROOT/bin/box"     > "$EBBIN"
-awk '/^existing_boxes\(\) \{/,/^\}/' "$ROOT/install.sh"  > "$EBINST"
-check "existing_boxes: extracted from bin/box (guards the awk)" 0 "user.box=1" cat "$EBBIN"
-check "existing_boxes: bin/box and install.sh copies are byte-identical" 0 "" diff "$EBBIN" "$EBINST"
-rm -f "$EBBIN" "$EBINST"
-
-# Same discipline for the version-name gate: one policy, two copies, no drift
-# — a version that install.sh would refuse must not be one 'box use' accepts.
-VVBIN="$(mktemp)"; VVINST="$(mktemp)"
-awk '/^valid_version\(\) \{/,/^\}/' "$ROOT/bin/box"     > "$VVBIN"
-awk '/^valid_version\(\) \{/,/^\}/' "$ROOT/install.sh"  > "$VVINST"
-check "valid_version: extracted from bin/box (guards the awk)" 0 "A-Za-z0-9" cat "$VVBIN"
-check "valid_version: bin/box and install.sh copies are byte-identical" 0 "" diff "$VVBIN" "$VVINST"
-rm -f "$VVBIN" "$VVINST"
-
-# --purge-host must FORWARD installer-family consent: under --force/BOX_YES
-# the teardown call carries --yes, or a non-interactive combined uninstall
-# dies at teardown's own prompt with the flag's promise broken.
-# shellcheck disable=SC2016  # the $-string is a literal in the target file
-check "uninstall: --purge-host forwards consent to teardown-host (--yes)" 0 "" \
-  grep -qF -- 'bash "$root/host/teardown-host.sh" --yes' "$ROOT/bin/box"
-
-# --- the help keeps its promises --------------------------------------------
-check "help: the table lists 'versions'"                0 "versions"   "$BOX" help
-check "help use: names the #66 stance"                  0 "boxes"      "$BOX" help use
-check "help uninstall: names --purge-host"              0 "purge-host" "$BOX" help uninstall
-check "help uninstall: promises the absence re-check"   0 "absence"    "$BOX" help uninstall
-
-# --- automation hooks the CI uninstall drill rides ---------------------------
 check "teardown-host: honors --yes/BOX_YES (CI runs it unattended)" 0 "" \
   grep -qF 'BOX_YES' "$ROOT/host/teardown-host.sh"
 check "teardown-host: points at box uninstall when done" 0 "" \
-  grep -qF "box uninstall" "$ROOT/host/teardown-host.sh"
+  grep -qF "box uninstall --everything" "$ROOT/host/teardown-host.sh"
+check "teardown-host: --purge-incus is gone, and says what does it now (#332)" 2 "box uninstall --everything" bash "$ROOT/host/teardown-host.sh" --purge-incus
 # ...and the other side of that contract (#113): consent NOT given and no
 # terminal to ask on is a usage error, not a mute 'aborted'. Driven for real —
 # the gate sits above the first 'incus' call, so a daemon-free run reaches it.
@@ -12296,11 +11463,11 @@ cat > "$TDW/incus" <<'SHIM'
 echo "incus $*" >> "$TD_LOG"
 p=default; [ "$1" != --project ] || { p="$2"; shift 2; }   # drill/wipe.sh names one
 # TD_DEAD never answers, TD_HANG neither and takes its time, TD_DIES stops with
-# the first delete of a profile, TD_STOPS with the first of nft.
+# the first delete of a profile, TD_STOPS after teardown-host.
 [ -z "${TD_HANG:-}" ] || sleep 3
 [ -z "${TD_DEAD:-}${TD_HANG:-}" ] || exit 1
 [ -z "${TD_DIES:-}" ] || ! grep -q '^incus profile delete' "$TD_LOG" || exit 1
-[ -z "${TD_STOPS:-}" ] || ! grep -q '^nft ' "$TD_LOG" || exit 1
+[ -z "${TD_STOPS:-}" ] || ! grep -q '^iptables ' "$TD_LOG" || exit 1
 there() { [ -n "${TD_KEEP:-}" ] || ! grep -qx 'incus network delete boxnet' "$TD_LOG"; }
 case "$*" in
   "project list -f csv -c n") echo "${TD_PROJECT:-default (current)}"
@@ -12327,12 +11494,7 @@ case "$*" in
   "info "*) exit 1 ;;
   "delete -f twin") [ -z "${TD_TWINSTAYS:-}" ] ;;
   "list -f csv -c n") [ "$p" != "${TD_TWIN:-}" ] || { [ -z "${TD_TWINSTAYS:-}" ] && grep -q '^incus.* delete -f twin' "$TD_LOG"; } || echo twin ;;
-  "storage list -f csv -c n") echo default ;;
-  "storage volume list default --all-projects -f csv -c tn") [ -z "${TD_NOVOL:-}" ] || exit 1; echo image,abc; [ -z "${TD_VOL:-}" ] || echo custom,photos ;;
-  "storage bucket list default --all-projects -f csv -c n") [ -z "${TD_NOBUCKET:-}" ] || exit 1; [ -z "${TD_BUCKET:-}" ] || echo backups ;;
   "storage delete default") [ -z "${TD_POOL:-}" ] ;;
-  # An instance of the admin's own, in another project and not on boxnet.
-  "list "*) [ -z "${TD_NOCOUNT:-}" ] || exit 1; case "$*" in *--all-projects*) [ -z "${TD_OTHER:-}" ] || echo mydb ;; esac ;;
 esac
 SHIM
 # shellcheck disable=SC2016  # expands in the child shell
@@ -12350,10 +11512,6 @@ cat > "$TDR/nft" <<'SHIM'
 echo "${0##*/} $*" >> "$TD_LOG"
 case "${0##*/} $*" in
   "ufw show added") [ -z "${TD_BADUFW:-}" ] || exit 1; [ -n "${TD_NOUFW:-}" ] || { [ -z "${TD_KEEPUFW:-}" ] && grep -q '^ufw delete' "$TD_LOG"; } || echo "ufw allow in on boxnet to any port 9 comment 'a b'" ;;
-  "systemctl stop "*) [ -z "${TD_NOSTOP:-}" ]; exit ;;
-  "apt-get "*" purge "*) [ -z "${TD_LOCKED:-}" ]; exit ;;
-  "apt-get "*" autoremove "*) [ -z "${TD_NOAUTO:-}" ]; exit ;;
-  "nft list tables") [ -z "${TD_NONFT:-}" ] || exit 1; echo "table inet incus"; [ -z "${TD_NFT:-}" ] || echo "table inet box" ;;
 esac
 SHIM
 chmod +x "$TDR/nft"
@@ -12393,59 +11551,27 @@ check "teardown-host: an Incus that stops answering keeps the firewall (#312)" 1
 check "teardown-host: ...all of it (#312)" 1 "" grep -v '^incus ' "$TDW/log"
 check "teardown-host: a profile that stays is named (#312)" 1 "Incus still has: box-profile" teardown TD_PROFILE=1
 check "teardown-host: goes through where the admin's boxes are all there is (#312)" 0 "Teardown complete" teardown TD_NONE=1
-check "teardown-host: ...taking the firewall's table (#312)" 0 "" grep -qx 'nft delete table inet box' "$TDW/log"
+check "teardown-host: ...and leaves box's package, its firewall and Incus as they are (#332)" 1 "" grep -E '^(nft|systemctl|apt-get) ' "$TDW/log"
 # Docker changes the same tables; without -w a call that meets it just fails.
 check "teardown-host, box-firewall: iptables waits for its lock (#312)" 1 "" \
   grep -nE '^[^#]*iptables -[^w]' "$ROOT/host/teardown-host.sh" "$ROOT/host/box-firewall.sh"
 share_order() { sed -n "s|^find $TDW/sudoers.d -maxdepth 1 ( -name box-share-\* -o -name .box-share-\*.tmp ) -delete$|rule|p; s|^rm -rf -- $TDW/shares$|record|p" "$TDW/log" | paste -sd' '; }
 check "teardown-host: ...the shares of box grant, the rule first (#318)" 0 "rule record" share_order
-for k in /run/box /etc/systemd/system/box-firewall.service /etc/systemd/system/{incus,docker,nftables}.service.d/box.conf; do
-  check "teardown-host: ...and $k (#312)" 0 "" grep -qE "^rm .* $k( |\$)" "$TDW/log"
-done
+stack_left() { mkdir -p "$TDW/var/lib/box"; : > "$TDW/var/lib/box/stack"; BOX_VAR="$TDW/var" nosudo 0 host/teardown-host.sh "$@" >/dev/null; grep -qx "rm -f $TDW/var/lib/box/stack" "$TDW/log"; }
+stack_order() { grep '^rm -f ' "$TDW/log" | tail -n 2 | head -n 1; }
+check "teardown-host: ...and the mark that keeps box's package on the host (#332)" 0 "" stack_left
+check "teardown-host: ...the locks of 'box disk' and 'box gpu' go before it (#332)" 0 "rm -f $BOX_DISK_LOCK $BOX_GPU_ROOT/etc/box/gpu.lock" stack_order
+check "teardown-host: ...not when something of box is left (#332)" 1 "" stack_left TD_PROFILE=1
 check "teardown-host: root without sudo gets to the end (#312)" 0 "Teardown complete" nosudo 0 host/teardown-host.sh
-for k in 'systemctl disable --now box-firewall.service' 'nft delete table inet box' 'ufw delete allow in on boxnet to any port 9 comment a b' \
-         'iptables -w -D DOCKER-USER -i boxnet -j ACCEPT' 'systemctl daemon-reload'; do
+for k in 'ufw delete allow in on boxnet to any port 9 comment a b' 'iptables -w -D DOCKER-USER -i boxnet -j ACCEPT'; do
   check "teardown-host: ...with: $k (#312)" 0 "" grep -qxF "$k" "$TDW/log"
 done
-# Left alone behind the firewall, this drop-in would keep down an Incus that stays.
-check "teardown-host: takes what holds Incus back first, and tells systemd (#327)" 0 "" \
-  in_order "$TDW/log" '^rm -f /etc/systemd/system/incus.service.d/box.conf' '^systemctl daemon-reload' '^systemctl disable --now box-firewall.service' '^rm -rf /run/box$' '^nft delete table inet box'
-check "teardown-host: is not complete with a table of box's left (#312)" 1 "still there: table inet box" nosudo 0 host/teardown-host.sh TD_NFT=1
-check "teardown-host: ...or a UFW rule (#312)" 1 "still there: UFW rules" nosudo 0 host/teardown-host.sh TD_KEEPUFW=1
-check "teardown-host: ...or rules that cannot be read (#312)" 1 "cannot read the nft rules" nosudo 0 host/teardown-host.sh TD_NONFT=1
-check "teardown-host: ...or UFW's that cannot (#312)" 1 "cannot read UFW's rules" nosudo 0 host/teardown-host.sh TD_BADUFW=1
-purge() { TDARG=--purge-incus nosudo 0 host/teardown-host.sh "$@"; }
-check "teardown-host: --purge-incus uninstalls an Incus with nothing in it (#312)" 0 "Teardown complete" purge
-# The data is incus-base's, and its removal does not stop the daemon.
-purged() { sed -n 's/^systemctl stop .* incus\.service incus\.socket$/stop/p; s/^systemctl start incus.socket incus-user.socket$/start/p; s/^apt-get -o DPkg::Lock::Timeout=300 //p' "$TDW/log" | paste -sd,; }
-check "teardown-host: ...with its data, once it is stopped (#312)" 0 "stop,purge -y incus incus-base incus-client,autoremove -y" purged
-check "teardown-host: ...not one that does not stop (#312)" 1 "so it stays installed" purge TD_NOSTOP=1
-check "teardown-host: ...really not (#312): running" 1 "" grep apt-get "$TDW/log"
-check "teardown-host: ...and starts it again, for the next run (#312)" 0 "stop,start" purged
-check "teardown-host: an Incus that apt does not remove is said (#312)" 1 "but Incus was not uninstalled" purge TD_LOCKED=1
-check "teardown-host: ...and runs again, for the next run (#312)" 0 "stop,purge -y incus incus-base incus-client,start" purged
-check "teardown-host: what apt leaves of the rest is named (#312)" 0 "sudo apt-get autoremove" purge TD_NOAUTO=1
-check "teardown-host: ...not one with an instance in another project (#312)" 0 "1 non-box instance(s) remain" purge TD_OTHER=1
-check "teardown-host: ...really not (#312)" 1 "" grep apt-get "$TDW/log"
-check "teardown-host: ...nor one whose instances cannot be read (#312)" 0 "could not read which instances, volumes and buckets remain" purge TD_NOCOUNT=1
-check "teardown-host: ...really not (#312): unread" 1 "" grep apt-get "$TDW/log"
-check "teardown-host: ...nor one with a volume, which would be deleted (#312)" 0 "leaving Incus installed: default/photos" purge TD_VOL=1
-check "teardown-host: ...really not (#312): volume" 1 "" grep apt-get "$TDW/log"
-check "teardown-host: ...nor one whose volumes cannot be read (#312)" 0 "could not read which instances, volumes and buckets remain" purge TD_NOVOL=1
-check "teardown-host: ...nor one with a bucket (#312)" 0 "leaving Incus installed: default/backups" purge TD_BUCKET=1
-check "teardown-host: ...really not (#312): bucket" 1 "" grep apt-get "$TDW/log"
-check "teardown-host: ...nor one whose buckets cannot be read (#312)" 0 "could not read which instances" purge TD_NOBUCKET=1
-check "teardown-host: with another default remote, deletes on this host (#312)" 0 "" here_only purge
-check "teardown-host: ...and an Incus that stays is said to get no updates now (#317)" 0 "nothing updates it now" purge TD_OTHER=1
-unsaid() { TDARG=--purge-incus nosudo 0 host/teardown-host.sh | grep "nothing updates it"; }
-check "teardown-host: ...one that went is not (#317)" 1 "" unsaid
-sed "s|/etc/apt/preferences.d/|$TDW/pref-|" "$ROOT/host/teardown-host.sh" > "$TDW/pinned.sh"; cp "$ROOT"/host/{as-root,incus}.sh "$TDW/"; : > "$TDW/pref-box-incus.pref"
-pinleft() { env TD_LOG="$TDW/log" FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$TDW/pinned.sh" --yes 2>&1; }
-check "teardown-host: is not complete with the pin left (#317)" 1 "still there: $TDW/pref-box-incus.pref" pinleft
+check "teardown-host: is not complete with a UFW rule left (#312)" 1 "still there: UFW rules" nosudo 0 host/teardown-host.sh TD_KEEPUFW=1
+check "teardown-host: ...or with rules of UFW that cannot be read (#312)" 1 "cannot read UFW's rules" nosudo 0 host/teardown-host.sh TD_BADUFW=1
+check "teardown-host: with another default remote, deletes on this host (#312)" 0 "" here_only teardown
 mv "$TDR/incus" "$TDW/away"
-check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardown complete" purge
-check "teardown-host: ...taking box's rules (#312)" 0 "" grep -qx 'nft delete table inet box' "$TDW/log"
-check "teardown-host: ...but not from under a bridge that is still up (#312)" 1 "sudo ip link delete boxnet" purge TD_LINK=1
+check "teardown-host: goes through where Incus is gone already (#312)" 0 "Teardown complete" teardown
+check "teardown-host: ...but not from under a bridge that is still up (#312)" 1 "sudo ip link delete boxnet" teardown TD_LINK=1
 mv "$TDW/away" "$TDR/incus"
 check "teardown-host: a user without sudo is told so (#312)" 1 "Run it as root" nosudo 1000 host/teardown-host.sh
 check "teardown-host: ...before anything is touched (#312)" 0 "" test ! -s "$TDW/log"
@@ -12465,7 +11591,7 @@ check "wipe: deletes an untagged box of the drill in another project" 0 "" wiped
 check "wipe: deletes profiles before the shared network" 0 "" bash -c '
   p="$(grep -n -- "--project user-1001 profile delete box-profile" "$1" | cut -d: -f1)"; n="$(grep -n "^incus network delete boxnet" "$1" | cut -d: -f1)"
   [ -n "$p" ] && [ -n "$n" ] && [ "$p" -lt "$n" ]' _ "$TDW/log"
-for k in 'incus network delete boxnet' 'nft delete table inet box' 'nft delete table bridge box'; do
+for k in 'incus network delete boxnet' 'ufw delete allow in on boxnet to any port 9 comment a b'; do
   check "wipe: ...and has teardown-host do the rest: $k" 0 "" wiped "$k"
 done
 wipe_unclean() { local o rc; o="$(wipe "$@")"; rc=$?; echo "$o"; [ "$rc" = 1 ] && ! grep -q "clean — " <<<"${o//NOT clean — }"; }
@@ -12490,7 +11616,7 @@ for u in "" TD_NORIGHT=1; do
 done
 mv "$TDR/incus" "$TDW/away"
 check "wipe: works on a host without Incus" 0 "clean — Incus is not installed" nosudo 0 drill/wipe.sh
-check "wipe: ...taking box's rules" 0 "" wiped 'nft delete table inet box'
+check "wipe: ...taking box's rules in UFW" 0 "" wiped 'ufw delete allow in on boxnet to any port 9 comment a b'
 mv "$TDW/away" "$TDR/incus"
 wipe_asks() { : > "$TDW/log"; env TD_LOG="$TDW/log" TD_PROJECT="$P3" TD_TWIN=user-1001 FAKE_UID=0 PATH="$TDR:$SHIMDIR:$NOSUDO" bash "$ROOT/drill/wipe.sh" </dev/null; }
 check "wipe: asks with the names that it deletes, and not without a terminal (#312)" 2 "default mine (a box)" wipe_asks
@@ -12498,7 +11624,7 @@ check "wipe: ...also what only has a name of the drill's (#312)" 2 "user-1001 tw
 check "wipe: ...before it deletes one (#312)" 1 "" grep delete "$TDW/log"
 check "wipe: with another default remote, deletes on this host (#312)" 0 "" here_only wipe
 # The drill deletes what box installed and what the run made, and nothing else (#312).
-mkdir -p "$TDW/dc/bin" "$TDW/dc/share/versions" "$TDW/dc/path"
+mkdir -p "$TDW/dc/bin" "$TDW/dc/path"
 sed -n '/^  # >>> drill claims/,/^  # <<< drill claims/p' "$ROOT/drill/drill.sh" > "$TDW/dc/part"
 sed -n '/^DRILL_NAMES=/p' "$ROOT/drill/drill.sh" > "$TDW/dc/names"
 sed -n '/^# Criterion (p) runs/,/^fi$/p' "$ROOT/drill/multiuser.sh" > "$TDW/dc/multi"
@@ -12506,19 +11632,11 @@ sed -n '/^# Criterion (p) runs/,/^fi$/p' "$ROOT/drill/multiuser.sh" > "$TDW/dc/m
 printf '#!/bin/sh\n[ -z "$DC_DOWN" ] || exit 1\nprintf "$DC_LIST"\n' > "$TDW/dc/path/incus"
 printf '#!/bin/sh\nexec "$@"\n' > "$TDW/dc/path/sudo"; chmod +x "$TDW/dc/path"/*
 # shellcheck disable=SC2016  # expands in the child shell
-claims() { env DC_DOWN= DC_LIST= ADMINBOX=drill-admin BOX_SHARE="$TDW/dc/share" BOX_BINDIR="$TDW/dc/bin" PATH="$TDW/dc/path:$PATH" "$@" \
+claims() { env DC_DOWN= DC_LIST= ADMINBOX=drill-admin PATH="$TDW/dc/path:$PATH" "$@" \
   bash -c 'set -u; . "$1/names"; . "$1/${PART:-part}"; echo through' _ "$TDW/dc" 2>&1; }
 check "drill: starts beside boxes with other names (#312)" 0 "through" claims DC_LIST='web\nmy-archive\n'
 check "drill: does not start where a box has a name that it deletes (#312)" 1 "uses and deletes: archive tpl" claims DC_LIST='web\ntpl\narchive\n'
 check "drill: ...nor where Incus does not say (#312)" 1 "Nothing was changed" claims DC_DOWN=1
-touch "$TDW/dc/share/thesis.txt"
-check "drill: does not delete a directory with more in it than box (#312)" 1 "holds what is not box's: thesis.txt" claims A=1
-rm "$TDW/dc/share/thesis.txt"; touch "$TDW/dc/bin/box"
-check "drill: does not delete another program named box (#312)" 1 "may be another program" claims A=1
-ln -sf /bin/sh "$TDW/dc/bin/box"
-check "drill: ...nor a link to one (#312)" 1 "may be another program" claims A=1
-touch "$TDW/dc/share/versions/box"; ln -sf "$TDW/dc/share/versions/box" "$TDW/dc/bin/box"
-check "drill: starts over box's own link (#312)" 0 "through" claims A=1
 check "multiuser: starts beside stopped boxes (#312)" 0 "through" claims PART=multi DC_LIST='web,STOPPED\n'
 check "multiuser: does not start where it would stop a box (#312)" 1 "there are: web" claims PART=multi DC_LIST='web,RUNNING\nold,STOPPED\n'
 check "multiuser: ...or delete one (#312)" 1 "there are: drill-admin" claims PART=multi DC_LIST='drill-admin,STOPPED\n'
@@ -12548,10 +11666,9 @@ int_td() {   # int_td <the call> <script>
 }
 check "teardown-host: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" int_td "delete -f" host/teardown-host.sh
 check "teardown-host: ...at one whose failure it would shrug off (#312)" 0 "exit 130, calls: 1" int_td "delete box-profile" host/teardown-host.sh
-check "teardown-host: ...and at a command of the system's (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" host/teardown-host.sh
-check "teardown-host: ...one for UFW too (#312)" 0 "exit 130, calls: 1" int_td "ufw delete" host/teardown-host.sh
+check "teardown-host: ...and at a command of UFW (#312)" 0 "exit 130, calls: 1" int_td "ufw delete" host/teardown-host.sh
 check "wipe: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" int_td "delete -f" drill/wipe.sh
-check "wipe: ...and in teardown-host (#312)" 0 "exit 130, calls: 1" int_td "systemctl disable" drill/wipe.sh
+check "wipe: ...and in teardown-host (#312)" 0 "exit 130, calls: 1" int_td "ufw delete" drill/wipe.sh
 # The scripts of the drill call sudo as they go. Its command has a terminal of its own:
 # of that ^C only sudo itself dies.
 # shellcheck disable=SC2016  # expands in the stub and in the child shell
@@ -12568,7 +11685,7 @@ rm -rf "$TDW" "$INTSHIM"
 # revoke-user.sh and teardown-host.sh, have their own tests and are stubs here too.
 # ---------------------------------------------------------------------------
 UE="$(mktemp -d)"; mkdir "$UE/bin" "$UE/host"
-cp "$ROOT"/host/{uninstall,record,incus,as-root}.sh "$UE/host/"
+cp "$ROOT"/host/{uninstall,record,incus,as-root,gpu}.sh "$UE/host/"
 cat > "$UE/host/revoke-user.sh" <<'SHIM'
 echo "revoke $* BOX_YES=${BOX_YES:-}" >> "$UE/log"
 [ -z "${UE_NOREVOKE:-}" ] || exit 1
@@ -12600,7 +11717,8 @@ case "$*" in
   "storage get "*" user.box.grant") sed -n "s/^$3,//p" "$h/pools" ;;
   "storage info "*" --bytes") echo '  space used: "4096"' ;;
   "storage show bulk") echo 'driver: dir' ;;
-  "storage show default") grep -q '^default,' "$h/pools" || exit 1; [ -z "${UE_POOLUSED:-}" ] || echo '  - /1.0/instances/theirs' ;;
+  "storage show default") grep -q '^default,' "$h/pools" || exit 1; printf '%s\n' 'driver: btrfs' '  - /1.0/profiles/default' "${UE_POOLUSED:+  - /1.0/$UE_POOLUSED}" ;;
+  "storage show own") echo 'driver: btrfs' ;;
   "storage delete "*) [ -z "${UE_POOLSTAYS:-}" ] || exit 1; gone "^$3," pools "pool $3" ;;
   "storage volume list "*" --all-projects -f csv -c etn") grep "^[^,]*,[^,]*,[^,]*,$4\$" "$h/volumes" | cut -d, -f1-3 || true ;;
   "storage volume list "*) sed -n "s/^default,custom,\([^,]*\),$4\$/custom,\1/p" "$h/volumes" ;;
@@ -12609,7 +11727,7 @@ case "$*" in
   "storage volume get "*) ;;
   "storage volume delete "*) gone "^$p,custom,$5,$4\$" volumes "volume $4/$5" ;;
   "storage bucket list "*) ;;
-  "list --all-projects -f csv -c en,user.box") cat "$h/instances" ;;
+  "list --all-projects -f csv -c en,user.box,t") cat "$h/instances" ;;
   "delete -f "*) gone "^$p,$3," instances "instance $3" ;;
   "network list --all-projects -f csv") cat "$h/networks" ;;
   "network show boxnet") [ ! -e "$h/boxnet-used" ] || printf 'used_by:\n%s\n' "$(cat "$h/boxnet-used")" ;;
@@ -12618,7 +11736,12 @@ case "$*" in
   "image list -f csv -c F") sed -n "s/^$p,\([^,]*\),.*/\1/p" "$h/images" ;;
   "image info "*) echo "Cached: $(sed -n "s/^$p,$3,//p" "$h/images")" ;;
   "image delete "*) gone "^$p,$3," images "image $3" ;;
-  "config trust list -f csv -c nf") echo incus-user-4000000001,f00 ;;
+  "config trust list -f csv -c nf") echo incus-user-4000000001,f00; [ -z "${UE_DB:-}" ] || echo laptop,f01 ;;
+  "network acl list --all-projects -f csv") [ -z "${UE_DB:-}" ] || printf '%s\n' default,web-only,,1 user-1000,theirs,,0 ;;
+  "network zone list --all-projects -f csv") [ -z "${UE_DB:-}" ] || echo default,lan.example,,0 ;;
+  "network address-set list --all-projects -f csv") [ -z "${UE_DB:-}" ] || echo default,office,,,0 ;;
+  "network integration list -f csv -c n") [ -z "${UE_DB:-}" ] || echo ovn ;;
+  "config show") if [ -z "${UE_DB:-}" ]; then echo 'config: {}'; else printf 'config:\n  core.https_address: :8443\n'; fi ;;
   "config trust remove "*) echo "incus: cert $4" >> "$UE/log" ;;
   *) exit 1 ;;
 esac
@@ -12626,24 +11749,44 @@ SHIM
 cat > "$UE/bin/stub" <<'SHIM'
 #!/usr/bin/env bash
 h="$UE/h"; me="${0##*/}"
-# What would be removed with $@: whatever needs one of them, by "<package> <needs>" lines.
-with() { local a="$*" b; while b="$( { printf '%s\n' $a; awk -v a=" $(echo $a) " 'index(a, " " $2 " ") { print $1 }' "$h/needs"; } | sort -u)"; [ "$b" != "$(printf '%s\n' $a | sort -u)" ]; do a="$b"; done
-  for b in $a; do ! grep -q "^$b " "$h/packages" || echo "$b"; done; }
+# What is not there any more after a purge of $@, by "<package> <needs> [recommends]"
+# lines: whatever needs one of them, and then all that nothing asked for needs.
+gone() { awk -v purged=" $* " -v rec="$rec" -v marks="$marks" '
+    FILENAME ~ /packages$/ { has[$1]; next }
+    FILENAME ~ /needs$/ { if ($3 == "" || rec) { n++; a[n] = $1; b[n] = $2 }; next }
+    FILENAME == marks { if ($1 == "auto") auto[$2]; else { delete auto[$2]; manual[$2] }; next }
+    { manual[$1] }
+    END { for (p in has) if (index(purged, " " p " ")) out[p]
+          do { more = 0; for (i = 1; i <= n; i++) if (a[i] in has && b[i] in out && !(a[i] in out)) { out[a[i]]; more = 1 } } while (more)
+          for (p in manual) if (p in has && !(p in out) && !(p in auto)) keep[p]
+          do { more = 0; for (i = 1; i <= n; i++) if (a[i] in keep && b[i] in has && !(b[i] in keep)) { keep[b[i]]; more = 1 } } while (more)
+          for (p in has) if (!(p in keep)) print p }' "$h/packages" "$h/needs" ${marks:+"$marks"} "$h/manual"; }
+sim=""; marks=""; rec=1; while [[ "$me" = apt-* && "${1:-}" = -* ]]; do
+  case "$1 ${2:-}" in "-s "*) sim=1; shift ;;
+    "-o Dir::State::extended_states="*) marks="${2#*=}"; shift 2 ;;
+    "-o APT::AutoRemove::RecommendsImportant=false") rec=""; shift 2 ;;
+    "-o "*) shift 2 ;; *) break ;; esac; done
 case "$me" in
   apt-get)
-    case "$*" in
-      "-s purge --auto-remove "*) shift 3; { with "$@"; cat "$h/later" 2>/dev/null; } | sed 's/$/ [1]/; s/^/Purg /' ;;
-      "-s purge "*) [ -z "${UE_APTBROKEN:-}" ] || exit 100; shift 2; with "$@" | sed 's/$/ [1]/; s/^/Purg /' ;;
-      "-s autoremove") sed 's/$/ [1]/; s/^/Remv /' "$h/orphans" 2>/dev/null; true ;;
-      *" purge -y "*) while [ "$1" != -y ]; do shift; done; shift; echo "purge $*" >> "$UE/log"; [ -z "${UE_NOPURGE:-}" ] || exit 100
-        for p; do sed -i "/^$p /d" "$h/packages"; [ "$p" != incus-base ] || : > "$h/no-incus"; done
-        [ ! -e "$h/no-incus" ] || rm -rf "$UE/h/incus-link" "$UE/h/bin/incus" ;;
+    case "$sim $*" in
+      " check") exit "${UE_CHECK:-0}" ;;
+      "1 purge --auto-remove "*) [ -z "${UE_APTBROKEN:-}" ] || exit 100; shift 2; gone "$@" | sed 's/$/ [1]/; s/^/Purg /' ;;
+      "1 autoremove") gone | sed 's/$/ [1]/; s/^/Remv /' ;;
+      " purge -y "*|" remove -y "*) echo "$1 ${*:3}" >> "$UE/log"; [ -z "${UE_NOPURGE:-}" ] || exit 100; verb="$1"; shift 2
+        for p; do if [ "$verb" = remove ]; then sed -i "s/^$p .*/$p 1 config-files/" "$h/packages"; else sed -i "/^$p /d" "$h/packages"; fi; [ "$p" != incus-base ] || : > "$h/no-incus"; done
+        [ ! -e "$h/no-incus" ] || rm -rf "$UE/h/bin/incus" ;;
+      *) echo "apt-get $*" >> "$UE/stray"; exit 1 ;;
     esac ;;
-  apt-mark) [ "$1" != auto ] || { echo "apt-mark $*" >> "$UE/log"; exit 0; }; shift; for p; do ! grep -qx "$p" "$h/manual" || echo "$p"; done ;;
-  apt-cache) for p; do case "$p" in -*|depends) ;; *) echo "$p"; awk -v p="$p" '$1 == p { print $2 }' "$h/needs" ;; esac; done ;;
-  dpkg-query) rc=0; f="$3"; shift 3; for p; do s="$(sed -n "s/^$p //p" "$h/packages")"; [ -n "$s" ] || { rc=1; continue; }
-      case "$f" in *Status*) echo "$p installed" ;; *) echo "$p $s" ;; esac; done; exit "$rc" ;;
-  dpkg) exit 0 ;;
+  apt-mark)
+    if [ "$1" = showmanual ]; then awk 'NR == FNR { auto[$2] = $1 == "auto"; next } !auto[$1] { m[$1] } END { for (p in auto) if (!auto[p]) m[p]; for (p in m) print p }' "${marks:-/dev/null}" "$h/manual"
+    elif [ -n "$marks" ]; then for p in "${@:2}"; do echo "$1 $p"; done >> "$marks"
+    else echo "apt-mark $*" >> "$UE/log"; fi ;;
+  apt-cache) for p in incus incus-base; do printf '%s\nReverse Depends:\n' "$p"; awk -v p="$p" '$2 == p { print "  " $1 }' "$h/needs"; done ;;
+  dpkg-query) rc=0; f="$3"; shift 3
+      case "$f" in *Provides*) while read -r p _; do printf 'installed\t%s\t\t%s\n' "$p" "$(awk -v p="$p" '$1 == p { printf "%s,", $2 }' "$h/needs")"; done < "$h/packages"; exit ;; esac
+      for p; do s="$(sed -n "s/^$p //p" "$h/packages")"; [ -n "$s" ] || { rc=1; continue; }
+      case "$f $s" in *Status*config-files) echo "$p config-files" ;; *Status*) echo "$p installed" ;; *) echo "$p ${s%% *}" ;; esac; done; exit "$rc" ;;
+  dpkg) [ "$1" = --audit ] || echo "dpkg $*" >> "$UE/log" ;;
   systemctl)
     case "$*" in
       "is-active --quiet box-uninstall") [ -n "${UE_RUNNING:-}" ] ;;
@@ -12652,6 +11795,8 @@ case "$me" in
       "disable --now "*) rm -f "$h/enabled" ;;
       "stop "*) echo "systemctl $*" >> "$UE/log"; [ -z "${UE_NOSTOP:-}" ] ;;
       "start "*) echo "systemctl start" >> "$UE/log" ;;
+      "cat "*) [ ! -e "$h/no-incus" ] ;;   # the units of what a purge took
+      "reset-failed "*) echo "systemctl $*" >> "$UE/log" ;;
     esac ;;
   systemd-run) echo "unit $*" >> "$UE/log"; [ -z "${UE_NOUNIT:-}" ] || exit 1
     while [ "$1" != bash ]; do shift; done; "$@" > "$UE/run/log" 2>&1; exit 0 ;;
@@ -12659,8 +11804,6 @@ case "$me" in
   gpasswd) echo "gpasswd $*" >> "$UE/log"; sed -i "s/^\($3:.*:\)$2\$/\1/" "$h/etc/group" ;;
   userdel) sed -i "/^$1:/d" "$h/etc/passwd" ;;
   groupdel) [ -n "${UE_NOGROUPDEL:-}" ] || sed -i "/^$1:/d" "$h/etc/group" ;;
-  pkill) echo "pkill $*" >> "$UE/log"; [ -e "$h/updating" ] ;;
-  pgrep) [ -z "${UE_UPDATES:-}" ] || exit 0; [ -e "$h/updating" ] || exit 1; rm "$h/updating" ;;   # done at the second look
   sleep) ;;
   nft) case "$*" in *"list ruleset") cat "$h/nft" ;; *) exit 1 ;; esac ;;
   iptables-save|ip6tables-save) ;;
@@ -12671,9 +11814,9 @@ case "$me" in
 esac
 SHIM
 chmod +x "$UE/bin/incus" "$UE/bin/stub"
-for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables pkill pgrep sleep; do ln -s stub "$UE/bin/$k"; done
+for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables sleep; do ln -s stub "$UE/bin/$k"; done
 ue_host() {   # a host as box leaves it, with one box and one granted user
-  rm -rf "$UE/h" "$UE/run" "$UE/log" "$UE/stray"; mkdir -p "$UE/h/etc/box/firewall.d" "$UE/h/bin" "$UE/h/opt/box/versions/1" "$UE/h/var/lib" "$UE/h/sys/net/ipv4/conf/all" "$UE/h/sys/net/ipv6/conf/all"
+  rm -rf "$UE/h" "$UE/run" "$UE/log" "$UE/stray"; mkdir -p "$UE/h/etc/box/firewall.d" "$UE/h/bin" "$UE/h/var/lib/apt" "$UE/h/sys/net/ipv4/conf/all" "$UE/h/sys/net/ipv6/conf/all"
   cp -P "$UE/bin/"* "$UE/h/bin/"; : > "$UE/log"
   ( cd "$UE/h" || exit
     printf '%s\n' default user-1000 > projects
@@ -12683,9 +11826,10 @@ ue_host() {   # a host as box leaves it, with one box and one granted user
     printf '%s\n' default,one,1, user-1000,anns,1, > instances
     printf '%s\n' default,boxnet,bridge,YES,x default,incusbr0,bridge,YES,x default,incusbr-1000,bridge,YES,x default,ens3,physical,NO, > networks
     echo default,aaa,yes > images
-    : > volumes; : > nft; : > needs
-    printf '%s\n' 'incus 1' 'incus-base 100' 'incus-client 10' 'lxcfs 5' 'libnew 7' 'theirs 9' > packages
-    printf '%s\n' incus theirs > manual
+    : > volumes; : > nft; : > var/lib/apt/extended_states
+    printf '%s\n' 'box incus' 'incus incus-base' 'incus incus-client' 'incus lxcfs' 'incus libnew' > needs
+    printf '%s\n' 'box 1' 'incus 1' 'incus-base 100' 'incus-client 10' 'lxcfs 5' 'libnew 7' 'theirs 9' > packages
+    printf '%s\n' box theirs > manual
     echo 1 > sys/net/ipv4/ip_forward; echo 0 > sys/net/ipv4/conf/all/accept_redirects
     echo 1 > sys/net/ipv6/conf/all/forwarding; echo 2 > sys/net/ipv6/conf/all/accept_ra
     printf 'root:x:0:0:::\ndnsmasq:x:999:65534:::\n' > etc/passwd
@@ -12694,15 +11838,14 @@ ue_host() {   # a host as box leaves it, with one box and one granted user
     echo 'tcp 9' > etc/box/firewall.d/gig.conf
     printf '%s\n' 'format 1' 'sysctl net/ipv4/ip_forward 0' 'sysctl net/ipv4/conf/all/accept_redirects 1' \
       'sysctl net/ipv6/conf/all/forwarding 0' 'sysctl net/ipv6/conf/all/accept_ra 1' had-user\ root had-group\ root \
-      'made-subid subuid' 'made-subid subgid' 'package incus' 'package incus-base' 'package incus-client' 'package lxcfs' 'package libnew' \
-      'package never-came' 'made-user dnsmasq' 'made-group incus' 'made-group incus-admin' accounts-done 'group ann incus-admin' > etc/box/host-record
-    ln -s "$UE/h/opt/box/current/bin/box" link )
+      'made-subid subuid' 'made-subid subgid' 'package box' 'package incus' 'package incus-base' 'package incus-client' 'package lxcfs' 'package libnew' \
+      'package never-came' 'made-user dnsmasq' 'made-group incus' 'made-group incus-admin' accounts-done 'group ann incus-admin' 'had-package theirs' apt-began > etc/box/host-record )
 }
 ue() {   # ue [VAR=val ...] -- <args>
   local e=(); while [ "$#" -gt 0 ] && [ "$1" != -- ]; do e+=("$1"); shift; done; shift
-  env UE="$UE" BOX_HOST_RECORD="$UE/h/etc/box/host-record" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" \
+  env UE="$UE" TMPDIR="$UE" BOX_HOST_RECORD="$UE/h/etc/box/host-record" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" \
     BOX_UNINSTALL_RUN="$UE/run" PATH="$UE/h/bin:$NOSUDO" ${e[@]+"${e[@]}"} \
-    bash "$UE/host/uninstall.sh" "$@" -- "$UE/h/opt/box" "$UE/h/link" </dev/null 2>&1
+    bash "$UE/host/uninstall.sh" "$@" </dev/null 2>&1
 }
 fresh() { ue_host; ue "$@"; }
 ue_sum() { ( cd "$UE/h" && find . -type f -print0 | sort -z | xargs -0 sha256sum ); }
@@ -12742,32 +11885,34 @@ check "uninstall --everything: BOX_YES is a yes too (#321)" 0 "box is gone from 
 check "uninstall --everything: takes it all (#321)" 0 "box is gone from this host" fresh -- --yes
 check "uninstall --everything: ...touching nothing outside (#321)" 0 "" test ! -e "$UE/stray"
 check "uninstall --everything: ...in a unit of one name, so that a lost session ends nothing (#321)" 0 "" ue_log '^unit .*--unit=box-uninstall '
-check "uninstall --everything: ...from a copy outside of box's tree (#321)" 0 "" ue_log "^unit .* $UE/run/uninstall.sh --work"
+check "uninstall --everything: ...from a copy that no package owns, and a power cut leaves (#321, #332)" 0 "" ue_log "^unit .* $UE/h/var/lib/box-uninstall/uninstall.sh --work"
+check "uninstall --everything: ...which goes too, at the end (#332)" 1 "" test -e "$UE/h/var/lib/box-uninstall"
 ue_order() { sed -nE 's/^(revoke|teardown|purge) .*/\1/p; s/^incus default: pool default$/pool/p; s/^systemctl stop .*incus\.service.*/stop/p' "$UE/log" | paste -sd' '; }
 check "uninstall --everything: ...users, boxes, pool, Incus, packages (#321)" 0 "revoke teardown pool stop purge" ue_order
 check "uninstall --everything: ...the user with --purge and a yes (#321)" 0 "" ue_log '^revoke ann --purge BOX_YES=1$'
 check "uninstall --everything: ...lxcfs stopped, which its package leaves running (#321)" 0 "" ue_log '^systemctl stop lxcfs'
-check "uninstall --everything: ...the recorded packages that are there, and no other (#321)" 0 "" ue_log '^purge incus incus-base incus-client libnew lxcfs$'
+# Its stop is a failure to systemd, and the host would stay "degraded" for good.
+ue_after() { [ "$(grep -nE "$2" "$UE/log" | cut -d: -f1 | tail -n 1)" -gt "$(grep -nE "$1" "$UE/log" | cut -d: -f1 | tail -n 1)" ]; }
+check "uninstall --everything: ...and its failure forgotten, after the purge (#332)" 0 "" ue_after '^purge ' '^systemctl reset-failed lxcfs.service$'
+check "uninstall --everything: ...and that of box's own units (#332)" 0 "" ue_after '^purge ' '^systemctl reset-failed box-firewall.service$'
+check "uninstall --everything: ...the recorded packages that are there, and no other (#321)" 0 "" ue_log '^purge box incus incus-base incus-client libnew lxcfs$'
 check "uninstall --everything: ...what was there before stays (#321)" 0 "theirs 9" cat "$UE/h/packages"
 # shellcheck disable=SC2016
 check "uninstall --everything: ...the accounts (#321)" 0 "" bash -c '[ "$(cat "$1/passwd" "$1/group" "$1/subuid")" = "$(printf "root:x:0:0:::\nroot:x:0:\nann:100000:65536")" ]' _ "$UE/h/etc"
 # shellcheck disable=SC2016
 check "uninstall --everything: ...forwarding is off again (#321)" 0 "0 0 1 1" bash -c 'cd "$1/net" && cat ipv4/ip_forward ipv6/conf/all/forwarding ipv6/conf/all/accept_ra ipv4/conf/all/accept_redirects | paste -sd" "' _ "$UE/h/sys"
 # shellcheck disable=SC2016
-check "uninstall --everything: ...the record and box itself (#321)" 0 "" bash -c '[ ! -e "$1/etc/box" ] && [ ! -e "$1/opt/box" ] && [ ! -L "$1/link" ]' _ "$UE/h"
+check "uninstall --everything: ...the record (#321)" 1 "" test -e "$UE/h/etc/box"
 
-# An update of Incus that is at work (#323).
-ue_host; : > "$UE/h/updating"
-check "uninstall --everything: waits for an update of Incus that is at work (#321)" 0 "waiting for an update of Incus to end" ue -- --yes
-# shellcheck disable=SC2016
-check "uninstall --everything: ...the nightly one and one by hand, before anything goes (#321)" 0 "timer service pkill revoke" bash -c '
-  sed -nE "s/^systemctl stop box-incus-update.timer box-incus-update.service$/timer service/p; s/^(pkill|revoke) .*/\1/p" "$1" | paste -sd" "' _ "$UE/log"
-ue_host; : > "$UE/h/updating"
-check "uninstall --everything: ...and removes nothing when that does not end (#321)" 1 "still at work. Nothing was removed" ue UE_UPDATES=1 -- --yes
+# An update of Incus that is at work (#323): systemd ends it, and waits for its install.
+# shellcheck disable=SC2016  # the $ is sed's
+check "uninstall --everything: stops the updates, the nightly one and one by hand, before anything goes (#321, #332)" 0 "stop revoke" bash -c '
+  sed -nE "s/^systemctl stop box-incus-update.timer box-incus-update.service box-updates-now.service$/stop/p; s/^(revoke) .*/\1/p" "$1" | paste -sd" "' _ "$UE/log"
+ue_host; check "uninstall --everything: ...and removes nothing when that does not end (#321)" 1 "still at work. Nothing was removed" ue UE_NOSTOP=1 -- --yes
 check "uninstall --everything: ...really (#321)" 0 "" ue_not '^(revoke|teardown|purge)'
 
 # A setup that was cut short before it noted the accounts.
-ue_host; cp "$UE/h/packages" "$UE/h/marks"; cut -d' ' -f1 "$UE/h/marks" > "$UE/h/manual"; sed -i '/^accounts-done$/d; /^made-user/d; /^made-group/d' "$UE/h/etc/box/host-record"
+ue_host; sed -i '/^accounts-done$/d; /^made-user/d; /^made-group/d' "$UE/h/etc/box/host-record"
 mkdir -p "$UE/h/var/lib/dpkg/info"; echo 'adduser --system dnsmasq; groupadd incus; groupadd incus-admin' > "$UE/h/var/lib/dpkg/info/incus-base.postinst"
 echo 'svc:x:998:998:::' >> "$UE/h/etc/passwd"
 check "uninstall --everything: a host whose setup was cut short is cleaned too (#321)" 0 "box is gone from this host" ue -- --yes
@@ -12784,6 +11929,14 @@ check "uninstall --everything: ...and it is deleted (#340)" 0 "" ue_log "^incus 
 
 # What box did not make.
 own_things() { ue_host; ( cd "$UE/h" && echo lab >> projects && printf '%s\n' default,db,, lab,web,, >> instances && echo default,custom,photos,default >> volumes && echo default,bbb,no >> images && echo default,labnet,bridge,YES,x >> networks && echo default,mine >> profiles && echo bulk, >> pools ); }
+# ...and has in its Incus's database alone (#332).
+ue_host; ue_json others UE_DB=1 > "$UE/list"
+check "uninstall --everything: ...ACLs, zones, address sets, integrations, certificates, server settings; not box's and not a granted user's (#332)" 0 \
+  "certificate:laptop:None:None,network-acl:web-only:default:None,network-address-set:office:default:None,network-integration:ovn:None:None,network-zone:lan.example:default:None,setting:core.https_address:None:None" paste -sd, "$UE/list"
+check "uninstall --everything: ...they end it too (#332)" 3 "network-acl web-only" ue UE_DB=1 -- --yes
+check "uninstall --everything: ...before anything is removed (#332)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
+check "uninstall --everything: ...but not where Incus stays (#332)" 0 "box is gone from this host" ue UE_DB=1 -- --yes --keep-incus
+ue_host; check "uninstall --everything: ...and go with Incus after that yes (#332)" 0 "box is gone from this host" ue UE_DB=1 -- --yes --delete-others
 for a in "-- --yes" "BOX_YES=1 --"; do
   own_things
   # shellcheck disable=SC2086
@@ -12799,16 +11952,30 @@ for k in "project lab" "instance db" "volume default/photos" "image bbb" "networ
   check "uninstall --everything: ...and deletes the $k (#321)" 0 "" ue_log "^incus default: $k\$"
 done
 
-# Packages that others need, or that somebody wants now.
-ue_host; echo 'theirs libnew' > "$UE/h/needs"
-check "uninstall --everything: a package that another needs stays, and says why (#321)" 0 "package libnew: needed by theirs" ue -- --yes
-check "uninstall --everything: ...the rest goes (#321)" 0 "" ue_log '^purge incus incus-base incus-client lxcfs$'
+# Packages that others need, or that somebody wants now (#332).
+ue_host; echo 'theirs libnew' >> "$UE/h/needs"
+check "uninstall --everything: a package that another needs stays, and is named (#321)" 0 "package libnew: something else needs it" ue -- --yes
+check "uninstall --everything: ...the rest goes (#321)" 0 "" ue_log '^purge box incus incus-base incus-client lxcfs$'
+ue_host; echo 'theirs libnew recommends' >> "$UE/h/needs"; ue -- --yes >/dev/null
+check "uninstall --everything: ...one that is only recommended by what was here before goes (#332)" 0 "" ue_log '^purge .* libnew '
+ue_host; printf '%s\n' 'podman 9' 'common 1' >> "$UE/h/packages"; echo podman >> "$UE/h/manual"; printf '%s\n' 'podman common' 'common libnew recommends' >> "$UE/h/needs"
+check "uninstall --everything: ...but not when a package that came since uses it, by name (#332)" 0 "package libnew: podman, which came after box, uses it" ue -- --yes
+check "uninstall --everything: ...really (#332)" 0 "" ue_log '^purge box incus incus-base incus-client lxcfs$'
 ue_host; echo libnew >> "$UE/h/manual"
-check "uninstall --everything: ...so does one that was asked for by name since (#321)" 0 "package libnew: somebody asked apt for it since" ue -- --yes
-ue_host; printf '%s\n' extra old > "$UE/h/later"; echo old >> "$UE/h/orphans"; echo 'extra 3' >> "$UE/h/packages"
-ue -- --yes >/dev/null; check "uninstall --everything: what an update brought goes too, not what was of no use before (#321)" 0 "" ue_log '^purge extra incus incus-base |^purge incus .* extra$'
-ue_host; echo 'orphan extra' >> "$UE/h/etc/box/host-record"; echo extra > "$UE/h/later"; echo 'extra 3' >> "$UE/h/packages"
-ue -- --yes >/dev/null; check "uninstall --everything: ...nor what was of no use before box (#321)" 0 "" ue_not '^purge .*extra'
+check "uninstall --everything: ...one that was asked for by name since stays (#321)" 0 "package libnew: something else needs it, or somebody asked apt" ue -- --yes
+ue_host; echo incus >> "$UE/h/manual"; ue -- --yes >/dev/null
+check "uninstall --everything: ...but not Incus, which a refused 'apt remove incus' marks so (#332)" 0 "" ue_log '^purge box incus incus-base'
+ue_host; echo 'nft 2' >> "$UE/h/packages"; printf '%s\n' 'box nft' 'theirs nft recommends' >> "$UE/h/needs"; ue -- --yes >/dev/null
+check "uninstall --everything: what was there before box stays, though apt would take it (#332)" 0 "nft 2" cat "$UE/h/packages"
+ue_host; echo 'theirs incus' >> "$UE/h/needs"
+check "uninstall --everything: a package that needs Incus ends it, by name (#332)" 1 "another package needs it: theirs. Nothing was removed" ue -- --yes
+check "uninstall --everything: ...before anything is removed (#332)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
+ue_host; echo 'extra 3' >> "$UE/h/packages"; echo 'incus extra' >> "$UE/h/needs"; ue -- --yes >/dev/null
+check "uninstall --everything: what an update brought goes too (#321)" 0 "" ue_log '^purge .*extra'
+ue_host; echo 'dusty 3' >> "$UE/h/packages"; ue -- --yes >/dev/null
+check "uninstall --everything: ...not what is of no use to anybody already (#321)" 0 "dusty" cat "$UE/h/packages"
+ue_host; echo 'orphan extra' >> "$UE/h/etc/box/host-record"; echo 'extra 3' >> "$UE/h/packages"; echo 'incus extra' >> "$UE/h/needs"; ue -- --yes >/dev/null
+check "uninstall --everything: ...nor what was so before box (#321)" 0 "" ue_not '^purge .*extra'
 check "uninstall --everything: an apt that cannot tell ends it (#321)" 1 "apt cannot say" fresh UE_APTBROKEN=1 -- --yes
 check "uninstall --everything: ...before anything is removed: apt (#321)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
 
@@ -12825,31 +11992,54 @@ ue_host; echo 5 > "$UE/h/sys/net/ipv6/conf/all/accept_ra"
 # shellcheck disable=SC2016
 check "uninstall --everything: a value that Incus does not set is somebody else's (#321)" 1 "" bash -c 'grep -q accept_ra <<<"$1"' _ "$(ue_json items)"
 
-# An Incus that was here before.
-was_here() { ue_host; ( cd "$UE/h" && sed -i '/^package incus\|^package lxcfs\|^made-\|^sysctl/d; s/^format 1$/format 1\nincus-was-here\nenabled incus-user.socket/' etc/box/host-record && : > enabled && echo default,db,, >> instances && echo lab >> projects ); }
+# An Incus that was here before: its daemon, or the data of one (#332).
+was_here() { ue_host; ( cd "$UE/h" && sed -i '/^box incus$/!d' needs && printf '%s\n' 'incus incus-base' 'incus-base incus-client' 'incus-base lxcfs' 'box btr' 'box dnsmasq-base' >> needs &&
+  printf '%s\n' 'btr 1' 'btrfs-progs 1' 'dnsmasq-base 1' >> packages && printf '%s\n' 'box btrfs-progs' >> needs && sed -i '/^libnew/d' packages && sed -i '/^package incus-\|^package lib\|^package lxcfs\|^made-\|^sysctl/d; s/^format 1$/format 1\nincus-was-here\nhad-package incus-base\nhad-package incus-client\nhad-package lxcfs\npackage btr\npackage btrfs-progs\npackage dnsmasq-base\nenabled incus-user.socket/' etc/box/host-record &&
+  : > enabled && sed -i '/incusbr0/d' networks && echo default,db,, >> instances && echo lab >> projects ); }
+rec_add() { echo "$1" >> "$UE/h/etc/box/host-record"; }
 was_here
 check "uninstall --everything: an Incus that was here before box stays, with what is in it (#321)" 0 "incus incus: it was here before box" ue -- --yes
-check "uninstall --everything: ...packages, pool and instance (#321)" 0 "" ue_not '^systemctl stop .*incus\.service|^purge.*incus|pool default|instance db|project lab'
+check "uninstall --everything: ...pool and instance (#321)" 0 "" ue_not '^systemctl stop .*incus\.service|pool default|instance db|project lab'
+check "uninstall --everything: ...its packages and what its btrfs pool needs, and the rest that box brought goes (#321, #332)" 0 "" ue_log '^purge box btr dnsmasq-base incus$'
+check "uninstall --everything: ...no failure of a unit that stays is forgotten (#332)" 0 "" ue_not 'reset-failed (lxcfs|incus)'
 check "uninstall --everything: ...the unit that box turned on is off again (#321)" 0 "" test ! -e "$UE/h/enabled"
+# What is in that Incus now may need what box brought.
+was_here; echo default,vm,,VIRTUAL-MACHINE >> "$UE/h/instances"; echo default,mynet,bridge,YES,x >> "$UE/h/networks"; ue -- --yes > /dev/null
+check "uninstall --everything: ...not what a VM and a bridge in it need (#332)" 0 "" ue_log '^purge box btr$'
+check "uninstall --everything: ...which apt is told (#332)" 0 "" ue_after '^apt-mark manual .*btrfs-progs.*dnsmasq-base' '^purge '
 was_here; printf '  - /1.0/instances/db\n  - /1.0/instances/one\n  - /1.0/profiles/box-profile\n' > "$UE/h/boxnet-used"
 check "uninstall --everything: ...but not what is on box's network (#321)" 3 "instance db (project default): uses box's network" ue -- --yes
-was_here; echo 'incus-init pool' >> "$UE/h/etc/box/host-record"
+was_here; rec_add 'incus-init pool'
 ue -- --yes >/dev/null; check "uninstall --everything: ...the pool that box gave it goes (#321)" 0 "" ue_log '^incus default: pool default$'
-was_here; echo 'incus-init pool' >> "$UE/h/etc/box/host-record"
-check "uninstall --everything: ...not when others use it, by name (#321)" 1 "instances/theirs" ue UE_POOLUSED=1 -- --yes
+for k in instances/theirs=instance\ theirs 'storage-pools/default/volumes/custom/photos=volume default/photos' 'images/bbb?project=lab=image bbb'; do
+  was_here; rec_add 'incus-init pool'; echo lab,bbb,no >> "$UE/h/images"
+  check "uninstall --everything: ...not when others use it, by name: ${k##*=} (#321, #332)" 3 "  ${k##*=} (project" ue UE_POOLUSED="${k%=*}" -- --yes
+  check "uninstall --everything: ...before anything is removed: ${k##*=} (#332)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
+done
+# Its data was here, and box brought the daemon: the purge of that would delete it.
+data_was() { ue_host; sed -i 's/^format 1$/format 1\nincus-was-here/' "$UE/h/etc/box/host-record"; echo default,db,, >> "$UE/h/instances"; mkdir -p "$UE/h/var/lib/incus/database"; }
+data_was; check "uninstall --everything: an Incus whose data was here stays, with the daemon that box brought (#332)" 0 "incus incus: its data was here before box" ue -- --yes
+check "uninstall --everything: ...really (#332)" 0 "" ue_not '^purge|^remove .*incus|pool |instance '
+# Only the client was here: the daemon is box's, and what is in it is asked about.
+client_was() { ue_host; ( cd "$UE/h" && echo incus-client >> manual && sed -i '/^package incus-client/d' etc/box/host-record && echo 'had-package incus-client' >> etc/box/host-record && echo default,db,, >> instances && echo own, >> pools ); }
+client_was; check "uninstall --everything: where only the client was here, nothing in Incus goes without a yes (#332)" 3 "instance db" ue -- --yes
+check "uninstall --everything: ...nor is anything else removed (#332)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
+check "uninstall --everything: ...and with that yes all goes (#332)" 0 "box is gone from this host" ue -- --yes --delete-others
+check "uninstall --everything: ...but the client (#332)" 0 "" ue_log '^purge box incus incus-base libnew lxcfs$'
 
 # --keep-incus: box's own things go, and the Incus that box installed goes on.
 own_things; mkdir -p "$UE/h/etc/apt/preferences.d"; : > "$UE/h/etc/apt/preferences.d/box-incus.pref"
 ue -- --dry-run --keep-incus > "$UE/out"
 check "uninstall --keep-incus: what box did not make is no reason to refuse (#321)" 1 "" grep "Not made by box" "$UE/out"
 check "uninstall --keep-incus: leaves Incus (#321)" 0 "incus incus: --keep-incus" ue -- --yes --keep-incus
-check "uninstall --keep-incus: ...with its packages, pool, bridge, profile and images (#321)" 0 "" ue_not '^systemctl stop .*incus\.service|^purge|pool |device |image |network incusbr0'
+check "uninstall --keep-incus: ...with its packages, pool, bridge, profile and images (#321)" 0 "" ue_not '^systemctl stop .*incus\.service|^purge|^remove .*incus|pool |device |image |network incusbr0'
 # shellcheck disable=SC2016
 check "uninstall --keep-incus: ...its accounts and forwarding (#321)" 0 "1" bash -c 'grep -q ^incus: "$1/etc/group" && cat "$1/sys/net/ipv4/ip_forward"' _ "$UE/h"
 check "uninstall --keep-incus: ...its apt pin (#321)" 0 "" test -e "$UE/h/etc/apt/preferences.d/box-incus.pref"
-check "uninstall --keep-incus: ...which teardown-host is told (#321)" 0 "" ue_log '^teardown --yes incus-kept$'
+check "uninstall --keep-incus: ...as box is removed, and not purged (#332)" 0 "" ue_log '^remove box$'
+check "uninstall --keep-incus: ...and apt told that Incus is wanted, before that (#332)" 0 "" ue_after '^apt-mark manual .*incus' '^remove box$'
 # shellcheck disable=SC2016
-check "uninstall --keep-incus: ...but no user of box, membership or box (#321)" 0 "" bash -c 'grep -q "^revoke ann" "$1/log" && grep -q "^gpasswd -d ann incus-admin" "$1/log" && [ ! -e "$1/h/opt/box" ] && [ ! -e "$1/h/etc/box" ]' _ "$UE"
+check "uninstall --keep-incus: ...but no user of box, membership or box (#321)" 0 "" bash -c 'grep -q "^revoke ann" "$1/log" && grep -q "^gpasswd -d ann incus-admin" "$1/log" && grep -q "^box 1 config-files" "$1/h/packages" && [ ! -e "$1/h/etc/box" ]' _ "$UE"
 
 # An Incus that does not answer.
 dead() { ue_host; mkdir -p "$UE/h/var/lib/incus/database"; ue UE_DEAD=1 "$@"; }
@@ -12859,26 +12049,44 @@ check "uninstall --everything: ...one that never ran has nothing in it (#321)" 0
 was_here; check "uninstall --everything: ...one that was here before box is left alone (#321)" 1 "Nothing was removed" ue UE_DEAD=1 -- --yes --delete-others
 
 # Halfway, and again.
-for k in UE_NOREVOKE UE_NOTEARDOWN UE_NOSTOP UE_NOPURGE UE_POOLSTAYS UE_NOGROUPDEL; do
+# shellcheck disable=SC2016
+for k in UE_NOREVOKE UE_NOTEARDOWN UE_NOSTOP UE_NOPURGE UE_POOLSTAYS; do
   ue_host; ue $k=1 -- --yes > "$UE/out"; rc=$?
   check "uninstall --everything: a step that fails is exit 1: $k (#321)" 0 "" test "$rc" -eq 1
-  check "uninstall --everything: ...box and its record stay: $k (#321)" 0 "" test -e "$UE/h/etc/box/host-record" -a -d "$UE/h/opt/box"
+  check "uninstall --everything: ...box and its record stay: $k (#321)" 0 "" bash -c 'test -e "$1/etc/box/host-record" && grep -q "^box " "$1/packages"' _ "$UE/h"
   check "uninstall --everything: ...and a second run ends it: $k (#321)" 0 "box is gone from this host" ue -- --yes
 done
 ue_host; check "uninstall --everything: names what is left (#321)" 1 "  group incus" ue UE_NOGROUPDEL=1 -- --yes
+# box and its record are gone by then, and with them the command. The copy has both.
+ue_on() { env UE="$UE" TMPDIR="$UE" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" BOX_UNINSTALL_RUN="$UE/run" PATH="$UE/h/bin:$NOSUDO" bash "$UE/h/var/lib/box-uninstall/uninstall.sh" "$@" 2>&1; }
+check "uninstall --everything: ...and how to go on without box (#332)" 0 "sudo bash $UE/h/var/lib/box-uninstall/uninstall.sh --work" cat "$UE/run/log"
+check "uninstall --everything: ...which ends it (#332)" 0 "box is gone from this host" ue_on --work
+check "uninstall --everything: ...really (#332)" 1 "" grep incus "$UE/h/etc/group"
+# A power cut in the purge: some packages are gone, box among them.
+ue_host; ue UE_NOPURGE=1 -- --yes >/dev/null; sed -i '/^box /d; /^incus /d; /^lxcfs/d' "$UE/h/packages"; rm -r "$UE/h/etc/box"; : > "$UE/log"
+check "uninstall --everything: goes on after a power cut in the purge (#332)" 0 "box is gone from this host" ue_on --work
+check "uninstall --everything: ...with the packages that are left (#332)" 0 "" ue_log '^purge incus-base incus-client libnew$'
 ue_host; ue UE_NOPURGE=1 -- --yes >/dev/null
 check "uninstall --everything: an Incus that stays after all is started again (#321)" 0 "systemctl start" tail -n 1 "$UE/log"
 ue_host; rm -f "$UE/h/bin/incus"; : > "$UE/h/no-incus"; sed -i /^incus-client/d "$UE/h/packages"
+mkdir -p "$UE/h/var/lib/incus/database"
+check "uninstall --everything: where Incus's command is gone nobody can say what is in it (#332)" 3 "its command is gone" ue -- --yes
+check "uninstall --everything: ...so nothing is removed (#332)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
+rm -r "$UE/h/var/lib/incus"
 check "uninstall --everything: goes on where Incus's client is gone already (#321)" 0 "box is gone from this host" ue -- --yes
+fresh -- --yes >/dev/null; check "uninstall --everything: a dpkg that is whole is left alone (#332)" 0 "" ue_not '^dpkg'
+fresh UE_CHECK=100 -- --yes >/dev/null; check "uninstall --everything: ...one that was cut short is mended first, once apt has waited for the lock (#332)" 0 "" ue_after '^dpkg --configure -a$' '^purge '
 ue_host; mkdir "$UE/run"; echo "so far" > "$UE/run/log"; echo 7 > "$UE/run/exit"
 check "uninstall --everything: while one runs, a second follows it and ends as it does (#321)" 7 "so far" ue UE_RUNNING=1 -- --yes
 check "uninstall --everything: ...and starts nothing (#321)" 0 "" test ! -s "$UE/log"
 
 # The door in bin/box.
-check "uninstall: --everything takes no --all (#321)" 2 "--everything includes the rest" "$BOX" uninstall --everything --all
-check "uninstall: --everything takes --yes, and says so (#321)" 2 "takes --yes, not --force" "$BOX" uninstall --everything --force
-check "uninstall: --dry-run is for --everything (#321)" 2 "--dry-run goes with --everything" "$BOX" uninstall --dry-run
-check "uninstall: --delete-others too (#321)" 2 "--delete-others goes with --everything" "$BOX" uninstall --all --delete-others
+for a in "" --all --purge-host 0.12.0 "--everything --force"; do
+  # shellcheck disable=SC2086  # words
+  check "uninstall: '$a' is refused, with what there is (#332)" 2 "uninstall" "$BOX" uninstall $a
+done
+check "uninstall: ...and box alone is apt's to remove (#332)" 2 "sudo apt purge box" "$BOX" uninstall
+for v in versions use; do check "box $v is gone, with the versions side by side (#332)" 2 "" "$BOX" "$v"; done
 for k in --everything --dry-run --json --yes --delete-others --keep-incus; do
   check "help uninstall: names $k (#321)" 0 "$k" "$BOX" help uninstall
 done
@@ -12895,16 +12103,6 @@ check "revoke-user: the purge leftover assert reads a captured trust store" 0 ""
 # shellcheck disable=SC2016  # ditto
 check "revoke-user: the cert leftover check matches the capture, not a pipe" 0 "" \
   grep -qF '"$trust_csv" == *$' "$ROOT/host/revoke-user.sh"
-# The read still goes through current/ — the versioned layout's default
-# symlink — but the root of it is resolved by uid rather than hard-coded to
-# $HOME, which is what made a root run read a file that never existed (#225).
-# shellcheck disable=SC2016  # a literal in the target file
-check "drill: reads the installed tree through current/" 0 "" \
-  grep -qF '"$BOX_SHARE/current/VERSION"' "$ROOT/drill/drill.sh"
-# shellcheck disable=SC2016  # ditto
-check "drill: ...and never through a hard-coded per-user path (#225)" 1 "" \
-  grep -qF '.local/share/box/current' "$ROOT/drill/drill.sh"
-
 # ---------------------------------------------------------------------------
 # 'restart', and 'all' — the fleet word on the lifecycle verbs (#179)
 # ---------------------------------------------------------------------------
@@ -14619,8 +13817,6 @@ case "$me" in
       "cat display-manager") [ -e "$R/dm" ] ;;
       "is-active display-manager") grep -qsx on "$R/dm" ;;
       "is-enabled box-gpu.service") if [ -e "$R/enabled" ]; then echo enabled; else echo not-found; exit 1; fi ;;
-      "enable box-gpu.service") : > "$R/enabled"; step ;;
-      "disable box-gpu.service") rm -f "$R/enabled"; step ;;
     esac ;;
   sync) ;;
   chgrp) echo "$1" > "$R/lock-group" ;;
@@ -14822,8 +14018,8 @@ gpu_box() {   # gpu_box <name> <status> [<type>] [<granted project>]
 # A headless host: one 4060 Ti with its sound, the driver loaded, its daemon on.
 gpu_host_new() {
   local m
-  chmod -R u+w "$GH" 2>/dev/null; rm -rf "$GH"; mkdir -p "$GH/etc/box" "$GH/proc" "$GH/sys/module" "$GH/inst" "$GH/sys/class/vfio/14" "$GH/sys/class/vfio/20" "$GH/sys/class/vtconsole/vtcon0"
-  : > "$GH/etc/box/gpu.lock"; echo "(S) dummy device" > "$GH/sys/class/vtconsole/vtcon0/name"; echo 0 > "$GH/sys/class/vtconsole/vtcon0/bind"
+  chmod -R u+w "$GH" 2>/dev/null; rm -rf "$GH"; mkdir -p "$GH/etc/box" "$GH/var/lib/box" "$GH/proc" "$GH/sys/module" "$GH/inst" "$GH/sys/class/vfio/14" "$GH/sys/class/vfio/20" "$GH/sys/class/vtconsole/vtcon0"
+  : > "$GH/etc/box/gpu.lock"; : > "$GH/var/lib/box/stack"; : > "$GH/enabled"; echo "(S) dummy device" > "$GH/sys/class/vtconsole/vtcon0/name"; echo 0 > "$GH/sys/class/vtconsole/vtcon0/bind"
   echo 243:14 > "$GH/sys/class/vfio/14/dev"; echo 243:20 > "$GH/sys/class/vfio/20/dev"
   printf 'Character devices:\n  1 mem\n195 nvidia\n195 nvidiactl\n510 nvidia-uvm\n' > "$GH/proc/devices"
   gpu_dev 0000:00:01.0 0x060400 0x8086 0x1901 14 pcieport
@@ -14873,7 +14069,7 @@ check "gpu give: ...the override before the driver goes, the box last" 0 \
   "/sys/bus/pci/devices/0000:08:00.0/driver_override <- vfio-pci>rmmod nvidia>modprobe vfio-pci>/sys/bus/pci/drivers_probe <- 0000:08:00.0>incus config device add" \
   gpu_order '/sys.*|rmmod nvidia$|modprobe vfio-pci|incus config device add'
 check "gpu give: ...the device in the one form that box knows" 0 "" grep -qx 'incus config device add local:work gpu gpu gputype=physical pci=0000:08:00.0' "$GH/log"
-check "gpu give: ...the boot service in place" 0 "" test -e "$GH/enabled" -a -x "$GH/usr/local/sbin/box-gpu" -a -s "$GH/etc/systemd/system/box-gpu.service"
+check "gpu give: ...with a record for the boot service, which is the package's (#332)" 0 "0000:08:00.0 10de:2803" cat "$GH/etc/box/gpus"
 check "gpu give: ...the box is not started, it was not running" 1 "" grep -q '^incus start' "$GH/log"
 check "gpu give: again, and it says so" 0 "work has the card 08:00.0 already" g gpu give work 08:00.0
 check "gpu give: ...changing nothing" 0 "" gpu_untouched
@@ -14899,7 +14095,7 @@ check "gpu take: ...no override, no record, no box" 0 "nvidia (null) 0 " gpu_sta
 check "gpu take: ...the device off the box before the host gets the card" 0 "incus config device remove>/sys/bus/pci/drivers/vfio-pci/unbind <- 0000:08:00.0" \
   gpu_order 'incus config device remove|/sys/bus/pci/drivers.*unbind.*'
 check "gpu take: ...the box runs again" 0 "Running" cat "$GH/inst/lab/status"
-check "gpu take: ...and nothing of the service stays" 2 "" ls "$GH/enabled" "$GH/usr/local/sbin/box-gpu" "$GH/etc/systemd/system/box-gpu.service" "$GH/etc/box/gpus"
+check "gpu take: ...and at boot nothing runs any more" 1 "" test -e "$GH/etc/box/gpus"
 check "gpu take: once more, and it says so" 0 "the host has all its cards already" g gpu take
 check "gpu take: ...by name too" 0 "the host has 08:00.0 already" g gpu take 08:00.0
 check "gpu give --restart: ...and waits for them, as 'box start' does" 0 "ready: lab" gpu_env "$GT/bin/box" gpu give lab --restart
@@ -14994,7 +14190,7 @@ rm "$GH/etc/box/gpu.lock"
 check "gpu give: makes the lock file" 0 "lab has the card" g gpu give lab
 # shellcheck disable=SC2016  # expands in there
 check "gpu give: ...for root and Incus's admins" 0 "640 incus-admin" bash -c 'echo "$(stat -c %a "$1/etc/box/gpu.lock") $(cat "$1/lock-group")"' _ "$GH"
-rm -r "$GH/etc/box"
+rm "$GH/var/lib/box/stack"   # /etc/box comes with the package (#332)
 check "gpu give: a host that is not set up" 1 "run box setup-host" g gpu give lab
 gpu_host_new
 # shellcheck disable=SC2016  # expands in there
@@ -15132,19 +14328,17 @@ check "gpu give: without a name it is the one it has" 0 "work has the card 0b:00
 check "gpu give: the second to the second" 0 "lab has the card 08:00.0" g gpu give lab 08:00.0
 check "gpu take: two given, name one" 2 "Name one, as in: box gpu take 08:00.0" g gpu take
 check "gpu take: one of them" 0 "the host has 0b:00.0 again" g gpu take 0b:00.0
-check "gpu take: ...the service stays for the other" 0 "" test -e "$GH/enabled"
+check "gpu take: ...the other stays on record" 0 "0000:08:00.0 " cat "$GH/etc/box/gpus"
 two_cards; gpu_user 50 weston /dev/dri/card1; gpu_user 51 mutter /dev/dri/card2
 check "gpu give: a user of the other card counts, one of another make does not" 1 "all its cards of that make share: weston (50)" g gpu give work 08:00.0
 
 # The host starts again: the service before the drivers, then after them.
-gpu_boot() { : > "$GH/log"; gpu_env bash "$GH/usr/local/sbin/box-gpu" boot 2>&1; }
+gpu_boot() { : > "$GH/log"; gpu_env bash "$GT/host/gpu.sh" boot 2>&1; }
 gpu_reboot() {   # sysfs as the kernel makes it: no driver, no override, no module
   local d; for d in "$GH"/sys/bus/pci/devices/*; do rm -rf "$d/driver" "$d/drm" "$d/sound"; echo "(null)" > "$d/driver_override"; done
   rm -rf "$GH"/sys/module/* "$GH"/proc/[0-9]*
 }
 two_cards; gq gpu give work 08:00.0
-# shellcheck disable=SC2016  # expands in there
-sed -i 's|${BOX_GPU_ROOT:-}|${BOX_GPU_ROOT:?no fake host}|' "$GH/usr/local/sbin/box-gpu"
 gpu_reboot
 check "gpu boot: claims the kept card" 0 "" gpu_boot
 gpu_env modprobe nvidia-drm
@@ -15159,7 +14353,8 @@ check "gpu boot: another card in the slot is left alone, and it fails" 1 "anothe
 check "gpu boot: ...its neighbour is claimed all the same" 0 "vfio-pci vfio-pci 1 work:gpu" gpu_state
 check "gpu boot: ...and it has the host's driver" 0 "nvidia (null) 1 lab:gpu" gpu_state 0000:0b:00.0
 check "gpu boot.service: before the host's drivers are loaded" 0 "" \
-  grep -q '^Before=systemd-modules-load.service systemd-udev-trigger.service sysinit.target' "$ROOT/host/box-gpu.service"
+  grep -q '^Before=systemd-modules-load.service systemd-udev-trigger.service sysinit.target' "$ROOT/deb/usr/lib/systemd/system/box-gpu.service"
+check "gpu boot.service: runs only where a card is kept (#332)" 0 "" grep -qx 'ConditionFileNotEmpty=/etc/box/gpus' "$ROOT/deb/usr/lib/systemd/system/box-gpu.service"
 
 # The service did not run: Incus would now unbind the live driver.
 gpu_host_new; gq gpu give work; gpu_reboot; gpu_env modprobe nvidia-drm
@@ -15478,26 +14673,30 @@ check "doctor: ...gone" 0 "but it is not in this host any more" gpu_doctor
 : > "$GH/log"
 # Of what removes a host only the refusal itself is run here, never the rest.
 gpu_refusal() {   # gpu_refusal <file> <a pattern of its first line>
-  sed -n "/$2/,/^fi/p" "$ROOT/$1" > "$GW/refusal"
-  [ -s "$GW/refusal" ] || return 9
+  sed -n "/$2/,/^fi/p" "$ROOT/$1" > "$GT/host/refusal.sh"
+  [ -s "$GT/host/refusal.sh" ] || return 9
   # shellcheck disable=SC2016  # expands in there
-  gpu_env gpus="$GH/etc/box/gpus" box_record="$GH/etc/box/host-record" here=/x bash -c 'fail() { echo "$1"; exit 1; }; . "$1"; echo went on' /x/y "$GW/refusal"
+  gpu_env here="$GT/host" bash -c 'fail() { echo "$1"; exit 1; }; . "$0"; echo went on' "$GT/host/refusal.sh"
 }
 gpu_first() {   # gpu_first <file> <pattern> <pattern>: the one stands before the other
   local a b; a="$(grep -nm1 -- "$2" "$ROOT/$1")" && b="$(grep -nm1 -- "$3" "$ROOT/$1")" && [ "${a%%:*}" -lt "${b%%:*}" ]
 }
 # shellcheck disable=SC2016  # expands in there
-check "teardown-host: a card that is still given is taken back first" 1 "  box gpu take 0000:08:00.0" gpu_refusal host/teardown-host.sh '^if \[ -s "$gpus" \]'
+check "teardown-host: a card that is still given is taken back first" 1 "  box gpu take 0000:08:00.0" gpu_refusal host/teardown-host.sh '^cards='
 # shellcheck disable=SC2016  # expands in there
-check "teardown-host: ...before anything is removed" 0 "" gpu_first host/teardown-host.sh '^if \[ -s "$gpus" \]' '^ *incus delete\|^rm -'
-check "uninstall --everything: a card that is still given is taken back first" 1 "  box gpu take 0000:08:00.0" gpu_refusal host/uninstall.sh '^if \[ -s .*gpus" \]'
-check "uninstall --everything: ...before anything is looked at" 0 "" gpu_first host/uninstall.sh '^if \[ -s .*gpus" \]' '^read_incus()'
+check "teardown-host: ...before anything is removed" 0 "" gpu_first host/teardown-host.sh '^cards=' '^ *incus delete\|^rm -'
+check "uninstall --everything: a card that is still given is taken back first" 1 "  box gpu take 0000:08:00.0" gpu_refusal host/uninstall.sh '^cards='
+check "uninstall --everything: ...before anything is looked at" 0 "" gpu_first host/uninstall.sh '^cards=' '^read_incus()'
+echo 'exit 1' > "$GT/host/gpu.was"; mv "$GT/host/gpu.sh" "$GT/host/gpu.keep"; mv "$GT/host/gpu.was" "$GT/host/gpu.sh"
+check "uninstall --everything: ...nor is a card that nobody can see left behind (#332)" 1 "cannot see whether" gpu_refusal host/uninstall.sh '^cards='
+mv "$GT/host/gpu.keep" "$GT/host/gpu.sh"; rm "$GH/etc/box/gpus"
 # shellcheck disable=SC2016  # expands in there
-check "uninstall: a card that is still given is taken back first" 0 "" gpu_first bin/box '^  \[ ! -s "$GPU_RECORD" \] || die' 'bash "$root/host/teardown-host.sh"'
-rm "$GH/etc/box/gpus"
-# shellcheck disable=SC2016  # expands in there
-check "teardown-host: ...none given, and it goes on" 0 "went on" gpu_refusal host/teardown-host.sh '^if \[ -s "$gpus" \]'
-check "uninstall --everything: ...likewise" 0 "went on" gpu_refusal host/uninstall.sh '^if \[ -s .*gpus" \]'
+check "teardown-host: ...none given, and it goes on" 0 "went on" gpu_refusal host/teardown-host.sh '^cards='
+check "uninstall --everything: ...likewise" 0 "went on" gpu_refusal host/uninstall.sh '^cards='
+gpu_host_new; gq gpu give work; rm "$GH/etc/box/gpus"   # as a give or take that was cut off leaves it
+check "uninstall --everything: a card halfway counts too (#332)" 1 "  box gpu take 0000:08:00.0" gpu_refusal host/uninstall.sh '^cards='
+rm "$GH/etc/box/gpu.lock"
+check "uninstall --everything: ...but one that its owner put there does not (#332)" 0 "went on" gpu_refusal host/uninstall.sh '^cards='
 
 # A host with a card where nobody has used 'box gpu' (#344): the other commands ask
 # nothing about cards, of Incus or of the host, and leave everything as it is.
@@ -15536,9 +14735,6 @@ check "gpu unused: ...also where its user has attached one (#346)" 1 "user-1001 
 rm "$GH/proj/user-1001/inst/dev/devices/mine"
 check "gpu unused: the list makes no file" 0 "" gpu_unused 'sudo|<-|rmmod|modprobe' gpu
 # shellcheck disable=SC2016  # expands in there
-check "setup-host: brings the service of a kept card back" 0 "" \
-  grep -qF 'gpus" ]; then bash "$here/host/gpu.sh" install; fi' "$ROOT/host/setup-host.sh"
-# shellcheck disable=SC2016  # expands in there
 check "import: a card is refused, in box's own form too" 0 "device gpu: gputype=physical pci=0000:08:00.0 type=gpu" bash -c '
   eval "$(sed -n "/^foreign_config() {/,/^}/p; /^strip_ansi() {/,/^}/p" "$1")"
   printf "{\n\t\"config\": {},\n\t\"devices\": {\n\t\t\"gpu\": {\n\t\t\t\"gputype\": \"physical\",\n\t\t\t\"pci\": \"0000:08:00.0\",\n\t\t\t\"type\": \"gpu\"\n\t\t}\n\t}\n}\n" | foreign_config' _ "$BOX"
@@ -15547,5 +14743,5 @@ rm -rf "$GW"
 echo "---"
 echo "$PASS passed, $FAIL failed"
 # shellcheck disable=SC2031  # that PATH was the subshell's
-rm -rf "$SHIMDIR" "$NOSUDO" "$WORK" "$BOX_GPU_ROOT"
+rm -rf "$SHIMDIR" "$NOSUDO" "$BOX_GPU_ROOT"
 [ "$FAIL" -eq 0 ]

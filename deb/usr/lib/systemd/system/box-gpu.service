@@ -5,10 +5,12 @@ Description=Keep the graphics cards of boxes away from the host's driver
 DefaultDependencies=no
 Before=systemd-modules-load.service systemd-udev-trigger.service sysinit.target shutdown.target
 Conflicts=shutdown.target
+# Nothing runs where no card is given.
+ConditionFileNotEmpty=/etc/box/gpus
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/box-gpu boot
+ExecStart=/usr/share/box/host/gpu.sh boot
 # A driver that hangs does not hold up the boot. What is cut off here is put back,
 # or keeps the card without a driver; 'box start' refuses its box in both cases.
 TimeoutStartSec=60

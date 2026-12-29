@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Offline coverage for box's release artifact hook (#251).
+# box's Debian package (#332): what dist/build-deb.sh puts in it, what its scripts do, and
+# the release hook. Nothing is installed: dpkg-deb only reads, and the scripts run on stubs.
+# How dpkg and apt take it is in CI, on a Debian 13 of its own.
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0 FAIL=0
@@ -21,136 +23,132 @@ check() {
   echo "ok: $desc"; PASS=$((PASS + 1))
 }
 
-asset_shape() {
-  [ "$(find "$1" -mindepth 1 -maxdepth 1 -printf '.' | wc -c)" -eq 2 ] \
-    && [ -f "$2" ] && [ -f "$3" ]
-}
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+export SOURCE_DATE_EPOCH=1750000000
+VER="$(cat "$ROOT/VERSION")"
 
-sidecar_ok() {
-  (cd "$1" && sha256sum -c "$(basename "$2")")
-}
-
-dir_empty() {
-  [ -z "$(find "$1" -mindepth 1 -maxdepth 1 -print -quit)" ]
-}
-
-WORK="$(mktemp -d)"
-WORKSPACE_SENTINEL="$ROOT/.ceremony-src-artifact-test-$$"
-trap 'rm -rf "$WORK"; rm -f "$WORKSPACE_SENTINEL"' EXIT
-ASSETS="$WORK/assets"
-VERSION=0.0.0-test
-ARTIFACT="$ASSETS/box-$VERSION.sh"
-SIDECAR="$ARTIFACT.sha256"
-ACTION="$ROOT/.github/actions/release-artifact/action.yml"
-
-check "release artifact: script is valid bash" 0 "" \
-  bash -n "$ROOT/dist/release-artifact.sh"
-check "release artifact: hook has exactly one run step" 0 "1" \
-  grep -c '^      run:' "$ACTION"
-check "release artifact: hook delegates to the tested build script" 0 "" \
-  grep -qF "\"\$GITHUB_WORKSPACE/dist/release-artifact.sh\"" "$ACTION"
-check "release artifact: hook passes the release version" 0 "" \
-  grep -qF -- "--version \"\$VERSION\"" "$ACTION"
-check "release artifact: hook passes the workspace root" 0 "" \
-  grep -qF -- "--root \"\$GITHUB_WORKSPACE\"" "$ACTION"
-check "release artifact: hook does not duplicate installer build logic" 1 "" \
-  grep -qF 'make-installer.sh' "$ACTION"
-printf 'release-job workspace state, never payload\n' > "$WORKSPACE_SENTINEL"
-check "release artifact: builds from the committed checkout" 0 "wrote" \
-  env RELEASE_ASSETS_DIR="$ASSETS" \
-  bash "$ROOT/dist/release-artifact.sh" --version "$VERSION"
-rm -f "$WORKSPACE_SENTINEL"
-check "release artifact: output directory contains exactly the two assets" 0 "" \
-  asset_shape "$ASSETS" "$ARTIFACT" "$SIDECAR"
-check "release artifact: installer proves its payload" 0 "payload intact" \
-  bash "$ARTIFACT" --check
-check "release artifact: checksum sidecar verifies beside the asset" 0 "OK" \
-  sidecar_ok "$ASSETS" "$SIDECAR"
-
-ART_HOME="$WORK/artifact-home"
-ART_BIN="$WORK/artifact-bin"
-DIRECT_HOME="$WORK/direct-home"
-DIRECT_BIN="$WORK/direct-bin"
-mkdir -p "$ART_BIN" "$DIRECT_BIN"
-
-check "release artifact: installs offline through the tree installer" 0 "done" \
-  env BOX_HOME="$ART_HOME" BOX_BIN="$ART_BIN" BOX_YES=1 BOX_SKIP_SETUP_HOST=1 \
-  bash "$ARTIFACT"
-check "release artifact: checkout installs offline through the same installer" 0 "done" \
-  env BOX_HOME="$DIRECT_HOME" BOX_BIN="$DIRECT_BIN" BOX_YES=1 BOX_SKIP_SETUP_HOST=1 \
-  BOX_INSTALL_SOURCE="$ROOT" bash "$ROOT/install.sh"
-
-TREE_VERSION="$(cat "$ROOT/VERSION")"
-ART_TREE="$ART_HOME/versions/$TREE_VERSION"
-DIRECT_TREE="$DIRECT_HOME/versions/$TREE_VERSION"
-check "release artifact: installed trees differ only in provenance" 0 "" \
-  diff -ru --exclude=INSTALLED_FROM "$ART_TREE" "$DIRECT_TREE"
-check "release artifact: provenance names the asset and payload checksum" 0 \
-  "artifact:box-$VERSION.sh sha256:" \
-  grep -F "artifact:box-$VERSION.sh sha256:" "$ART_TREE/INSTALLED_FROM"
-check "release artifact: provenance is one line" 0 "1" \
-  awk 'END { print NR; exit NR == 1 ? 0 : 1 }' "$ART_TREE/INSTALLED_FROM"
-check "release artifact: release-job workspace state is not packed" 1 "" \
-  test -e "$ART_TREE/$(basename "$WORKSPACE_SENTINEL")"
-
-UNPACKED_ROOT="$WORK/unpacked-box"
-UNPACKED_ASSETS="$WORK/unpacked-assets"
-UNPACKED_HOME="$WORK/unpacked-home"
-UNPACKED_BIN="$WORK/unpacked-bin"
-mkdir -p "$UNPACKED_ROOT" "$UNPACKED_BIN"
-git -C "$ROOT" archive --format=tar HEAD | tar -xf - -C "$UNPACKED_ROOT"
-printf 'unpacked source member\n' > "$UNPACKED_ROOT/unpacked-only"
-check "release artifact: builds from an unpacked non-Git tree" 0 "wrote" \
-  bash "$ROOT/dist/release-artifact.sh" --version "$VERSION" \
-  --root "$UNPACKED_ROOT" --assets-dir "$UNPACKED_ASSETS"
-check "release artifact: installer from an unpacked tree is valid" 0 "done" \
-  env BOX_HOME="$UNPACKED_HOME" BOX_BIN="$UNPACKED_BIN" BOX_YES=1 \
-  BOX_SKIP_SETUP_HOST=1 bash "$UNPACKED_ASSETS/box-$VERSION.sh"
-check "release artifact: an unpacked tree is read as-is" 0 "unpacked source member" \
-  grep -F 'unpacked source member' \
-  "$UNPACKED_HOME/versions/$TREE_VERSION/unpacked-only"
-
-EMPTY_ROOT="$WORK/empty-builder-box"
-EMPTY_ASSETS="$WORK/empty-builder-assets"
-mkdir -p "$EMPTY_ROOT" "$EMPTY_ASSETS"
-cp -a "$UNPACKED_ROOT/." "$EMPTY_ROOT/"
-cat > "$EMPTY_ROOT/dist/make-installer.sh" <<'EMPTY_BUILDER'
-#!/usr/bin/env bash
-set -euo pipefail
-out=''
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --out) out="$2"; shift 2 ;;
-    *) shift ;;
-  esac
+# --- the build ---
+mkdir "$WORK/a" "$WORK/b"
+check "package: builds, and prints where it is" 0 "$WORK/a/box_${VER}_all.deb" bash "$ROOT/dist/build-deb.sh" "$WORK/a" test@here
+DEB="$WORK/a/box_${VER}_all.deb"
+# From a tree with other file modes, under another umask and at another place.
+cp -R "$ROOT"/{bin,deb,dist,guest,host,profiles,seed,drill,VERSION,LICENSE} "$WORK/b/"; chmod -R go-rwx "$WORK/b"; mkdir "$WORK/c"
+( umask 077; bash "$WORK/b/dist/build-deb.sh" "$WORK/c" test@here >/dev/null )
+check "package: the same tree gives the same bytes" 0 "" cmp "$DEB" "$WORK/c/box_${VER}_all.deb"
+sidecar() { ( cd "$1" && sha256sum -c "box_${2}_all.deb.sha256" ); }
+check "package: the checksum beside it is its own" 0 "OK" sidecar "$WORK/a" "$VER"
+field() { dpkg-deb -f "$DEB" "$1"; }
+check "package: a pre-release sorts before its release" 0 "" test "$(field Version)" = "${VER//-/\~}"
+check "package: needs Incus 7.0, and no later series" 0 "incus (>= 7.0), incus (<< 7.1~)" field Depends
+for v in 0.12.0-rc1 0.12.0; do echo "$v" > "$WORK/b/VERSION"; bash "$WORK/b/dist/build-deb.sh" "$WORK/c" >/dev/null; done
+check "package: rc1 is older than the release, to dpkg" 0 "" dpkg --compare-versions \
+  "$(dpkg-deb -f "$WORK/c/box_0.12.0-rc1_all.deb" Version)" lt "$(dpkg-deb -f "$WORK/c/box_0.12.0_all.deb" Version)"
+for v in "" "1 0" "main"; do
+  echo "$v" > "$WORK/b/VERSION"
+  check "package: a VERSION that is none is refused: '$v'" 1 "that is no version" bash "$WORK/b/dist/build-deb.sh" "$WORK/c"
 done
-: > "${out:?--out was not passed}"
-EMPTY_BUILDER
-chmod +x "$EMPTY_ROOT/dist/make-installer.sh"
-check "release artifact: a successful empty build aborts" 1 "no usable artifact" \
-  bash "$ROOT/dist/release-artifact.sh" --version "$VERSION" \
-  --root "$EMPTY_ROOT" --assets-dir "$EMPTY_ASSETS"
-check "release artifact: an empty build publishes nothing" 0 "" \
-  dir_empty "$EMPTY_ASSETS"
 
-BAD_ROOT="$WORK/not-box"
-BAD_ASSETS="$WORK/bad-assets"
-mkdir -p "$BAD_ROOT" "$BAD_ASSETS"
-printf 'not a box tree\n' > "$BAD_ROOT/README"
-check "release artifact: a non-box root aborts" 1 "not a box tree" \
-  bash "$ROOT/dist/release-artifact.sh" --version "$VERSION" \
-  --root "$BAD_ROOT" --assets-dir "$BAD_ASSETS"
-check "release artifact: an abort publishes nothing" 0 "" \
-  dir_empty "$BAD_ASSETS"
+# --- what is in it ---
+T="$WORK/tree"; dpkg-deb -R "$DEB" "$T"; S="$T/usr/share/box"
+for d in bin guest host profiles seed; do
+  check "package: has all of $d/" 0 "" diff -r "$ROOT/$d" "$S/$d"
+done
+echo "$VER" > "$WORK/b/VERSION"; touch "$WORK/b/host/new.sh"; bash "$WORK/b/dist/build-deb.sh" "$WORK/c" >/dev/null
+check "package: ...a new file in host/ too, with no list to keep" 0 "usr/share/box/host/new.sh" dpkg-deb -c "$WORK/c/box_${VER}_all.deb"
+check "package: says where it is from" 0 "test@here" cat "$S/INSTALLED_FROM"
+for l in "usr/bin/box ../share/box/bin/box" "usr/sbin/box-firewall ../share/box/host/box-firewall.sh"; do
+  check "package: /${l% *} leads to its script" 0 "" test "$(readlink "$T/${l% *}")" = "${l#* }" -a -x "$T/${l% *}"
+done
+check "package: box answers from it" 0 "box $VER (" "$S/bin/box" --version
+# doctor.sh reads others by its own directory: one that is not in the package ends it.
+sources_there() { local f n bad=""; for f in "$S"/bin/box "$S"/*/*.sh; do
+    while read -r n; do [ -e "$(dirname "$f")/$n" ] || [ -e "$S/host/$n" ] || bad+=" $f:$n"; done \
+      < <(sed -nE 's|^ *\. .*/([a-z-]+\.sh)"$|\1|p' "$f"); done; [ -z "$bad" ] || { echo "missing:$bad"; return 1; }; }
+check "package: every script that another one reads is in it" 0 "" sources_there
+check "package: everything under /etc is a conffile, and so an admin's change is kept" 0 "" \
+  diff <(cd "$T" && find etc -type f -printf '/%p\n' | sort) "$T/DEBIAN/conffiles"
+# shellcheck disable=SC2016  # expands in the child shell
+# shellcheck disable=SC2016  # expand in the child shells
+check "package: what its units start is in it, and executable" 0 "" bash -c 'for f in $(sed -n "s/^Exec[A-Za-z]*=-*\(\/usr\/[a-z/.-]*box[a-z/.-]*\).*/\1/p" "$1"/usr/lib/systemd/system/*.service); do test -x "$1$f" || { echo "$f"; exit 1; }; done' _ "$T"
+check "package: nothing in it names a place of before the package" 1 "" grep -rnE '/usr/local/s?bin/box-|/opt/box/' "$S/bin" "$S/host" "$S/guest" "$S/drill" "$T/usr/lib" 
+# shellcheck disable=SC2016
+check "package: every other file has its checksum, for dpkg --verify" 0 "" bash -c 'cd "$1" && md5sum --quiet -c DEBIAN/md5sums && [ "$(wc -l < DEBIAN/md5sums)" = "$(find usr -type f | wc -l)" ]' _ "$T"
+# shellcheck disable=SC2016
+check "package: what runs is executable, and all can read it" 1 "" bash -c 'find "$1" ! -type l ! -perm -o=r | grep .; grep -rlE "^#!" "$1" | xargs stat -c "%a %n" | grep -v ^755' _ "$T"
 
-# The suite drives only local trees. Keep the forbidden network callers absent
-# as source assertions so adding one is a named failure, not a failed request.
-check "release artifact: test uses no curl" 1 "" \
-  grep -Eq '(^|[;&|[:space:]])curl([[:space:]]|$)' "$ROOT/test/artifact.sh"
-check "release artifact: test uses no gh" 1 "" \
-  grep -Eq '(^|[;&|[:space:]])gh([[:space:]]|$)' "$ROOT/test/artifact.sh"
-check "release artifact: test uses no git fetch" 1 "" \
-  grep -Eq 'git[[:space:]]+fetch([[:space:]]|$)' "$ROOT/test/artifact.sh"
+# --- its scripts ---
+B="$WORK/bin"; mkdir "$B"
+for c in deb-systemd-helper deb-systemd-invoke systemctl nft; do
+  # shellcheck disable=SC2016  # expands in the stub
+  printf '#!/bin/sh\necho "%s $*" >> "$LOG"\ncase "$*" in *was-enabled*) [ -z "${DISABLED:-}" ] ;; *) [ -z "${FAILS:-}" ] ;; esac\n' "$c" > "$B/$c"
+done
+chmod +x "$B"/*
+export LOG="$WORK/log"
+# The paths of the host are those of a directory here.
+P="$WORK/scripts"; H="$WORK/h"; mkdir "$P"
+for f in preinst postinst prerm postrm; do
+  check "$f: is valid sh" 0 "" sh -n "$ROOT/deb/DEBIAN/$f"
+  sed -E "s#/(usr/local|opt|etc|run|var)/#$H/\1/#g; s#getent passwd#cat $H/passwd#" "$ROOT/deb/DEBIAN/$f" > "$P/$f"
+done
+host() { rm -rf "$H" "$LOG"; mkdir -p "$H/run/systemd/system" "$H/var/lib/box" "$H/var/lib/systemd/timers" "$H/etc/box/firewall.d" "$H/etc/box/shares" "$H/etc/apt/sources.list.d" "$H/home/ann"
+  echo "ann:x:1000:1000::$H/home/ann:/bin/bash" > "$H/passwd"; : > "$LOG"; }
+script() { local f="$1"; shift; env PATH="$B:$PATH" sh "$P/$f" "$@"; }
+
+host; check "preinst: a fresh host is fine" 0 "" script preinst install
+for old in usr/local/bin/box opt/box etc/systemd/system/box-firewall.service home/ann/.local/share/box/versions; do
+  host; mkdir -p "$H/$old"
+  check "preinst: refuses an install from before the package: $old" 1 "nothing was changed" script preinst install
+  check "preinst: ...by name, with what to do: $old" 1 "$H/${old%/versions}" script preinst install
+  check "preinst: ...but says nothing in an upgrade: $old" 0 "" script preinst upgrade 0.12.0
+  check "preinst: ...nor over box's package that was removed, as the file is the owner's then (#332): $old" 0 "" script preinst install 0.12.0
+done
+host; mkdir -p "$H/usr/local/bin"; ln -s /nowhere "$H/usr/local/bin/box"
+check "preinst: ...also a link that leads nowhere" 1 "box uninstall --all --purge-host" script preinst install
+
+host; check "postinst: turns the units on, and loads this version's rules" 0 "" script postinst configure
+check "postinst: ...a card in use is not touched" 1 "" grep 'invoke.*box-gpu' "$LOG"
+check "postinst: ...these" 0 "" grep -qx 'deb-systemd-invoke restart box-firewall.service box-incus-update.timer' "$LOG"
+check "postinst: ...enabled, with the one for cards" 0 "3" grep -c '^deb-systemd-helper enable ' "$LOG"
+host; DISABLED=1 script postinst configure 0.11.0
+check "postinst: a unit that somebody disabled stays so ('box updates off')" 1 "" grep '^deb-systemd-helper enable' "$LOG"
+host; check "postinst: rules that do not load leave no half installed package" 0 "" env FAILS=1 PATH="$B:$PATH" sh "$P/postinst" configure
+
+host; touch "$H/var/lib/box/stack"
+check "prerm: does not go from a host that is set up for boxes" 1 "box teardown-host" script prerm remove
+check "prerm: ...before it stops anything" 0 "" test ! -s "$LOG"
+check "prerm: ...but is no hindrance to an upgrade" 0 "" script prerm upgrade 0.12.1
+check "prerm: ...which leaves the rules loaded" 0 "" test ! -s "$LOG"
+rm "$H/var/lib/box/stack"
+check "prerm: goes from one that is not" 0 "" script prerm remove
+check "prerm: ...and stops its units" 0 "" grep -qx 'deb-systemd-invoke stop box-incus-update.timer box-firewall.service' "$LOG"
+
+host; check "postrm: takes the rules along" 0 "" script postrm remove
+check "postrm: ...after systemd has forgotten its drop-ins, and failures of its units (#327, #332)" 0 "systemctl daemon-reload,systemctl reset-failed box-firewall.service,systemctl reset-failed box-gpu.service,systemctl reset-failed box-incus-update.service,systemctl reset-failed box-incus-update.timer,nft delete table inet box,nft delete table bridge box" paste -sd, "$LOG"
+touch "$H/etc/box/host-record" "$H/etc/box/disk.lock" "$H/etc/box/gpu.lock" "$H/var/lib/box/incus-update" "$H/etc/apt/sources.list.d/box-backports.sources" "$H/var/lib/systemd/timers/stamp-box-incus-update.timer"
+check "postrm: a purge" 0 "" script postrm purge
+left() { ( cd "$H" && find etc var -type f -o -type d -name '*box*' ); }
+check "postrm: ...leaves nothing of box" 0 "" test -z "$(left)"
+host; echo 'tcp 9' > "$H/etc/box/firewall.d/gig.conf"; script postrm purge
+check "postrm: ...but the port file of another tool" 0 "etc/box/firewall.d/gig.conf" left
+for a in upgrade failed-upgrade abort-install; do host; script postrm $a 0.12.1
+  check "postrm: does nothing in '$a'" 0 "" test ! -s "$LOG"; done
+
+# --- the release hook ---
+ACTION="$ROOT/.github/actions/release-artifact/action.yml"
+check "release hook: has exactly one step" 0 "1" grep -c '^    - ' "$ACTION"
+awk '/^      run: \|$/ { p = 1; next } p { sub(/^        /, ""); print }' "$ACTION" > "$WORK/hook"
+G="$WORK/repo"; mkdir "$G"; cp -R "$ROOT"/{bin,deb,dist,guest,host,profiles,seed,drill,VERSION,LICENSE} "$G/"; echo 1.2.3 > "$G/VERSION"
+git -C "$G" init -q -b main; git -C "$G" add -A; git -C "$G" -c user.name=t -c user.email=t@example.com commit -qm release
+echo "state of the job" > "$G/host/not-committed"
+hook() { env -u SOURCE_DATE_EPOCH GITHUB_WORKSPACE="$G" GITHUB_REPOSITORY=heavy-duty/box RELEASE_ASSETS_DIR="$WORK/assets" VERSION="$1" bash "$WORK/hook"; }
+check "release hook: builds" 0 "box_1.2.3_all.deb" hook 1.2.3
+# shellcheck disable=SC2016
+check "release hook: ...the package and its checksum, and nothing else" 0 "box_1.2.3_all.deb box_1.2.3_all.deb.sha256" bash -c 'ls "$1" | xargs' _ "$WORK/assets"
+check "release hook: ...which fit" 0 "OK" sidecar "$WORK/assets" 1.2.3
+dpkg-deb -x "$WORK/assets/box_1.2.3_all.deb" "$WORK/rel"
+check "release hook: ...from the release" 0 "heavy-duty/box@1.2.3" cat "$WORK/rel/usr/share/box/INSTALLED_FROM"
+check "release hook: ...and from the commit, not from what lies around" 1 "" test -e "$WORK/rel/usr/share/box/host/not-committed"
+check "release hook: a VERSION that is not the release's ends it" 1 "" hook 1.2.4
 
 echo "---"
 echo "$PASS passed, $FAIL failed"

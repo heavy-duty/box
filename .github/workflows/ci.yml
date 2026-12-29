@@ -54,7 +54,7 @@ jobs:
         # escaped instead of quietly linting a subset and passing.
         run: |
           shopt -s globstar dotglob
-          files=(bin/* **/*.sh)
+          files=(bin/* deb/DEBIAN/p* **/*.sh)
           printf 'shellcheck: %s\n' "${files[@]}"
           missing="$(comm -13 \
             <(printf '%s\n' "${files[@]}" | sort -u) \
@@ -265,29 +265,30 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: boot a Debian 13 VM
         run: bash test/debian-vm.sh up
-      - name: global install, via install.sh itself (the #71 layout, versioned)
-        # install.sh, not a cp -r mimic: BOX_INSTALL_SOURCE points it at this
-        # checkout, so CI proves the INSTALLER under review — the versioned
-        # layout, the current symlink, the PATH chain — not a hand-built
-        # imitation of it. Setup is run explicitly in the next step, so its
-        # output is its own CI section.
+      - name: install, via install.sh itself, from the package of this checkout (#332)
+        # Setup is run explicitly in the next step, so its output is its own CI
+        # section.
         shell: bash test/debian-vm.sh run {0}
         run: |
-          sudo BOX_YES=1 BOX_SKIP_SETUP_HOST=1 BOX_INSTALL_SOURCE="$GITHUB_WORKSPACE" bash install.sh
-          # assert what landed: the layout, the chain, and that it answers
-          readlink -f /usr/local/bin/box | grep '^/opt/box/versions/'
-          /usr/local/bin/box --version
-          /usr/local/bin/box versions
+          deb="$(bash dist/build-deb.sh /var/tmp)"
+          sudo apt-get -q update
+          sudo apt-get install -y --no-install-recommends lintian
+          lintian --fail-on error,warning "$deb"
+          BOX_YES=1 BOX_SKIP_SETUP_HOST=1 BOX_INSTALL_SOURCE="$deb" bash install.sh
+          test -z "$(sudo dpkg --audit)"
+          test -z "$(sudo dpkg --verify box)"
+          test "$(box --version)" = "box $(cat VERSION) (/usr/share/box)"
+          systemctl is-active box-firewall.service box-incus-update.timer
       - name: setup-host
         shell: bash test/debian-vm.sh run {0}
         # Room stays for the rehearsal's own pool.
-        run: sudo BOX_STORAGE_SIZE=85GiB bash /opt/box/current/host/setup-host.sh
+        run: sudo BOX_STORAGE_SIZE=85GiB box setup-host
       - name: doctor — the baseline is provable before anything is judged
         shell: bash test/debian-vm.sh run {0}
-        run: sudo BOX_TIER=admin bash /opt/box/current/drill/doctor.sh
+        run: sudo box doctor
       # What the nightly update does to a host with running boxes. The reinstall
       # runs the same package scripts as an upgrade, and the load is there because
-      # an idle host hides the fault: without incus-startup-box.conf, a daemon that
+      # an idle host hides the fault: without incus-startup.service.d/box.conf, a daemon that
       # is slow to stop takes every box down with it.
       - name: an Incus update leaves running boxes alone (#317)
         shell: bash test/debian-vm.sh run {0}
@@ -304,11 +305,11 @@ jobs:
             test "$(sudo incus list '^upd$' --format csv --columns p)" = "$pid"
           done
           kill "${load[@]}"
-          sudo BOX_TIER=admin bash /opt/box/current/drill/doctor.sh
+          sudo box doctor
           sudo box rm upd --force
       - name: multi-user rehearsal (criteria a-l, container mode)
         shell: bash test/debian-vm.sh run {0}
-        run: sudo BOX_MULTIUSER_REHEARSAL=1 bash /opt/box/current/drill/multiuser.sh --yes --container
+        run: sudo BOX_MULTIUSER_REHEARSAL=1 bash drill/multiuser.sh --yes --container
       # The #70 round-trip, on the SAME live daemon: a box's state must
       # survive 'box rm' via export → import. Container mode for the same
       # reason the rehearsal uses it — export/import are backup mechanics
@@ -361,14 +362,14 @@ jobs:
         run: |
           set -eux
           sudo box new --name golden --container
-          sudo bash /opt/box/current/drill/clone-offline.sh golden
+          sudo bash drill/clone-offline.sh golden
           sudo box rm golden --force
       - name: a container box reaches its one host socket, and its clone does not (#309)
         shell: bash test/debian-vm.sh run {0}
         run: |
           set -eux
           sudo box new --name reach --container
-          sudo bash /opt/box/current/drill/host-reach.sh socket reach
+          sudo bash drill/host-reach.sh socket reach
           sudo box rm reach --force
       - name: uninstall drill — revoke clean, teardown, uninstall, ZERO residue
         # The full-removal order, end to end on the real daemon: revoke a
@@ -383,20 +384,21 @@ jobs:
           # not '! sudo ...': bash -e never ends a run on a negated command
           gone() { if sudo "$@"; then echo "still there: $*"; exit 1; fi; }
           sudo useradd -m -s /bin/bash uninstdrill
-          sudo BOX_YES=1 /usr/local/bin/box grant uninstdrill --disk 5GiB
+          sudo BOX_YES=1 box grant uninstdrill --disk 5GiB
           uid="$(id -u uninstdrill)"
           # refused while a tenant is here, which teardown reads off Incus's own output
-          if out="$(sudo /usr/local/bin/box teardown-host --yes 2>&1)"; then exit 1; fi
+          if out="$(sudo box teardown-host --yes 2>&1)"; then exit 1; fi
           grep -F 'box revoke uninstdrill --purge' <<<"$out"
-          sudo BOX_YES=1 /usr/local/bin/box revoke uninstdrill --purge
+          sudo BOX_YES=1 box revoke uninstdrill --purge
           sudo test ! -e "/var/lib/incus/users/$uid"
           gone incus project show "user-$uid"
           if sudo incus config trust list --format csv | grep "incus-user-$uid"; then exit 1; fi
-          # The COMBINED verb, --force only, deliberately no BOX_YES and no
-          # TTY: this is the exact invocation that used to die at teardown's
-          # own prompt when consent was not forwarded (--purge-host now
-          # passes --yes through under --force/BOX_YES).
-          sudo /usr/local/bin/box uninstall --all --purge-host --force
+          # the package stays while the host is set up for boxes (#332)
+          if out="$(sudo apt-get purge -y box 2>&1)"; then exit 1; fi
+          grep -F 'box teardown-host' <<<"$out"
+          sudo box teardown-host --yes
+          sudo apt-get purge -y box
+          test -z "$(sudo dpkg --audit)"
           # zero residue: the daemon's state...
           sudo incus project list >/dev/null   # an Incus that is down is not "gone"
           gone incus network show boxnet
@@ -404,18 +406,11 @@ jobs:
           # ...the firewall and its boot persistence...
           gone nft list table inet box
           gone nft list table bridge box
-          sudo test ! -e /etc/systemd/system/box-firewall.service
-          for u in nftables docker incus; do sudo test ! -e "/etc/systemd/system/$u.service.d/box.conf"; done
-          sudo test ! -e /usr/local/sbin/box-firewall
-          # ...what kept Incus on 7.0 and updated (#317)...
+          # ...and every file of the package's, with what kept Incus on 7.0 (#317)
           sudo test ! -e /etc/apt/sources.list.d/box-backports.sources
           sudo test ! -e /etc/apt/preferences.d/box-incus.pref
-          sudo test ! -e /etc/systemd/system/box-incus-update.timer
-          sudo test ! -e /etc/systemd/system/incus-startup.service.d/box.conf
-          # ...and the install itself: files AND symlinks
-          sudo test ! -e /opt/box
-          sudo test ! -e /usr/local/bin/box
-          sudo test ! -L /usr/local/bin/box
+          left="$(sudo find /etc /usr/bin /usr/sbin /usr/share /usr/lib/systemd /var/lib -name 'box' -o -name 'box[-.]*' -path '*systemd*')"
+          test -z "$left" || { echo "$left"; exit 1; }
 
   # The main risk of an Incus 7.0 build: a new VM reboots once on its first boot,
   # and a build that loses that reboot loses every new box (#307, #317).
@@ -437,19 +432,19 @@ jobs:
           # Boxes get no more disk than there is (#340), and the runner has too little
           # for a round of them: a disk that only says it is large.
           truncate -s 200G /var/lib/pool.img
-          BOX_STORAGE_SOURCE="$(losetup -f --show /var/lib/pool.img)" bash /opt/box/current/host/setup-host.sh
+          BOX_STORAGE_SOURCE="$(losetup -f --show /var/lib/pool.img)" box setup-host
       - name: new VMs come up, three at once, ten times
         shell: bash test/debian-ctr.sh run {0}
-        run: bash /opt/box/current/drill/parallel-new.sh 10 3
+        run: bash drill/parallel-new.sh 10 3
       - name: a VM clone without name lookups is ready as fast (#320)
         shell: bash test/debian-ctr.sh run {0}
         run: |
           box new --name golden --vm --cpu 2 --memory 2GiB
-          bash /opt/box/current/drill/clone-offline.sh golden
+          bash drill/clone-offline.sh golden
       - name: a VM box reaches a vsock listener here, and is known by its CID (#309)
         shell: bash test/debian-ctr.sh run {0}
         run: |
-          bash /opt/box/current/drill/host-reach.sh vsock golden
+          bash drill/host-reach.sh vsock golden
           box rm golden --force
       # Containers have theirs in the multi-user rehearsal, criteria e and t.
       - name: a granted user's door to their own VM (#324)
@@ -458,7 +453,7 @@ jobs:
           useradd -m -s /bin/bash dooruser
           BOX_YES=1 box grant dooruser --disk 25GiB
           runuser -u dooruser -- box new --name w --vm --cpu 2 --memory 2GiB
-          bash /opt/box/current/drill/door.sh w dooruser
+          bash drill/door.sh w dooruser
           BOX_YES=1 box revoke dooruser --purge
       - name: what the boxes that failed left behind
         if: failure()

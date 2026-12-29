@@ -1,0 +1,22 @@
+#!/bin/sh
+# An install from before box was a package (#332) is not taken over: its units in /etc
+# and its command would go before these. install.sh runs this too, before it changes
+# anything.
+set -e
+[ "$1" = install ] && [ -z "$2" ] || exit 0   # where a package of box was, the units are the owner's
+old=""
+for f in /usr/local/bin/box /opt/box /etc/systemd/system/box-firewall.service; do
+  if [ -e "$f" ] || [ -L "$f" ]; then old="$old $f"; fi
+done
+for h in $(getent passwd | cut -d: -f6 | sort -u); do
+  if [ -d "$h/.local/share/box/versions" ]; then old="$old $h/.local/share/box"; fi
+done
+[ -n "$old" ] || exit 0
+cat >&2 <<T
+box: not installed, and nothing was changed. This host has a box from before 0.12.0:
+box:  $old
+box: It is not migrated. Keep what you need ('box export'), then start with a fresh
+box: Debian 13, or remove the old one with it first: box uninstall --all --purge-host
+box: (a /usr/local/bin/box that is another program has to move away).
+T
+exit 1

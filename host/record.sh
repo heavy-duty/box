@@ -1,19 +1,22 @@
 # shellcheck shell=bash
-# Sourced by setup-host.sh, which writes the record, and by uninstall.sh (#321).
+# Sourced by apt-install.sh, which begins the record, by setup-host.sh, and by uninstall.sh (#321).
 #
-# What host setup changed on this host, a line each, "<kind> <value...>", for 'box
+# What box changed on this host, a line each, "<kind> <value...>", for 'box
 # uninstall --everything'. Written BEFORE the change, so that a run cut short leaves
 # too much in it and never too little: the uninstall looks at the host itself too.
 #   format 1
-#   incus-was-here        Incus was there before box, so it stays
+#   incus-was-here        Incus's daemon, or data of one, was there before box, so it stays
+#   had-package <name>    installed before
+#   apt-began             dpkg was about to run, for box
 #   sysctl <key> <value>  the value before Incus changed it
 #   had-user, had-group   the accounts that were there before
 #   made-user, made-group what the packages added; complete once accounts-done is there,
-#                         and then the packages are marked as dependencies
+#                         and then apt has them marked as dependencies
 #   made-subid subuid     root's range in /etc/subuid is Incus's; the same for subgid
 #   made-dir <path>       a directory that a package makes and leaves
 #   orphan <package>      apt would already have removed it as no longer needed
-#   package <name>        apt was about to install it, for box
+#   package <name>        apt was about to install it, for box. apt's marks alone do not
+#                         tell: they do not know what was there before (#332)
 #   group <user> <group>  a membership
 #   enabled <unit>        was not enabled
 #   incus-init <what>     pool, profile or network: given to an Incus that was there
@@ -28,6 +31,10 @@ record() {
   new="$(grep -vxF -f "$box_record" || true)"
   [ -z "$new" ] || printf '%s\n' "$new" >> "$box_record"
   sync "$box_record"
+}
+present() {   # those of $@ that dpkg has on the host, whole or half
+  [ "$#" -gt 0 ] || return 0
+  { dpkg-query -W -f '${Package} ${db:Status-Status}\n' "$@" 2>/dev/null || true; } | awk '$2 != "not-installed" && $2 != "config-files" { print $1 }'
 }
 recorded() { sed -n "s/^$1 //p" "$box_record"; }   # the values of one kind
 
@@ -50,14 +57,44 @@ sysctls() {
     done ) | awk '!seen[$0]++'
 }
 
-begin_record() {   # $1 = the Incus that is here, or nothing
+# An Incus of this host's own. The client alone is none: it may be for another host. The
+# data alone is: incus-base would take it over, and its purge deletes it.
+own_incus() { [ -e "${BOX_VAR:-/var}/lib/incus/database" ] || [ -n "$(present incus-base)" ]; }
+
+# Whether the record that is there tells how the host was before box. It does not when that
+# install came to nothing, or all of it is gone: the host has lived on since. So:
+#   box is here                     it does
+#   dpkg never ran for box          it does not: a lock, a source, a download
+#   dpkg was cut short in it        it does, while one of the recorded packages is here
+#   it was done, and box removed    it does, while Incus is here
+record_holds() {
+  [ -e "$box_record" ] || return 1
+  [ -z "$(present box)" ] || return 0
+  grep -qx apt-began "$box_record" || return 1
+  # shellcheck disable=SC2046  # package names
+  if grep -qx accounts-done "$box_record"; then [ -n "$(present incus-base)" ]
+  else [ -n "$(present $(recorded package))" ]; fi
+}
+
+# After a power cut or a kill, apt wants 'dpkg --configure -a' first. dpkg does not wait
+# for another apt, as on a server in its first minutes. 'apt-get check' does: it takes the
+# lock, and fails when dpkg was cut short.
+repair_dpkg() {
+  if ! apt-get -o DPkg::Lock::Timeout=300 check >/dev/null || [ -n "$(dpkg --audit)" ]; then
+    echo "Finishing what was cut short here before: dpkg --configure -a"
+    dpkg --configure -a
+  fi
+}
+
+begin_record() {
   local d text
   text="$(
     echo "format 1"
-    if [ -n "$1" ]; then echo incus-was-here; else sysctls; fi
+    if own_incus; then echo incus-was-here; else sysctls; fi
     accounts | sed 's/^/had-/'
     for d in subuid subgid; do grep -qs '^root:' "$box_etc/$d" || echo "made-subid $d"; done
     [ -d "$box_etc/dnsmasq.d" ] || echo "made-dir $box_etc/dnsmasq.d"
+    dpkg-query -W -f '${db:Status-Status} ${Package}\n' | sed -n 's/^installed /had-package /p'
     apt-get -s autoremove 2>/dev/null | sed -n 's/^Remv \([^ ]*\).*/orphan \1/p'
   )"
   printf '%s\n' "$text" > "$box_record.new"

@@ -25,7 +25,8 @@ invisible to the panel; when ready, request every eligible reviewer.
 
 - Bash executables use `set -euo pipefail`; test harnesses use `set -u`
   because they assert failing commands.
-- Keep shellcheck clean. Run `bash test/cli.sh` and `bash test/release.sh`;
+- Keep shellcheck clean. Run `bash test/cli.sh`, `bash test/artifact.sh` (the
+  package) and `bash test/release.sh` (`install.sh`);
   CI also runs the Incus multi-user rehearsal.
 - Match whole versions: `0.7.0` must never match `0.7.0-rc1`.
 - Comments preserve the incident that bought a rule, including its issue
@@ -59,9 +60,8 @@ and recovery paths are defined by
 Box pins the shared machinery and doctrine at `0.7.7`.
 
 Box uses the `file` version backend, and ceremony's release-artifact hook
-publishes the checksummed, self-contained `box-<version>.sh` package. GitHub's
-source tarball remains the source that `install.sh` downloads; the release
-artifact embeds that same tree for transfer to a server. `VERSION`,
+publishes box's Debian package, `box_<version>_all.deb`, with its checksum. `install.sh`
+downloads and checks both. `dist/build-deb.sh` builds it from the tree. `VERSION`,
 `CHANGELOG.md`, and `drills/<version>.md` remain box-owned release inputs.
 
 ### What a box drill proves

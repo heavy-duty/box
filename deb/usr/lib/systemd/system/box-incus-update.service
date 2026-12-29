@@ -10,7 +10,7 @@ StartLimitBurst=4
 Type=oneshot
 # The same as 'box updates now' (#323). 3: a session is open, so the build waits
 # for another night. That is no failure, and nothing to try again in ten minutes.
-ExecStart=/usr/local/sbin/box-incus-update now
+ExecStart=/usr/share/box/host/box-incus-update.sh install
 SuccessExitStatus=3
 # A stop reaches the script only, which ends when a running install has: it traps
 # TERM. A shutdown waits for that, up to this long.

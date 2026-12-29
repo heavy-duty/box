@@ -97,7 +97,7 @@ if [ -n "$share_group" ]; then
   # which take this charset only (sudo's includedir skips a name with a dot).
   [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "box grant --share: '$user' is not a name sudoers.d and 'box --as' can carry (lowercase letters, digits, _ and -)" >&2; exit 2; }
 fi
-share_bin="${BOX_SHARE_BIN:-/usr/local/bin/box}"
+share_bin="${BOX_SHARE_BIN:-/usr/bin/box}"
 share_dir="${BOX_SHARE_DIR:-/etc/box/shares}"
 sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"
 

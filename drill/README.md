@@ -28,7 +28,7 @@ this example drilled `main` from whatever branch you were standing on.
 The run **refuses a dirty worktree**, naming the paths, because the record it
 emits names a commit and an uncommitted edit makes that a lie; `--allow-dirty`
 drills it anyway and stamps the record's ref field `-dirty`. It also **refuses
-to run as root**: box installs by uid, and every phase here assumes the
+to run as root**: every phase here assumes the
 ordinary operator account you would use box from. It calls `sudo` itself. And
 it **refuses while an instance has one of its names** (`drill`, `clone`,
 `archive`, …), as it deletes those at the end: remove what an earlier run left,
@@ -166,36 +166,32 @@ record that cannot be reproduced from the commit it names says so on its face.
 
 All four are measured **before the install**, in the first seconds of the run,
 and then carried to the end of it — because the tree a record describes is the
-one `install.sh` copied, and the checkout is local and mutable and the drill
+one the package was built from, and the checkout is local and mutable and the drill
 runs on top of it for forty minutes. Commit, stash or switch branches while a
 drill is going and the record still names what was drilled, not what your
 worktree happens to say when the summary prints.
 
 There is one window that carrying a measurement cannot cover: between the
-moment the tree is measured and the moment `install.sh` finishes copying it,
+moment the tree is measured and the moment its package is built,
 the checkout is still an ordinary directory, and a change there moves the bytes
 that get installed rather than the tree the record describes. So the drill
 **verifies the tree has not moved** on both sides of the install — before it,
-where nothing has been installed yet, and again once the copy returns — and
+where nothing has been installed yet, and again once `install.sh` returns — and
 refuses rather than emitting a record it cannot stand behind. The check is on
 the content, not on `git status`: rewriting a file that was already dirty
 changes what lands and changes no path list. Leave the checkout alone for the
 length of a run; everything after the install is yours again.
 
 Both of those readings are of the **source**, and two equal readings taken
-either side of a copy do not make the copy faithful: a change made while `tar`
+either side of a build do not make the build faithful: a change made while it
 was reading the tree and undone before it returned would be installed and then
-be invisible to both. So the drill also **attests what landed** — every file
-`install.sh` copies, compared by content against the checkout, once the install
-reports success — and refuses when they differ, naming the files. That is the
-comparison whose subject is the bytes the next forty minutes will actually run
-(`.git` anywhere in the tree — `install.sh`'s exclude is unanchored, so a
-vendored repository is not copied either — and the installer's own
-`INSTALLED_FROM` are not payload and are not compared; neither is a file's
-mode, which `install.sh` sets deliberately).
+be invisible to both. So the drill also **attests what landed**: the same tree
+gives the same package, byte for byte, so it builds it once more and compares
+the two, and `dpkg --verify` says whether what is installed is that package. It
+refuses when either differs.
 
-**Files git ignores are copied too.** `install.sh` excludes `.git` and nothing
-else, so a `secrets.env` beside your checkout is installed into the box while
+**Files git ignores are copied too.** The package takes whole
+directories (`host/`, `seed/`, …), so a `secrets.env` in one is installed while
 `git status` calls the tree clean. The drill refuses a checkout carrying any,
 listing them as git does with `!!`; `--allow-dirty` drills them anyway, stamps
 the ref field `-dirty` and names them in the record's notes. Move them out of

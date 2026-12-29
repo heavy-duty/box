@@ -29,151 +29,74 @@ there is no `install` step and no host-run setup. See
 
 ## Install
 
-### Release artifact (recommended)
+### The one command
 
-Starting with `0.10.0`, every release publishes `box-<version>.sh`, a
-self-contained installer, beside `box-<version>.sh.sha256`. Download both
-files from the [release page](https://github.com/heavy-duty/box/releases) on a
-workstation that can reach GitHub. Copy the two files to the server, replacing
-the example login and host:
-
-```sh
-scp box-0.10.0.sh box-0.10.0.sh.sha256 operator@server.example:
-```
-
-On the server, from the directory that received the files, verify the external
-checksum, verify the installer's embedded payload, inspect the version, and
-run it:
-
-```sh
-sha256sum -c box-0.10.0.sh.sha256
-bash box-0.10.0.sh --check
-bash box-0.10.0.sh --version
-bash box-0.10.0.sh
-```
-
-Run the last command as root for one global install or as a normal account for
-a per-user install. The artifact contains the box tree and uses that tree's own
-`install.sh`; the server needs neither GitHub nor `curl` to install box.
-
-This is a **no-GitHub install**, not a fully offline host. If you accept the
-installer's host-setup prompt, `box setup-host` still installs Incus through
-`apt`. Later, `box new` still pulls its base image from an Incus remote. Move
-the artifact onto the server by scp, USB, or another trusted route when GitHub
-is private, blocked, or unreachable; that removes the GitHub dependency from
-installing box, not the network requirements of host setup or image pulls.
-
-### Network install
-
-The smaller bootstrap downloads `install.sh` and then the selected source tree
-from GitHub. By default it installs the **latest release** — the installer
-resolves the release tag from GitHub's `releases/latest` redirect (no API, no
-token) and downloads exactly that tree, so two operators running it get the
-same box. If resolution fails it says so and stops; it never silently hands
-out `main`. `BOX_REF` picks another channel (a set ref is tried as a tag first,
-then as a branch — [#83](https://github.com/heavy-duty/box/issues/83)):
+On a fresh Debian 13, as a user with `sudo` or as root:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | bash
+```
+
+It installs the **latest release** as a Debian package, `box_<version>_all.deb`, for
+the whole host ([#332](https://github.com/heavy-duty/box/issues/332)):
+
+1. It downloads the package's checksum and the package from the GitHub release, and
+   checks one against the other before anything is installed.
+2. It gives `apt` what Incus 7.0 needs: Debian's backports, where the host has none,
+   and box's pin. Then `apt` installs the package with Incus and the rest.
+3. It asks whether to set this machine up as a box host, and runs `box setup-host`.
+
+`BOX_REF` picks another version. A release is downloaded; a branch or commit is built
+into a package on your host, which is for development:
+
+```sh
 curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | BOX_REF=0.12.0 bash
 curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | BOX_REF=main bash
 ```
 
-A dev tree's `VERSION` carries a `-dev` suffix, so it lands beside your
-releases under `versions/`, never on top of one.
+| Variable | |
+| --- | --- |
+| `BOX_YES=1` | Yes to every question: for CI, images and other programs. |
+| `BOX_SKIP_SETUP_HOST=1` | Stops after the package. `box setup-host` later. |
+| `BOX_INSTALL_SOURCE=<file or directory>` | A `box_….deb`, or a checkout of box, that is there already. |
+| `BOX_REPO=<owner/repo>` | A fork. |
+| `BOX_STORAGE_SIZE`, `BOX_STORAGE_SOURCE`, `BOX_SUBNET`, `BOX_DNS` | For the host setup, see below. |
 
-### Local checkout or tarball
+It exits 1 when box was not installed, and 3 when it was and the host setup failed.
+The same command again repairs an install that a power cut or an error ended halfway.
 
-An already-present checkout can run the same installer without a download:
+### Updating box
 
-```sh
-BOX_INSTALL_SOURCE="$PWD" bash install.sh
-```
+Run the same command again. It installs the latest release over the one that is there.
+Boxes keep running, open sessions stay open, and the new version's firewall rules are
+loaded in one step. With `BOX_REF` it also goes back to an older version.
 
-`BOX_INSTALL_SOURCE` also accepts a local source tarball. This path, like the
-release artifact, does not require `curl` or a GitHub route; the caller must
-already have both `install.sh` and the named source on the server.
+Nothing updates box by itself. There is no `apt` repository of box, so `apt upgrade` and
+`unattended-upgrades` leave it as it is, and [`box updates`](#one-time-host-setup-debian-13)
+is about Incus, not box. A box made by one version stays when you install another; while
+box is `0.x`, do not count on an older box having all of a new version, or on importing
+its exports ([#66](https://github.com/heavy-duty/box/issues/66),
+[#329](https://github.com/heavy-duty/box/issues/329)).
 
-### Network boundary
+**Before 0.12.0** box was no package. The installer does not take such an install over:
+it stops, names what it found, and changes nothing. Start with a fresh Debian 13, or
+remove the old box with itself first: `box uninstall --all --purge-host`.
 
-The network boundary is the download, not the installation logic:
+### Without GitHub, or by hand
 
-| Channel | What must reach GitHub | Private repository or no GitHub route |
-| --- | --- | --- |
-| `box-<version>.sh` release artifact | Only the machine that obtains the two release assets | Transfer the authorized download to the server; installation itself needs no GitHub access. |
-| `curl .../install.sh \| bash` with `BOX_REF` unset | The server fetches raw `install.sh`, follows `releases/latest`, then downloads the tagged source archive. | The unauthenticated public URLs fail; use a transferred artifact or local source. |
-| `BOX_REF=<tag>` | The server fetches raw `install.sh` and the named tag archive. | The unauthenticated public URLs fail; transfer the release artifact or source instead. |
-| `BOX_REF=<branch>` | The server fetches raw `install.sh` and the named branch archive. | The unauthenticated public URLs fail; transfer a checkout or source tarball instead. |
-| `BOX_INSTALL_SOURCE=<dir-or-tarball>` | Nothing, once `install.sh` and the source are local. | Works without GitHub; `curl` is not even a prerequisite. |
-
-Making `heavy-duty/box` private therefore breaks the documented unauthenticated
-`raw.githubusercontent.com` and archive downloads. It does not break an
-artifact or local-source install after an authorized user has moved those
-bytes onto the server.
-
-The installer asks first — **"Install box?"** — then uses the selected tree
-for a **versioned** install (the way plenty of CLIs manage theirs), links `box`
-onto your `PATH`, and on a fresh host asks a second question: **"Set up this
-machine as a box host now?"** Say yes and it builds the whole isolation stack
-for you (it may ask for `sudo`); say no and you can run `box setup-host` later.
-(No `git clone` needed.)
-
-The layout, under the install root (`~/.local/share/box`, or `/opt/box` for a
-root install):
-
-```
-versions/<version>/          one full tree per installed version
-current -> versions/<v>      the tracked default
-$BINDIR/box -> current/bin/box    the PATH entry, riding the chain
-```
-
-**Re-running is a safe converge.** Installing a version you already have
-changes nothing and says so (`BOX_REINSTALL=1` replaces that version's tree);
-a stray re-run can never clobber your install or rebuild the stack under your
-boxes. Installing a **new** version lands it side by side and flips `current`
-only when you have **no boxes** — under existing boxes the flip is refused
-(never change versions under a user's boxes,
-[#66](https://github.com/heavy-duty/box/issues/66)) and switching stays a
-deliberate act: preserve what you care about — `box down <box>`, then
-`box export <box>` (one portable file per box, snapshots included —
-[#70](https://github.com/heavy-duty/box/issues/70)), then `box rm <box>`
-(which deletes the box _and_ its snapshots) — then:
+Take the package, its checksum and `install.sh` to the server, by scp, USB or another
+route that you trust:
 
 ```sh
-box versions        # what is installed, which is current, which is running
-box use <version>   # flip the default (same refusal while boxes exist)
+BOX_INSTALL_SOURCE=./box_0.12.0_all.deb bash install.sh
 ```
 
-While box is `0.x`, nothing is migrated: recreate the hosts and boxes of an
-older version, and do not count on importing its exports
-([#329](https://github.com/heavy-duty/box/issues/329)).
+A checksum beside the package is checked. This needs no GitHub, but the host still gets
+Incus from Debian, and `box new` its image from an Incus remote.
 
-For unattended installs (CI, images), `BOX_YES=1` answers every prompt yes,
-`BOX_SKIP_SETUP_HOST=1` declines the host-setup step, and
-`BOX_INSTALL_SOURCE=<dir-or-tarball>` installs from a local tree instead of
-downloading (how CI proves the installer under review, and how the drill can
-install an unpushed branch).
-
-### Global vs per-user install
-
-Where box lands depends on **who runs the installer**, because on a shared host
-box's tree is _executed by other users_ — so it cannot hide in one user's home:
-
-- **As root → global.** The tree goes to `/opt/box` (world-readable) and the
-  `box` symlink to `/usr/local/bin` (already on every login `PATH`). One
-  install, every operator on the host runs the same `box`. This is the fleet
-  path: [rig](https://github.com/heavy-duty/rig)'s `box` role
-  ([rig#24](https://github.com/heavy-duty/rig/issues/24)) installs box once at
-  host bootstrap ([#71](https://github.com/heavy-duty/box/issues/71)).
-- **As a normal user → per-user.** The tree goes to `~/.local/share/box` and
-  the symlink to `~/.local/bin` — the solo path, unchanged. Nobody else needs
-  to run your box.
-
-`BOX_HOME` / `BOX_BIN` override the destination on either path. A per-user
-install under `/root` would be `0700` and unreadable to everyone else — which
-is exactly the bug the root branch fixes. When both tiers are installed, PATH
-order decides which `box` wins — the installer warns when it sees the other
-tier's tree.
+Where box has been installed once, its pin and source are there, and `apt` alone will do:
+`sudo apt install ./box_0.13.0_all.deb`. On a new host it will not: Incus 7.0 is only in
+backports, and `box uninstall --everything` goes by a record that `install.sh` makes.
 
 ## One-time host setup (Debian 13)
 
@@ -185,10 +108,10 @@ box setup-host   # one run is enough
 ```
 
 A host is a Debian 13 that has no Incus yet. box runs on Incus 7.0 LTS, which
-`setup-host` installs from Debian's backports
+comes with box's package from Debian's backports
 ([#317](https://github.com/heavy-duty/box/issues/317)). On another system, or on
-a host whose Incus is not 7.0 or not Debian's package, it stops before it changes anything: box does not
-migrate a host, so recreate it.
+a host whose Incus is not 7.0 or not Debian's package, `install.sh` stops before it
+changes anything: box does not migrate a host, so recreate it.
 
 From then on the host updates Incus by itself. `box-incus-update.timer` runs
 once a day, between 05:00 and 06:00 (within an hour of the next boot if the host was off then), and installs the newest 7.0 build in backports,
@@ -208,7 +131,8 @@ box updates now --force   # install at once and end the sessions
 
 `box doctor` reports an update that failed, and a build that has waited 7 days.
 `off` it names as a choice, not as a fault. What a night did is in
-`journalctl -u box-incus-update`.
+`journalctl -u box-incus-update`. `now` runs in a unit of systemd too, so a lost
+connection does not end it: `box updates` says how it ended.
 
 - box does not know whether a session works or idles, so it never ends one by itself.
   A program that knows stops handing out work, waits for its sessions to end, and
@@ -218,18 +142,14 @@ box updates now --force   # install at once and end the sessions
   on running in the box ([#337](https://github.com/heavy-duty/box/issues/337)).
 - The host that is always busy gets Incus's fixes late, until somebody makes room.
 
-The files are:
-
-- `/etc/apt/preferences.d/box-incus.pref`: Incus only as 7.0, from wherever apt has it.
-- `/etc/apt/sources.list.d/box-backports.sources`: only on a host without backports.
-- `/usr/local/sbin/box-incus-update`: what the timer and `box updates` run.
-- `/var/lib/box/incus-update`: how the last run ended, and the build that waits.
-- `incus-startup.service.d/box.conf` in `/etc/systemd/system`: without it, an update of a busy
-  host could shut down every box.
+The files are box's package's, but for two: `/etc/apt/sources.list.d/box-backports.sources`,
+only on a host without backports, and `/var/lib/box/incus-update`, how the last run ended
+and the build that waits. `/etc/apt/preferences.d/box-incus.pref` takes Incus only as 7.0,
+from wherever apt has it.
 
 box does not touch the updates of any other package.
 
-Idempotent. Installs Incus and creates the isolation stack: the `boxnet` NAT
+Idempotent. Creates the isolation stack: the `boxnet` NAT
 bridge (sibling-name resolution off, resolver pinned to public upstreams —
 `BOX_DNS` overrides), the `box-profile` profile (port-isolated NICs — boxes can't
 reach each other), and the host firewall: box's own nftables tables, which close
@@ -428,7 +348,7 @@ One box per owner is the default. Two ways to share, and which to pick:
   for a password. Someone outside the group is refused and told which group to
   join. The boxes live in the service's fenced project like any grant's
   (boxnet only, managed disks). `--unshare`, or `box revoke stage`, takes the
-  rule away. Sharing needs box installed globally (`/usr/local/bin/box`).
+  rule away. Sharing needs box installed globally (`/usr/bin/box`).
 
   **Everyone in the group holds everything inside every box in the tenant:**
   agent logins, git credentials, SSH keys, shell history. The grant says so
@@ -959,7 +879,7 @@ box checkup <box>            # is this guest fit for work? read-only fitness rep
 box doctor [--fix|--pin-dns] # is this host fit to mint boxes? diagnose from ground truth
 box setup-host               # one-time host setup: Incus, the boxnet stack, the firewall
 box updates [on|off|now]     # this host's nightly updates of Incus: look, switch, install at once
-box teardown-host [--purge-incus]   # remove the host stack, and Incus's updates
+box teardown-host            # remove the boxes and the host stack, not Incus and not box
 sudo box uninstall --everything     # the host as it was before box, Incus included (see Uninstall)
 box status                   # deprecated alias for `list`
 box help [<command>]         # full help, or one command's page
@@ -1361,28 +1281,21 @@ agent-facing documentation, not a host-executed script. See
 
 ## Uninstall
 
-`box uninstall` is the real uninstall, and it runs in the safe order — boxes
-first, then the stack, then the tree — and **ends with an absence assert**:
-every path it removed is re-checked, and any survivor makes it exit 1 naming
-the leftovers instead of reporting a clean uninstall that wasn't (the same
-discipline as `box revoke --purge`).
+box is a Debian package, and `apt` removes it. While a host is set up for boxes the
+package refuses to go, as nothing else keeps boxes off the host and its networks. So
+either all of it goes, or first the boxes:
 
 ```sh
-box uninstall <version>            # one non-current version (side-by-side cleanup)
-box uninstall --all --purge-host   # with the stack: teardown-host (all boxes, the
-                                   #   boxnet stack, the firewall), then every
-                                   #   version and the symlinks
-box uninstall                      # just the install — refuses while boxes exist
-                                   #   (and names them); run teardown-host first,
-                                   #   or use --purge-host
+sudo box uninstall --everything       # the host as it was before box, Incus included
+
+box teardown-host && sudo apt purge box   # the boxes, their network and box; Incus stays
 ```
 
-The full-removal order on a multi-user host: `box revoke <user> --purge` each
-granted user (it asserts its own zero-residue, including the incus-user state
-under `/var/lib/incus/users/`), then `box teardown-host` (add `--purge-incus`
-to drop Incus itself, `--yes`/`BOX_YES=1` for automation), then
-`box uninstall`. CI drills exactly this sequence and asserts zero residue —
-no networks, profiles, nft tables, systemd units, files or symlinks.
+After the second one `sudo apt autoremove --purge` takes Incus with all that is in it, if
+it came with box. box's pin and source of it went with box, so an Incus that you keep that
+way gets no more updates: to keep one, use `--keep-incus` below. Without `--purge` its data
+stays, and a box installed later takes that for somebody's, and never deletes it. On a multi-user host, `box revoke <user> --purge` each granted
+user first.
 
 ### Everything, Incus included
 
@@ -1393,23 +1306,32 @@ sudo box uninstall --everything             # shows the same list, and asks once
 
 This leaves the server as it was before box: granted users with all they have,
 boxes, images, box's network and firewall, Incus with its data, the packages
-that host setup brought, their accounts, the kernel settings that Incus
+that box brought, their accounts, the kernel settings that Incus
 changed, and box itself (#321). It goes by `/etc/box/host-record`, where
-`box setup-host` writes each change down before it makes it. A host without
-that record, set up before 0.12.0, is one to recreate: the command refuses there
-and changes nothing.
+`install.sh` and `box setup-host` write each change down before they make it. On a
+host without that record, where box came by a plain `apt install`, the command
+refuses and changes nothing.
 
 - **It goes on when your connection is lost**, as the systemd unit
   `box-uninstall`. The same command again follows it. After a power cut or an
-  error, run it again: it goes on from what is left.
+  error, run it again: it goes on from what is left. Where `box` is gone by then, it
+  is `sudo bash /var/lib/box-uninstall/uninstall.sh --work`, with the options you gave.
 - **What box did not make stops it**, before anything is removed: another
-  instance, volume, network, profile, image or project in Incus, by name.
+  instance, volume, network, profile, image or project in Incus, by name, and a
+  network ACL, address set, DNS zone, trusted certificate or server setting of yours.
   `--delete-others` deletes those too. `--yes` and `BOX_YES=1` answer the
   question, and are no yes to that.
-- **An Incus that was there before box stays**, with all that is in it. So does a
-  package that another one needs or that you asked `apt` for since, and
+- **A graphics card that a box has stops it** as well: `box gpu take` first, so that
+  the host has it back.
+- **An Incus that was there before box stays**, with all that is in it, also where only
+  its data was there. A host that had no more than the client, `incus-client`, had no
+  Incus: what is in it now stops the command, as above, and the client stays.
+- **What others need stays**: a package that another one needs, that you asked `apt` for
+  since, or that is recommended by one that came after box, and
   IPv4 or IPv6 forwarding where something else, like Docker, needs it. The list
   names each and says why.
+- **A package of yours that needs Incus stops it** too: remove that one first, or use
+  `--keep-incus`.
 - **`--keep-incus` leaves Incus** installed and working: its packages, kernel
   settings, storage pool and `incusbr0`, and what box did not make. Its apt pin
   and source stay too, so `apt upgrade` keeps it updated within 7.0; box's daily
@@ -1432,7 +1354,7 @@ say. A pool's `bytes` hold those of the boxes on it, so do not add them up:
 ```json
 {"items":[{"what":"instance work (project default)","bytes":709644288,"kind":"instance","name":"work","project":"default","why":null}],
  "others":[{"what":"volume default/photos (project default)","bytes":0,"kind":"volume","name":"default/photos","project":"default","why":null}],
- "keep":[{"what":"package rsync","bytes":null,"kind":"package","name":"rsync","project":null,"why":"needed by backup-tool"}]}
+ "keep":[{"what":"package rsync","bytes":null,"kind":"package","name":"rsync","project":null,"why":"something else needs it, or somebody asked apt for it since"}]}
 ```
 
 ### A host that keeps a card for boxes

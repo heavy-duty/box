@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# One-time host setup: load box's firewall, install Incus, create the isolated
-# network and the box-profile profile. Idempotent. Debian 13 only.
+# One-time host setup: the pool, the isolated network and the box-profile profile.
+# Idempotent. box's package has brought Incus, the firewall and the units (#332).
 set -euo pipefail
 
-# -P: run through the 'current' symlink, this still is the tree in versions/ (#313).
 self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
 here="$(dirname "$(dirname "$self")")"
 # shellcheck source=SCRIPTDIR/network-set.sh
@@ -28,6 +27,8 @@ fi
 # shellcheck source=SCRIPTDIR/as-root.sh
 . "$(dirname "$0")/as-root.sh"
 as_root "$self" "$@"
+# Two at once: the second waits.
+[ -n "${BOX_LOCKED:-}" ] || BOX_LOCKED=1 exec flock -o "${BOX_RUN:-/run}/box-setup.lock" bash "$self" "$@"
 # This host's Incus, in its default project, whatever the client has saved (#312).
 export INCUS_PROJECT=default INCUS_REMOTE=local
 
@@ -183,14 +184,8 @@ BOX_SUBNET="$(choose_subnet "${BOX_SUBNET:-}")" || exit 1
 BOX_GW="${BOX_SUBNET%.0/24}.1"
 
 # Where the pool goes, decided here beside the subnet and for the same reason:
-# both gates say "Nothing was changed", and that is only true above the apt
-# calls. This one used to sit down by the pool, where a FRESH host had already
-# been sent through 'apt-get update' and the install of Incus before the
-# gate ever ran — harmless (the install is what setup-host came to do) but the
-# sentence overstated, and the check guarding it could not see the difference
-# because the suite's shim pre-installs incus. It is pure shell with no
-# dependencies, so it moves up unchanged and the claim becomes true on every
-# host. test/cli.sh holds the order the way it holds the subnet gate's.
+# both gates say "Nothing was changed", and that is only true up here. test/cli.sh
+# holds the order the way it holds the subnet gate's.
 BOX_STORAGE_SOURCE="${BOX_STORAGE_SOURCE:-}"
 # btrfs and dir — the only two drivers this script creates — read 'source:' as
 # a filesystem path or a block device. A relative one would be resolved by the
@@ -238,19 +233,9 @@ if [ -n "$BOX_STORAGE_SIZE" ]; then
   pool_size="$(size_bytes "$BOX_STORAGE_SIZE")" || { echo "ERROR: BOX_STORAGE_SIZE must be a size such as 200GiB, not '$BOX_STORAGE_SIZE'. Nothing was changed." >&2; exit 1; }
 fi
 # Here for the message before anything is changed, and again when the pool is made.
-if [ -z "$BOX_STORAGE_SOURCE" ] && [ ! -d "$INCUS_DISKS" ] && read -r host_size _ host_free _ < <(host_df "$(dirname "${INCUS_DISKS%/disks}")"); then
+if [ -z "$BOX_STORAGE_SOURCE" ] && [ ! -d "${INCUS_DISKS%/disks}/storage-pools/default" ] && read -r host_size _ host_free _ < <(host_df "$(dirname "${INCUS_DISKS%/disks}")"); then
   room=$((host_free - $(host_reserve "$host_size")))
   if [ "$room" -lt "${pool_size:-$((5 * GiB))}" ]; then no_room; echo "       Nothing was changed." >&2; exit 1; fi
-fi
-
-# The host: Debian 13 with Incus 7.0 LTS, or none yet (#317). Decided here with
-# the other gates, before anything is written. BOX_OS_RELEASE is for the tests.
-# shellcheck disable=SC1090
-os="$(. "${BOX_OS_RELEASE:-/etc/os-release}" 2>/dev/null && printf '%s' "${ID:-} ${VERSION_ID:-}")" || os=""
-if [ "$os" != "debian 13" ]; then
-  echo "ERROR: box runs on Debian 13 hosts only, and this one says '${os:-nothing}'." >&2
-  echo "       Nothing was changed." >&2
-  exit 1
 fi
 
 # The version of this host's Incus server, or nothing if none answers.
@@ -258,124 +243,31 @@ server_version() {
   incus info local: </dev/null 2>/dev/null \
     | awk '$1 == "server_version:" { gsub(/"/, "", $2); v = $2 } END { print v }' || true
 }
-# box's firewall (#330), and the drop-in that keeps Incus down without it (#327), in
-# that order: it has to be loaded before Incus is told to wait for it.
-install_firewall() {
-  install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
-  # The directory tools write their ports into (#279). Made here so it is
-  # discoverable; never removed by teardown — the files are the tools'.
-  install -d -m 0755 /etc/box/firewall.d
-  install -m 644 "$here/host/box-firewall.service" /etc/systemd/system/
-  # nftables calls for box's rules after each of its own loads (#312), and Docker for
-  # box's two. A drop-in for a service that is not there does nothing.
-  install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
-  install -D -m 644 "$here/host/docker-box.conf" /etc/systemd/system/docker.service.d/box.conf
-  systemctl daemon-reload
-  systemctl enable box-firewall.service
-  # RESTART, not 'enable --now', which does nothing to a unit that is active: the
-  # rules of this release have to be loaded, and not only installed.
-  if ! systemctl restart box-firewall.service; then
-    echo "ERROR: the host firewall could not be applied, and without it Incus starts no" >&2
-    echo "       box (#327). See why, then run this again: systemctl status box-firewall" >&2
-    exit 1
-  fi
-  install -D -m 644 "$here/host/incus-box.conf" /etc/systemd/system/incus.service.d/box.conf
-  systemctl daemon-reload
-}
-
-if command -v incus >/dev/null; then
-  have="$(server_version)"; changed="Nothing was changed."
-  # One that box itself keeps down (#327) can answer once the rules are there again.
-  if [ -z "$have" ] && [ -e "$box_etc/systemd/system/incus.service.d/box.conf" ]; then
-    install_firewall; changed="Only box's firewall was installed again."
-    have="$(server_version)"
-  fi
-  case "$have" in
-    7.0|7.0.*) ;;
-    "") echo "ERROR: Incus is installed, but its server does not say which version it is." >&2
-        echo "       box needs 7.0. See: sudo incus info ; sudo journalctl -u incus -n 50" >&2
-        echo "       $changed" >&2
-        exit 1 ;;
-    *)  echo "ERROR: this host runs Incus $have, and box needs Incus 7.0." >&2
-        echo "       box does not migrate a host. Keep what you need ('box export', with" >&2
-        echo "       the box version you have), then recreate the host as a fresh Debian 13." >&2
-        echo "       Nothing was changed." >&2
-        exit 1 ;;
-  esac
-  # Debian's package only: the stop command and the pin below fit no other one, and
-  # somebody else's 7.0 would shut down without stopping its instances (#317).
-  pkg="$(dpkg-query -W -f '${Version}' incus 2>/dev/null)" || pkg=""
-  case "$pkg" in
-    7.0.*) ;;
-    *)  echo "ERROR: this host's Incus is not Debian's 'incus' package (found: ${pkg:-none})." >&2
-        echo "       box installs that one itself: recreate the host as a fresh Debian 13." >&2
-        echo "       Nothing was changed." >&2
-        exit 1 ;;
-  esac
+# The package has loaded the rules already. Again, because rules that do not load are no
+# error to dpkg, and without them Incus starts no box (#327).
+if ! systemctl restart box-firewall.service; then
+  echo "ERROR: the host firewall could not be applied, and without it Incus starts no" >&2
+  echo "       box (#327). See why, then run this again: systemctl status box-firewall" >&2
+  exit 1
 fi
-
-# apt, unattended-safe. install.sh now runs us without a human watching, and
-# a fresh cloud image has apt-daily/unattended-upgrades holding the dpkg lock
-# for the first minutes of its life — plain 'apt-get install' then waits on it
-# in complete silence, indefinitely. Bound the wait and never prompt.
-apt_get() {
-  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"
-}
-
-# apt_install <package...>: into the record, then onto the host (#321). A package
-# that is there and only upgraded shows its old version in brackets.
-apt_install() {
-  local will
-  will="$(apt_get -s install "$@")" || return 1
-  awk '$1 == "Inst" && $3 !~ /^\[/ { print "package " $2 }' <<<"$will" | record
-  apt_get install -y "$@"
-}
-
-# From here on the host is changed, so the record comes first (#321). Not on a host
-# that an older box has set up: what was there before that, nobody knows any more.
-if [ ! -e "$box_record" ]; then
-  if [ -e "$box_etc/systemd/system/box-firewall.service" ] || ip link show boxnet >/dev/null 2>&1; then
-    echo "NOTE: box set this host up before, and there is no record of what it changed then." >&2
-    echo "      So 'box uninstall --everything' does not work here (#321)." >&2
-  else
-    install -d -m 0755 "$(dirname "$box_record")"
-    begin_record "$(command -v incus || true)"
-  fi
-fi
-
-# Incus 7.0 LTS comes from Debian's backports, and the pin takes nothing else
-# from there (#317). The source is written only where the host has none: Debian's
-# cloud images bring it. apt names a source only after its first update.
-{ command -v incus && command -v nft; } >/dev/null || apt_get update
-# shellcheck disable=SC2016  # apt fills it in
-suites="$(apt-get indextargets --format '$(RELEASE)' 'Created-By: Packages' 2>/dev/null || true)"
-if ! grep -qx trixie-backports <<<"$suites"; then
-  install -m 644 "$here/host/box-backports.sources" /etc/apt/sources.list.d/box-backports.sources
-  apt_get update
-fi
-install -m 644 "$here/host/box-incus.pref" /etc/apt/preferences.d/box-incus.pref
-command -v nft >/dev/null || apt_install nftables   # Debian's cloud image has none
-install_firewall
-# With the version, so that apt stops here when backports has no 7.0 any more.
-command -v incus >/dev/null || apt_install 'incus=7.0.*'
 have="$(server_version)"
+if [ -z "$have" ]; then   # Debian's package leaves a socket that was there before it deaf
+  systemctl restart incus.socket incus.service || true
+  have="$(server_version)"
+fi
 case "$have" in
   7.0|7.0.*) echo "incus: server $have" ;;
   *) echo "ERROR: box needs an Incus 7.0 server, and this one says '${have:-nothing}'." >&2
      echo "       See: sudo incus info ; sudo journalctl -u incus -n 50" >&2
      exit 1 ;;
 esac
-
-# dnsmasq-base serves boxnet's DHCP and DNS (#280). The incus package only
-# Recommends it, and Debian cloud images skip Recommends — so a fresh host
-# built a bridge with no dnsmasq, and 'box doctor' flagged what nothing had
-# installed. Before the bridge exists, and a no-op once it is there.
-[ -x /usr/sbin/dnsmasq ] || apt_install dnsmasq-base
-if [ -e "$box_record" ] && ! grep -qx accounts-done "$box_record"; then
-  # An apt that was cut short has not marked them as dependencies.
-  recorded package | grep -vxE 'incus|nftables|dnsmasq-base' | xargs -r apt-mark auto >/dev/null || true
-  { new_accounts; echo accounts-done; } | record
+stack="${BOX_VAR:-/var}/lib/box/stack"   # settable for the tests
+if [ ! -e "$box_record" ] && [ ! -e "$stack" ]; then
+  echo "NOTE: install.sh did not install this, so there is no record of the host as it was," >&2
+  echo "      and 'box uninstall --everything' does not work here (#321)." >&2
 fi
+# While this is here the package does not let itself be removed (prerm).
+install -D -m 644 /dev/null "$stack"
 
 # Root needs no group. Whoever ran this does, for box's other commands.
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [[ " $(id -nG "$SUDO_USER") " != *" incus-admin "* ]]; then
@@ -696,10 +588,6 @@ if incus storage show default >/dev/null 2>&1; then
   fi
 else
   driver=btrfs
-  if ! command -v mkfs.btrfs >/dev/null 2>&1 && ! apt_install btrfs-progs; then
-    echo "storage: btrfs-progs was not installed — falling back to dir, for good (every clone is a full disk copy)" >&2
-    driver=dir
-  fi
   if [ "$driver" = btrfs ] && [ -z "$BOX_STORAGE_SOURCE" ]; then
     room="$(host_room)" || { echo "ERROR: could not read the free space of this host" >&2; exit 1; }
     [ -n "$pool_size" ] || pool_size=$((room / 1048576 * 1048576))
@@ -888,26 +776,6 @@ fi
 box-firewall --docker ||
   { echo "ERROR: Docker's firewall did not take box's two rules (see above)." >&2; exit 1; }
 
-# Incus updates itself, within 7.0 and nothing but Incus, and boxes keep running
-# through it (#317). It waits for open sessions (#323).
-install -m 755 "$here/host/box-incus-update.sh" /usr/local/sbin/box-incus-update
-install -m 644 "$here/host/box-incus-update.service" /etc/systemd/system/
-install -D -m 644 "$here/host/incus-startup-box.conf" /etc/systemd/system/incus-startup.service.d/box.conf
-systemctl daemon-reload
-# A timer that is there and disabled is the choice of 'box updates off', and stays
-# (#323). So nothing may come between a new one and its enable.
-updates="$(systemctl is-enabled box-incus-update.timer 2>/dev/null)" || true
-install -m 644 "$here/host/box-incus-update.timer" /etc/systemd/system/
-if [ "$updates" = disabled ]; then
-  echo "NOTE: updates of Incus stay off, as you chose. Turn them on: box updates on"
-else
-  systemctl enable --now box-incus-update.timer
-fi
-
-# The service that keeps a given card at boot comes with 'box gpu give'. Where one
-# is given, this puts it back, and brings it to this version.
-if [ -s "${BOX_GPU_ROOT:-}/etc/box/gpus" ]; then bash "$here/host/gpu.sh" install; fi
-
 # incus-user is what serves the restricted tier (box grant). The incus package
 # ships it; enabling it here makes the host tier-ready, and costs a host that
 # never grants anyone nothing. Failure is a NOTE, not an error: the admin tier
@@ -942,11 +810,5 @@ if [ -n "${BOXNET_IPV4_DRIFT:-}" ]; then
   echo "         this run refused to renumber the bridge. See the WARNING further up" >&2
   echo "         for why, and for the single command that converges it." >&2
 fi
-
-# The installer's note that its host setup never finished (#313). It has now, by
-# whichever door, so the next install has nothing to offer again.
-case "$here" in
-  */versions/*) rm -f "$(dirname "$(dirname "$here")")/host-setup-incomplete" || true ;;
-esac
 
 echo "Host ready. Launch with: box new --name <box>"

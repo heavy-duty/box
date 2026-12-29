@@ -15,7 +15,7 @@ Type=oneshot
 RemainAfterExit=yes
 RuntimeDirectory=box
 RuntimeDirectoryPreserve=yes
-ExecStart=/usr/local/sbin/box-firewall
+ExecStart=/usr/sbin/box-firewall
 # Brings back what #327 held: the daemon, the boxes that should run, and the socket of
 # granted users. Refused starts count towards Incus's own limit, which would outlast a
 # repair. Not Wants=: that starts incus.socket before the reset, which then fails it

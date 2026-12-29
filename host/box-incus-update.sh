@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # box updates [show | on | off | now [--force]]: this host's updates of Incus (#323).
-# setup-host puts it at /usr/local/sbin/box-incus-update, where the nightly
-# service runs the same 'now' that an admin does: one way to install, not two.
+# The nightly service and 'now' run the same 'install', each in a unit of systemd: so no
+# lost ssh session cuts apt off halfway, and a stop waits for a running install (#332).
 #
 # 'now' exits 0 when Incus is up to date, 3 when open sessions made it wait (which
 # is no failure for the service), and anything else when the update failed.
 set -euo pipefail
 export LC_ALL=C   # apt's and systemd's words are read below
 
-timer=box-incus-update.timer; service=box-incus-update.service
+timer=box-incus-update.timer; service=box-incus-update.service; by_hand=box-updates-now.service
 state="${BOX_UPDATE_STATE:-/var/lib/box/incus-update}"   # "last <epoch> <how it ended>", "waiting <epoch> <version>"
 
 usage() { echo "usage: box updates [show | on | off | now [--force]]" >&2; exit 2; }
@@ -19,6 +19,8 @@ case "$#:$*" in
   0:|1:show) verb=show ;;
   1:on|1:off|1:now) verb="$1" ;;
   "2:now --force"|"2:--force now") verb=now; force=1 ;;
+  1:install) verb=install ;;   # internal: in the unit
+  "2:install --force") verb=install; force=1 ;;
   *) usage ;;
 esac
 
@@ -53,7 +55,7 @@ show() {
   [ "$enabled" != disabled ] || return 0
   if [ "$enabled" != enabled ]; then
     echo "problem: $timer is ${enabled:-not there}, so Incus gets no updates"
-    echo "fix: box setup-host"
+    echo "fix: box updates on"
   elif [ "$active" != active ]; then
     echo "problem: $timer is ${active:-not active}, so Incus gets no updates"
     echo "fix: box updates on"
@@ -102,7 +104,7 @@ apt_incus() {
   apt -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" install -y --no-remove --only-upgrade incus
 }
 
-how=failed; new=""; installing=""; stopping=""   # what 'now' has found out so far
+how=failed; new=""; installing=""; stopping=""   # what 'install' has found out so far
 record() {
   local since version
   read -r since version <<<"$(waiting)"
@@ -132,7 +134,24 @@ recount() {
   done
 }
 
+# Into a file and not to the caller: when the caller is gone, writing to it fails, and dpkg
+# stops at that. The name of the unit lets one run at a time.
 now() {
+  local log rc=0
+  case "$(unit ActiveState "$by_hand")" in active|activating) die "'box updates now' is running already. How it ended: box updates" ;; esac
+  log="$(mktemp "${BOX_RUN:-/run}/box-updates.XXXXXX")"
+  # shellcheck disable=SC2064
+  trap "rm -f '$log'" EXIT
+  trap 'echo; echo "box updates: it goes on without you. How it ended: box updates" >&2; exit 130' INT
+  systemd-run --quiet --wait --collect --unit="$by_hand" --description="box updates now" \
+    -p KillMode=process -p TimeoutStopSec=900 -p "StandardOutput=append:$log" -p "StandardError=append:$log" \
+    bash "$0" install ${force:+--force} &
+  tail -n +1 -f --pid="$!" "$log"
+  wait "$!" || rc=$?
+  exit "$rc"
+}
+
+install() {
   local plan open try source=0
   trap record EXIT; trap stop TERM
   recount
@@ -179,7 +198,7 @@ now() {
 
 [ "$verb" != show ] || { show; exit 0; }
 [ "$(id -u)" -eq 0 ] || exec sudo -- bash "$0" "$verb" ${force:+--force}
-[ "$(unit_is enabled)" != not-found ] || die "this host has no nightly update yet: box setup-host"
+[ "$(unit_is enabled)" != not-found ] || die "$timer is not there. Install box again, with install.sh"
 case "$verb" in
   on) systemctl enable --now "$timer"; echo "Incus updates are on." ;;
   off)
@@ -188,4 +207,5 @@ case "$verb" in
     [ "$(unit SubState "$service")" != auto-restart ] || systemctl stop "$service"
     echo "Incus updates are off, also after the next 'box setup-host'. By hand: box updates now" ;;
   now) now ;;
+  install) install ;;
 esac

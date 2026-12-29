@@ -7,7 +7,7 @@
 #   before              notes the state; after a reboot, as UFW and Docker change it then
 #   use                 installs box, makes boxes and a granted user, uninstalls it all
 #   compare             fails, and prints what differs, when the state is another now
-#   again               installs box once more, and makes a box
+#   again               installs box once more, makes a box, and uninstalls it with --keep-incus
 # shellcheck disable=SC2024  # the files are the user's, on purpose
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -43,6 +43,7 @@ case "${1:-}" in
   use)
     install_box
     sudo box new --name one --container
+    sudo box disk give one data --size 1GiB
     sudo env BOX_YES=1 box grant tenant --disk 40GiB
     sudo -i -u tenant box new --name theirs --container
     # Not box's: named, and never deleted without a yes of its own.
@@ -58,7 +59,7 @@ import json, sys
 plan = json.load(open(sys.argv[1]))
 assert plan["others"] == []
 have = {(e["kind"], e["name"]) for e in plan["items"]}
-assert {("instance", "one"), ("instance", "theirs"), ("grant", "tenant"), ("package", "incus-base")} <= have
+assert {("instance", "one"), ("instance", "theirs"), ("grant", "tenant"), ("volume", "default/data"), ("package", "incus-base")} <= have
 PY
     sudo box uninstall --everything --yes ;;
   compare)
@@ -68,6 +69,11 @@ PY
   again)
     install_box
     sudo box new --name one --container
-    sudo box exec one -- true ;;
+    sudo box exec one -- true
+    # And with Incus kept: it answers, box is gone, and no unit has failed.
+    sudo box uninstall --everything --keep-incus --yes
+    sudo incus list
+    test ! -e /usr/bin/box
+    test -z "$(systemctl list-units --failed --plain --no-legend 'box*' 'incus*')" ;;
   *) echo "usage: uninstall-everything.sh own empty|busy | before | use | compare | again" >&2; exit 2 ;;
 esac

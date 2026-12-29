@@ -1,0 +1,8 @@
+# box runs on Incus 7.0 LTS alone, which Debian has in backports only: apt cannot take
+# it from there without a pin (#317).
+box: package-installs-apt-preferences [etc/apt/preferences.d/box-incus.pref]
+box: no-manual-page [usr/bin/box]
+box: no-manual-page [usr/sbin/box-firewall]
+# Only 'reset-failed', for which deb-systemd-invoke has no verb: a unit that failed and
+# is gone would leave the host 'degraded'.
+box: maintainer-script-calls-systemctl [postrm:*]

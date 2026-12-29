@@ -1,5 +1,8 @@
 # Versioned installs, and a real uninstall (0.7.0 core)
 
+> **Superseded in 0.12.0** by box's Debian package (#332): one version, for the whole
+> host. `box versions`, `box use`, `BOX_HOME`, `BOX_BIN` and `BOX_REINSTALL` are gone.
+
 **Status: implemented and tested.** 154/154 in `test/cli.sh` (which now
 *drives* real installer runs, not greps of them), shellcheck clean, and CI's
 rehearsal job installs via `install.sh` itself and ends with a zero-residue

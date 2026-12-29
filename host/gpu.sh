@@ -7,8 +7,8 @@
 #   sound <address>    fail while the host plays sound through the card
 #   claim <address>    take the card from the host's driver, and keep it for boxes
 #   release <address>  give it back to the host's driver
+#   left               the cards that a host without box would miss: kept, or halfway
 #   boot               claim every kept card again: box-gpu.service, at each boot
-#   install            put that service in place
 #
 # A kept card is one line in /etc/box/gpus and stays on the driver vfio-pci, also
 # while its box is down. Incus alone would give it back to the host at each stop.
@@ -19,7 +19,6 @@ set -euo pipefail
 
 R="${BOX_GPU_ROOT:-}"   # the tests' fake host
 pci="$R/sys/bus/pci"; record="$R/etc/box/gpus"
-unit="$R/etc/systemd/system/box-gpu.service"; copy="$R/usr/local/sbin/box-gpu"
 PATH="$PATH:/usr/sbin:/sbin"   # rmmod and modprobe, for a root who came by a plain 'su'
 trap '' HUP PIPE   # a terminal that closes does not end this in the middle
 
@@ -96,6 +95,9 @@ list() {
     echo "$a|$(name_of "$a")|$(driver_of "$a")|$(kept "$a")|$(grep -x 1 "$pci/devices/$a/boot_vga" 2>/dev/null || true)|$([ -z "$(sound_nodes "$a")" ] || echo 1)|$(why_not "$a")"
   done <<<"$({ cards; echo "$gone"; } | sort -u)"
 }
+
+# Where 'box gpu' was never used a card on vfio-pci is the owner's own doing.
+left() { if [ -e "$R/etc/box/gpu.lock" ] || [ -s "$record" ]; then list; fi | awk -F'|' '$4 != "" { print $1 }'; }
 
 # Every instance on this host with a device of type gpu or pci, by whatever hand,
 # a line each, and every other box once, with nothing after its fifth field:
@@ -282,14 +284,6 @@ bind() {
   fi
   [ -z "$driver" ] || console 1
 }
-# The service runs a copy, because the install tree can go or change its version.
-put_service() {
-  local here; here="$(dirname "$0")"
-  install -D -m 755 "$0" "$copy"
-  install -D -m 644 "$here/box-gpu.service" "$unit"
-  systemctl daemon-reload
-  systemctl enable --quiet box-gpu.service
-}
 
 write_record() {   # write_record <address> [<id>]: without an id its line goes
   local new; new="$({ [ ! -e "$record" ] || awk -v a="$1" '$1 != a' "$record"; [ -z "${2:-}" ] || echo "$1 $2"; } | sort)"
@@ -309,11 +303,10 @@ claim() {
   # the boot runs: there it is not their turn yet.
   o="$(others)"
   [ -z "$o" ] || { host_driver "${o%%$'\n'*}"; console 1; }
-  put_service
   write_record "$1" "$(id_of "$1")"
   # Before the box gets the device: after a power cut it would have that, and the
   # host's driver the card.
-  sync "$record" "${record%/*}" "$copy" "${copy%/*}" "$unit" "${unit%/*}" "${unit%/*}/sysinit.target.wants" || true
+  sync "$record" "${record%/*}" || true
 }
 
 release() {
@@ -331,11 +324,6 @@ release() {
       || die "vfio-pci took $a again. Something else on this host asks for that: look for 'vfio' in /proc/cmdline, /etc/modprobe.d and /etc/driverctl.d"
   fi
   write_record "$a"
-  if [ ! -e "$record" ] && [ -e "$unit" ]; then
-    systemctl disable --quiet box-gpu.service
-    rm -f "$unit" "$copy"
-    systemctl daemon-reload
-  fi
 }
 
 boot() {
@@ -351,11 +339,10 @@ boot() {
 }
 
 case "${1:-}" in
-  list|holders|boot) "$1" ;;
-  install) put_service ;;
+  list|holders|left|boot) "$1" ;;
   bind|check|sound|claim|release)
     [[ "${2:-}" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || die "gpu.sh $1: not the address of a card: '${2:-}'"
     "$1" "$2"
     doing="" ;;   # done: nothing to put back at the exit
-  *) echo "usage: gpu.sh list|holders|check <address>|sound <address>|claim <address>|release <address>|boot|install" >&2; exit 2 ;;
+  *) echo "usage: gpu.sh list|holders|left|check <address>|sound <address>|claim <address>|release <address>|boot" >&2; exit 2 ;;
 esac

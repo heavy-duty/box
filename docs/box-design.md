@@ -290,7 +290,8 @@ So box moves a card once, and keeps it:
 - **Never by force.** A box with a card is stopped by its own shutdown or not at
   all: a card cut off in its work may not reset until the host restarts.
 - **`box-gpu.service`** claims the kept cards at boot, before the host's drivers
-  are loaded and before Incus. If it fails, nothing else on the host waits for it:
+  are loaded and before Incus. It is the package's, and runs only where the record
+  names a card. An install or upgrade of box never starts or stops it. If it fails, nothing else on the host waits for it:
   one bad card should not keep every box down. `box start` then refuses the box
   that has the card. `incus start` and Incus's own start at boot do not ask box.
 - **`box import` still takes no file with a card.** An address is a fact about the
@@ -376,6 +377,33 @@ then deletes their world (boxes, images, project, private bridge, trust-store
 certificate) and asserts the absence afterwards. A failed `grant` backs its
 own group-add out on exit for the same reason: no half-granted user holding
 an un-narrowed socket.
+
+## box is a Debian package (#332)
+
+`dpkg` and `apt` do what box did itself before: put files in place, replace them,
+go back a version, remove them, bring Incus and the rest, and go on after a power
+cut. So box has one version, for the whole host.
+
+- **No `apt` repository, so no signing key.** The package is a file on the GitHub
+  release with its checksum, and `install.sh` checks that before it installs. The
+  cost: nothing updates box by itself.
+- **`install.sh` stays**, because `apt` can take Incus 7.0 only when the pin and
+  backports are there before the package that needs them, and because the record of
+  the host as it was has to be made before `apt` changes it.
+- **The host stack is not the package's.** Pool, network and profile live in Incus
+  and need answers, so `box setup-host` makes them. While they are there the package
+  refuses to be removed: its firewall is what keeps boxes off the host.
+- **The record keeps the packages.** By default `apt autoremove` leaves some 300 of them,
+  as each recommends another. With its options for recommended and suggested packages off
+  it takes exactly those on an empty host, but it knows only what nothing needs, not what
+  was there before box: on a host with Docker of its own it would take 30 more,
+  `docker-cli` and `git` among them. So `box uninstall --everything` takes what both say:
+  `apt` with those options, and the record. A package that came after box may use one that
+  it only recommends, so for those a recommendation counts.
+- **A record can be out of date.** An install can fail before it changes anything, and the
+  host lives on. `apt` writes `apt-began` into the record right before `dpkg` runs. Without
+  that line, or once all that box brought is gone, the next install begins the record anew
+  (`record_holds` in `host/record.sh`). After a power cut inside `dpkg` it stays.
 
 ## Non-goals
 

@@ -1,0 +1,16 @@
+Package: box
+Version: @VERSION@
+Architecture: all
+Maintainer: heavy-duty box maintainers <box@heavy-duty.invalid>
+Installed-Size: @SIZE@
+Depends: incus (>= 7.0), incus (<< 7.1~), nftables, dnsmasq-base, btrfs-progs, iproute2, procps, systemd
+Recommends: sudo
+Section: admin
+Priority: optional
+Homepage: https://github.com/heavy-duty/box
+Description: isolated Incus boxes, without credentials
+ box makes virtual machines and containers on this host that reach the
+ internet, but not the host, its networks or each other.
+ .
+ install.sh installs it, with the package source that Incus 7.0 needs, and then
+ runs 'box setup-host', which makes the pool, the network and the profile.

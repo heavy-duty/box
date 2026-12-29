@@ -283,7 +283,7 @@ probe_sig() {
   fi
 }
 
-INCUS_HOLD="${BOX_INCUS_HOLD:-/etc/systemd/system/incus.service.d/box.conf}"   # settable for the tests
+INCUS_HOLD="${BOX_INCUS_HOLD:-/usr/lib/systemd/system/incus.service.d/box.conf}"   # settable for the tests
 command -v incus >/dev/null || { echo "doctor: incus is not installed on this host."; exit 1; }
 export INCUS_REMOTE=local   # this host's, whatever the client has saved (#312)
 
@@ -550,7 +550,7 @@ fi
 head_ "Firewall — box's own rules (nothing else keeps boxes off this host and private networks)"
 # Read through the installed firewall itself, so that the doctor and the firewall
 # cannot disagree about what should be there.
-FW_BIN="${BOX_FIREWALL_BIN:-/usr/local/sbin/box-firewall}"   # settable for the tests
+FW_BIN="${BOX_FIREWALL_BIN:-/usr/sbin/box-firewall}"   # settable for the tests
 [ -x "$FW_BIN" ] || FW_BIN="$(dirname "$0")/../host/box-firewall.sh"
 fw_err="$(mktemp)"
 own_tables='nft list table bridge box && nft list table inet box'
@@ -899,7 +899,7 @@ if grep -qE '^[^|]*\|[^|]*\|[^|]*\|1\|' <<<"$gpu_cards" || grep -q '|half|' <<<"
   done <<<"$gpu_cards"
   if grep -qE '^[^|]*\|[^|]*\|[^|]*\|1\|' <<<"$gpu_cards"; then
     is="$(systemctl is-enabled box-gpu.service 2>/dev/null)" || true
-    [ "$is" = enabled ] || { no "box-gpu.service is ${is:-not enabled}, so the host's driver gets the card at the next boot"; inf "fix:  box setup-host"; }
+    [ "$is" = enabled ] || { no "box-gpu.service is ${is:-not enabled}, so the host's driver gets the card at the next boot"; inf "fix:  sudo systemctl enable box-gpu"; }
     if grep -qsx Y "${BOX_GPU_ROOT:-}/sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts"; then
       no "vfio_iommu_type1.allow_unsafe_interrupts is on: a box with a card could send the host interrupts"
     fi

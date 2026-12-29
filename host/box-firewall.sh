@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # box's host firewall (#330): the rules that keep boxes off this host, off private
 # networks and off each other. Nothing else on the host does that, so without them
-# Incus does not start (#327, incus-box.conf).
+# Incus does not start (#327, its drop-in incus.service.d/box.conf).
 #
 # box-firewall.service runs this before Incus starts, and again for every restart
 # of nftables. No rule needs the bridge or its address, so once is enough (#312).
@@ -99,7 +99,7 @@ EOF_RULES
 }
 
 # Docker drops what it does not know in FORWARD. DOCKER-USER is where it lets others
-# in, and it keeps what stands there. docker-box.conf runs this at each of its starts.
+# in, and it keeps what stands there. docker.service.d/box.conf runs this at each of its starts.
 docker_rules() {
   local dir
   iptables -w -n -L DOCKER-USER >/dev/null 2>&1 || return 0

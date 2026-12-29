@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# host-state.sh: print the state of this host, to compare before box's host setup
+# host-state.sh: print the state of this host, to compare before box's install
 # and after 'box uninstall --everything' (#321). Root. It changes nothing.
 #
 #   sudo bash drill/host-state.sh > before
@@ -41,6 +41,8 @@ echo "== users and groups"
 getent passwd; getent group
 echo "== units"
 systemctl list-unit-files --no-legend --no-pager | grep -v '^\(session-\|run-\)' | sort
+systemctl list-units --failed --plain --no-legend --no-pager | sort
+systemctl is-system-running || true
 echo "== firewall"
 if command -v nft >/dev/null; then nft -s list ruleset; fi
 for t in iptables-save ip6tables-save; do

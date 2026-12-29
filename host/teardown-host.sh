@@ -1,18 +1,15 @@
 #!/usr/bin/env bash
 # Reverse everything host/setup-host.sh created: all boxes, the boxnet network,
-# the box-profile profile, the firewall unit, its drop-ins and nft tables.
-# Usage: ./host/teardown-host.sh [--purge-incus] [--yes]
-#   --purge-incus  also apt-purge Incus itself (skipped if instances,
-#                  volumes or buckets still exist on this host)
-#   --yes          skip the confirmation (BOX_YES=1 does the same) — for
-#                  automation: CI's uninstall drill and 'box uninstall
-#                  --purge-host' run this unattended
+# the box-profile profile, and box's rules in UFW and Docker. The package stays, with
+# its firewall and Incus, and can be removed after this (#332).
+# Usage: ./host/teardown-host.sh [--yes]
+#   --yes   skip the confirmation (BOX_YES=1 does the same), for automation
 set -euo pipefail
 
-purge=false; yes=0
+yes=0
 for arg in "$@"; do
   case "$arg" in
-    --purge-incus) purge=true ;;
+    --purge-incus) echo "teardown-host: --purge-incus is gone, as box's package needs Incus. All of it goes with: box uninstall --everything" >&2; exit 2 ;;
     --yes|-y) yes=1 ;;
     *) echo "teardown-host: unknown option: $arg" >&2; exit 2 ;;
   esac
@@ -24,8 +21,7 @@ done
 as_root "$0" ${BOX_YES:+--yes} "$@"
 
 echo "This removes ALL boxes (uncommitted work in them is lost), the"
-echo "boxnet network, the box-profile profile, and the box firewall rules."
-$purge && echo "Incus itself will also be uninstalled, with all that it still has: images, networks, profiles, settings (--purge-incus)."
+echo "boxnet network and the box-profile profile. box itself and Incus stay."
 if [ "$yes" -eq 1 ]; then
   echo "(confirmed non-interactively: --yes/BOX_YES)"
 else
@@ -33,8 +29,7 @@ else
   # rather than fall into 'read', hit instant EOF and abort with nothing but
   # "aborted" (#113). This must stay BELOW the --yes/BOX_YES arm above — the
   # order is the contract: consent given non-interactively still runs headless
-  # (CI's uninstall drill and 'box uninstall --purge-host --force' depend on
-  # it), consent NOT given without a terminal is a usage error, exit 2, the
+  # (CI's uninstall drill depends on it), consent NOT given without a terminal is a usage error, exit 2, the
   # same shape as host/revoke-user.sh and install.sh. It also lands before the
   # first 'incus' call below, so the refusal needs no daemon.
   if [ ! -t 0 ]; then
@@ -53,16 +48,15 @@ has_incus=""; ! command -v incus >/dev/null || has_incus=1
 # back with it, so box's firewall stays until Incus says they are gone.
 # shellcheck source=SCRIPTDIR/incus.sh
 . "$(dirname "$0")/incus.sh"
-apt_get() { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"; }
 no_answer="Incus does not answer, or not to you (see: incus project list)"
 
 # A card given to a box is the operator's to take back, at a moment of their
 # choosing: it loads the host's driver. Left here, no box would be there to do it.
-gpus="${BOX_GPU_ROOT:-}/etc/box/gpus"
-if [ -s "$gpus" ]; then
+cards="$(bash "$(dirname "$0")/gpu.sh" left)" || fail "cannot see whether this host still keeps a card for boxes. Nothing was removed."
+if [ -n "$cards" ]; then
   # The second is for an Incus that is gone or broken: it asks nothing of it.
   fail "this host still keeps a card for boxes. Take it back first:
-$(sed 's/^\([^ ]*\).*/  box gpu take \1/' "$gpus")
+  box gpu take ${cards//$'\n'/$'\n'  box gpu take }
        If Incus does not answer: sudo bash $(cd "$(dirname "$0")" && pwd)/gpu.sh release <that address>. Nothing was removed."
 fi
 
@@ -133,33 +127,6 @@ fi
 ! ip link show boxnet >/dev/null 2>&1 || fail "the bridge boxnet is still up, so its firewall was left in place.
        If Incus is gone, remove it, then run this again: sudo ip link delete boxnet"
 
-# Boot-persistence units, and what keeps Incus on 7.0 and
-# updated: the timer with its service, script and state (#323), the drop-in, the
-# apt source and the pin (#317).
-incus_files="/usr/local/sbin/box-incus-update /var/lib/box/incus-update
-  /etc/systemd/system/box-incus-update.service /etc/systemd/system/box-incus-update.timer
-  /etc/systemd/system/incus-startup.service.d/box.conf
-  /etc/apt/sources.list.d/box-backports.sources /etc/apt/preferences.d/box-incus.pref"
-# BOX_EVERYTHING is from uninstall.sh, which takes Incus and box's tree after this, or
-# keeps Incus with its updates (#321).
-[ "${BOX_EVERYTHING:-}" != incus-kept ] || incus_files="${incus_files%%/etc/apt/*}"
-systemctl disable --now box-incus-update.timer 2>/dev/null || true
-# First what keeps Incus down without box's rules (#327): an Incus that stays would
-# not start again with that alone left behind.
-rm -f /etc/systemd/system/incus.service.d/box.conf
-systemctl daemon-reload
-systemctl disable --now box-firewall.service 2>/dev/null || true
-# Left where a 'box gpu give' was cut off; with a card given this does not come so far.
-[ ! -e /etc/systemd/system/box-gpu.service ] || systemctl disable box-gpu.service || true
-# shellcheck disable=SC2086  # a list of paths, none with a space
-rm -f $incus_files "${BOX_DISK_LOCK:-/etc/box/disk.lock}" \
-           /etc/systemd/system/box-gpu.service /usr/local/sbin/box-gpu /etc/box/gpu.lock \
-           /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
-           /etc/systemd/system/nftables.service.d/box.conf /etc/systemd/system/docker.service.d/box.conf
-rm -rf /run/box
-rmdir /etc/systemd/system/{nftables,docker,incus,incus-startup}.service.d /var/lib/box 2>/dev/null || true   # not when it holds others' files
-systemctl daemon-reload
-
 # What 'box grant --share' wrote: with boxnet gone no tenant has a box left to
 # share. The rule before the record, as in box revoke (#318).
 sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"; share_dir="${BOX_SHARE_DIR:-/etc/box/shares}"
@@ -182,8 +149,6 @@ while IFS= read -r rule; do
   readarray -t words <<<"$(xargs printf '%s\n' <<<"$rule")"
   ufw "${words[@]}" </dev/null || echo "NOTE: a UFW rule is still there. Remove it: sudo ufw $rule" >&2
 done <<<"$(ufw_rules)"
-nft delete table inet box 2>/dev/null || true
-nft delete table bridge box 2>/dev/null || true
 if command -v docker >/dev/null; then
   iptables -w -D DOCKER-USER -i boxnet -j ACCEPT 2>/dev/null || true
   iptables -w -D DOCKER-USER -o boxnet -j ACCEPT 2>/dev/null || true
@@ -191,48 +156,12 @@ fi
 
 # "Complete" is said of what is seen to be gone.
 left=""
-if command -v nft >/dev/null; then
-  tables="$(nft list tables)" || fail "cannot read the nft rules, so box's may still be there. Run this again."
-  left="$(grep -xE 'table (inet|bridge) box' <<<"$tables" | paste -sd' ')" || true
-fi
 rules="$(ufw_rules)" || fail "cannot read UFW's rules (ufw show added), so box's may still be there. Run this again."
 [ -z "$rules" ] || left="${left:+$left, }UFW rules on box's bridge"
-for f in $incus_files; do [ ! -e "$f" ] || left="${left:+$left, }$f"; done
 [ -z "$left" ] || fail "still there: $left. Remove that, then run this again."
 
-if $purge && [ -n "$has_incus" ]; then
-  # In every project, volumes and buckets too: a purge deletes /var/lib/incus (#312).
-  volumes=""; read_all=1
-  others="$(incus list --all-projects -f csv -c n)" && pools="$(incus storage list -f csv -c n)" || read_all=""
-  for pool in ${read_all:+$pools}; do
-    list="$(incus storage volume list "$pool" --all-projects -f csv -c tn)" || { read_all=""; break; }
-    buckets="$(incus storage bucket list "$pool" --all-projects -f csv -c n)" || { read_all=""; break; }
-    volumes+="$(sed -n "s|^custom,|$pool/|p" <<<"$list") $(sed -n "s|.|$pool/&|p" <<<"$buckets") "
-  done
-  volumes="$(xargs <<<"$volumes")"
-  if [ -z "$read_all" ]; then
-    echo "NOTE: could not read which instances, volumes and buckets remain on this host — leaving Incus installed."
-  elif [ -n "$others" ]; then
-    echo "NOTE: $(wc -l <<<"$others") non-box instance(s) remain on this host, in all projects — leaving Incus installed."
-  elif [ -n "$volumes" ]; then
-    echo "NOTE: storage volumes or buckets remain on this host, and removing Incus would delete them — leaving Incus installed: $volumes"
-  else
-    # Debian's 'incus' is a metapackage: the data goes with incus-base, whose removal
-    # leaves the daemon running and skips what is mounted. So stop it first: that
-    # unmounts the pools (#312).
-    # Whatever ends this halfway, the next run needs an Incus that answers.
-    trap 'trap "" INT; systemctl start incus.socket incus-user.socket 2>/dev/null || true' EXIT
-    systemctl stop incus-startup.service incus-user.service incus-user.socket incus.service incus.socket ||
-      fail "box is gone from this host, but Incus did not stop, so it stays installed. Run this again."
-    # The client too: a run after this one would take it for an Incus that is broken.
-    apt_get purge -y incus incus-base incus-client ||
-      fail "box is gone from this host, but Incus was not uninstalled: apt says why above. Run this again. Where Incus no longer answers: sudo apt-get purge incus incus-base incus-client"
-    trap - EXIT
-    apt_get autoremove -y || echo "NOTE: Incus is uninstalled, but not all that came with it. Remove that: sudo apt-get autoremove"
-    has_incus=""
-  fi
-fi
-[ -z "$has_incus" ] || [[ "${BOX_EVERYTHING:-}" = incus-@(goes|kept) ]] || echo "Incus stays, and nothing updates it now: box's daily update went with its apt source and pin (#317)."
-
+rm -f "${BOX_DISK_LOCK:-/etc/box/disk.lock}" "${BOX_GPU_ROOT:-}/etc/box/gpu.lock"
+rm -f "${BOX_VAR:-/var}/lib/box/stack"   # now the package can be removed
 [ -z "${BOX_EVERYTHING:-}" ] || exit 0
-echo "Teardown complete. (The box install tree itself remains — 'box uninstall' removes it, with a zero-residue check.)"
+echo "Teardown complete. box itself, its firewall and Incus are still installed. They go with: box uninstall --everything"
+echo "box alone goes with: sudo apt purge box. After it 'sudo apt autoremove --purge' takes an Incus that came with box, and all that is in it. To keep that Incus, and its updates: sudo box uninstall --everything --keep-incus"

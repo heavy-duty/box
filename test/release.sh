@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Box-specific release-channel coverage. Shared release/guard machinery lives
-# in heavy-duty/ceremony and is tested there; this file drives real install.sh.
+# install.sh and the root half of it, host/apt-install.sh (#332): from where they take
+# box's package, and what they do to a host. Shared release machinery lives in
+# heavy-duty/ceremony and is tested there.
+#
+# Everything that could change this machine is a stub: apt-get, apt-mark, dpkg,
+# dpkg-query, sudo, curl and box, and /etc is a directory here.
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0 FAIL=0
@@ -22,109 +26,206 @@ check() {
   echo "ok: $desc"; PASS=$((PASS + 1))
 }
 
-WORK="$(mktemp -d)"
-SHIMDIR="$WORK/shim"; mkdir -p "$SHIMDIR"
-cat > "$SHIMDIR/curl" <<'SHIM'
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+export WORK
+B="$WORK/bin"; mkdir -p "$B" "$WORK/web" "$WORK/tmp" "$WORK/run"
+ln -s /usr/bin/* "$B/"   # but nothing of what follows is the real one
+rm -f "$B"/{apt,apt-get,apt-mark,dpkg,dpkg-query,sudo,curl,box,incus,id,getent}
+
+cat > "$B/curl" <<'SHIM'
 #!/usr/bin/env bash
-url="" out=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o|--output) out="$2"; shift 2 ;;
-    -w|--write-out) shift 2 ;;
-    -*) shift ;;
-    *) url="$1"; shift ;;
-  esac
-done
-[ -n "${FAKE_CURL_LOG:-}" ] && printf '%s\n' "$url" >> "$FAKE_CURL_LOG"
-case "$url" in
-  */releases/latest)
-    [ "${FAKE_CURL_RC:-0}" -eq 0 ] || exit "${FAKE_CURL_RC}"
-    printf '%s' "${FAKE_REDIRECT:-}"; exit 0 ;;
-  *)
-    if [ -n "${FAKE_SERVE_URL:-}" ] && [ "$url" = "$FAKE_SERVE_URL" ]; then
-      cp "${FAKE_TARBALL:?}" "${out:?}"; exit 0
-    fi
-    exit 22 ;;
+# The web is a directory: https://<x> is $WORK/web/<x>. /releases/latest is a redirect.
+out=""; for a; do [ "${prev:-}" != -o ] || out="$a"; case "$a" in https://*) url="$a" ;; esac; prev="$a"; done
+echo "$url" >> "$WORK/urls"
+[ -z "${CURL_RC:-}" ] || exit "$CURL_RC"
+case "$url" in */releases/latest) printf '%s' "${LATEST:-}"; exit ;; esac
+[ -e "$WORK/web/${url#https://}" ] || exit 22
+cp "$WORK/web/${url#https://}" "$out"
+SHIM
+cat > "$B/stub" <<'SHIM'
+#!/usr/bin/env bash
+# dpkg's state is a file here: "<package> <status> <version>".
+me="${0##*/}"; e="$WORK/etc"; db="$WORK/dpkg"
+[ "$me" = dpkg-query ] || [ "$me" = getent ] || echo "$me $*" >> "$WORK/log"
+case "$me $*" in
+  "sudo -H "*) [ -z "${NOSUDO:-}" ] || exit 1; shift; exec "$@" ;;
+  "dpkg-query -W -f "*) f="$3"; shift 3; rc=0
+    [ "$#" -gt 0 ] || while read -r p _; do set -- "$@" "$p"; done < "$db"
+    for p; do read -r _ st v < <(grep "^$p " "$db") || { rc=1; continue; }
+      o="${f//\$\{Package\}/$p}"; o="${o//\$\{db:Status-Status\}/$st}"; printf '%b' "${o//\$\{Version\}/$v}"; done; exit "$rc" ;;
+  "getent passwd") echo root:x:0:0::/root:/bin/sh ;;
+  "dpkg --audit") printf '%s' "${AUDIT:-}" ;;
+  "apt-get "*" check") exit "${CHECK_RC:-0}" ;;
+  "apt-get "*" update") exit "${UPDATE_RC:-0}" ;;
+  "apt-get indextargets "*) printf '%s\n' trixie ${SUITES:-} ;;
+  "apt-get -s autoremove") echo 'Remv dusty [1]' ;;
+  "apt-get "*" -s install "*) [ -z "${ONLY_BOX:-}" ] || { echo 'Inst box (1 local)'; exit; }
+    printf 'Inst lxcfs (6 Debian:13 [amd64])\nInst libold [1.0] (1.1 Debian:13 [amd64])\nInst incus-base (7 Debian:13 [amd64]) []\nInst incus (7 Debian:13 [amd64]) []\nInst box (1 local)\nConf incus (7 x)\n' ;;
+  "apt-get "*" install -y "*)
+    cp "$BOX_HOST_RECORD" "$WORK/at-install" 2>/dev/null; cp "${@: -1}" "$WORK/installed.deb"
+    [ -z "${APT_FAILS:-}" ] || exit 100   # a lock, or a download: dpkg never runs
+    for a; do case "$a" in DPkg::Pre-Install-Pkgs::=*) echo box | sh -c "${a#*=}" || exit 100 ;; esac; done
+    # What a power cut leaves: the first of them, and nothing of the rest.
+    for p in lxcfs incus-base incus box; do
+      grep -q "^$p " "$db" || echo "$p installed 7.0.2" >> "$db"; [ -z "${APT_CUT:-}" ] || exit 100; done
+    echo 'incus:x:987:' >> "$e/group"; echo 1 > "$WORK/sys/net/ipv4/ip_forward" ;;
+  "box setup-host") echo "size ${BOX_STORAGE_SIZE:-none}" >> "$WORK/log"; exit "${SETUP_RC:-0}" ;;
+  "box --version") echo "box 9 (/usr/share/box)" ;;
 esac
 SHIM
-chmod +x "$SHIMDIR/curl"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\necho "${FAKE_UID:-1000}"\n' > "$B/id"
+chmod +x "$B"/{curl,stub,id}; for c in apt-get apt-mark dpkg dpkg-query sudo box getent; do ln -s stub "$B/$c"; done
+printf 'ID=debian\nVERSION_ID="13"\n' > "$WORK/debian13"
 
-TAGFN="$(mktemp)"
-awk '/^latest_release_tag\(\) \{/,/^\}/' "$ROOT/install.sh" > "$TAGFN"
-check "latest_release_tag: extracted from install.sh" 0 "releases/latest" cat "$TAGFN"
-check "latest_release_tag: extracted function is valid bash" 0 "" bash -n "$TAGFN"
+# A box to install. Its preinst asks for a directory here, and not for this machine's.
+SRC="$WORK/src"; mkdir "$SRC"; cp -R "$ROOT"/{bin,deb,dist,guest,host,profiles,seed,drill,VERSION,LICENSE} "$SRC/"
+sed -i "s# /usr/local/bin/box /opt/box /etc/systemd/system/box-firewall.service;# $WORK/old;#" "$SRC/deb/DEBIAN/preinst"
+WEB="$WORK/web/github.com/heavy-duty/box"
+release() { echo "$1" > "$SRC/VERSION"; mkdir -p "$WEB/releases/download/$1"; bash "$SRC/dist/build-deb.sh" "$WEB/releases/download/$1" "heavy-duty/box@$1" >/dev/null; }
+release 9.9.9; release 9.9.10-rc1
+echo 9.9.11-dev > "$SRC/VERSION"; mkdir -p "$WEB/archive"; tar -C "$WORK" --transform 's/^src/box-main/' -czf "$WEB/archive/main.tar.gz" src
+mkdir "$WORK/older"; cp "$ROOT/README.md" "$WORK/older/"; tar -C "$WORK" -czf "$WEB/archive/0.11.0.tar.gz" older
 
-ltag() {
-  FAKE_REDIRECT="$1" FAKE_CURL_RC="${2:-0}" REPO=heavy-duty/box \
-    PATH="$SHIMDIR:$PATH" bash -c ". '$TAGFN'; latest_release_tag"
-}
-check "resolve: reads the tag off the redirect" 0 "0.6.0" \
-  ltag "https://github.com/heavy-duty/box/releases/tag/0.6.0"
-check "resolve: a pre-release tag survives verbatim" 0 "0.7.0-rc1" \
-  ltag "https://github.com/heavy-duty/box/releases/tag/0.7.0-rc1"
-check "resolve: a repo with no releases fails" 1 "" \
-  ltag "https://github.com/heavy-duty/box/releases"
-check "resolve: no redirect fails" 1 "" ltag ""
-check "resolve: a curl failure fails" 1 "" \
-  ltag "https://github.com/heavy-duty/box/releases/tag/0.6.0" 6
+# inst [VAR=val ...]: install.sh on a fresh host, as a user with sudo.
+fresh() { rm -rf "${WORK:?}"/{etc,sys,log,urls,at-install,installed.deb,record,var}; mkdir -p "$WORK/etc/apt/sources.list.d" "$WORK/sys/net/ipv4"
+  echo 0 > "$WORK/sys/net/ipv4/ip_forward"; echo root:x:0: > "$WORK/etc/group"; echo root:x:0:0:: > "$WORK/etc/passwd"
+  echo 'libold installed 1.0' > "$WORK/dpkg"; : > "$WORK/etc/subuid"; : > "$WORK/etc/subgid"; }
+again() { rm -f "$WORK/log" "$WORK/urls"; env -u BOX_REF -u BOX_REPO -u BOX_HOME -u BOX_BIN PATH="$B" TMPDIR="$WORK/tmp" BOX_OS_RELEASE="$WORK/debian13" BOX_ETC="$WORK/etc" BOX_VAR="$WORK/var" BOX_RUN="$WORK/run" \
+  BOX_HOST_RECORD="$WORK/record/host-record" BOX_PROC_SYS="$WORK/sys" LATEST="https://github.com/heavy-duty/box/releases/tag/9.9.9" BOX_YES=1 "$@" bash "$ROOT/install.sh" </dev/null; }
+inst() { fresh; again "$@"; }
+from() { dpkg-deb --fsys-tarfile "$WORK/installed.deb" | tar -xO ./usr/share/box/INSTALLED_FROM; }
+nothing() { [ ! -e "$WORK/installed.deb" ] && [ ! -e "$WORK/record" ] && [ -z "$(ls -A "$WORK/etc/apt/sources.list.d")" ] && ! grep -qE '^(sudo|apt|dpkg|box)' "$WORK/log" 2>/dev/null; }
 
-FAKEHOME="$WORK/home"; mkdir -p "$FAKEHOME"
-SRC="$WORK/box-9.9.9"; mkdir -p "$SRC/bin"
-cp "$ROOT/bin/box" "$SRC/bin/box"; chmod +x "$SRC/bin/box"
-mkdir -p "$SRC/host"; cp "$ROOT/host/disk.sh" "$SRC/host/"
-printf '9.9.9\n' > "$SRC/VERSION"
-tar -C "$WORK" -czf "$WORK/gh.tar.gz" box-9.9.9
+# --- from where ---
+check "install: takes the latest release" 0 "installed: box 9" inst
+check "install: ...its package" 0 "heavy-duty/box@9.9.9" from
+# shellcheck disable=SC2016  # expands in the child shell
+check "install: ...the checksum first" 0 "releases/latest box_9.9.9_all.deb.sha256 box_9.9.9_all.deb" bash -c 'sed -E "s#.*/(box_|releases/latest)#\1#" "$1" | xargs' _ "$WORK/urls"
+check "install: BOX_REF names another release" 0 "installed" inst BOX_REF=9.9.10-rc1
+check "install: ...that one, without asking for the latest" 0 "heavy-duty/box@9.9.10-rc1" from
+check "install: ...really" 1 "" grep latest "$WORK/urls"
+check "install: BOX_REF=main is built here from its source" 0 "building it from the source" inst BOX_REF=main
+check "install: ...and says so" 0 "heavy-duty/box@main" from
+check "install: BOX_REPO is a fork" 1 "someone/box" inst BOX_REPO=someone/box BOX_REF=x
+check "install: BOX_INSTALL_SOURCE takes a package, offline" 0 "installed" inst BOX_INSTALL_SOURCE="$WEB/releases/download/9.9.9/box_9.9.9_all.deb"
+check "install: ...with no request at all" 1 "" test -e "$WORK/urls"
+check "install: BOX_INSTALL_SOURCE takes a checkout" 0 "installed" inst BOX_INSTALL_SOURCE="$SRC"
+check "install: ...and names it" 0 "local:$SRC" from
+check "install: ...or what BOX_INSTALLED_FROM says (#250)" 0 "installed" inst BOX_INSTALL_SOURCE="$SRC" BOX_INSTALLED_FROM=bundle@7
+check "install: ...as given (#250)" 0 "bundle@7" from
 
-ninst() {
-  local h="$1" b="$2"; shift 2
-  env HOME="$FAKEHOME" PATH="$SHIMDIR:$PATH" \
-      BOX_HOME="$h" BOX_BIN="$b" BOX_YES=1 BOX_SKIP_SETUP_HOST=1 \
-      FAKE_TARBALL="$WORK/gh.tar.gz" "$@" bash "$ROOT/install.sh"
-}
+refused() { check "install: refuses $1" 1 "$2" inst "${@:3}"; check "install: ...with nothing changed: $1" 0 "" nothing; }
+refused "a latest release that nobody names" "BOX_REF=<tag> names one" LATEST=
+refused "a latest release from before the package, in words (#332)" "has no package: it is from before box was one" LATEST=https://github.com/heavy-duty/box/releases/tag/0.11.0
+refused "a web that does not answer" "cannot see which release" CURL_RC=6
+refused "an error that is not 'not found', instead of building something else" "(curl 6)" CURL_RC=6 BOX_REF=9.9.9
+refused "a name that is nothing" "is no release, branch or commit" BOX_REF=nope
+refused "a version from before the package" "Use the install.sh of that version" BOX_REF=0.11.0
+refused "a source that is none" "no package and no checkout" BOX_INSTALL_SOURCE=/nowhere
+D="$WEB/releases/download/9.9.9/box_9.9.9_all.deb"; cp "$D" "$WORK/good"; echo x >> "$D"
+refused "a package that is not what its checksum says" "not what its checksum says. Nothing was installed." A=1
+refused "...a local one too" "is not what the checksum beside it says" BOX_INSTALL_SOURCE="$D"
+cp "$WORK/good" "$D"
 
-H1="$WORK/h1"; B1="$WORK/b1"; L1="$WORK/c1.log"
-check "default channel: installs the latest release" 0 "latest release: 9.9.9" \
-  ninst "$H1" "$B1" FAKE_CURL_LOG="$L1" \
-    FAKE_REDIRECT="https://github.com/heavy-duty/box/releases/tag/9.9.9" \
-    FAKE_SERVE_URL="https://github.com/heavy-duty/box/archive/refs/tags/9.9.9.tar.gz"
-check "default channel: downloads the tag tarball" 0 "" \
-  grep -qF "archive/refs/tags/9.9.9.tar.gz" "$L1"
-check "default channel: never asks for a branch" 1 "" grep -q "refs/heads" "$L1"
-check "default channel: records the resolved tag" 0 "heavy-duty/box@9.9.9" \
-  cat "$H1/versions/9.9.9/INSTALLED_FROM"
-check "default channel: installed binary answers" 0 "box 9.9.9" \
-  env HOME="$FAKEHOME" "$B1/box" --version
+# --- on what ---
+printf 'ID=ubuntu\nVERSION_ID="24.04"\n' > "$WORK/ubuntu"
+refused "a host that is not Debian 13 (#317)" "says 'ubuntu 24.04'" BOX_OS_RELEASE="$WORK/ubuntu"
+refused "an install for one user, which is gone" "BOX_HOME and BOX_BIN are gone" BOX_HOME="$WORK/x"
+for p in incus incus-base incus-client; do
+  for st in installed config-files; do   # one that was removed has left its data
+    fresh; echo "$p $st 6.0.4-2" >> "$WORK/dpkg"
+    check "install: refuses another series of $p, $st (#317, #332)" 1 "has $p 6.0.4-2, and box needs Debian's Incus 7.0" again
+    check "install: ...with nothing changed: $p, $st" 0 "" nothing
+  done
+done
+ln -s stub "$B/incus"; refused "an Incus that is not Debian's (#317)" "not Debian's package" A=1; rm "$B/incus"
+touch "$WORK/old"; refused "a host with a box from before the package" "$WORK/old" A=1
+fresh; echo 'incus installed 6.0.4-2' >> "$WORK/dpkg"
+check "install: ...which it names before its old Incus (#332)" 1 "$WORK/old" again
+check "install: ...with nothing changed: both" 0 "" nothing
+fresh; echo 'box installed 9.9.9' >> "$WORK/dpkg"
+check "install: ...but where box's package is, such a file is the owner's: a masked unit (#332)" 0 "installed: box 9" again; rm "$WORK/old"
+fresh; check "install: without a yes and without a terminal it says so" 1 "BOX_YES=1 means yes" setsid env -u BOX_YES PATH="$B" BOX_OS_RELEASE="$WORK/debian13" bash "$ROOT/install.sh"
+check "install: ...with nothing changed" 0 "" nothing
+check "install: a sudo that refuses is a failure" 1 "ERROR" inst NOSUDO=1
+check "install: root needs none" 0 "installed" inst FAKE_UID=0
+check "install: ...really" 1 "" grep '^sudo' "$WORK/log"
 
-H2="$WORK/h2"; B2="$WORK/b2"; L2="$WORK/c2.log"
-check "pinned channel: installs the requested tag" 0 "done" \
-  ninst "$H2" "$B2" BOX_REF=9.9.9 FAKE_CURL_LOG="$L2" \
-    FAKE_SERVE_URL="https://github.com/heavy-duty/box/archive/refs/tags/9.9.9.tar.gz"
-check "pinned channel: skips latest-release resolution" 1 "" \
-  grep -q "releases/latest" "$L2"
+# --- what it does ---
+inst >/dev/null 2>&1
+steps() { sed -nE 's/^apt-get -o DPkg::Lock::Timeout=300 check$/wait/p; s/^dpkg --configure -a$/repair/p; s/^apt-get .* update$/update/p; s/^apt-get .* install -y .*/install/p; s/^(box setup-host)$/\1/p' "$WORK/log" | paste -sd, ; }
+check "install: waits for another apt, reads the sources with backports, installs, sets up" 0 "wait,update,update,install,box setup-host" steps
+for v in CHECK_RC=100 AUDIT=broken; do
+  inst $v >/dev/null 2>&1; check "install: finishes first what was cut short, seen by ${v%=*} (#332)" 0 "wait,repair,update,update,install" steps
+done
+check "install: a package source that cannot be read does not stop it (#332)" 0 "installed: box 9" inst UPDATE_RC=100
+check "install: ...and is said (#332)" 0 "could not read every package source" inst UPDATE_RC=100
+fresh; mkdir -p "$WORK/etc/apt/preferences.d"; echo mine > "$WORK/etc/apt/preferences.d/box-incus.pref"; again >/dev/null 2>&1
+check "install: a pin that was edited stays (#332)" 0 "mine" cat "$WORK/etc/apt/preferences.d/box-incus.pref"
+check "install: ...as dpkg is told too, for want of a terminal (#332)" 0 "" grep -q 'install -y .*--force-confdef .*--force-confold' "$WORK/log"
+inst >/dev/null 2>&1
+check "install: removes nothing, repairs what is there, and can go back" 0 "" grep -qE 'install -y --no-remove --reinstall --allow-downgrades .*/box\.deb$' "$WORK/log"
+check "install: the pin is there for apt (#317)" 0 "" cmp "$ROOT/deb/etc/apt/preferences.d/box-incus.pref" "$WORK/etc/apt/preferences.d/box-incus.pref"
+check "install: ...and Debian's backports (#317)" 0 "" cmp "$ROOT/host/box-backports.sources" "$WORK/etc/apt/sources.list.d/box-backports.sources"
+check "install: a host that has them gets no second source (#317)" 0 "installed" inst SUITES=trixie-backports
+check "install: ...really (#317)" 1 "" test -e "$WORK/etc/apt/sources.list.d/box-backports.sources"
+inst BOX_STORAGE_SIZE=200GiB >/dev/null 2>&1; check "install: BOX_STORAGE_SIZE reaches the host setup (#340)" 0 "" grep -qx "size 200GiB" "$WORK/log"
+check "install: BOX_SKIP_SETUP_HOST stops after the package" 0 "Before the first box: box setup-host" inst BOX_SKIP_SETUP_HOST=1
+check "install: ...really" 1 "" grep 'box setup-host' "$WORK/log"
+check "install: a host setup that fails is exit 3, and box stays (#313)" 3 "Fix the error above, then run: box setup-host" inst SETUP_RC=1
+check "install: an apt that fails is exit 1" 1 "apt did not install the package" inst APT_CUT=1
+check "install: ...with nothing left in TMPDIR" 0 "" test -z "$(ls -A "$WORK/tmp")"
 
-H3="$WORK/h3"; B3="$WORK/b3"; L3="$WORK/c3.log"
-check "dev channel: falls back from tag to branch" 0 "trying it as a branch" \
-  ninst "$H3" "$B3" BOX_REF=main FAKE_CURL_LOG="$L3" \
-    FAKE_SERVE_URL="https://github.com/heavy-duty/box/archive/refs/heads/main.tar.gz"
-check "dev channel: tries the tag first" 0 "refs/tags/main.tar.gz" head -1 "$L3"
-check "dev channel: then downloads the branch" 0 "" \
-  grep -qF "archive/refs/heads/main.tar.gz" "$L3"
+# --- the record of the host as it was (#321) ---
+inst >/dev/null 2>&1; has() { grep -qx "$1" "$WORK/record/host-record"; }
+for k in 'format 1' 'sysctl net/ipv4/ip_forward 0' 'package box' 'package incus' 'package lxcfs' 'orphan dusty' 'made-subid subuid' 'made-group incus' accounts-done; do
+  check "record: has: $k (#321)" 0 "" has "$k"
+done
+for k in 'package libold' incus-was-here 'made-user root'; do check "record: ...and not: $k (#321)" 1 "" has "$k"; done
+check "record: the packages before apt brings them (#321)" 0 "package lxcfs" grep -x 'package lxcfs' "$WORK/at-install"
+rec() { grep -v '^format\|^orphan' "$WORK/record/host-record"; }
+check "record: ...and what was here before (#332)" 0 "" has 'had-package libold'
+cp "$WORK/record/host-record" "$WORK/first"; again >/dev/null 2>&1
+check "record: a second install changes nothing in it (#321)" 0 "" cmp "$WORK/first" "$WORK/record/host-record"
+# The host lives on between two tries: a package and an account of its owner's.
+lives_on() { echo 'uidmap installed 1' >> "$WORK/dpkg"; echo 'lxcfs installed 6' >> "$WORK/dpkg"; echo 'myapp:x:990:' >> "$WORK/etc/group"; echo 1 > "$WORK/sys/net/ipv4/ip_forward"; }
+inst APT_CUT=1 >/dev/null 2>&1; echo 1 > "$WORK/sys/net/ipv4/ip_forward"; again >/dev/null 2>&1
+check "record: nor does one after a power cut in dpkg, whose Incus is half there (#321)" 0 "sysctl net/ipv4/ip_forward 0" rec
+check "record: ...which still notes the accounts (#321)" 0 "" has 'made-group incus'
+check "record: ...and marks what apt had no time to mark, but not box (#321)" 0 "apt-mark auto lxcfs incus" grep '^apt-mark' "$WORK/log"
+inst APT_FAILS=1 >/dev/null 2>&1
+check "record: an apt that failed before dpkg ran leaves no mark of it (#332)" 1 "" has apt-began
+lives_on; again >/dev/null 2>&1
+check "record: ...so the next install begins it anew (#332)" 0 "had-package uidmap" rec
+check "record: ...with the accounts as they are now (#332)" 0 "had-group myapp" rec
+check "record: ...none of them box's (#332)" 1 "" has 'made-group myapp'
+check "record: ...and the kernel settings (#332)" 0 "sysctl net/ipv4/ip_forward 1" rec
+inst APT_CUT=1 >/dev/null 2>&1; echo 'libold installed 1.0' > "$WORK/dpkg"; lives_on; sed -i /^lxcfs/d "$WORK/dpkg"; again >/dev/null 2>&1
+check "record: anew too when all that a cut install left was removed (#332)" 0 "had-group myapp" rec
+gone() { sed -i "/^box \|^$1 /d" "$WORK/dpkg"; lives_on; again >/dev/null 2>&1; rec; }
+inst >/dev/null 2>&1; gone none >/dev/null; check "record: box removed and its Incus still here: kept (#332)" 1 "" has 'had-group myapp'
+inst >/dev/null 2>&1; check "record: box and Incus removed: begun anew (#332)" 0 "had-group myapp" gone incus-base
+fresh; echo 'incus-base installed 7.0.2-1' >> "$WORK/dpkg"; again >/dev/null 2>&1
+check "record: an Incus that was there is noted as such, also without its command (#321, #332)" 0 "" has incus-was-here
+fresh; echo 'incus-client installed 7.0.2-1' >> "$WORK/dpkg"; ln -s stub "$B/incus"; again >/dev/null 2>&1; rm "$B/incus"
+check "record: a client alone is none (#332)" 1 "" has incus-was-here
+fresh; mkdir -p "$WORK/var/lib/incus/database"; again >/dev/null 2>&1
+check "record: the data of an Incus that was removed is one (#332)" 0 "" has incus-was-here
+fresh; echo 'incus-base installed 7.0.2-1' >> "$WORK/dpkg"
+check "install: goes through where box is all that is new (#332)" 0 "installed: box 9" again ONLY_BOX=1
+fresh; printf '%s\n' 'box installed 9' 'incus-base installed 7.0.2-1' >> "$WORK/dpkg"; again >/dev/null 2>&1
+check "record: none for a host that has box already, as nobody knows what was before (#321)" 1 "" test -e "$WORK/record/host-record"
+# Two at once: the second waits for the lock, which nothing that was started keeps.
+two() { fresh; (flock 9; sleep 1; echo first >> "$WORK/log") 9>"$WORK/run/box-install.lock" & sleep 0.3; env PATH="$B" BOX_ETC="$WORK/etc" BOX_VAR="$WORK/var" BOX_RUN="$WORK/run" \
+  BOX_HOST_RECORD="$WORK/record/host-record" BOX_PROC_SYS="$WORK/sys" bash "$WORK/tree/usr/share/box/host/apt-install.sh" "$WEB/releases/download/9.9.9/box_9.9.9_all.deb" >/dev/null 2>&1; wait; head -n 1 "$WORK/log"; }
+dpkg-deb -R "$WEB/releases/download/9.9.9/box_9.9.9_all.deb" "$WORK/tree"
+check "install: a second one at the same time waits for the first (#332)" 0 "first" two
 
-H4="$WORK/h4"; B4="$WORK/b4"; L4="$WORK/c4.log"
-check "resolution failure: names the latest-release probe" 1 "could not resolve the latest release" \
-  ninst "$H4" "$B4" FAKE_CURL_RC=6 FAKE_CURL_LOG="$L4"
-check "resolution failure: names BOX_REF as the override" 1 "BOX_REF" \
-  ninst "$H4" "$B4" FAKE_CURL_RC=6
-check "resolution failure: downloads nothing" 1 "" grep -q "archive/" "$L4"
-check "resolution failure: installs nothing" 1 "" test -e "$H4/versions"
-check "unknown ref names both attempted channels" 1 "neither a tag nor a branch" \
-  ninst "$H4" "$B4" BOX_REF=no-such-ref
-
-check "README documents the latest-release channel" 0 "" grep -qF 'latest release' "$ROOT/README.md"
-check "README documents the pinned channel" 0 "" grep -qF 'BOX_REF=0.12.0' "$ROOT/README.md"
-check "README documents the dev channel" 0 "" grep -qF 'BOX_REF=main' "$ROOT/README.md"
+for w in 'latest release' 'BOX_REF=0.12.0' 'BOX_REF=main' 'BOX_INSTALL_SOURCE'; do
+  check "README: documents $w" 0 "" grep -qF "$w" "$ROOT/README.md"
+done
 
 echo "---"
 echo "$PASS passed, $FAIL failed"
-rm -rf "$WORK"
 [ "$FAIL" -eq 0 ]

@@ -183,10 +183,8 @@ CMDS=(
   "updates^[show | on | off | now [--force]]^^Admin: this host's nightly updates of Incus, which wait for open sessions^fn:cmd_updates^"
   "grant^[--service [--share GROUP|--unshare]] [--disk SIZE] [--pool NAME --pool-size SIZE] [--memory SIZE] [--cpu N] [--instances N] <user>^^Admin: give a host user (or a service, --service) the restricted tier — their own boxes, on the hardened boxnet^fn:cmd_grant^"
   "revoke^<user> [--purge [--purge-pool]] [--force] [--yes]^^Admin: take the restricted tier back (--purge also deletes their boxes)^fn:cmd_revoke^"
-  "teardown-host^[--purge-incus]^^Remove the box host stack^fn:cmd_teardown_host^"
-  "versions^^^List the installed box versions — the current default and the running one^fn:cmd_versions^"
-  "use^<version>^^Switch the default box version (refuses while boxes exist)^fn:cmd_use^"
-  "uninstall^[<version>] [--all] [--purge-host] | --everything [--dry-run [--json]] [--delete-others] [--keep-incus] [--yes]^^Remove one installed version, or the whole install — asks first, asserts the absence^fn:cmd_uninstall^"
+  "teardown-host^[--yes]^^Remove the box host stack^fn:cmd_teardown_host^"
+  "uninstall^--everything [--dry-run [--json]] [--delete-others] [--keep-incus] [--yes]^^Remove the boxes, Incus and box: this host as it was before^fn:cmd_uninstall^"
   "help^[<command>]^^This help, or 'box help <command>' for one command^fn:cmd_help^"
 )
 
@@ -1032,12 +1030,13 @@ unless --fix or --pin-dns is given.
 EOF
 ;;
     setup-host) cat <<'EOF'
-Prepare this host to mint boxes — one time. Installs Incus and builds the
-isolation stack: the boxnet NAT bridge (resolver pinned), the box-profile
-profile, and the host firewall, which is loaded at every boot before Incus.
-Without it Incus starts no box: 'sudo systemctl restart box-firewall' repairs that.
-Idempotent — safe to re-run after a box upgrade to pick up stack changes;
-install.sh runs it for you, so this is for re-applying by hand.
+Prepare this host to mint boxes — one time. Builds the isolation stack: the
+storage pool, the boxnet NAT bridge (resolver pinned) and the box-profile
+profile. box's package has brought Incus and the host firewall, which is loaded
+at every boot before Incus. Without it Incus starts no box: 'sudo systemctl
+restart box-firewall' repairs that. Idempotent — safe to re-run after a box
+upgrade to pick up stack changes; install.sh runs it for you, so this is for
+re-applying by hand, and for after an 'apt install' of the package.
 
 It becomes root once, at the start, through sudo; root needs no sudo installed. It
 adds you to the incus-admin group: log in again for your shell to pick that up.
@@ -1173,6 +1172,10 @@ none is open, in any project. One that has waited 7 days is a problem in
                             nothing, names the boxes and exits 3
   box updates now --force   install at once and end the sessions
 
+'now' goes on when the connection is lost, or after ^C: 'box updates' then says
+how it ended. box itself is not updated by this, nor by 'apt upgrade': run
+install.sh again for that.
+
 'on', 'off' and 'now' need root and ask sudo for it. 'now' also works while the
 nightly update is off. It exits 0 when Incus is up to date, 3 when a session is
 open, and with anything else the update failed.
@@ -1256,7 +1259,7 @@ sudoers rule; a member then acts as it with 'box --as NAME <command>' and is
 never prompted, while anyone else is refused and told which group to join.
 --unshare (or revoke) takes it away. Everyone in GROUP holds every
 credential inside every box of the tenant, and the grant says so. Needs box
-installed globally (/usr/local/bin/box).
+installed globally (/usr/bin/box).
 
   box grant dev1 --disk 200GiB
   box grant --service gig --disk 200GiB
@@ -1299,63 +1302,23 @@ anything is deleted while anything outside the project uses the pool.
 EOF
 ;;
     teardown-host) cat <<'EOF'
-Remove the box host stack — all boxes, the boxnet network, the profile, and
-the firewall rules. Asks first.
+Remove the box host stack — all boxes, the boxnet network and the profile.
+Asks first; --yes or BOX_YES=1 means yes. box itself, its firewall and Incus
+stay. After it 'sudo apt purge box' takes box alone, and 'box uninstall
+--everything' takes all of it.
 
-  box teardown-host                # the stack; leaves Incus installed
-  box teardown-host --purge-incus  # ...and uninstall Incus too
-EOF
-;;
-    versions) cat <<'EOF'
-List the versions installed under this install root — install.sh lands each
-one side by side at <root>/versions/<v>, and a 'current' symlink tracks the
-default (what the box on your PATH runs). The default is marked (current);
-the tree answering THIS command is marked (running) — they differ when your
-PATH resolves a different install (say, a global /opt/box shadowing yours).
-
-  box versions
-  box use <version>        # switch the default
-  # install another version side by side: re-run install.sh
-EOF
-;;
-    use) cat <<'EOF'
-Switch the default box version — repoint the 'current' symlink (and the PATH
-symlink riding it) at an installed version. Refuses while ANY box exists:
-never change versions under a user's boxes (#66) — 'box down' what you keep,
-'box export' what you keep (one
-portable file per box, #70), 'box rm' each box, then switch. The flip is asserted afterwards:
-current must resolve to the version you asked for, and the chain's
-'box --version' must answer it.
-
-  box versions             # what is installed
-  box use 0.12.0
+  box teardown-host
 EOF
 ;;
     uninstall) cat <<'EOF'
-Remove one installed version, or the whole install.
+Remove box and everything it brought: the boxes, granted users' boxes, Incus
+with its data, the packages, accounts, group memberships and kernel settings
+(#321). This host is then as it was before box.
 
-  box uninstall <version>     one NON-current version ('box use' another
-                              first if you are on it)
-  box uninstall               everything: every version, the current and
-  box uninstall --all         PATH symlinks
-  box uninstall --purge-host  run teardown-host first (all boxes, the boxnet
-                              stack, the firewall — its own confirmation),
-                              then remove the install
-  box uninstall --everything  the host as it was before box: all of that, and
-                              granted users' boxes, Incus with its data, the
-                              packages that host setup brought, its accounts,
-                              group memberships and kernel settings (#321)
+box alone is a Debian package. Without boxes, and after 'box teardown-host', it
+goes with 'sudo apt purge box'; before that the package refuses to go.
 
-The full uninstall runs in the safe order: boxes first — it refuses while
-any exist (and names them) unless --purge-host tears them down; then the
-trees and symlinks; and it ENDS with an absence assert — every removed path
-is re-checked, and anything still present makes it exit 1 naming the
-leftovers instead of reporting a clean uninstall that wasn't (the same
-discipline as 'box revoke --purge'). Asks before removing; --force or
-BOX_YES=1 skips the prompt. On a multi-user host, revoke granted users
-first: 'box revoke <user> --purge'.
-
---everything goes by the record that host setup keeps (/etc/box/host-record),
+It goes by the record that install.sh begins (/etc/box/host-record),
 so what was there before box stays. It prints the whole list, asks once, and
 works on when the connection is lost: the same command follows it again. It can
 be run again after it stopped halfway. Exits 1, with names, while anything is
@@ -1367,8 +1330,6 @@ left, and 3 when Incus has something that box did not make.
   --keep-incus      Incus stays, set up as it is, with its packages. apt keeps
                     updating it, within 7.0, when you or the host run apt
 
-  box uninstall 0.12.0
-  box uninstall --all --purge-host
   box uninstall --everything --dry-run
 EOF
 ;;
@@ -1560,7 +1521,7 @@ as_cp() {
 # as NAME through sudo. This re-runs the same command as NAME; nothing is
 # prompted for — a refusal names the group to join, read from the world-
 # readable share record the grant wrote (sudoers itself is root's to read).
-SHARE_BIN="${BOX_SHARE_BIN:-/usr/local/bin/box}"
+SHARE_BIN="${BOX_SHARE_BIN:-/usr/bin/box}"
 SHARE_DIR="${BOX_SHARE_DIR:-/etc/box/shares}"
 as_box=()
 if [ "${1:-}" = --as ]; then
@@ -1678,7 +1639,7 @@ while [ $# -gt 0 ]; do
       # socket's own flag (--remove) is positional, not box's
       if [ "$cmd" = socket ]; then args+=("$1"); shift; continue; fi
       # the host verbs delegate their flags to the scripts they wrap;
-      # uninstall parses its own (--all, --purge-host, --everything) the same way
+      # uninstall parses its own (--everything) the same way
       case "$cmd" in setup-host|updates|teardown-host|grant|revoke|uninstall) args+=("$1"); shift; continue ;; esac
       if [ "$cmd" = exec ] || [ "$cmd" = incus ]; then
         usage_error "unknown option: $1 — a command's own flags go after --, as in '$(synopsis_of "$cmd")'"
@@ -4598,7 +4559,7 @@ cmd_import() {
 # every fault they diagnose (a wedged daemon, a dnsmasq that isn't serving,
 # a VPN resolver boxes inherit, isolation off in the kernel) is a USER's
 # fault first: each one has killed a cold mint or silently weakened a
-# boundary. The install tree ships the whole repo, so delegate — one
+# boundary. The package ships it, so delegate — one
 # hardened script, two audiences.
 cmd_doctor() {
   local script="$root/drill/doctor.sh"
@@ -4625,271 +4586,20 @@ cmd_teardown_host() { host_script teardown-host.sh; }
 cmd_grant()         { host_script grant-user.sh; }
 cmd_revoke()        { host_script revoke-user.sh; }
 
-# --- the versioned install (#66's stance) -----------------------------------
-# install.sh lands each version at <install-root>/versions/<v>, with a
-# 'current' symlink naming the default and $BINDIR/box pointing through it.
-# $root (readlink -f, line 8) already resolved the whole chain, so a versioned
-# install always runs from .../versions/<v> — and a git checkout does not,
-# which is how these verbs know to refuse instead of uninstalling somebody's
-# working copy.
-install_root() {
-  local vdir; vdir="$(dirname "$root")"
-  [ "$(basename "$vdir")" = versions ] || return 1
-  dirname "$vdir"
-}
-
-# A version is a DIRECTORY NAME under versions/ — nothing else. One strict
-# gate for every caller that builds a path from one (the installer's new_ver
-# and bin/box's 'use'/single-version uninstall): only
-# [A-Za-z0-9._+-], no leading '.' or '-'. That forbids '/', '..'-escapes,
-# spaces and option-lookalikes by construction — a crafted version dies HERE,
-# never in an rm -rf or an ln. install.sh carries a byte-identical copy;
-# test/cli.sh diffs the two so the gates cannot drift.
-valid_version() {
-  case "$1" in
-    ''|.*|-*) return 1 ;;
-    *[!A-Za-z0-9._+-]*) return 1 ;;
-  esac
-  return 0
-}
-
-# Which boxes exist on this host, at THIS caller's tier? Prints their names
-# and succeeds when at least one exists; fails when none are visible —
-# including when incus is absent or not answering, because
-# #66's stance protects BOXES from a version change, and a daemon that cannot
-# answer has none to protect. install.sh carries a byte-identical copy (it
-# runs before any install tree exists); test/cli.sh diffs the two so they
-# cannot drift.
-existing_boxes() {
-  command -v incus >/dev/null 2>&1 || return 1
-  local rows
-  rows="$(timeout 10 incus list user.box=1 --format csv --columns n </dev/null 2>/dev/null)" && [ -n "$rows" ] || return 1
-  printf '%s\n' "$rows"
-}
-
-# #66, kept at flip time: never change (or remove) the version under existing
-# boxes. Names every box and the remedy, then dies — a refusal that does not
-# say which boxes block it sends the operator off to rediscover 'box list'.
-die_under_boxes() {   # $1 = the act being refused, $2 = the retry command
-  local names n
-  names="$(existing_boxes)" || return 0
-  {
-    echo "box: this host has existing boxes:"
-    while IFS= read -r n; do echo "box:   · $n"; done <<<"$names"
-    echo "box: refusing to $1 under them (#66: never change versions under a user's boxes)."
-    echo "box: preserve what you care about — 'box down <box>', 'box export <box>' (one"
-    echo "box: portable file per box, #70) — then 'box rm <box>' each, and re-run: $2"
-  } >&2
-  exit 1
-}
-
-# The PATH symlinks that could ride this install: the one this invocation came
-# in on, BOX_BIN's, and the tier default's. Candidates only — every consumer
-# checks where a link actually points before touching it, so a symlink that is
-# somebody else's (another install root, a hand-rolled wrapper) is never moved.
-bin_links() {
-  local c=()
-  [ -L "${BASH_SOURCE[0]}" ] && c+=("${BASH_SOURCE[0]}")
-  [ -n "${BOX_BIN:-}" ] && c+=("$BOX_BIN/box")
-  if [ "$(id -u)" -eq 0 ]; then c+=(/usr/local/bin/box); else c+=("$HOME/.local/bin/box"); fi
-  printf '%s\n' "${c[@]}" | awk '!seen[$0]++'
-}
-
-converge_bin_links() {   # $1 = install root: point our PATH symlinks through current
-  local ir="$1" p t
-  while IFS= read -r p; do
-    [ -L "$p" ] || continue
-    t="$(readlink -f "$p" 2>/dev/null || true)"
-    [ -n "$t" ] || t="$(readlink "$p" 2>/dev/null || true)"
-    case "$t" in
-      "$ir"/*) ln -sfn "$ir/current/bin/box" "$p" ;;
-    esac
-  done < <(bin_links)
-}
-
-cmd_versions() {
-  local ir cur d v mark
-  ir="$(install_root)" || die "this box runs from a working tree ($root), not a versioned install — nothing to list"
-  cur="$(readlink -f "$ir/current" 2>/dev/null || true)"
-  echo "VERSIONS  ($ir)"
-  for d in "$ir/versions"/*/; do
-    [ -d "$d" ] || continue
-    v="$(basename "$d")"
-    mark=""
-    [ "$(readlink -f "$d")" = "$cur" ] && mark=" (current)"
-    [ "$(readlink -f "$d")" = "$root" ] && mark="$mark (running)"
-    printf '  %s%s\n' "$v" "$mark"
-  done
-  echo
-  echo "switch the default:  box use <version>"
-  echo "install another:     re-run install.sh (versions land side by side)"
-}
-
-cmd_use() {
-  local v="${args[0]:-}" ir eff expect out
-  [ -n "$v" ] || usage_error "usage: $(synopsis_of use)"
-  ir="$(install_root)" || die "this box runs from a working tree ($root), not a versioned install — nothing to switch"
-  valid_version "$v" || die "not a sane version name: '$v' (a version is a directory name under versions/ — see 'box versions')"
-  [ -d "$ir/versions/$v" ] || die "no such version: $v (see 'box versions')"
-  die_under_boxes "switch the default box version" "box use $v"
-  # An atomic flip, not unlink+create: ln -sfn leaves a window where current
-  # is missing; a rename over it does not.
-  ln -sfn "versions/$v" "$ir/current.new.$$" && mv -Tf "$ir/current.new.$$" "$ir/current"
-  converge_bin_links "$ir"
-  # Assert the EFFECTIVE result, not the intent: current must resolve to the
-  # version asked for, and the chain's own binary must answer that version —
-  # a flip that "worked" while the operator's box still runs the old tree is
-  # exactly the flakiness this verb exists to end.
-  eff="$(basename "$(readlink -f "$ir/current" 2>/dev/null || true)")"
-  [ "$eff" = "$v" ] || die "the flip did not take — current resolves to '${eff:-nothing}', not $v"
-  expect="$(cat "$ir/versions/$v/VERSION" 2>/dev/null || true)"
-  if [ -n "$expect" ]; then
-    out="$("$ir/current/bin/box" --version 2>&1 || true)"
-    case "$out" in
-      *"$expect"*) : ;;
-      *) die "current/bin/box answers '$out', not version $expect — the symlink chain is broken" ;;
-    esac
-  fi
-  echo "box: switched to $v (current -> versions/$v)"
-}
-
-# The uninstall's own confirmation. NOT confirm() above: that one is for box
-# lifecycle verbs and must never auto-accept from the environment (the drill
-# exports BOX_YES=1 for the installer and still expects 'box rm' to refuse
-# without --force). Uninstalling is installer-family, and BOX_YES is the
-# installer-family consent contract — same as install.sh and revoke --purge.
-uninstall_confirm() {   # $1 = question. --force, or BOX_YES=1, or a TTY.
-  [ "$force" -eq 1 ] && return 0
-  [ -n "${BOX_YES:-}" ] && return 0
-  [ -t 0 ] || usage_error "refusing to $1 without --force (no terminal to confirm on; BOX_YES=1 also means yes)"
-  local reply
-  printf 'box: %s? [y/N] ' "$1"
-  # Same EOF cure as confirm() above — Ctrl-D must abort out loud.
-  read -r reply || die "aborted."
-  case "$reply" in y|Y|yes|YES|Yes) return 0 ;; *) die "aborted." ;; esac
-}
-
-# The paths of an install, one a line: its tree, and the PATH symlinks that resolve
-# into (or dangle at) it.
-install_paths() {   # $1 = install root
-  local p t
-  {
-    echo "$1"
-    while IFS= read -r p; do
-      if [ -L "$p" ]; then
-        t="$(readlink -f "$p" 2>/dev/null || true)"
-        [ -n "$t" ] || t="$(readlink "$p" 2>/dev/null || true)"
-        case "$t" in "$1"/*) echo "$p" ;; esac
-      fi
-    done < <(bin_links)
-  } | awk '!seen[$0]++'
-}
-
-# 'box uninstall'. The full removal runs in the documented order: boxes first
-# (refuse while they exist, or --purge-host tears the stack down with them), then trees and
-# symlinks, and it ENDS by PROVING the absence — like revoke --purge, the
-# last word is a re-check, not a hope.
+# box is a Debian package (#332), and dpkg installs, changes and removes it.
 cmd_uninstall() {
-  local ir a ver="" all=0 purge_host=0 everything=0 cur p granted leftover=""
-  local targets=() opts=()
+  local a everything=0 opts=()
   for a in ${args[@]+"${args[@]}"}; do
     case "$a" in
-      --all) all=1 ;;
-      --purge-host) purge_host=1 ;;
       --everything) everything=1 ;;
       --dry-run|--delete-others|--keep-incus|--yes) opts+=("$a") ;;
-      -*) usage_error "unknown option: $a (see 'box help uninstall')" ;;
-      *) [ -z "$ver" ] || usage_error "usage: $(synopsis_of uninstall)"; ver="$a" ;;
+      *) usage_error "unknown option: $a (see 'box help uninstall')" ;;
     esac
   done
-  if [ "$everything" -eq 1 ]; then
-    [ -z "$ver" ] || purge_host=1
-    [ "$all$purge_host" = 00 ] || usage_error "--everything includes the rest: give it no version, --all or --purge-host"
-    [ "$json" -eq 0 ] || opts+=(--json)
-    [ "$force" -eq 0 ] || usage_error "--everything takes --yes, not --force"
-    # From a checkout there is no install to remove, but there can be a host to clean.
-    if ir="$(install_root)"; then mapfile -t targets < <(install_paths "$ir"); fi
-    exec bash "$root/host/uninstall.sh" ${opts[@]+"${opts[@]}"} -- ${targets[@]+"${targets[@]}"}
-  fi
-  [ "${#opts[@]}" -eq 0 ] || usage_error "${opts[0]} goes with --everything"
-  ir="$(install_root)" || die "this box runs from a working tree ($root), not a versioned install — nothing to uninstall (a checkout is removed with plain rm)"
-  [ -w "$ir" ] || die "cannot write $ir — a global install is uninstalled as root: sudo box uninstall"
-
-  # -- one version -----------------------------------------------------------
-  if [ -n "$ver" ] && [ "$all" -eq 0 ]; then
-    [ "$purge_host" -eq 0 ] || usage_error "--purge-host goes with the full uninstall, not a single version"
-    valid_version "$ver" || die "not a sane version name: '$ver' (a version is a directory name under versions/ — see 'box versions')"
-    [ -d "$ir/versions/$ver" ] || die "no such version: $ver (see 'box versions')"
-    cur="$(basename "$(readlink -f "$ir/current" 2>/dev/null || true)")"
-    # A broken current makes the CURRENT guard below unfireable (cur empty
-    # when the link is missing; cur naming a non-directory when it dangles —
-    # readlink -f resolves a link whose last component does not exist). Heal
-    # first, then decide; never delete around a broken default.
-    { [ -n "$cur" ] && [ -d "$ir/versions/$cur" ]; } \
-      || die "current is dangling — 'box use <version>' to repoint the default first (refusing to remove versions while it is broken)"
-    [ "$ver" != "$cur" ] || die "$ver is the CURRENT version — 'box use <other>' first, or 'box uninstall --all' for everything"
-    uninstall_confirm "remove box version $ver from $ir"
-    # rm's exit code is not the verdict — the absence re-check below is (a
-    # half-removed tree must be reported as INCOMPLETE, not as a crash).
-    rm -rf "$ir/versions/$ver" || true
-    if [ -e "$ir/versions/$ver" ] || [ -L "$ir/versions/$ver" ]; then
-      echo "box: uninstall INCOMPLETE — still present: $ir/versions/$ver" >&2
-      exit 1
-    fi
-    echo "box: removed version $ver (the default stays $cur)"
-    return 0
-  fi
-  [ -z "$ver" ] || usage_error "usage: $(synopsis_of uninstall) — a version and --all together is ambiguous"
-
-  # -- everything ------------------------------------------------------------
-  # Without box nobody gives it back.
-  [ ! -s "$GPU_RECORD" ] || die "this host still keeps a card for boxes: $(cut -d' ' -f1 "$GPU_RECORD" | paste -sd' '). Take it back first: box gpu take"
-  if [ "$purge_host" -eq 1 ]; then
-    # Granted users' worlds are not ours to erase silently — name them first;
-    # 'box revoke <user> --purge' is the clean path (and asserts its absence).
-    granted="$(bounded 10 incus project list --format csv 2>/dev/null </dev/null | cut -d, -f1 | grep '^user-' | tr '\n' ' ' || true)"
-    [ -n "${granted% }" ] && echo "box: NOTE — granted users still have projects (${granted% }) — 'box revoke <user> --purge' removes each world cleanly first" >&2
-    # Consent forwards: --force and BOX_YES are this verb's installer-family
-    # yes, and teardown-host must hear it too — otherwise a non-interactive
-    # 'uninstall --all --purge-host --force' dies at teardown's own prompt
-    # (EOF on read) with the tree untouched but the promise broken.
-    if [ "$force" -eq 1 ] || [ -n "${BOX_YES:-}" ]; then
-      bash "$root/host/teardown-host.sh" --yes \
-        || die "teardown-host did not complete — stopping BEFORE removing the install (the tree is untouched; fix the error and re-run)"
-    else
-      bash "$root/host/teardown-host.sh" \
-        || die "teardown-host did not complete — stopping BEFORE removing the install (the tree is untouched; fix the error and re-run)"
-    fi
-  else
-    die_under_boxes "uninstall box" "box uninstall (or 'box uninstall --purge-host' to tear the host stack down with them)"
-  fi
-  uninstall_confirm "remove the ENTIRE box install at $ir (every version)"
-
-  # The removal set, gathered BEFORE anything is deleted, so the absence
-  # assert below re-checks exactly what was promised gone.
-  mapfile -t targets < <(install_paths "$ir")
-
-  # rm's exit code is not the verdict — the absence assert below is (a
-  # half-removed tree must be reported as INCOMPLETE by name, not as a crash).
-  for p in "${targets[@]}"; do rm -rf "$p" || true; done
-
-  # END WITH THE ABSENCE ASSERT: every path re-checked — file, dir OR symlink.
-  # A leftover makes this exit 1 by name; "uninstalled" is a claim, and claims
-  # get verified (the revoke --purge discipline).
-  for p in "${targets[@]}"; do
-    if [ -e "$p" ] || [ -L "$p" ]; then leftover="$leftover $p"; fi
-  done
-  if [ -n "$leftover" ]; then
-    echo "box: uninstall INCOMPLETE — still present:$leftover" >&2
-    echo "box: remove them by hand, and re-check each path is really gone." >&2
-    exit 1
-  fi
-  echo "box: uninstalled — removed:"
-  for p in "${targets[@]}"; do echo "box:   · $p"; done
-  if [ "$purge_host" -eq 0 ]; then
-    echo "box: note — the host stack (boxnet, firewall), if this host has one, was NOT touched:"
-    echo "box: run teardown-host from a checkout (host/teardown-host.sh), or use --purge-host next time."
-  fi
+  [ "$force" -eq 0 ] || usage_error "box uninstall takes --yes, not --force"
+  [ "$everything" -eq 1 ] || usage_error "box uninstall --everything removes the boxes, Incus and box. Without boxes, box alone goes with: sudo apt purge box"
+  [ "$json" -eq 0 ] || opts+=(--json)
+  exec bash "$root/host/uninstall.sh" ${opts[@]+"${opts[@]}"}
 }
 
 cmd_help() { show_help "${args[0]:-}"; }
@@ -4923,7 +4633,7 @@ gpu_as_root() {
 # until this box ends. With -s beside others that hold it so.
 gpu_lock() {   # gpu_lock [-s]
   if [ "$(id -u)" -eq 0 ]; then
-    [ -d "${GPU_LOCK%/*}" ] || { echo "box: this host is not set up: run box setup-host" >&2; return 1; }
+    [ -e "$GPU_ROOT/var/lib/box/stack" ] || { echo "box: this host is not set up: run box setup-host" >&2; return 1; }
     # Whoever can open it can keep the others waiting: Incus's admins.
     { ( umask 077; : >> "$GPU_LOCK" ) && chgrp incus-admin "$GPU_LOCK" && chmod 0640 "$GPU_LOCK"; } || return 1
   fi

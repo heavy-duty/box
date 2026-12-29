@@ -1044,8 +1044,8 @@ incus project delete boxdrill-shared >/dev/null 2>&1 || { incus --project boxdri
 aud "s. second project to a granted user: $second_project (rc=$src) — docs/plans/multi-owner-boxes.md cites this"
 
 phase "t. a shared tenant — a group acts as a service through box --as (#287)"
-if [ ! -x /usr/local/bin/box ]; then
-  note "(t) box is not installed globally (/usr/local/bin/box) — sharing needs it; phase skipped"
+if [ ! -x /usr/bin/box ]; then
+  note "(t) box is not installed globally (/usr/bin/box) — sharing needs it; phase skipped"
 else
   groupadd boxdrillgrp 2>/dev/null
   useradd -m boxdrillm 2>/dev/null; useradd -m boxdrillo 2>/dev/null
@@ -1102,7 +1102,7 @@ else
   userdel -r boxdrillm >/dev/null 2>&1; userdel -r boxdrillo >/dev/null 2>&1; groupdel boxdrillgrp >/dev/null 2>&1
 fi
 rm -rf "$svch"
-aud "t. shared tenant via box --as: $([ -x /usr/local/bin/box ] && echo measured || echo skipped-no-global-install)"
+aud "t. shared tenant via box --as: $([ -x /usr/bin/box ] && echo measured || echo skipped-no-global-install)"
 
 echo
 echo "════════════════════════════════════════════"

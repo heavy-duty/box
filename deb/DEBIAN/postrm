@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+case "$1" in
+  remove)
+    # First systemd: an Incus that stays must not look for the rules any more (#327).
+    # And no failure of box's units, or the host stays 'degraded' for it.
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload || true
+      for u in box-firewall.service box-gpu.service box-incus-update.service box-incus-update.timer; do
+        systemctl reset-failed "$u" 2>/dev/null || true
+      done
+    fi
+    rm -rf /run/box
+    nft delete table inet box 2>/dev/null || true
+    nft delete table bridge box 2>/dev/null || true ;;
+  purge)
+    deb-systemd-helper purge box-firewall.service box-gpu.service box-incus-update.timer >/dev/null || true
+    rm -f /var/lib/systemd/timers/stamp-box-incus-update.timer
+    rm -f /etc/apt/sources.list.d/box-backports.sources   # install.sh wrote it
+    rm -rf /var/lib/box /etc/box/host-record /etc/box/shares /etc/box/disk.lock /etc/box/gpu.lock
+    # A port file in firewall.d is the tool's that wrote it.
+    rmdir /etc/box/firewall.d /etc/box 2>/dev/null || true ;;
+esac

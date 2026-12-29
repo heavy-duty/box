@@ -413,13 +413,9 @@ ledger_line() {   # the per-phase counts a single total can never make obvious
 # waivers were written under. So the emitted record ends by saying it is a
 # draft, in the rendered text and not in an HTML comment nobody sees.
 
-record_version() {   # <install-root> — the VERSION of the tree that landed
+record_version() {   # <where box is installed> — the VERSION of the tree that landed
   local v
-  # The root is an ARGUMENT because it is resolved by uid now (#225): a root
-  # install lands in /opt/box and a per-user one in ~/.local/share/box, and a
-  # function that hard-codes either reads the wrong file for half the hosts
-  # that run it — silently, since a missing file becomes 'unknown'.
-  v="$(cat "$1/current/VERSION" 2>/dev/null)"
+  v="$(cat "$1/VERSION" 2>/dev/null)"
   printf '%s' "${v:-unknown}"
 }
 
@@ -579,7 +575,7 @@ record_tree_repo() {   # <dir> → owner/repo, the remote URL, or a stated absen
 # prints, and the reason the refusal exists (D5, #225). Exit 0 means DIRTY, so a
 # caller reads it as the question it asks. --porcelain covers staged, unstaged
 # and untracked alike: an untracked file is not in the commit the record names
-# either, and `install.sh` copies the whole tree, so it is in the box that ran.
+# either, and the package takes whole directories, so it is in the box that ran.
 record_tree_dirty() {   # <dir> → the dirty paths on stdout; 0 when dirty
   local out
   out="$(git -C "$1" status --porcelain 2>/dev/null)" || return 1
@@ -588,9 +584,8 @@ record_tree_dirty() {   # <dir> → the dirty paths on stdout; 0 when dirty
 }
 
 # The paths git hides from every reader above — and copies into the box anyway
-# (round 4, #225). `install.sh` acquires a local tree with
-# `tar -C "$SRC" --exclude=.git` (install.sh:213): it excludes the VCS state and
-# NOTHING else, so a file this repository ignores is installed exactly like a
+# (round 4, #225). The package takes whole
+# directories (dist/build-deb.sh), so a file this repository ignores is installed exactly like a
 # tracked one, while `--porcelain` reports a clean tree and the record names a
 # public commit that does not contain it. The measured subject and the copied
 # subject disagreed, and the copied one is the one that gets drilled.
@@ -598,13 +593,12 @@ record_tree_dirty() {   # <dir> → the dirty paths on stdout; 0 when dirty
 # The class this repository ignores is `secrets.env` and `*.agekey`, so what
 # falls through that gap is the secrets class: an operator with a secrets file
 # beside their checkout installs it into $BOX_SHARE under a record calling the
-# tree clean. The drill cannot narrow what install.sh copies — that copy is
-# every caller's, CI included — so it widens what it measures instead, and the
+# tree clean. So the drill widens what it measures instead, and the
 # refusal below makes the operator's choice explicit either way.
 #
 # Emitted in git's own porcelain notation for an ignored path, '!! <path>', so
 # the refusal, the NOTE and the dirty list can be read as one list.
-record_tree_ignored() {   # <dir> → the ignored paths install.sh would copy; 0 when any
+record_tree_ignored() {   # <dir> → the ignored paths; 0 when any
   local out
   out="$(git -C "$1" ls-files -o -i --exclude-standard 2>/dev/null)" || return 1
   [ -n "$out" ] || return 1
@@ -839,26 +833,10 @@ record_write() {   # <path> — composes the REC_* set and the ledger into a rec
 # who cannot run this must find out in the first second and not in the summary
 # forty minutes on.
 
-# Where install.sh will put the tree, resolved the way install.sh resolves it
-# (install.sh:39-45). The drill used to wipe and then verify ~/.local/share/box
-# unconditionally while the installer chose by uid, so a root run installed to
-# /opt/box, the verification file it read never existed, and the mismatch fired
-# a FATAL that told the operator their local drill.sh was stale — a confidently
-# wrong diagnosis of a path bug. BOX_HOME and BOX_BIN win here exactly as they
-# win there; a drill that ignored them would verify a directory the install had
-# been told not to use.
-resolve_install_paths() {   # <uid> — sets BOX_SHARE and BOX_BINDIR
-  if [ "$1" -eq 0 ]; then
-    BOX_SHARE="${BOX_HOME:-/opt/box}"
-    BOX_BINDIR="${BOX_BIN:-/usr/local/bin}"
-  else
-    BOX_SHARE="${BOX_HOME:-$HOME/.local/share/box}"
-    BOX_BINDIR="${BOX_BIN:-$HOME/.local/bin}"
-  fi
-}
+# Where box's package puts it (#332).
+BOX_SHARE=/usr/share/box
 
-# ...and then refuse uid 0 anyway, up front and by name. Resolving the paths is
-# not the same as supporting the run: every phase below assumes the operator is
+# uid 0 is refused, up front and by name: every phase below assumes the operator is
 # a non-root member of incus-admin — that is what the sg re-exec is for, what
 # `sudo` is used for, and the tier `box` reports for uid 0 is admin, not the
 # restricted one phases C and E measure. No root run has ever been drilled, and
@@ -868,9 +846,8 @@ resolve_install_paths() {   # <uid> — sets BOX_SHARE and BOX_BINDIR
 preflight_uid() {   # <uid> — 0 to proceed
   [ "$1" -eq 0 ] || return 0
   echo "drill: REFUSING to run as root (uid 0)." >&2
-  echo "  box installs by uid — root installs globally to /opt/box, a normal" >&2
-  echo "  user to ~/.local/share/box — and every phase here assumes the second:" >&2
-  echo "  the incus-admin re-exec, the sudo calls, and the tier box reports." >&2
+  echo "  Every phase here assumes an ordinary user: the incus-admin re-exec, the" >&2
+  echo "  sudo calls, and the tier box reports." >&2
   echo "  Run it as the ordinary operator account you would use box from:" >&2
   echo "    bash drill/drill.sh --yes        # NOT under sudo" >&2
   echo "  It calls sudo itself for the parts that need root." >&2
@@ -929,8 +906,8 @@ preflight_tree() {   # <dir> <allow-dirty:0|1> — 0 to proceed
     echo "  that is NOT what ran, and the run cannot be reproduced from it." >&2
     [ -n "$paths" ] && preflight_paths "$paths"
     if [ -n "$ign" ]; then
-      echo "  '!!' is a file git IGNORES and install.sh copies anyway — it will be" >&2
-      echo "  installed into the box, and this repository ignores secrets:" >&2
+      echo "  '!!' is a file git IGNORES and the package may take anyway: it is" >&2
+      echo "  installed with box then, and this repository ignores secrets:" >&2
       preflight_paths "$ign"
     fi
     return 0
@@ -941,8 +918,8 @@ preflight_tree() {   # <dir> <allow-dirty:0|1> — 0 to proceed
   [ -n "$paths" ] && preflight_paths "$paths"
   if [ -n "$ign" ]; then
     preflight_paths "$ign"
-    echo "  '!!' is git's mark for a file it IGNORES. install.sh excludes .git" >&2
-    echo "  and nothing else, so these are copied into the box while every" >&2
+    echo "  '!!' is git's mark for a file it IGNORES. The package takes whole" >&2
+    echo "  directories, so these may be copied into the box while every" >&2
     echo "  reader of the record says the tree is clean — and this repository" >&2
     echo "  ignores secrets.env and *.agekey. Move them out of the checkout." >&2
   fi
@@ -1045,110 +1022,30 @@ tree_ident_verify() {   # <dir> <when> — 0 when the tree is still the latched 
   return 1
 }
 
-# THE BYTES THAT LANDED (round 4, #225). Everything above watches the SOURCE: the
-# tree is measured, measured again on both sides of the install, and refused if
-# the two answers differ. Two equal endpoints do not make a constant interval.
-# install.sh reads the checkout ACROSS that gap, so a change made after the first
-# verify and reverted before the second is copied into the box and then made
-# invisible to the only thing looking. codex reproduced exactly that with a `tar`
-# shim: both witnesses matched, INSTALLED_FROM was right, the checkout ended with
-# no marker in it, and the installed README.md had one.
-#
-# No check on the source closes that, because the source is not the subject. What
-# the record claims is about the COPY, so the copy is what gets attested: every
-# file the installer copies, on both sides, by content. That catches a divergence
-# whatever produced it — a race, a shim, a truncated tar, an install that fell
-# back to another tree — without anticipating any of them, and it is the one
-# comparison whose subject is the bytes the drill is about to run.
-#
-# What it deliberately does NOT compare, each because it is not payload:
-#   · .git ANYWHERE in the tree. install.sh's `tar --exclude=.git`
-#     (install.sh:213) is an unanchored pattern, so it matches any path
-#     component and a vendored repository is never copied; pruning only the
-#     top-level one would red an install that was faithful (round 5, #225);
-#   · INSTALLED_FROM, which the installer WRITES into the version directory —
-#     the installer's own note about itself, asserted separately just above;
-#   · file MODES: install.sh chmods bin/box +x deliberately, and a mode is not
-#     a byte the drill runs;
-#   · empty directories, which carry no bytes either.
-#
-# THE MANIFEST IS NUL-DELIMITED, AND IT IS A FILE (round 5, #225). This began as
-# one `<path> <hash>` LINE per file, and a newline is legal in a path, so the
-# line could not say where a record ended: codex built a source whose only file
-# sat under a directory named `a <hash-of-alpha>` + newline + `.` against a
-# destination holding top-level `a` and `b`, and the two printed the SAME
-# listing. Different payloads, identical verdict, on the one check whose whole
-# claim is that these bytes are those bytes. Three NUL-terminated fields per
-# record — kind, value, path — so no field can contain its own delimiter, and
-# the path goes last because it is the field with the fewest guarantees. It has
-# to be a file rather than a string because bash drops NUL bytes from a command
-# substitution, which is what left the ambiguous encoding as the only option.
-payload_list() {   # <dir> <manifest> — NUL-delimited '<kind>\0<value>\0<path>\0'
-  ( cd "$1" 2>/dev/null || exit 1
-    # -print0 and a -z sort, because a newline is legal in a path. hash-object
-    # needs no repository (it is a content hash) and writes nothing without -w,
-    # which is what lets the same reader run over an install root. --no-filters
-    # because one side IS a repository and the other is not: a .gitattributes
-    # `text` or `filter` attribute would otherwise hash the same bytes two ways
-    # and red every honest install, in the voice of the defect this exists to
-    # catch. box carries no .gitattributes today; the symmetry should not rest
-    # on that staying true (round 5, #225).
-    find . -name .git -prune -o -path ./INSTALLED_FROM -prune -o \
-         \( -type f -o -type l \) -print0 2>/dev/null \
-      | LC_ALL=C sort -z \
-      | while IFS= read -r -d '' p; do
-          if [ -L "$p" ]; then
-            # $( ) strips trailing newlines and a target may end in one, so the
-            # sentinel keeps the target's bytes exactly; then the single newline
-            # readlink itself adds comes off.
-            t="$(readlink -- "$p" && printf x)"; t="${t%x}"; t="${t%$'\n'}"
-            printf 'l\0%s\0%s\0' "$t" "$p"
-          else
-            printf 'f\0%s\0%s\0' \
-              "$(git hash-object --no-filters -- "$p" 2>/dev/null || echo unreadable)" "$p"
-          fi
-        done ) > "$2"
-}
-
-payload_render() {   # <manifest> → one line per record, for the DELTA only
-  # A view of the manifest and never what the verdict is taken from — that is
-  # `cmp` on the manifests themselves. The path is escaped, so a newline in one
-  # cannot forge a line here either, and the operator still reads a file name.
-  local kind value path
-  while IFS= read -r -d '' kind && IFS= read -r -d '' value \
-     && IFS= read -r -d '' path; do
-    if [ "$kind" = l ]; then printf '%q -> %q\n' "$path" "$value"
-    else                     printf '%q %s\n'    "$path" "$value"; fi
-  done < "$1"
-}
-
-payload_attest() {   # <checkout> <install root> — 0 when what landed IS the checkout
-  local a b delta
-  a="$(mktemp)"; b="$(mktemp)"
-  payload_list "$1" "$a"
-  payload_list "$2" "$b"
-  [ -s "$a" ] || { echo "drill: FATAL — $1 holds no files to attest." >&2
-                   rm -f "$a" "$b"; return 1; }
-  cmp -s "$a" "$b" && { rm -f "$a" "$b"; return 0; }
-  echo "drill: FATAL — the installed tree is not the tree this checkout holds." >&2
-  echo "  Every file install.sh copies was compared by content. '<' is the" >&2
-  echo "  checkout, '>' is $2:" >&2
-  delta="$(diff <(payload_render "$a") <(payload_render "$b") 2>/dev/null \
-           | grep -E '^[<>]' | head -20)"
-  rm -f "$a" "$b"
-  printf '%s\n' "${delta:-  (the two listings differ; diff is unavailable to say where)}" \
-    | sed 's/^/    /' >&2
-  echo "  The record would name a commit whose bytes are not the ones installed." >&2
-  echo "  The usual cause is the checkout being edited while install.sh copied" >&2
-  echo "  it — including an edit that was undone again, which the guards above" >&2
-  echo "  cannot see and this can. Leave the checkout alone for the length of" >&2
-  echo "  the run, and re-run:" >&2
-  echo "    bash drill/drill.sh --yes" >&2
+# THE BYTES THAT LANDED (round 4, #225). Everything above watches the SOURCE, and two
+# equal endpoints do not make a constant interval: a change made and undone while the
+# package was built is in the package, and invisible to both guards. So what was built
+# is attested. The same tree gives the same package, byte for byte, so it is built once
+# more and compared; and dpkg says whether what is installed is that package (#332).
+payload_attest() {   # <checkout> <deb that was installed> — 0 when what landed IS the checkout
+  local again delta
+  again="$(mktemp -d)"
+  bash "$1/dist/build-deb.sh" "$again" "local:$1" >/dev/null || { rm -rf "$again"; return 1; }
+  if ! cmp -s "$2" "$again/${2##*/}"; then
+    echo "drill: FATAL — the package that was installed is not the one this checkout gives." >&2
+    echo "  The usual cause is an edit while it was built, also one that was undone again." >&2
+    echo "  Leave the checkout alone for the length of the run, and re-run:" >&2
+    echo "    bash drill/drill.sh --yes" >&2
+    rm -rf "$again"; return 1
+  fi
+  rm -rf "$again"
+  delta="$(sudo dpkg --verify box 2>&1)" && [ -z "$delta" ] && return 0
+  echo "drill: FATAL — the installed files are not those of box's package:" >&2
+  printf '%s\n' "${delta:-  (dpkg knows no package box)}" | sed 's/^/    /' >&2
   return 1
 }
 # <<< drill preflight
 
-resolve_install_paths "$(id -u)"
 preflight_uid "$(id -u)" || exit 2
 preflight_tree "$CHECKOUT" "$ALLOW_DIRTY" || exit 2
 # After the refusal and before the install: a tree that got past the line above
@@ -1329,7 +1226,7 @@ This will, ON THIS HOST ($(hostname)):
   · install Incus and a systemd unit
   · create a network (boxnet) and a profile
   · rewrite firewall rules (nft or UFW, and Docker's DOCKER-USER chain)
-  · delete the box installation at $BOX_SHARE, every version of it, and $BOX_BINDIR/box
+  · install this checkout's box in the place of the one that is here
   · create and destroy instances named: ${DRILL_NAMES// /, }, cbpar-*
 Only do this on a machine you can format.
 EOF
@@ -1379,17 +1276,6 @@ EOF
       exit 1
     fi
   fi
-  others="$(find "$BOX_SHARE/" -mindepth 1 -maxdepth 1 ! -name versions ! -name current ! -name host-setup-incomplete -printf '%f ' 2>/dev/null)" || true
-  if [ -n "$others" ]; then
-    echo "drill: $BOX_SHARE is deleted by the drill, and holds what is not box's: $others" >&2
-    echo "  Nothing was changed. Move that away, or set BOX_HOME to another directory." >&2
-    exit 1
-  fi
-  if [ -e "$BOX_BINDIR/box" ] && { [ ! -L "$BOX_BINDIR/box" ] || [[ "$(readlink -m "$BOX_BINDIR/box")" != "$(readlink -m "$BOX_SHARE")"/* ]]; }; then
-    echo "drill: $BOX_BINDIR/box is no link into $BOX_SHARE, so it may be another program. Nothing was changed." >&2
-    echo "  Move it away, or set BOX_BIN to another directory. If it is box's link from another BOX_HOME, remove it." >&2
-    exit 1
-  fi
   # <<< drill claims
 
   # Pre-setup observations must be READ BEFORE install.sh, because install.sh
@@ -1414,21 +1300,10 @@ EOF
     export BOX_SKIP_SETUP_HOST=1
   fi
 
-  # The first of the two window guards runs HERE, above the rm -rf, and not
-  # beside the install below it. It is the whole of the operator's think-time —
-  # the consent prompt and the sudo check — and its comment claims it refuses with
-  # the host still untouched; below the rm -rf that sentence was false, because
-  # a refusal would already have destroyed the operator's previous install
-  # (round 4, #225). Nothing between here and the install reads the checkout, so
-  # the guard is as good here and the claim becomes true.
+  # The first of the two window guards runs HERE, while the host is still
+  # untouched. It covers the operator's think-time: the consent prompt and the
+  # sudo check.
   tree_ident_verify "$CHECKOUT" "between its measurement and the install" || exit 1
-
-  # The installer converges when a version is already installed (0.7.0's
-  # versioned layout: re-running the same version is a no-op, and an upgrade
-  # lands side-by-side without flipping under boxes). The drill re-proves a
-  # tree from SCRATCH every run — a fresh host, not a converged one — so it
-  # removes the whole install root and symlink first.
-  rm -rf "$BOX_SHARE" "$BOX_BINDIR/box"
 
   # The installer prompts (install? set up host?) and reads /dev/tty. The drill
   # runs unattended with no tty, so it answers yes to everything via BOX_YES.
@@ -1440,73 +1315,36 @@ EOF
   # served, so the harness came from the checkout and the subject came from
   # somewhere else — usually main, because that was the default nothing on the
   # documented command line overrode. Now the checkout supplies both: its own
-  # install.sh, run against its own tree through BOX_INSTALL_SOURCE, which is
-  # the mechanism install.sh already carries for exactly this (install.sh:23)
-  # and the one CI installs through. Phase I is untouched in substance —
+  # install.sh, and through BOX_INSTALL_SOURCE its own package, which is what
+  # CI installs through. Phase I is untouched in substance —
   # install.sh still runs the host setup itself, which is the whole of what
   # #64's contract asserts.
   #
-  # The two guards around it close the window between the latch and the copy
-  # (round 3, #225). The first one ran above the rm -rf, where the host is still
-  # untouched, so a tree that moved during the operator's think-time is never
-  # installed at all.
-  BOX_INSTALL_SOURCE="$CHECKOUT" bash "$CHECKOUT/install.sh" || {
+  # The two guards around it close the window between the latch and the build
+  # (round 3, #225).
+  built="$(mktemp -d)"; chmod 755 "$built"
+  deb="$(bash "$CHECKOUT/dist/build-deb.sh" "$built" "local:$CHECKOUT")" || exit 1
+  BOX_INSTALL_SOURCE="$deb" bash "$CHECKOUT/install.sh" || {
     rc=$?
     if [ "$rc" -eq 3 ]; then echo "drill: box is installed, but host setup did not finish (its error is above)"
     else echo "install failed"; fi
     exit 1
   }
-  # ...and the second is the copy itself, the only half of the window no earlier
-  # check can reach: install.sh reads the tree while this line's subject is free
-  # to be edited, and the bytes that landed are then neither answer. There is a
-  # wasted install behind this refusal, which is the price of catching it at all
-  # — and a wasted install is cheaper than a record nobody can trust.
-  tree_ident_verify "$CHECKOUT" "while install.sh was copying it" || exit 1
-  export PATH="$BOX_BINDIR:$PATH"
+  # ...and the second covers the build itself, which no earlier check can.
+  tree_ident_verify "$CHECKOUT" "while its package was built" || exit 1
 
   # ASSERT WHAT LANDED — never trust that the install obeyed us.
-  # The original assertion compared INSTALLED_FROM against the repo@ref pair the
-  # drill had been asked for, and it was written for two incidents where that
-  # pair was not what arrived: a lagged CDN tarball, and a stale drill.sh passing
-  # retired CLAUDEBOX_* vars to an install.sh reading BOX_* — main was installed
-  # and the run drilled the wrong tree while reporting success. There is no ref
-  # to mismatch any more, so that purpose is gone; what survives is the half that
-  # keeps earning its place, THE INSTALL LANDED WHERE WE THINK IT DID, and it now
-  # has a second reason to exist: the destination is chosen by uid, so this read
-  # is the only thing standing between a mis-resolved path and forty minutes of
-  # drilling a tree nobody chose. It reads the path the install actually used
-  # (D6, #225), and it diagnoses nothing it has not measured.
+  # INSTALLED_FROM is in the package, and says what it was built from.
   want="local:$CHECKOUT"
-  got="$(cat "$BOX_SHARE/current/INSTALLED_FROM" 2>/dev/null || echo '<unknown>')"
+  got="$(cat "$BOX_SHARE/INSTALLED_FROM" 2>/dev/null || echo '<unknown>')"
   if [ "$got" != "$want" ]; then
-    echo "drill: FATAL — installed from '$want', but $BOX_SHARE/current says '$got'." >&2
-    echo "  The install root is resolved by uid, the way install.sh resolves it:" >&2
-    echo "    uid $(id -u) → $BOX_SHARE (BOX_HOME/BOX_BIN override both)" >&2
-    echo "  Either the install went somewhere else, or a previous install is" >&2
-    echo "  still in the way. Inspect it, remove it, and re-run:" >&2
-    echo "    ls -l $BOX_SHARE/current" >&2
+    echo "drill: FATAL — installed from '$want', but $BOX_SHARE says '$got'." >&2
     exit 1
   fi
-  # ...and that what landed is byte-for-byte the checkout's, which is the
-  # criterion the flags could never satisfy: INSTALLED_FROM records the source
-  # that was NAMED, and comparing the delivered CLI against the one in the tree
-  # is the drill asserting the tree it drilled rather than reading its own log.
-  if ! cmp -s "$CHECKOUT/bin/box" "$BOX_SHARE/current/bin/box"; then
-    echo "drill: FATAL — the installed bin/box is not this checkout's." >&2
-    echo "    checkout:  $CHECKOUT/bin/box" >&2
-    echo "    installed: $BOX_SHARE/current/bin/box" >&2
-    echo "  The install reported success, so something rewrote or replaced the" >&2
-    echo "  tree afterwards. Nothing below this line would be drilling your code." >&2
-    exit 1
-  fi
-  # ...and then the same question about the WHOLE payload, which is the one the
-  # record answers (round 4, #225). The two lines above ask whether the install
-  # obeyed the source and whether the CLI is the checkout's; neither can see a
-  # file that was moved during the copy and moved back, or any other divergence
-  # outside bin/box. This compares every file that was copied, by content, and
-  # it is the last thing between a mixed tree and forty minutes of drilling it.
-  payload_attest "$CHECKOUT" "$BOX_SHARE/current" || exit 1
-  inf "installed tree confirms: $got, and every copied file matches the checkout byte for byte"
+  # ...and the same question about every byte (round 4, #225).
+  payload_attest "$CHECKOUT" "$deb" || exit 1
+  rm -rf "$built"
+  inf "installed tree confirms: $got, and every file matches the checkout byte for byte"
 
   # The run ID is resolved HERE and not at the end, because its whole purpose is
   # to be handed to whoever drills rig and cast — and they need it while their
@@ -1563,7 +1401,6 @@ EOF
   reexec_in_group
 fi
 
-export PATH="$BOX_BINDIR:$PATH"
 
 # The dirty-tree note is raised HERE and not beside the refusal that let the run
 # through, because `findings` does not cross the sg re-exec: the array belongs to
@@ -1610,7 +1447,7 @@ if [ "${DRILL_OWNS_SETUP:-0}" != 1 ]; then
     echo "  install.sh is supposed to run the host setup itself (#64), and setup-host" >&2
     echo "  is supposed to converge in one run (#63). One of those did not happen." >&2
     echo "  reproduce with the output visible:" >&2
-    echo "    $BOX_SHARE/current/host/setup-host.sh" >&2
+    echo "    $BOX_SHARE/host/setup-host.sh" >&2
     echo "  or hand setup back to the drill:  DRILL_OWNS_SETUP=1 $SELF" >&2
     exit 1
   fi
@@ -1661,7 +1498,7 @@ left="$(incus list --format csv --columns n 2>/dev/null | tr '\n' ' ')"
 # proves is idempotency: a second run over a cleaned host is a no-op that
 # restores the stack rather than a fresh build.
 inf "running setup-host.sh (post-clean convergence: restores dns.mode and any reverted mutations)…"
-if ! timeout --foreground -k 10 300 "$BOX_SHARE/current/host/setup-host.sh"; then
+if ! timeout --foreground -k 10 300 box setup-host; then
   echo "drill: setup-host.sh failed or timed out (>5 min)." >&2
   echo "  it should take seconds on a host that already has incus. usual causes:" >&2
   echo "    · instances still attached to boxnet while it is reconfigured" >&2
@@ -1780,7 +1617,7 @@ phase B "B. The box surface"
 # ===========================================================================
 # Compare against the installed tree's VERSION file, not a hardcoded number —
 # a pinned literal here would fail the drill on every release.
-expected="$(cat "$BOX_SHARE/current/VERSION" 2>/dev/null || echo '?')"
+expected="$(cat "$BOX_SHARE/VERSION" 2>/dev/null || echo '?')"
 v="$(box --version 2>&1)"
 case "$v" in *"$expected"*) ok "box --version → $v" ;; *) no "version mismatch: CLI says '$v', VERSION file says '$expected'" ;; esac
 
@@ -1799,26 +1636,26 @@ fi
 # The one rule that keeps the seed honest: no key can name a network. Plant a
 # bad key in the INSTALLED seed (the drill owns this host), expect the parser to
 # reject it BY NAME, restore the file.
-seedenv="$BOX_SHARE/current/seed/box.env"
+seedenv="$BOX_SHARE/seed/box.env"
 # What the drill plants on the host comes back out on ANY exit — an aborted
 # run must not leave a seed that kills every 'box new', or an open gateway port.
 drill_restore() {
   no_interrupt
-  [ ! -f /tmp/cbdrill-seed.env ] || { cp /tmp/cbdrill-seed.env "$seedenv" && rm -f /tmp/cbdrill-seed.env; }
+  [ ! -f /tmp/cbdrill-seed.env ] || { sudo cp /tmp/cbdrill-seed.env "$seedenv" && rm -f /tmp/cbdrill-seed.env; }
   if [ -e /etc/box/firewall.d/cbdrill.conf ]; then
     sudo rm -f /etc/box/firewall.d/cbdrill.conf
-    sudo systemctl restart box-firewall.service >/dev/null 2>&1 || sudo /usr/local/sbin/box-firewall >/dev/null 2>&1
+    sudo systemctl restart box-firewall.service >/dev/null 2>&1 || sudo /usr/sbin/box-firewall >/dev/null 2>&1
   fi
   local bg; bg="$(jobs -p) ${DROPIN_PID:-}"   # ^C does not end what runs beside the drill
   # shellcheck disable=SC2086  # one word a process
   [ -z "${bg// }" ] || kill $bg 2>/dev/null || true
 }
 trap drill_restore EXIT
-cp "$seedenv" /tmp/cbdrill-seed.env && printf 'BOX_NETWORK="lan"\n' >>"$seedenv"
+cp "$seedenv" /tmp/cbdrill-seed.env && printf 'BOX_NETWORK="lan"\n' | sudo tee -a "$seedenv" >/dev/null
 box new --name tpl 2>&1 | grep -q "unknown key 'BOX_NETWORK'" \
   && ok "the seed cannot name a network — BOX_NETWORK rejected by name" \
   || no "a box.env key outside the allowlist was ACCEPTED — the seed could weaken isolation"
-cp /tmp/cbdrill-seed.env "$seedenv" && rm -f /tmp/cbdrill-seed.env
+sudo cp /tmp/cbdrill-seed.env "$seedenv" && rm -f /tmp/cbdrill-seed.env
 
 # Inline resource flags: honored on a mint, and — since #171 — on a clone too.
 # The mint proof rides the blank box below, and because this drill exports
@@ -2084,7 +1921,7 @@ box restart archive >/dev/null 2>&1 && box exec archive -- true </dev/null >/dev
 # from boxnet on the GATEWAY only, every other gateway port stays dropped.
 GWD="$(boxnet_gw)"; DP=9917
 printf 'tcp %s\n' "$DP" | sudo tee /etc/box/firewall.d/cbdrill.conf >/dev/null
-sudo systemctl restart box-firewall.service >/dev/null 2>&1 || sudo /usr/local/sbin/box-firewall >/dev/null 2>&1
+sudo systemctl restart box-firewall.service >/dev/null 2>&1 || sudo /usr/sbin/box-firewall >/dev/null 2>&1
 dsrv="$(mktemp -d)"; echo drill-dropin >"$dsrv/index.html"
 ( cd "$dsrv" && setsid python3 -m http.server "$DP" --bind "$GWD" >/dev/null 2>&1 & echo $! >"$dsrv/pid" )
 DROPIN_PID="$(cat "$dsrv/pid" 2>/dev/null || true)"
@@ -2101,7 +1938,7 @@ else no "the drop-in port $DP on $GWD was not reachable from the box: the box sa
   || no "gateway port $((DP + 1)) answered — the drop-in widened more than its port"
 kill "$DROPIN_PID" 2>/dev/null; DROPIN_PID=""; rm -rf "$dsrv"
 sudo rm -f /etc/box/firewall.d/cbdrill.conf
-sudo systemctl restart box-firewall.service >/dev/null 2>&1 || sudo /usr/local/sbin/box-firewall >/dev/null 2>&1
+sudo systemctl restart box-firewall.service >/dev/null 2>&1 || sudo /usr/sbin/box-firewall >/dev/null 2>&1
 
 # box cp (#278) on a real daemon: what the shims could not confirm — the push
 # lands with the right owner, a pull returns the same bytes, and --user owns
@@ -2493,7 +2330,7 @@ fi
 # the block self-contained: it may assume the verdict helpers, the ledger and
 # the record block above it — all three are extracted alongside it — plus the
 # four settings the record needs from around it: RECORD and KEEP off the command
-# line, CHECKOUT off the script's own path and BOX_SHARE off the uid (#225).
+# line, CHECKOUT off the script's own path (#225).
 phase - "Summary"
 # Everything the floor grades on is read BEFORE the floor's own verdict, which
 # would otherwise count itself: the shortfall FAIL lands under phase '-' and so
@@ -2551,6 +2388,6 @@ inf "this host still has Incus, boxnet, the profile and the firewall rules"
 # D phase)" — residue from a rehearsal that no longer runs. dns.mode=none is the
 # shipped stack's, not the drill's, and the NIC filtering was vetoed (#154).
 inf "— the shipped stack, as setup-host.sh leaves it; the drill adds nothing of its own."
-inf "to undo:  box uninstall --purge-host   (or $BOX_SHARE/current/host/teardown-host.sh)"
+inf "to undo:  box uninstall --everything"
 [ "$fail" -eq 0 ]
 # <<< ledger summary
