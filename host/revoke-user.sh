@@ -129,6 +129,18 @@ if [ "$purge_pool" -eq 1 ]; then
   fi
 fi
 if [ "$purge" -eq 1 ]; then
+  # An extra disk outlives its box, so it is easily forgotten (#340).
+  if has_project; then
+    # shellcheck source=SCRIPTDIR/disk.sh
+    . "$(dirname "$0")/disk.sh"
+    if disk_load ""; then
+      disk_facts="$(disk_sums "")"
+      while IFS=$'\t' read -r p_ name size; do
+        [ "$size" != - ] || size=0
+        [ -z "$name" ] || echo "this deletes the disk $name too: $(disk_human "$size"), on pool $p_"
+      done < <(awk -F'\t' -v g="$project" '$1 == "disk" && $3 == g && $9 != "root" { print $2 "\t" $8 "\t" $11 }' <<<"$disk_facts")
+    fi
+  fi
   # Destructive and irreversible: a TTY to ask on, or --yes, or refuse —
   # the same non-interactive contract as install.sh.
   if [ -z "$yes" ]; then
@@ -272,10 +284,10 @@ if has_project; then
     incus --project "$project" image delete "$fp" || stopped "image $fp was not deleted"
   done <<<"$list"
 
-  # A service's project holds what its tool made: profiles beyond box's own and
-  # custom volumes, each of which blocks the project delete (#285). All of them
-  # go — every profile but 'default' (which a project always has), and every
-  # custom volume on every pool the project used.
+  # A service's project holds what its tool made: profiles beyond box's own (#285).
+  # And any project can hold custom volumes: 'box disk give' makes them (#340). Each
+  # blocks the project delete. All of them go — every profile but 'default' (which a
+  # project always has), and every custom volume on every pool the project used.
   if [ "$service" -eq 1 ]; then
     list="$(incus --project "$project" profile list --format csv --columns n)" || stopped "Incus did not list the profiles of $project"
     while IFS=, read -r prof _; do
@@ -283,19 +295,19 @@ if has_project; then
       echo "purge: deleting profile $prof"
       incus --project "$project" profile delete "$prof" || stopped "profile $prof was not deleted"
     done <<<"$list"
-    # Pool by pool: a pool-less 'storage volume list' is not in every 6.0.x
-    # client, and a listing that errors into /dev/null deletes nothing — the
-    # rehearsal's purge then died on "Only empty projects can be removed".
-    pools="$(incus storage list --format csv -c n)" || stopped "Incus did not list its pools"
-    for vpool in $pools; do
-      list="$(incus --project "$project" storage volume list "$vpool" --format csv --columns tn)" || stopped "Incus did not list the volumes on $vpool"
-      while IFS=, read -r vtype vname _; do
-        [ "$vtype" = custom ] || continue
-        echo "purge: deleting custom volume $vpool/$vname"
-        incus --project "$project" storage volume delete "$vpool" "$vname" || stopped "volume $vpool/$vname was not deleted"
-      done <<<"$list"
-    done
   fi
+  # Pool by pool: a pool-less 'storage volume list' is not in every 6.0.x
+  # client, and a listing that errors into /dev/null deletes nothing — the
+  # rehearsal's purge then died on "Only empty projects can be removed".
+  pools="$(incus storage list --format csv -c n)" || stopped "Incus did not list its pools"
+  for vpool in $pools; do
+    list="$(incus --project "$project" storage volume list "$vpool" --format csv --columns tn)" || stopped "Incus did not list the volumes on $vpool"
+    while IFS=, read -r vtype vname _; do
+      [ "$vtype" = custom ] || continue
+      echo "purge: deleting custom volume $vpool/$vname"
+      incus --project "$project" storage volume delete "$vpool" "$vname" || stopped "volume $vpool/$vname was not deleted"
+    done <<<"$list"
+  done
 
   incus --project "$project" profile delete box-profile >/dev/null 2>&1 || true
   incus project delete "$project" \

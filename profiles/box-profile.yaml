@@ -25,3 +25,6 @@ devices:
     type: disk
     pool: default
     path: /
+    # For what is made with plain Incus: box gives every box a size of its own. A disk
+    # without one cannot be counted, and Incus would refuse it (#340).
+    size: 20GiB

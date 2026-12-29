@@ -29,7 +29,7 @@ up() {
   mkdir -p "$dir"; cd "$dir"
   curl -fsSL --retry 3 -O "$url/$img" -O "$url/SHA512SUMS"
   grep " $img\$" SHA512SUMS | sha512sum -c -
-  qemu-img resize "$img" 40G
+  qemu-img resize "$img" 120G   # not used before something writes: the pool is reserved in it (#340)
   ssh-keygen -q -t ed25519 -N '' -f key
   printf '%s\n' '#cloud-config' 'users:' '  - name: ci' '    shell: /bin/bash' \
     '    sudo: ALL=(ALL) NOPASSWD:ALL' "    ssh_authorized_keys: ['$(cat key.pub)']" > user-data

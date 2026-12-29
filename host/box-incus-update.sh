@@ -118,9 +118,24 @@ record() {
 # a running install is finished first; the service lets it.
 stop() { stopping=1; [ -n "$installing" ] || { how="stopped before an install"; exit 143; }; }
 
+# Not of Incus, but root's nightly work too: a pool where btrfs has lost count of who
+# uses what holds no container to its size until it is counted anew (#340). First what
+# is deleted has to be gone, or it loses count again.
+recount() {
+  local d l p
+  for d in "${BOX_BTRFS_SYS:-/sys/fs/btrfs}"/*/qgroups/inconsistent; do
+    l="$(cat "${d%/qgroups/inconsistent}/label" 2>/dev/null)" || continue
+    p="${BOX_POOLS:-/var/lib/incus/storage-pools}/$l"
+    if [ -z "$l" ] || [ ! -d "$p" ] || [ "$(cat "$d")" = 0 ]; then continue; fi
+    echo "counting anew who uses what on $p"
+    { timeout 600 btrfs subvolume sync "$p" && btrfs quota rescan -w "$p"; } || echo "box updates: that failed, see above" >&2
+  done
+}
+
 now() {
   local plan open try source=0
   trap record EXIT; trap stop TERM
+  recount
   # A source that cannot be read is a failure, but the install goes on: it may be
   # somebody else's (#317).
   apt -o APT::Update::Error-Mode=any update || source=$?

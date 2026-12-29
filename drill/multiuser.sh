@@ -50,6 +50,7 @@
 set -u
 
 YES=0; KEEP=0; MODE=()
+DISK=(--disk 5GiB); SHARE=(--disk 20GiB)   # a box, and a grant: both count in full (#340)
 for a in "$@"; do
   case "$a" in
     --yes) YES=1 ;;
@@ -252,8 +253,8 @@ as_u "$U1" incus list >/dev/null 2>&1 \
   && no "(a) $U1 reached the daemon BEFORE any grant — the socket is not confining" \
   || ok "(a) before the grant, $U1 cannot reach the daemon at all"
 
-box grant "$U1" >/dev/null 2>&1 && ok "box grant $U1 exits 0" || no "box grant $U1 failed"
-box grant "$U2" >/dev/null 2>&1 && ok "box grant $U2 exits 0" || no "box grant $U2 failed"
+box grant "$U1" "${SHARE[@]}" >/dev/null 2>&1 && ok "box grant $U1 exits 0" || no "box grant $U1 failed"
+box grant "$U2" "${SHARE[@]}" >/dev/null 2>&1 && ok "box grant $U2 exits 0" || no "box grant $U2 failed"
 box grant "$U1" >/dev/null 2>&1 && ok "box grant is idempotent (re-run exits 0)" || no "box grant re-run failed"
 
 uid1="$(id -u "$U1")"; uid2="$(id -u "$U2")"
@@ -300,7 +301,7 @@ mintlog="$(mktemp)"
 # 1GiB / 2 cpus: a blank Debian needs no more, and the rehearsal runs TWO
 # boxes at once — on a small (or nested) rehearsal host, 2GiB apiece is the
 # difference between measuring isolation and measuring swap.
-if as_u "$U1" box new --name mine --cpu 2 --memory 1GiB "${MODE[@]}" >"$mintlog" 2>&1; then
+if as_u "$U1" box new --name mine --cpu 2 --memory 1GiB "${MODE[@]}" "${DISK[@]}" >"$mintlog" 2>&1; then
   ok "(b) box new mine — minted"
 else
   no "(b) box new failed for $U1 (rc≠0) — its last words:"
@@ -392,7 +393,7 @@ as_u "$U1" box new --name c1 --from mine/s1 >/dev/null 2>&1 && ok "(b) box new -
 aud "b. full lifecycle exercised as $U1 through the real CLI"
 
 phase "d. same name, two users — projects mean no collision"
-as_u "$U2" box new --name mine --cpu 2 --memory 1GiB "${MODE[@]}" >/dev/null 2>&1 \
+as_u "$U2" box new --name mine --cpu 2 --memory 1GiB "${MODE[@]}" "${DISK[@]}" >/dev/null 2>&1 \
   && ok "(d) $U2 minted their own 'mine' beside $U1's" \
   || no "(d) $U2 could not mint 'mine' — names collide across users"
 
@@ -456,7 +457,7 @@ as_u "$U2" box new --name all >/dev/null 2>&1 \
 # deleted. It is the ABSENCE of an action, not a scoped one, and the claim this
 # criterion makes is that the action was scoped. So mint one in 'default' and
 # require it to be the box that stopped.
-if box new --name "$ADMINBOX" --cpu 2 --memory 1GiB "${MODE[@]}" >/dev/null 2>&1; then
+if box new --name "$ADMINBOX" --cpu 2 --memory 1GiB "${MODE[@]}" "${DISK[@]}" >/dev/null 2>&1; then
   ok "(p) the admin owns a box in 'default' — the admin direction has something to act ON"
 else
   no "(p) the admin's own box could not be minted — the admin direction would measure nothing"
@@ -731,7 +732,7 @@ useradd -m -s /bin/bash "$U3" 2>/dev/null
 badroot="$(mktemp -d)"
 cp -r "$BOXROOT/." "$badroot/"
 echo 'devices: {' > "$badroot/profiles/box-profile.yaml"   # yaml that cannot load
-out="$(bash "$badroot/host/grant-user.sh" "$U3" 2>&1)"; rc=$?
+out="$(bash "$badroot/host/grant-user.sh" "$U3" "${SHARE[@]}" 2>&1)"; rc=$?
 rm -rf "$badroot"
 if [ "$rc" -ne 0 ] && ! id -nG "$U3" | tr ' ' '\n' | grep -qx incus; then
   ok "(n) fresh-user grant failed at the last mutation → backed out, group absence verified (rc=$rc)"
@@ -742,7 +743,7 @@ fi
 printf '%s' "$out" | grep -q "verified against the group database" \
   && ok "(n) the backout message claims only what it verified" \
   || no "(n) the backout message is not the verified one"
-box grant "$U3" >/dev/null 2>&1 \
+box grant "$U3" "${SHARE[@]}" >/dev/null 2>&1 \
   && ok "(n) a clean re-run converges the partial state left by the failure" \
   || no "(n) re-run after injected failure did NOT converge"
 
@@ -763,7 +764,7 @@ as_u "$U4" incus project list >/dev/null 2>&1   # materialize their project
 stage="$(as_u "$U4" incus launch images:debian/13 blocker 2>&1)"; stagerc=$?
 [ "$stagerc" -eq 0 ] && { stage="$(as_u "$U4" incus config device override blocker eth0 2>&1)"; stagerc=$?; }
 if [ "$stagerc" -eq 0 ]; then
-  out="$(box grant "$U4" 2>&1)"; rc=$?
+  out="$(box grant "$U4" --disk 11GiB 2>&1)"; rc=$?
   if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "still holding socket access"; then
     ok "(n) blocked narrowing fails LOUDLY, naming the retained access (rc=$rc)"
   else
@@ -774,7 +775,7 @@ if [ "$stagerc" -eq 0 ]; then
     && ok "(n) the pre-existing membership was NOT stripped by the failed re-grant" \
     || no "(n) the failed grant stripped a membership it did not add"
   as_u "$U4" incus delete -f blocker >/dev/null 2>&1
-  box grant "$U4" >/dev/null 2>&1 \
+  box grant "$U4" --disk 11GiB >/dev/null 2>&1 \
     && ok "(n) unblocked re-run converges" \
     || no "(n) re-run after unblocking failed"
 else
@@ -804,7 +805,7 @@ id -nG "$U5" | tr ' ' '\n' | grep -qx incus \
   && no "(o) $U5 is already in 'incus' — the admin-ONLY precondition is not staged, so this phase proves nothing" \
   || ok "(o) $U5 staged in 'incus-admin' only (the precondition the blocker needed)"
 
-out="$(box grant "$U5" 2>&1)"; rc=$?
+out="$(box grant "$U5" --disk 5GiB 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ]; then
   ok "(o) box grant converges an incus-admin-only member (rc=0)"
 else
@@ -853,7 +854,7 @@ uids="$(id -u "$US")"; ps_="user-$uids"
 [ ! -d "$(getent passwd "$US" | cut -d: -f6)" ] \
   && ok "(q) $US has no home directory (the precondition this phase is for)" \
   || note "(q) $US has a home after all — the no-home path is not exercised"
-out="$(box grant --service "$US" 2>&1)"; rc=$?
+out="$(box grant --service "$US" --disk 10GiB 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ]; then
   ok "(q) box grant --service converges a homeless --system user (rc=0)"
 else
@@ -896,7 +897,7 @@ fi
 rmdir "$svchome" 2>/dev/null
 # Minting through box itself, as the service: the same 'box new' a person
 # runs, honoring this drill's container mode.
-if as_svc box new --name drill-svc "${MODE[@]}" >/dev/null 2>&1; then
+if as_svc box new --name drill-svc "${MODE[@]}" "${DISK[@]}" >/dev/null 2>&1; then
   ok "(q) the service mints a box on boxnet through its grant (box new)"
   as_svc box rm drill-svc --force >/dev/null 2>&1
 else
@@ -1033,7 +1034,7 @@ else
   else
     no "(t) a group member could not 'box --as $US list':"; printf '%s\n' "$out" | tail -5 | sed 's/^/        /'
   fi
-  if out="$(runuser -u boxdrillm -- box --as "$US" new --name drill-shared "${MODE[@]}" --cpu 1 --memory 1GiB --disk 2GiB 2>&1)"; then
+  if out="$(runuser -u boxdrillm -- box --as "$US" new --name drill-shared "${MODE[@]}" --cpu 1 --memory 1GiB --disk 1GiB 2>&1)"; then
     incus --project "$ps_" list --format csv -c n 2>/dev/null | grep -qx drill-shared \
       && ok "(t) a member's box lands in the tenant's project $ps_" \
       || no "(t) the member's box is not in $ps_"

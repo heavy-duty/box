@@ -1,0 +1,323 @@
+# shellcheck shell=bash
+# Sourced by bin/box, setup-host.sh, grant-user.sh, revoke-user.sh and doctor.sh (#340).
+#
+# The one place that computes disk space, for 'box disk', every refusal and 'box
+# doctor'. In each pool:
+#
+#   shared   used - what each disk has to itself: snapshots, images, metadata, and
+#            what a disk still has in common with one of them. No box can write there,
+#            and it does not grow while boxes write.
+#   promised the maximum of every disk + shared + what grants may still take
+#   can      total - reserve - promised, and never more than is really free
+#
+# So a snapshot counts with all that it refers to, and data that two of them refer
+# to counts once. It needs no root: Incus gives what a disk has to itself. Where it
+# gives no figure that counts as 0, which makes 'shared' larger: the safe side.
+
+INCUS_DISKS="${BOX_INCUS_DISKS:-/var/lib/incus/disks}"   # where Incus has its loop files
+BTRFS_SYS="${BOX_BTRFS_SYS:-/sys/fs/btrfs}"
+DISK_LOCK="${BOX_DISK_LOCK:-/etc/box/disk.lock}"
+GiB=1073741824
+disk_remote=""   # 'lab:'
+disk_raw=""; disk_facts=""   # what Incus says, and the sums of it
+disk_project=default
+disk_admin=1     # 0: a granted user, who sees one project. disk_load finds out
+
+size_bytes() {   # what Incus takes for a size: 60GiB, 60GB, 60000
+  local n="${1%%[!0-9]*}" u; u="${1#"$n"}"
+  [ -n "$n" ] && [ "${#n}" -le 15 ] || return 1
+  case "$u" in
+    ""|B) echo "$((10#$n))" ;; kB|KB) echo $((10#$n * 1000)) ;; MB) echo $((10#$n * 1000 ** 2)) ;;
+    GB) echo $((10#$n * 1000 ** 3)) ;; TB) echo $((10#$n * 1000 ** 4)) ;; KiB) echo $((10#$n * 1024)) ;;
+    MiB) echo $((10#$n * 1024 ** 2)) ;; GiB) echo $((10#$n * 1024 ** 3)) ;; TiB) echo $((10#$n * 1024 ** 4)) ;;
+    *) return 1 ;;
+  esac
+}
+disk_human() { awk -v n="$1" 'BEGIN { printf "%.1f GiB\n", n / 1073741824 }'; }
+
+# --- reading ------------------------------------------------------------------
+
+disk_get() {   # disk_get <API path> <tag>: "<tag> <path/of/keys> <value>", tabs between
+  local json
+  json="$(timeout --foreground -k 5 60 incus query "$disk_remote$1" </dev/null)" || return 1
+  # 'incus query' prints one key or element a line, one tab a level, strings escaped.
+  LC_ALL=C awk -v tag="$2" '{
+    match($0, /^\t*/); d = RLENGTH; s = substr($0, d + 1); sub(/,$/, "", s)
+    if (d == 0 || s ~ /^[]}]/) next
+    if (match(s, /^"([^"\\]|\\.)*": /)) { k = substr(s, 2, RLENGTH - 4); v = substr(s, RLENGTH + 1) } else { k = ++n[d]; v = s }
+    at[d] = k
+    if (v == "{" || v == "[") { n[d + 1] = 0; next }
+    gsub(/^"|"$/, "", v); p = at[1]; for (i = 2; i <= d; i++) p = p "/" at[i]
+    print tag "\t" p "\t" v }' <<<"$json"
+}
+
+# The pools of this host where btrfs has lost count, which Incus does not pass on: it
+# shows 0 then. Seen after a restore of a box with three snapshots (kernel 6.12). From
+# then on btrfs holds no container to its size. The nightly service counts anew.
+disk_uncounted() {
+  local d
+  [ -z "$disk_remote" ] || return 0
+  for d in "$BTRFS_SYS"/*/qgroups/inconsistent; do
+    [ ! -r "$d" ] || [ "$(cat "$d")" = 0 ] || cat "${d%/qgroups/inconsistent}/label"
+  done
+}
+
+# Everything the sums need, in disk_raw. 'all' reads every snapshot; without it only
+# those in projects with a limit, which the sums need too.
+disk_load() {   # disk_load [all]
+  local pools projects instances p l d want one
+  disk_raw=""
+  pools="$(disk_get "/1.0/storage-pools?recursion=1" pool)" || return 1
+  projects="$(disk_get "/1.0/projects?recursion=1" project)" || return 1
+  instances="$(disk_get "/1.0/instances?recursion=1&all-projects=true" inst)" || return 1
+  disk_raw="$pools"$'\n'"$projects"$'\n'"$instances"
+  disk_admin=0; if grep -qE $'^project\t[0-9]+/name\tdefault$' <<<"$projects"; then disk_admin=1; fi
+  while IFS=$'\t' read -r _ _ p; do
+    [ -n "$p" ] || continue
+    # One pool that does not answer, a disk that is gone say, stops nothing on the others.
+    one="$(disk_get "/1.0/storage-pools/$p/volumes?recursion=2&all-projects=true" "vol:$p" && disk_get "/1.0/storage-pools/$p/resources" "space:$p")" \
+      || { echo "box: pool '$p' does not answer, so it is left out" >&2; continue; }
+    disk_raw+=$'\n'"$one"
+  done < <(awk -F'\t' '$1 == "pool" && $2 ~ /^[0-9]+\/name$/' <<<"$disk_raw")
+  while IFS= read -r l; do
+    [ -z "$l" ] || disk_raw+=$'\n'"wrong"$'\t'"$l"$'\t1'
+  done <<<"$(disk_uncounted)"
+  want="$(awk -F'\t' -v all="${1:-}" '
+    $1 == "project" { split($2, a, "/"); if (a[2] == "name") pn[a[1]] = $3; if ($2 ~ /\/config\/limits\.disk$/) lim[a[1]] = 1 }
+    $1 ~ /^vol:/ { split($2, a, "/"); k = $1 a[1]
+      if (a[2] == "name") n[k] = $3; if (a[2] == "project") p[k] = $3; if (a[2] == "type") t[k] = $3; if (a[2] == "snapshots" && a[4] == "name") s[k] = 1 }
+    END { for (i in lim) if (pn[i] != "default") limited[pn[i]] = 1
+      for (k in s) if (t[k] ~ /^(container|virtual-machine)$/ && (all || p[k] in limited)) print p[k] "\t" n[k] }' <<<"$disk_raw")"
+  while IFS=$'\t' read -r p d; do
+    [ -n "$d" ] || continue
+    one="$(disk_get "/1.0/instances/$d/snapshots?recursion=1&project=$p" "snap:$p/$d")" || continue   # it may be gone by now
+    disk_raw+=$'\n'"$one"
+  done <<<"$want"
+}
+
+# --- the sums -----------------------------------------------------------------
+
+# Tab-separated lines. '?' is unknown, '-' is no limit:
+#   disk  <pool> <project> <box or ''> <VM|CT|''> <state> <is a box> <name> <root|disk|hand> <used> <max> <VM|CT>
+#   snap  <pool> <project> <box> <name> <created> <only its own>
+#   grant <pool> <project> <limit> <what it may still take>
+#   pool  <pool> <driver> <total> <used> <free> <promised or ?> <reserve> <can> <shared> <disks without limit> <1: btrfs has lost count>
+#   left  <pool> <what disk_project may still take; below 0 when it is over>
+#   wall  <pool> <limit for the default project>
+# $1, '<project>/<box>', is about to be cloned, or with $2 a snapshot is made of it:
+# what it has to itself is then shared.
+disk_sums() {
+  LC_ALL=C awk -F'\t' -v OFS='\t' -v me="$disk_project" -v admin="$disk_admin" -v share="${1:-}" -v snapped="${2:-}" '
+    function bytes(v,   n, u) {
+      if (v !~ /^[0-9]+ *[A-Za-z]*$/) return ""
+      n = v; sub(/[^0-9].*/, "", n); u = v; sub(/^[0-9]+ */, "", u)
+      return u in unit ? n * unit[u] : ""
+    }
+    function max(a, b) { return a > b ? a : b }
+    function min(a, b) { return a < b ? a : b }
+    function num(x) { return sprintf("%.0f", x) }
+    BEGIN {
+      unit[""] = unit["B"] = 1; m = 1; k = 1; split("K M G T P", u, " ")
+      for (i = 1; i <= 5; i++) { k *= 1024; m *= 1000; unit[u[i] "iB"] = k; unit[u[i] "B"] = m }
+      unit["kB"] = 1000; G = 1073741824
+    }
+    { split($2, a, "/"); i = a[1]; v = $3 }
+    $1 == "wrong" { wrong[$2] = 1 }
+    $1 == "pool" { if (a[2] == "name") { pool[++np] = v; pi[i] = v }; if (a[2] == "driver") drv[i] = v }
+    $1 == "project" {
+      if (a[2] == "name") { proj[++ng] = v; gi[i] = v }
+      if (a[2] == "config" && a[3] == "limits.disk") lim[i] = bytes(v)
+      if (a[2] == "config" && a[3] == "user.box.pool") own[i] = v
+      if (a[2] == "config" && a[3] ~ /^limits\.disk\.pool\./) { q = a[3]; sub(/^limits\.disk\.pool\./, "", q); plim[i, q] = bytes(v) }
+    }
+    $1 == "inst" {
+      if (a[2] == "name") iname[i] = v; if (a[2] == "project") iproj[i] = v
+      if (a[2] == "status") ist[i] = tolower(v); if (a[2] == "expanded_config" && a[3] == "user.box") ibox[i] = (v == 1)
+      if (a[2] == "expanded_devices") { dev[i, a[3], a[4]] = v; if (!((i, a[3]) in dseen)) { dseen[i, a[3]] = 1; devs[i] = devs[i] "\t" a[3] } }
+    }
+    $1 ~ /^space:/ { if (a[1] == "space") space[substr($1, 7), a[2]] = v }
+    $1 ~ /^vol:/ {
+      p = substr($1, 5); j = p SUBSEP i
+      if (!(j in vseen)) { vseen[j] = 1; vol[++nv] = j; vpool[j] = p }
+      if (a[2] == "name") vname[j] = v; if (a[2] == "project") vproj[j] = v; if (a[2] == "type") vtype[j] = v
+      if (a[2] == "content_type") vct[j] = v
+      if (a[2] == "config" && a[3] == "size") vsize[j] = v; if (a[2] == "config" && a[3] == "user.box.disk") vbox[j] = v
+      if (a[2] == "state" && a[4] == "used") vused[j] = v; if (a[2] == "state" && a[4] == "total") vtotal[j] = v
+      if (a[2] == "snapshots" && a[4] == "name") vsnaps[j]++
+      if (a[2] == "used_by" && v ~ /^\/1\.0\/instances\//) { sub(/^\/1\.0\/instances\//, "", v); sub(/\?.*/, "", v); if (v !~ /\//) vby[j] = vby[j] (vby[j] == "" ? "" : ",") v }
+    }
+    $1 ~ /^snap:/ {
+      b = substr($1, 6)
+      if (a[2] == "created_at") sat[b, i] = v; if (a[2] == "name") { sn[b, i] = v; if (i > sc[b]) sc[b] = i }; if (a[2] == "size") ssize[b, i] = v
+    }
+    END {
+      for (i in iname) {
+        at[iproj[i] "/" iname[i]] = i
+        # Who has a volume: from its devices, as a granted user gets no "used_by".
+        q = split(substr(devs[i], 2), ds, "\t")
+        for (d = 1; d <= q; d++) if (dev[i, ds[d], "type"] == "disk" && dev[i, ds[d], "source"] != "") {
+          k = dev[i, ds[d], "pool"] SUBSEP iproj[i] SUBSEP dev[i, ds[d], "source"]; by[k] = by[k] (by[k] == "" ? "" : ",") iname[i]
+        }
+      }
+      for (i in pi) driver[pi[i]] = drv[i]
+      for (i in gi) { g = gi[i]; if (g != "default" && lim[i] != "") limit[g] = lim[i]; home[g] = own[i]; for (q in driver) if ((i, q) in plim) pl[g, q] = plim[i, q] }
+      for (n = 1; n <= nv; n++) {
+        j = vol[n]; p = vpool[j]; g = vproj[j]
+        if (vtype[j] == "image") continue
+        used = vused[j]; if (used == "" && vtotal[j] > 0) used = 0   # Incus leaves a 0 out
+        if (used == "" || used < 0 || p in wrong) used = "?"
+        if (vtype[j] == "custom") {
+          key = ""; name = vname[j]; box = (p, g, name) in by ? by[p, g, name] : vby[j]; kind = vbox[j] == 1 ? "disk" : "hand"; type = vct[j] == "filesystem" ? "CT" : "VM"
+          i = (g "/" box) in at ? at[g "/" box] : ""; m = bytes(vsize[j])
+        } else {
+          key = g "/" vname[j]; box = vname[j]; name = "root"; kind = "root"; type = vtype[j] == "container" ? "CT" : "VM"
+          i = key in at ? at[key] : ""; m = ""; q = split(substr(devs[i], 2), ds, "\t"); state = ""
+          for (d = 1; d <= q; d++) if (dev[i, ds[d], "type"] == "disk" && dev[i, ds[d], "path"] == "/") { m = bytes(dev[i, ds[d], "size"]); state = dev[i, ds[d], "size.state"] }
+        }
+        if (m == "" && type == "VM" && vtotal[j] > 0) m = vtotal[j]
+        if (kind == "root" && type == "VM" && m != "") m += state == "" ? 524288000 : bytes(state)
+        mine = used == "?" || (driver[p] != "btrfs" && driver[p] != "dir") ? 0 : used   # others count snapshots in
+        if (share != "" && key == share) { mine = 0; if (snapped != "") vsnaps[j]++ }
+        if (m == "") { open[p]++; m = mine; shown = "-" } else shown = num(m)
+        sum[p] += m; sumown[p] += mine; psum[p, g] += m; full[p, g] += (kind == "root" ? vsnaps[j] : 0) * m
+        print "disk", p, g, box, i == "" ? "" : type, i == "" ? "" : ist[i], i == "" ? 0 : ibox[i] + 0, name, kind, used == "?" ? "?" : num(used), shown, type
+        if (kind == "root") for (s = 1; s <= sc[key]; s++) {
+          print "snap", p, g, box, sn[key, s], sat[key, s], (p in wrong || ssize[key, s] == "" || ssize[key, s] < 0) ? "?" : num(ssize[key, s])
+          if (!(p in wrong) && ssize[key, s] > 0) snapown[p, g] += ssize[key, s]
+        }
+      }
+      for (n = 1; n <= np; n++) {
+        p = pool[n]; if (!((p, "total") in space)) continue
+        if (!admin && (me, p) in pl && pl[me, p] == 0) continue   # closed to this user
+        total = space[p, "total"]; used = space[p, "used"]
+        # Images, metadata and what btrfs sets aside for it. A dir pool shares the file
+        # system of the host, and so its reserve.
+        reserve = driver[p] == "dir" ? max(total / 10, 20 * G) : max(total / 20, G)
+        shared = max(0, used - sumown[p]); promised = sum[p] + shared; left[p] = ""
+        for (q = 1; q <= ng; q++) {
+          g = proj[q]; if (!(g in limit)) continue
+          if ((g, p) in pl) L = min(pl[g, p], limit[g]); else if (home[g] == p || (home[g] == "" && p == "default")) L = limit[g]; else continue
+          keep = max(0, L - psum[p, g] - (home[g] == p ? shared : snapown[p, g]))
+          if (admin) { promised += keep; if (L > 0) print "grant", p, g, num(L), num(keep) }
+          # Its own user cannot see what its snapshots hold: at most all that is
+          # shared here, and at most the full size of each.
+          if (g == me) left[p] = L - psum[p, g] - (home[g] == p ? shared : min(shared, full[p, g]))
+        }
+        room = total - reserve - used; can = min(total - reserve - promised, room)
+        if (left[p] == "") left[p] = admin ? can : room; else left[p] = min(left[p], room)
+        if (!admin && me in limit) print "grant", p, me, num(limit[me]), num(max(0, left[p]))
+        print "pool", p, driver[p], num(total), num(used), num(total - used), admin ? num(promised) : "?", num(reserve), num(max(0, admin ? can : left[p])), num(shared), open[p] + 0, (p in wrong) + 0
+        print "left", p, num(left[p])
+        # Not 0: Incus hides such a pool.
+        if (admin) print "wall", p, num(max(1, psum[p, "default"] + max(0, can)))
+      }
+    }' <<<"$disk_raw"
+}
+
+disk_of() { awk -F'\t' -v k="$1" -v p="$2" -v n="$3" '$1 == k && $2 == p { print $n; exit }' <<<"$disk_facts"; }
+
+# --- what is said about it ----------------------------------------------------
+
+# 85% used, and for the host half of its reserve: a pool that setup-host made leaves
+# the host just its reserve, so the first log line would be below that.
+disk_pool_short() {   # disk_pool_short <pool> <total> <used>
+  [ "$2" -gt 0 ] && [ $(($3 * 100)) -ge $(($2 * 85)) ] || return 0
+  echo "pool $1 is getting full: $(disk_human "$3") of $(disk_human "$2") used. When it is full, its VMs pause and its containers cannot write"
+}
+disk_lost_count() {
+  local at="${INCUS_DISKS%/disks}/storage-pools/$1"
+  echo "btrfs has lost count of who uses what on pool $1, and until it counts anew a container can write more than its size, and all that is used counts as shared. That happens at night, or now: sudo btrfs quota enable $at && sudo btrfs quota rescan -w $at"
+}
+host_reserve() { echo $(($1 / 10 > 20 * GiB ? $1 / 10 : 20 * GiB)); }   # host_reserve <size of the file system>
+host_df() { df -B1 --output=size,used,avail,target "${1:-$INCUS_DISKS}" 2>/dev/null | tail -n +2; }
+disk_host_short() {
+  local size avail at
+  read -r size _ avail at < <(host_df) || return 0
+  [ "$avail" -ge $(($(host_reserve "$size") / 2)) ] || echo "the host is getting full: $(disk_human "$avail") free of $(disk_human "$size") on $at. When it is full, the host itself fails"
+}
+
+# What is wrong, from disk_facts: 'bad <text>' or 'note <text>'.
+disk_verdict() {
+  local p total used promised shared open lost
+  while IFS=$'\t' read -r _ p _ total used _ promised _ _ shared open lost; do
+    # What is shared is not known then, and counted too high: no reason for an alarm.
+    [ "$lost" -eq 0 ] || [ "$promised" = "?" ] || promised=$((promised - shared))
+    if [ "$promised" != "?" ] && [ "$promised" -gt "$total" ]; then
+      echo "bad pool $p has $(disk_human "$total"), and $(disk_human "$promised") is promised"
+    fi
+    disk_pool_short "$p" "$total" "$used" | sed 's/^/note /'
+    [ "$open" -eq 0 ] || echo "note pool $p has $open disk(s) without a limit, so more can be used than is promised"
+    [ "$lost" -eq 0 ] || echo "note $(disk_lost_count "$p")"
+  done < <(grep '^pool' <<<"$disk_facts")
+  awk -F'\t' '$1 == "disk" && $9 == "root" && $6 == "error" {
+    print "note " $4 " is in state ERROR: the VM is paused after an error, most often because its pool or its host is full. Make room, then: " ($3 == "default" ? "box incus " $4 " -- resume {}" : "incus resume --project " $3 " " $4) }' <<<"$disk_facts"
+  if [ "$disk_admin" -eq 1 ] && [ -z "$disk_remote" ]; then disk_host_short | sed 's/^/note /'; fi
+}
+
+# --- the wall in Incus --------------------------------------------------------
+
+# Two commands that make something at once, and plain incus, are Incus's to judge: it
+# checks the limits of a project in the transaction that makes the disk. The default
+# project's limits are set to what the sums allow, before anything is made. Not with a
+# value for limits.disk itself, which only has to be there: it counts images.
+disk_wall() {   # with disk_facts; the reason on stderr when Incus does not take it
+  local have want
+  have="$(incus project show "${disk_remote}default" </dev/null)" || return 1
+  want="$(awk -F'\t' '$1 == "wall" { w = w "\n  limits.disk.pool." $2 ": \"" $3 "\"" } $1 == "pool" { t += $4 } END { printf "  limits.disk: \"%.0f\"%s", t, w }' <<<"$disk_facts")"
+  incus project edit "${disk_remote}default" <<<"$(W="$want" awk '/^  limits\.disk[.:]/ { next } { print } /^config:/ { print ENVIRON["W"] }' <<<"$have")"
+}
+
+# Held from the reading of the numbers to the change that rests on them, so that no
+# second box sets the wall from older ones. Only admins of this host can open the file;
+# the limit of a granted user is set by the grant and stays.
+disk_lock() {
+  disk_fd=""
+  [ -z "$disk_remote" ] && [ -r "$DISK_LOCK" ] || return 0
+  exec {disk_fd}<"$DISK_LOCK"
+  flock -n "$disk_fd" || { echo "box: waiting for another box command that makes something" >&2; flock "$disk_fd"; }
+}
+disk_unlock() { [ -z "${disk_fd:-}" ] || { exec {disk_fd}<&-; disk_fd=""; }; }
+
+# --- on the host, as root -----------------------------------------------------
+
+# What a new loop file may take: free, minus the reserve, minus what the files that are
+# not reserved can still grow by.
+host_room() {
+  local size avail grow
+  grow="$({ ${SUDO:-} find "$INCUS_DISKS" -maxdepth 1 -name '*.img' -printf '%s %b\n' 2>/dev/null || true; } | awk '$1 > $2 * 512 { n += $1 - $2 * 512 } END { printf "%.0f", n }')"
+  read -r size _ avail _ < <(host_df "$([ -d "$INCUS_DISKS" ] && echo "$INCUS_DISKS" || echo "${INCUS_DISKS%/disks}")") || return 1
+  echo $((avail - $(host_reserve "$size") - grow))
+}
+
+pool_missing() {   # pool_missing <pool>: the bytes of its file that the host has not given yet; nothing for a pool without a file
+  local src size blocks
+  src="$(incus storage get "$1" source </dev/null 2>/dev/null)" || return 1
+  case "$src" in "$INCUS_DISKS"/*.img) ;; *) return 0 ;; esac
+  read -r size blocks < <(${SUDO:-} stat -L -c '%s %b' "$src") || return 1
+  echo $((size > blocks * 512 ? size - blocks * 512 : 0))
+}
+
+POOL_MOUNT=user_subvol_rm_allowed,nodiscard   # the first is Incus's own default
+# The file in full on the host, and kept (#340): btrfs hands freed blocks back by
+# itself unless it is told 'nodiscard'. df comes first: a fallocate that does not fit
+# leaves the disk full.
+pool_reserve() {   # pool_reserve <pool>
+  local missing room src
+  missing="$(pool_missing "$1")" || { echo "could not read the file of pool '$1'" >&2; return 1; }
+  [ -n "$missing" ] || return 0
+  if [ "$(incus storage get "$1" btrfs.mount_options </dev/null)" != "$POOL_MOUNT" ]; then
+    incus storage set "$1" btrfs.mount_options="$POOL_MOUNT" </dev/null || return 1
+  fi
+  if [ "$missing" -gt 0 ]; then
+    room=$(($(host_room) + missing))   # host_room counts it as growth
+    if [ "$missing" -gt "$room" ]; then
+      echo "the file of pool '$1' needs $(disk_human "$missing") more on the host, which can give $(disk_human $((room > 0 ? room : 0))) and keep its reserve" >&2
+      return 1
+    fi
+    src="$(incus storage get "$1" source </dev/null)"
+    fallocate -l "$(stat -L -c %s "$src")" "$src" || return 1
+  fi
+  # Without it Incus has no figure for what a box uses.
+  btrfs quota enable "${INCUS_DISKS%/disks}/storage-pools/$1" >/dev/null || return 1
+  echo "storage: pool '$1' has its $(disk_human "$(stat -L -c %s "$(incus storage get "$1" source </dev/null)")") on the host for good"
+}

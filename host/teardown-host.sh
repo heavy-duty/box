@@ -105,6 +105,11 @@ if [ -n "$has_incus" ]; then
 
   incus profile delete box-profile 2>/dev/null || true
   incus network delete boxnet 2>/dev/null || true
+  # box's limits for the disks of the default project (#340): without box nobody keeps
+  # them right, and they refuse every disk without a size.
+  have="$(incus project show default 2>/dev/null </dev/null)" || have=""
+  ! grep -q '^  limits\.disk' <<<"$have" || timeout --foreground -k 5 120 incus project edit default <<<"$(grep -v '^  limits\.disk[.:]' <<<"$have")" \
+    || fail "Incus keeps box's limits.disk on its default project. Run this again."
 
   # The verdict on those deletes. Whatever still holds boxnet may be running: its
   # firewall stays (#312).
@@ -135,7 +140,7 @@ rm -f /etc/systemd/system/incus.service.d/box.conf
 systemctl daemon-reload
 systemctl disable --now box-firewall.service 2>/dev/null || true
 # shellcheck disable=SC2086  # a list of paths, none with a space
-rm -f $incus_files \
+rm -f $incus_files "${BOX_DISK_LOCK:-/etc/box/disk.lock}" \
            /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
            /etc/systemd/system/nftables.service.d/box.conf /etc/systemd/system/docker.service.d/box.conf
 rm -rf /run/box

@@ -6,6 +6,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+# shellcheck source=SCRIPTDIR/../host/disk.sh
+. "$root/host/disk.sh"
 # ^C ends box, also where the call under way takes the signal for itself and
 # box would go on after it (#307).
 trap 'exit 130' INT
@@ -13,6 +15,7 @@ remote=""; at_remote=""; mode="auto"; name=""; from=""; size=""; user=""
 force=0; json=0; want_help=0; cp_stream=""
 cpu=""; memory=""; disk=""; instance_only=0
 autostart=0; require_vm=0   # boot demands as flags (#288)
+pool=""; restart=0   # box disk --pool, --restart (#340)
 inst=""   # the resolved Incus instance, set by the 'box' precondition
 # Labels snapshot_mark actually CREATED this run, space-separated. Every path
 # through snapshot_mark returns 0 on purpose — the never-fatal contract — so
@@ -52,17 +55,6 @@ box_grant_pool() {
   incus project get "user-$(id -u)" user.box.pool </dev/null 2>/dev/null || true
 }
 
-# size_bytes <incus size> — bytes, for comparing a default against a cap.
-size_bytes() {
-  local v="$1" n u; n="${v%%[!0-9]*}"; u="${v#"$n"}"
-  [ -n "$n" ] || return 1
-  case "$u" in
-    ""|B) echo "$n" ;; kB|KB) echo $((n*1000)) ;; MB) echo $((n*1000**2)) ;;
-    GB) echo $((n*1000**3)) ;; TB) echo $((n*1000**4)) ;; KiB) echo $((n*1024)) ;;
-    MiB) echo $((n*1024**2)) ;; GiB) echo $((n*1024**3)) ;; TiB) echo $((n*1024**4)) ;;
-    *) return 1 ;;
-  esac
-}
 # A capped grant (#283, ruled 2026-11-22: fail loudly, never adjust): when a
 # resource the caller did NOT choose (no flag, no BOX_* env, no --size) has a
 # default above the project's own cap, refuse before minting and print the
@@ -183,11 +175,12 @@ CMDS=(
   "rm^<box> [--force]^box,confirm^Delete a box and its snapshots — irreversible, and it asks first^fn:cmd_rm^^delete {} and all its snapshots"
   "expose^<box> <port> [--tcp <host-port>]^^See a box's dev server: a private door to one port, open until Ctrl-C^fn:cmd_expose^"
   "socket^<box> <host-socket>:<path-in-box> | --remove^box^Let a container box reach one unix socket of the host^fn:cmd_socket^"
+  "disk^[give <box> <disk> [--size <size>] [--pool <pool>] [--restart] | take <disk> [--restart] | rm <disk> [--force] | --json]^^Who uses how much disk, and what is left. Give a box an extra disk, take it back, delete it^fn:cmd_disk^"
   "incus^<box> -- <args...>^box^Escape hatch: run any incus command against a box^fn:cmd_incus^"
   "doctor^[--fix | --pin-dns]^^Is this host fit to mint boxes? Diagnose the daemon, network, DNS, isolation^fn:cmd_doctor^"
   "setup-host^^^One-time host setup: Incus, the boxnet stack, the profile, the firewall^fn:cmd_setup_host^"
   "updates^[show | on | off | now [--force]]^^Admin: this host's nightly updates of Incus, which wait for open sessions^fn:cmd_updates^"
-  "grant^[--service [--share GROUP|--unshare]] [--pool NAME --pool-size SIZE] [--memory SIZE] [--cpu N] [--instances N] <user>^^Admin: give a host user (or a service, --service) the restricted tier — their own boxes, on the hardened boxnet^fn:cmd_grant^"
+  "grant^[--service [--share GROUP|--unshare]] [--disk SIZE] [--pool NAME --pool-size SIZE] [--memory SIZE] [--cpu N] [--instances N] <user>^^Admin: give a host user (or a service, --service) the restricted tier — their own boxes, on the hardened boxnet^fn:cmd_grant^"
   "revoke^<user> [--purge [--purge-pool]] [--force] [--yes]^^Admin: take the restricted tier back (--purge also deletes their boxes)^fn:cmd_revoke^"
   "teardown-host^[--purge-incus]^^Remove the box host stack^fn:cmd_teardown_host^"
   "versions^^^List the installed box versions — the current default and the running one^fn:cmd_versions^"
@@ -275,11 +268,14 @@ OPTIONS
   --container           Force container mode: weaker isolation,       (new)
                           dev/test only. Default where /dev/kvm is absent.
   --json                Emit Incus JSON instead of a table     (list, info)
+                          or the figures in bytes                    (disk)
   --booted              Until its system has finished starting too  (wait-ready)
   --timeout <seconds>   How long to wait; 300 unless given    (wait-ready)
   --no-wait             Return before 'box exec' works (start, restart, restore)
   --instance-only       Export the live state only, no snapshots   (export)
-  --force, -f           Destroy without asking (rm, restore); pull the plug on
+  --pool <pool>         The storage pool for a new extra disk        (disk)
+  --restart             Stop the box for this, and start it again    (disk)
+  --force, -f           Destroy without asking (rm, restore, disk rm); pull the plug on
                           a box that will not stop gracefully (down); overwrite
                           the file (export); skip the restricted tier's
                           pre-flight refusal (import)
@@ -382,8 +378,9 @@ the four-step path verbatim.
   --from <src>[/<snap>]  Clone src's live state, or its snapshot <snap>.
   --cpu <n>              CPUs for this mint (limits.cpu, verbatim to Incus).
   --memory <size>        RAM for this mint, e.g. 3GiB (limits.memory).
-  --disk <size>          Root disk size, e.g. 20GiB. VM mode only — a
-                         container's root rides the storage pool.
+  --disk <size>          Root disk size, e.g. 20GiB. A container has one too.
+                         Refused when the pool cannot promise it all
+                         ('box help disk').
   --vm | --container     Force the mode. VM is the trust boundary and the
                          default wherever /dev/kvm exists; container mode
                          (security.nesting=true) is the fallback for hosts
@@ -411,10 +408,11 @@ up, clone or fresh mint, so sizing is never something to go and ask 'box info'
 for.
 
 --disk is the one with a precondition: it can only ride a copy whose source has
-a root device of its own. A container's root rides the storage pool (no size to
-copy — box says so and clones anyway), and a VM whose root comes from a profile
-cannot take the override at all: box refuses there, before anything is created,
-rather than writing a device that is not a root disk.
+a root device of its own. A box whose root comes from a profile cannot take the
+override at all: box refuses there, before anything is created, rather than
+writing a device that is not a root disk.
+
+A clone counts with its full size, and is made without the source's extra disks.
 
 To change a box's resources after it exists, the escape hatch is the path:
 
@@ -736,6 +734,9 @@ instead:
 
   box new --name fresh --from feature/pristine
 
+Refused when the box has other extra disks now than in the snapshot: Incus would
+change who has them. box says which to give or take first.
+
 Destructive, so it asks first — naming the snapshot it is rolling back to,
 because the whole risk is picking the wrong label. --force (-f) skips the
 prompt; with no TTY to ask on it refuses rather than assuming yes.
@@ -760,7 +761,8 @@ the reuse workflow (log in once, snapshot, clone forever) lives in them.
   --instance-only             # live state only, leave the snapshots behind
   --force                     # overwrite an existing <file> (refused otherwise)
 
-The box must be stopped first ('box down <box>'). Incus can back up a running
+Refused while the box has an extra disk, which would not be in the file: 'box disk
+take' it first. The box must be stopped ('box down <box>'). Incus can back up a running
 instance, but a live root disk is a moving target — and this artifact's whole
 job is to be trusted later, on a host that no longer has the box.
 
@@ -782,6 +784,10 @@ Mint a box from a 'box export' file — on this host or any other that has the
 box stack ('box setup-host' builds it). The name inside the tarball is used
 unless --name picks another; either way the name must be free: import will
 not occupy a name ANY existing instance holds, box or not.
+
+The pool needs room for the size of the box and as much again for each snapshot
+in the file, or twice the size without any. 'box export --instance-only' makes a
+file without snapshots.
 
 Everything 'incus import' restores is the artifact's truth (disk, config,
 snapshots). What box then re-stamps is THIS host's truth:
@@ -870,7 +876,8 @@ started, stopped or restarted by name.
 EOF
 ;;
     rm) cat <<'EOF'
-Delete a box and every snapshot it has. This cannot be undone, so it asks for
+Delete a box and every snapshot it has. Its extra disks stay, and box names them
+('box help disk'). This cannot be undone, so it asks for
 confirmation first; --force (-f) skips the prompt. With no TTY to confirm on
 (a script, a pipe), it refuses unless --force is given.
 
@@ -1004,9 +1011,15 @@ disagrees with an existing bridge.
   BOX_SUBNET=10.90.0.0/24 box setup-host   # scripted hosts: pin it
 
 Where the boxes live: the storage pool carries every box's root device, and
-by default Incus builds it inside its own state directory — on the ROOT
-filesystem. A fleet of 60GiB boxes is then charged against '/', competing
-with the operating system for one partition. BOX_STORAGE_SOURCE places it
+by default it is one file on the ROOT filesystem. Its whole size is reserved at
+once, so the boxes can never fill the host: all that is free, less 10% of the
+filesystem and at least 20GiB. That leaves nothing for a pool made later with
+'box grant --pool', so say a size if you want one:
+
+  BOX_STORAGE_SIZE=200GiB box setup-host
+
+'df' shows the host as nearly full after this. That is the reservation, and no
+fault: 'box disk' shows what is really used. BOX_STORAGE_SOURCE places the pool
 somewhere else: a whole block device (formatted and owned by Incus — the
 recommended form) or a path on an already-mounted filesystem.
 
@@ -1049,6 +1062,54 @@ then hands individual users the restricted tier with 'box grant <user>' —
 their own boxes, on this same hardened network, seeing nobody else's.
 EOF
 ;;
+    disk) cat <<'EOF'
+Every box, extra disk and grant has a maximum size, and box makes nothing that
+could take a pool past what it has. So the boxes can all fill up at once, and
+neither the host nor a box on another pool notices.
+
+  box disk                                  # who uses what, and what is left
+  box disk --json                           # the same, in bytes
+  box disk give work data --size 100GiB     # a new disk, for work
+  box disk give work data --size 1TiB --pool bulk
+  box disk give lab data --restart          # now for lab: restarts who has it
+  box disk take data --restart              # nobody has it, its data stays
+  box disk rm data                          # delete it and its data; asks first
+
+Per pool:
+
+  PROMISED         the maximum of every disk, also of stopped boxes and of disks
+                   that nobody has, the unused part of every grant, and what
+                   snapshots and images hold
+  RESERVE          stays free: 5% of the pool and at least 1GiB. On the host 10%
+                   and at least 20GiB
+  CAN BE PROMISED  the largest disk that can still be made
+
+USED is what a disk takes on the pool, not what 'df' says in the box. What a box
+shares with its snapshots, its clones or an image is in the line for those. A
+snapshot can keep all that its box has now, so it is refused when the box could
+not be written anew beside it. A pool on a filesystem of the host is not reserved:
+there the host's free space counts too.
+
+An extra disk is for one box at a time, and for one kind: a container sees it at
+/mnt/<disk>, a VM as an empty disk that you format, at
+/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_<disk>, each '-' in its name
+doubled. Giving one works in a running box. Taking it needs the box stopped, which
+--restart does. In a container 'df' shows the whole pool, but the size holds.
+
+Extra disks are not in a snapshot, a clone or an export, and 'box rm' leaves them.
+'box restore' is refused while the box has other disks than the snapshot.
+
+From 85% used box warns on stderr, here, in 'box doctor' and after a command that
+makes or starts something. To make a box larger, stop it first:
+
+  box incus work -- config device set {} root size=60GiB
+
+That sets Incus's own limit to what is free now. Plain incus is held to the limit from
+the last box command that made something.
+
+A granted user sees their own boxes and disks, and does all of this without sudo.
+EOF
+      ;;
     updates) cat <<'EOF'
 This host updates Incus by itself, within 7.0, once a night. Boxes keep running
 through an update, but an install restarts Incus, and that ends every open
@@ -1117,6 +1178,11 @@ A service reaches its project through incus-user's socket (unix.socket.user)
 with project=user-<uid>. Grant FIRST, then start the service: a service reads
 its groups once, at start, and one that touches incus-user before the grant
 creates an unhardened project.
+
+--disk SIZE is all the disk that the user can have, in boxes, extra disks,
+snapshots and images together. It counts in full from now on, so it is refused
+when the pool cannot promise it ('box disk'). The first grant needs it, or a pool
+of its own; later ones keep what is set.
 
 --pool NAME --pool-size SIZE gives the grant a storage pool of its own
 (#282): a btrfs loop file of SIZE, created once and marked as this user's
@@ -1501,7 +1567,7 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "$(id -un)" ] && [ -e "$SHARE_DI
   export VISUAL=/bin/false EDITOR=/bin/false
   case "${1:-help}:${2:-}" in expose:--door-check|expose:--door-serve) shared_verb=help ;; *) shared_verb="${1:-help}" ;; esac
   case "$shared_verb" in
-    new|list|info|checkup|shell|root|exec|cp|snapshot|restore|rm|down|start|restart|wait-ready|rename|help|version|-h|--help|-V|--version) ;;
+    new|list|info|checkup|shell|root|exec|cp|snapshot|restore|rm|down|start|restart|wait-ready|rename|disk|help|version|-h|--help|-V|--version) ;;
     *) echo "box --as $(id -un): '${1:-}' is not available to a shared tenant's members — it reaches the host as $(id -un) (#287). Ask an admin." >&2
        exit 2 ;;
   esac
@@ -1540,6 +1606,8 @@ while [ $# -gt 0 ]; do
     --cpu) [ $# -ge 2 ] || usage_error "--cpu needs a value"; cpu="$2"; shift 2 ;;
     --memory) [ $# -ge 2 ] || usage_error "--memory needs a value"; memory="$2"; shift 2 ;;
     --disk) [ $# -ge 2 ] || usage_error "--disk needs a value"; disk="$2"; shift 2 ;;
+    --pool) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--pool needs a value"; fi; pool="$2"; shift 2 ;;
+    --restart) restart=1; shift ;;
     --remote) [ $# -ge 2 ] || usage_error "--remote needs a value"; remote="$2:"; at_remote=" --remote $2"; shift 2 ;;
     --vm) mode=vm; shift ;;
     --container) mode=container; shift ;;
@@ -1590,6 +1658,8 @@ if [ "$autostart$require_vm" != 00 ] && [ "$cmd" != new ]; then
   usage_error "--autostart and --require-vm are 'box new' flags (got one on '$cmd')"
 fi
 
+if [ -n "$pool" ] && [ "$cmd" != disk ]; then usage_error "--pool is a 'box disk give' flag (got it on '$cmd')"; fi
+if [ "$restart" -eq 1 ] && [ "$cmd" != disk ]; then usage_error "--restart is a 'box disk' flag (got it on '$cmd')"; fi
 if [ -n "$booted$wait_timeout" ] && [ "$cmd" != wait-ready ]; then
   usage_error "--booted and --timeout are 'box wait-ready' flags (got one on '$cmd')"
 fi
@@ -2230,7 +2300,7 @@ await_box() {   # await_box <instance> <seconds>: 0 it takes an exec, 1 it is go
 
 # ERROR is not down: QEMU runs, but it paused the VM after an error or does not answer.
 in_error() {   # $1 = the box
-  echo "Incus has $1 in state ERROR: the VM is paused after an error, most often because the disk of its host is full. Make room there, then: box incus $1$at_remote -- resume {}"
+  echo "Incus has $1 in state ERROR: the VM is paused after an error, most often because the disk of its host is full. Make room there (what holds it: box disk$at_remote), then: box incus $1$at_remote -- resume {}"
 }
 
 # The user.box.id of the box that this run made. While box waits, another program
@@ -2320,6 +2390,7 @@ wait_agent() {
 }
 
 SOCKET_DEV="host-socket"   # the device of 'box socket' (#309)
+left_disks=()   # the extra disks that a clone's source has (#340)
 # The host socket stays with the box it was given to (#309). A box's fixed address
 # is its own: Incus does not start a second one with it (#311). Needs the source's
 # MAC gone, or Incus refuses the change.
@@ -2330,6 +2401,7 @@ leave_devices() {   # $1 = instance
     case "$d" in
       "$SOCKET_DEV") drop+=("$d") ;;
       eth0) bounded 60 incus config device unset "$i" eth0 ipv4.address </dev/null || exit 1 ;;
+      ?*) case " ${left_disks[*]-} " in *" $d "*) drop+=("$d") ;; esac ;;
     esac
   done <<<"$devices"
   [ "${#drop[@]}" -gt 0 ] || return 0
@@ -2612,10 +2684,10 @@ snapshot_mark() {
   [ -n "$driver" ] || echo "box: could not read the storage driver — taking '$label' anyway," \
     "assuming copy-on-write ($knob=0 to skip)." >&2
   echo "box: marking '$label' — $what"
-  if ! bounded 600 incus snapshot create "$instance" "$label" </dev/null; then
+  if ! disk_snapshot "$instance" "$label"; then
     # An undo is not the mint's product: a mint that worked must not be
     # failed by a checkpoint that didn't.
-    echo "box: WARNING — could not take the '$label' snapshot (incus said why above)." >&2
+    echo "box: WARNING — could not take the '$label' snapshot (the reason is above)." >&2
     echo "box: the box is fine; it just has no $label mark. The mint continues." >&2
     return 0
   fi
@@ -2703,21 +2775,9 @@ src_has_local_root() {   # src_has_local_root <source-ref> → 0 local | 1 none 
     END { exit(found ? 0 : 1) }'
 }
 
-# The container answer to --disk, which both paths give and which is therefore
-# written once (#171 D4, review round 1). box has said this on the mint path
-# since #57; the clone path started saying it when --from grew the flag. D4
-# rules that the two paths share an ANSWER — sharing the words by having copied
-# them is the version of that which survives only until someone edits one of
-# them. The note goes to stderr because it annotates a mint that is proceeding:
-# it is not part of what the command produces.
-disk_is_vm_only_note() {
-  echo "box: note — --disk applies to VM mode only; this container's root rides the pool" >&2
-}
-
 # What box prints when --disk cannot be served at all (#171 D3): a VM source
 # whose root device comes from a profile, where a copy-time override would not
-# merge but REPLACE. The container case never reaches here — it has had a
-# decided answer since #57 and D4 keeps it (note, no -d, proceed).
+# merge but REPLACE.
 #
 # NO LINE OF THIS MESSAGE MAY BEGIN WITH 'incus ' OR 'box ', and test/cli.sh
 # asserts the absence anchored that way — the same discipline #160's wall
@@ -2799,10 +2859,7 @@ clone_disk_refusal() {   # clone_disk_refusal <source-ref> <1 = no local root | 
 # stamps limits.* per instance at mint, but a profile added by hand is just as
 # real, and a bare 'config get' reports only the instance-level override.
 #
-# The root size has no expanded form and box sets it as a device override at
-# mint (VM mode only) — so its ABSENCE is the container answer, and printing
-# no disk figure there is the same fact the mint path states out loud when
-# --disk meets container mode.
+# The root size is the device override that box sets at mint.
 # TWO arguments, because the line does two different things with a box's name
 # and they are not the same string (#171 review round 1). The READS go to the
 # instance — 'iname_of' prefixes the remote, so '$remote$name' is what incus
@@ -2871,22 +2928,11 @@ cmd_new() {
     # new verb doing this: it passes resource overrides through 'box new', which
     # is exactly what #57 said a flag may touch.
     #
-    # -c is unconditional; -d is not, and src_has_local_root is why (D2). Three
-    # outcomes, and the difference between the last two is principled rather
-    # than a judgement call:
-    #
-    #   · container source — no -d, the note bin/box:1802 already prints at
-    #     mint, and the copy PROCEEDS (D4). In container mode --disk is
-    #     CATEGORICALLY inapplicable — the root rides the storage pool — and
-    #     box has had a decided, shipped answer for that since #57. Firing it
-    #     on this path too is the answer arriving where it was missing, not a
-    #     new refusal.
-    #   · VM source with no local root device — DIE, before the copy (D3). Here
-    #     the flag is applicable in general and merely unservable for THIS
-    #     source, which is the new case and has no shipped answer. Proceeding
-    #     with a note would hand the caller a clone at the source's size when
-    #     they asked for 20GiB, which is the silent wrong-sizing #171 opened on.
-    #   · anything else — the override rides the copy.
+    # -c is unconditional; -d is not, and src_has_local_root is why (D2): a source
+    # with no root device of its own cannot take the override, and box DIES before the
+    # copy (D3). Proceeding with a note would hand the caller a clone at the source's
+    # size when they asked for 20GiB, which is the silent wrong-sizing #171 opened on.
+    # Containers are no exception any more: every box has a size (#340).
     #
     # NOT FORCEABLE, and deliberately unlike #160's wall. There --force costs a
     # transfer and then incus's error: a real price a user may choose to pay for
@@ -2902,22 +2948,25 @@ cmd_new() {
     [ -z "$cpu" ]    || copyargs+=(-c "limits.cpu=$cpu")
     [ -z "$memory" ] || copyargs+=(-c "limits.memory=$memory")
     if [ -n "$disk" ]; then
-      if [ "$(inst_type_of "$(iname_of "$src")")" = container ]; then
-        disk_is_vm_only_note
+      # Captured, not read off $? in an else-branch: the status this refusal
+      # names has to be the helper's own, and a condition's status is not a
+      # thing to reach back for once another branch has run.
+      local root_rc=0
+      src_has_local_root "$srcref" || root_rc=$?
+      if [ "$root_rc" -eq 0 ]; then
+        copyargs+=(-d "root,size=$disk")
       else
-        # Captured, not read off $? in an else-branch: the status this refusal
-        # names has to be the helper's own, and a condition's status is not a
-        # thing to reach back for once another branch has run.
-        local root_rc=0
-        src_has_local_root "$srcref" || root_rc=$?
-        if [ "$root_rc" -eq 0 ]; then
-          copyargs+=(-d "root,size=$disk")
-        else
-          { clone_disk_refusal "$srcref" "$root_rc"; } >&2
-          die "--disk cannot be applied to a copy from a source with no root device of its own (#171)"
-        fi
+        { clone_disk_refusal "$srcref" "$root_rc"; } >&2
+        die "--disk cannot be applied to a copy from a source with no root device of its own (#171)"
       fi
     fi
+    # An extra disk stays with its box, and has to be left out of the copy itself:
+    # Incus does not give one volume to two VMs (#340).
+    local d
+    while IFS=$'\t' read -r d _; do
+      [ -z "$d" ] || { copyargs+=(-d "$d,type=none"); left_disks+=("$d"); }
+    done <<<"$(extra_disks "$srcref")"
+    disk_for_clone "$src" "$snap"
     # The clone's cloud-init seed rides the copy too (#320). Incus gives a copy a
     # new instance-id, so cloud-init runs again, and the source's seed would update
     # and install packages that the image has: with name lookups blocked that takes
@@ -2925,7 +2974,8 @@ cmd_new() {
     # and needs no seed. 'users: []' has to stay: without it cloud-init makes
     # the distro's default user, with sudo (#291).
     copyargs+=(-c $'cloud-init.user-data=#cloud-config\nusers: []')
-    incus copy "$srcref" "$instance" "${copyargs[@]}"
+    incus copy "$srcref" "$instance" "${copyargs[@]}" || exit 1
+    disk_unlock
     # 'incus copy' carries every user.* key forward (audit B2) — which is what
     # keeps a clone's lineage for free, and is also why the
     # mint stamp (#103) cannot simply ride along. A clone that inherited the
@@ -3058,19 +3108,16 @@ cmd_new() {
     # is not part of a throwaway box's threat model (the VM boundary is), and
     # turning it off boots reliably across image rebuilds. Container mode has
     # no firmware, so it does not apply there.
-    if [ "$m" = vm ]; then extra+=(--vm --device "root,size=$T_DISK" --config security.secureboot=false); else extra+=(--config security.nesting=true); fi
-    # A grant confined to its own pool (#282) carries per-pool disk limits, and
-    # Incus then wants every root disk sized — a container's too. Read from the
-    # caller's own project marker; an admin or an unpooled grant is unchanged.
-    if [ "$m" != vm ] && [ -n "$(box_grant_pool)" ]; then extra+=(--device "root,size=$T_DISK"); fi
+    if [ "$m" = vm ]; then extra+=(--vm --config security.secureboot=false); else extra+=(--config security.nesting=true); fi
+    # Every box has a size, a container too: what has none cannot be counted, and
+    # Incus takes no limit for a project with such an instance in it (#340).
+    # shellcheck disable=SC2054
+    extra+=(--device "root,size=$T_DISK")
     # BOX_AUTOSTART (#68): a server-class box must come back after a host
     # reboot without an operator. Stamped per-instance like limits.*; a --from clone
     # needs no code — 'incus copy' keeps every non-volatile config key, the
     # same ride the user.* stamps take (audit B2).
     [ "$T_AUTOSTART" != 1 ] || extra+=(--config boot.autostart=true)
-    # Root size is a VM launch concern; a container's root rides the pool. Say
-    # so instead of silently dropping an explicit --disk.
-    [ "$m" = vm ] || [ -z "$disk" ] || [ -n "$(box_grant_pool)" ] || disk_is_vm_only_note
     # What this line knows is stamped ONTO the instance (#103). There is no host-side per-box store — the Incus instance config IS the
     # database — so a fact not written here is simply gone the moment the mint
     # returns. The stamp describes the MINT, not the outcome: it lands before
@@ -3093,8 +3140,7 @@ cmd_new() {
     #
     # NOT stamped, on purpose: cpu/memory (limits.* already hold them, and a
     # duplicate drifts the first time someone edits the limit by hand); disk
-    # (a VM's is the root device size, and a container's does not exist — its
-    # root rides the pool, so a stamped value would be fiction); and tier,
+    # (the root device's size, for the same reason); and tier,
     # which box_tier() derives from whoever is ASKING, not from the box.
     # The seed's generation, for checkup to report.
     local seed_generation=seed/3
@@ -3129,6 +3175,8 @@ cmd_new() {
     # it, the same scripting knob shape as BOX_CPU / BOX_MEMORY. stdin is
     # pinned like every other non-interactive incus call's (RUNS.md trap 13):
     # only shell/exec may own the terminal.
+    disk_for_new "$m"
+    disk_unlock   # from here on Incus judges, by the limits just set
     local budget="${BOX_LAUNCH_TIMEOUT:-600}" rc=0
     echo "box: launching instance $instance (incus launch, $m mode)..."
     bounded "$budget" incus launch "$T_IMAGE" "$instance" --profile box-profile \
@@ -3267,6 +3315,7 @@ cmd_new() {
   # it knows the profile it WANTED and not what the source carries — only box,
   # here, knows that).
   narrate_resources "$instance" "$name"
+  disk_warn "$instance"
   echo "box: ready — 'box shell $name$at_remote'."
 }
 
@@ -3428,6 +3477,8 @@ cmd_info() {
   # for free: 'incus list --format json' includes config verbatim.
   box_provenance "$inst"
 
+  echo
+  if disk_read all; then disk_table "$box"; else echo "DISK  unknown: Incus did not say"; fi
   echo
   case "${snaps:-0}" in
     ''|0)
@@ -3922,8 +3973,11 @@ snapshot_rm() {
 cmd_snapshot() {
   if [ "$snap_rm" -eq 1 ]; then snapshot_rm; return; fi
   local label="${args[1]:-manual-$(date +%s)}"
-  incus snapshot create "$inst" "$label"
+  disk_snapshot "$inst" "$label" || exit 1
   echo "$label"
+  local d; d="$(extra_disks "$inst" | cut -f1 | paste -sd' ')"
+  [ -z "$d" ] || echo "box: note: an extra disk is in no snapshot, so this one is without: $d" >&2
+  disk_warn "$inst"
 }
 
 # Incus refuses to delete an instance that is starting (#307), so a refused
@@ -3939,6 +3993,7 @@ cmd_rm() {
   local err first now said="" last="" why="" end=$((SECONDS + 30))
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
   first="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
+  local disks; disks="$(extra_disks "$inst" | cut -f1 | paste -sd' ')"
   # An absence counts only for a box that was seen.
   [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list$at_remote')"
   while ! err="$(incus delete -f "$inst" </dev/null 2>&1)"; do
@@ -3974,6 +4029,7 @@ cmd_rm() {
     fi
   done
   echo "box: removed ${args[0]}"
+  [ -z "$disks" ] || echo "box: its extra disks are with nobody now, and keep their data: $disks (see: box disk)"
 }
 
 # --- export / import (#70): state that survives the box and the host --------
@@ -3991,6 +4047,8 @@ cmd_export() {
   # artifact's whole job is to be trusted later, on a host that no longer
   # has the box (#70 settled on require-down over snapshot-then-export).
   require_stopped "$inst" "$box" "export wants a settled disk, so the artifact can be trusted later"
+  local disks; disks="$(extra_disks "$inst" | cut -f1 | paste -sd' ')"
+  [ -z "$disks" ] || die "$box has an extra disk, whose data would not be in the file, and 'box import' takes no box with one: $disks. First: box disk take ${disks%% *}$at_remote"
   # Default filename: the box's name plus a UTC stamp. Sortable, never
   # colliding across repeated exports, and it answers the question you will
   # actually ask the file six months from now — WHEN is this state from?
@@ -4273,6 +4331,8 @@ cmd_import() {
     } >&2
     die "the restricted tier cannot import this artifact — refused before the transfer, not after it (#160)"
   fi
+  disk_for_import "$index"
+  disk_unlock
   echo "box: importing $file as $target..."
   # A grant confined to its own pool (#282) must land there: the artifact's
   # own pool is usually 'default', which the grant holds at zero.
@@ -4422,6 +4482,7 @@ cmd_import() {
   # always — reset_identity's comment has the collision this prevents.
   reset_identity "$target"
   echo "box: imported $target — auth state (agent logins, git creds) came back with it, by design."
+  disk_warn "$target"
   echo "box: ready — 'box shell $target'."
 }
 
@@ -4745,7 +4806,358 @@ cmd_incus() {
   [ "$replaced" -eq 1 ] || out+=("$inst")
   warn_isolation "${out[@]}"
   echo "box: incus ${out[*]}" >&2   # no magic: show what runs
+  # Incus's limit is from the last time that box made something. Room that came free since counts too (#340).
+  case "${out[*]}" in *size=*) disk_lock; if disk_read 2>/dev/null; then disk_wall 2>/dev/null || true; fi; disk_unlock ;; esac
   incus "${out[@]}"
+}
+
+# --- box disk (#340): no more disk than there is ----------------------------
+#
+# host/disk.sh has the sums. Here is what asks them before something is made, the
+# overview, and extra disks: a custom volume of Incus on any pool, attached as a
+# device of the disk's own name. 'user.box.disk' marks those that box made.
+
+disk_read() {   # disk_read [all]: sets disk_facts
+  disk_remote="$remote"; disk_project="$(client_project)"
+  disk_load "${1:-}" && disk_facts="$(disk_sums)"
+}
+
+# Checks that it fits, and tells Incus the limit that follows. Holds the lock until
+# disk_unlock. False, with the reason, when there is not enough.
+disk_room() {   # disk_room <pool> <bytes> <what is asked> [<box that is copied or snapshotted> [snapshot]]
+  local left err
+  disk_remote="$remote"; disk_project="$(client_project)"
+  disk_lock
+  disk_load || { echo "box: Incus does not say how much disk there is, so nothing was made — diagnose it: box doctor" >&2; return 1; }
+  disk_facts="$(disk_sums "${4:+$disk_project/$4}" "${5:-}")"
+  left="$(disk_of left "$1" 3)"
+  [ -n "$left" ] || { echo "box: there is no pool '$1' here that says how large it is, so nothing was made (see: box disk$at_remote)" >&2; return 1; }
+  if [ "$left" -lt "$2" ]; then
+    # What a snapshot would keep is taken off already; said is what is left before it.
+    [ -z "${5:-}" ] || { disk_facts="$(disk_sums)"; left="$(disk_of left "$1" 3)"; }
+    {
+      echo "box: not enough disk on pool '$1': $3, and $(disk_human $((left > 0 ? left : 0))) can still be promised. Nothing was made."
+      awk -F'\t' -v p="$1" -v me="$disk_project" '
+        $1 == "disk" && $2 == p { b = ($3 == me ? "" : $3 "/") ($4 == "" ? $8 " (with nobody)" : $4); m[b] += $11 == "-" ? $10 : $11 }
+        $1 == "grant" && $2 == p && $5 > 0 && $3 != me { m["kept for " $3] = $5 }
+        $1 == "pool" && $2 == p && $7 != "?" { m["snapshots and images"] = $10 }
+        END { for (b in m) printf "%.0f\t%s: %.1f GiB\n", m[b], b, m[b] / 1073741824 }' <<<"$disk_facts" \
+        | sort -rn | head -3 | cut -f2 | paste -sd, | sed 's/,/, /g; s/^/box: What holds the most: /'
+      if [ "$(disk_of pool "$1" 12)" = 1 ]; then echo "box: $(disk_lost_count "$1")"; fi
+      echo "box: Take a smaller size, or remove something. All of it: box disk$at_remote"
+    } >&2
+    return 1
+  fi
+  [ "$disk_admin" -eq 1 ] && [ "$disk_project" = default ] || return 0
+  err="$(disk_wall 2>&1)" && return 0
+  # Somebody took it meanwhile. Any other reason 'box doctor' names, and the sum holds.
+  case "${5:-}$err" in
+    snapshot*"maximum aggregate"*) echo "box: something else took the disk space just now, so nothing was made: ${err##*$'\n'}" >&2; return 1 ;;
+  esac
+}
+
+disk_root_pool() { local p; p="$(bounded 60 incus profile device get "${remote}box-profile" root pool </dev/null 2>/dev/null)" || p=""; echo "${p:-default}"; }
+VM_STATE=524288000   # what Incus sets aside for a VM beside its disk, unless size.state says else
+
+disk_for_new() {   # disk_for_new <vm|container>
+  local want; want="$(size_bytes "$T_DISK")" || usage_error "not a size for a disk: '$T_DISK' (say 20GiB)"
+  [ "$1" != vm ] || want=$((want + VM_STATE))
+  disk_room "$(disk_root_pool)" "$want" "$name asks for $(disk_human "$want")" || exit 1
+}
+
+# A clone counts in full: it shares its source's data at first, but can write all of it.
+# From a live box the shared data counts too, until one of the two has rewritten it.
+disk_for_clone() {   # disk_for_clone <box> <snapshot or ''>
+  local want="" p size state
+  disk_read || die "Incus does not say how much disk there is, so nothing was made — diagnose it: box doctor"
+  IFS='|' read -r p size < <(awk -F'\t' -v g="$disk_project" -v b="$1" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" { print $2 "|" $11 }' <<<"$disk_facts") || true
+  [ -n "$p" ] || die "no such box: $1 (see 'box list$at_remote')"
+  if [ -n "$disk" ]; then
+    want="$(size_bytes "$disk")" || usage_error "not a size for a disk: '$disk' (say 20GiB)"
+    if [ "$(inst_type_of "$(iname_of "$1")")" != container ]; then
+      state="$(size_bytes "$(bounded 60 incus config device get "$(iname_of "$1")" root size.state </dev/null 2>/dev/null)")" || state=$VM_STATE
+      want=$((want + state))
+    fi
+  elif [ "$size" != - ]; then want="$size"
+  else die "$1 has no size, so box cannot say how much a clone may take. Give one: box incus $1$at_remote -- config device set {} root size=20GiB"
+  fi
+  disk_room "$p" "$want" "$name asks for $(disk_human "$want")" "$([ -n "$2" ] || echo "$1")" || exit 1
+}
+
+# The file does not say how much data its snapshots hold, so each counts as a full disk.
+disk_for_import() {   # disk_for_import <the file's index.yaml>
+  local size n want p say
+  # The first 'root:' that has a size: the box's own device, or its profile's.
+  size="$(awk '$1 == "root:" { r = 1; next } r && /^ *[a-z.]+: / { if ($1 == "size:") { gsub(/"/, "", $2); print $2; exit } next } { r = 0 }' <<<"$1")"
+  want="$(size_bytes "${size:-20GiB}")" || die "this file asks for a disk of '$size', which is no size"
+  ! grep -qE '^type: "?virtual-machine' <<<"$1" || want=$((want + VM_STATE))
+  n="$(awk '/^snapshots:/ { on = 1; next } on && /^ *- / { n++; next } on && /^[^ ]/ { on = 0 } END { print n + 0 }' <<<"$1")"
+  p="$(box_grant_pool)"
+  # Incus counts an imported instance twice against its limits: on record already, and
+  # as the one that it asks for (instances_post.go of 7.0.2, "late project restriction").
+  if [ "$n" -eq 0 ]; then say="the file asks for $(disk_human "$want"), and Incus wants twice that free while it imports"; n=1
+  else say="the file asks for $(disk_human "$want"), and each of its $n snapshot(s) can hold as much, $(disk_human $((want * (n + 1)))) together (an export with --instance-only has none)"
+  fi
+  disk_room "${p:-$(disk_root_pool)}" $((want * (n + 1))) "$say" || exit 1
+}
+
+disk_snapshot() {   # disk_snapshot <instance> <label>: takes it, if the pool can hold what it keeps
+  local box="${1#"$remote"}" p rc=0
+  disk_read || { echo "box: Incus does not say how much disk there is, so no snapshot was made — diagnose it: box doctor" >&2; return 1; }
+  p="$(awk -F'\t' -v g="$disk_project" -v b="$box" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" { print $2 "\t" $10 }' <<<"$disk_facts")"
+  disk_room "${p%%$'\t'*}" 0 "a snapshot keeps all that $box has now$(case "${p#*$'\t'}" in '?'|'') ;; *) echo ", $(disk_human "${p#*$'\t'}")" ;; esac), while $box can write its disk anew" "$box" snapshot || return 1
+  bounded 600 incus snapshot create "$1" "$2" </dev/null || rc=$?
+  disk_unlock
+  return "$rc"
+}
+
+# One line when space gets short. After the work, never instead of it: what cannot be
+# read warns of nothing.
+disk_warn() {   # disk_warn <instance, or '' for all of them>
+  local at p total used say
+  disk_remote="$remote"
+  at="/1.0/instances?recursion=1&"; [ -z "$1" ] || at="/1.0/instances/${1#"$remote"}?"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    IFS=$'\t' read -r total used < <(disk_get "/1.0/storage-pools/$p/resources" - 2>/dev/null | awk -F'\t' '$2 == "space/total" { t = $3 } $2 == "space/used" { u = $3 } END { if (t && u != "") print t "\t" u }') || continue
+    say="$(disk_pool_short "$p" "$total" "$used")"
+    [ -z "$say" ] || echo "box: warning: $say. See: box disk$at_remote" >&2
+    ! grep -qxF -- "$p" <<<"$(disk_uncounted)" || echo "box: warning: $(disk_lost_count "$p")" >&2
+  done < <(disk_get "${at}project=$(client_project)" - 2>/dev/null | awk -F'\t' '$2 ~ /(^|\/)expanded_devices\/[^\/]+\/pool$/ && !seen[$3]++ { print $3 }')
+  [ -z "$remote" ] && [ "$(box_tier)" = admin ] || return 0
+  say="$(disk_host_short)"
+  [ -z "$say" ] || echo "box: warning: $say. See: box disk" >&2
+}
+
+# Incus writes into a container's own disk before a start, so one that is full does not
+# start again, and Incus does not say why.
+disk_full_hint() {
+  disk_read 2>/dev/null || return 0
+  # Incus says only what the box has to itself. With all that is shared on the pool, that
+  # is the most it can have.
+  awk -F'\t' -v g="$disk_project" -v b="$1" '
+    $1 == "disk" && $3 == g && $4 == b && $9 == "root" && $5 == "CT" && $11 > 0 { p = $2; used = $10; max = $11 }
+    $1 == "pool" { shared[$2] = $10 }
+    END { exit !(p != "" && used + shared[p] > max * 0.99) }' <<<"$disk_facts" || return 0
+  echo "box: the disk of $1 may be full, and Incus starts no container like that. Give it more: box incus $1$at_remote -- config device set {} root size=<more than now>" >&2
+}
+
+# The volumes that an instance, or a snapshot of one, has beside its root:
+# "<device> <pool> <volume>", tabs between. By hand or by box.
+extra_disks() {
+  local at="${1#"$remote"}"
+  at="/1.0/instances/${at/\///snapshots/}"
+  disk_remote="$remote"
+  disk_get "$at?project=$(client_project)" - 2>/dev/null | awk -F'\t' -v OFS='\t' '
+    { split($2, a, "/") } a[1] != "expanded_devices" { next }
+    { if (!(a[2] in seen)) { seen[a[2]] = 1; dev[++n] = a[2] }; v[a[2], a[3]] = $3 }
+    END { for (i = 1; i <= n; i++) { d = dev[i]; if (v[d, "type"] == "disk" && v[d, "pool"] != "" && v[d, "source"] != "") print d, v[d, "pool"], v[d, "source"] } }'
+}
+
+# Incus restores the devices with the box, so a disk given or taken since would change
+# hands, or come back while another box has it (#340).
+refuse_other_disks() {   # $1 = the box, $2 = the snapshot
+  local now old
+  now="$(extra_disks "$inst" | sort)"; old="$(extra_disks "$inst/$2" | sort)"
+  [ "$now" != "$old" ] || return 0
+  now="$(cut -f1 <<<"$now" | paste -sd' ')"; old="$(cut -f1 <<<"$old" | paste -sd' ')"
+  echo "box: $1 has the extra disks: ${now:-none}. In '$2' it had: ${old:-none}. A restore would change who has them, so nothing was done." >&2
+  [ -z "$now" ] || echo "box: To go on: box disk take ${now%% *}$at_remote --restart, then restore, then give it back" >&2
+  [ -n "$now" ] || echo "box: Clone it instead, which leaves the disks where they are: box new --name <new> --from $1/$2$at_remote" >&2
+  exit 1
+}
+
+# The tables, from disk_facts: of all, or of one box.
+disk_table() {   # disk_table [<box>]
+  TZ=UTC0 awk -F'\t' -v only="${1:-}" -v me="$disk_project" -v admin="$disk_admin" '
+    function gib(n) { return n == "?" ? "unknown" : n == "-" ? "no limit" : sprintf("%.1f GiB", n / 1073741824) }
+    function add(a, b, what) { return a == what || b == what ? what : a + b }
+    # A line for sort: the larger maximum first, then the lines of one box in order.
+    function out(size, id, order, box, disk, pool, state, used, max) { printf "%.0f\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", size, id, order, box, disk, pool, state, used, max }
+    $1 == "disk" {
+      if (only != "" && ($4 != only || $3 != me)) next
+      id = $3 "/" $4; if ($4 == "") id = "(nobody)/" $3 "/" $2 "/" $8
+      if (!(id in n)) ids[++k] = id
+      i = ++n[id]; pool[id, i] = $2; used[id, i] = $10; max[id, i] = $11
+      disk[id, i] = $8 ($9 == "hand" ? " (by hand)" : "")
+      name[id] = ($3 == me ? "" : $3 "/") $4; if ($4 == "") { name[id] = "(nobody)"; if ($3 != me) disk[id, i] = $3 "/" disk[id, i] }
+      if ($6 != "") state[id] = $6 ($7 == 1 ? "" : ", no box")
+      su[id] = add(su[id], $10, "?"); sm[id] = add(sm[id], $11, "-"); real[id] += $11
+    }
+    $1 == "grant" && only == "" && admin == 1 && $5 > 0 { out(-1, $3, 1, "(kept for " $3 ")", "", $2, "", "", gib($5)) }
+    $1 == "pool" && only == "" && admin == 1 { out(-2, $2, 1, "(snapshots, images, shared)", "", $2, "", gib($10), gib($10)) }
+    END { for (j = 1; j <= k; j++) { id = ids[j]; size = name[id] == "(nobody)" ? -0.4 : real[id]
+        if (n[id] > 1) out(size, id, 0, name[id], "", "", state[id], gib(su[id]), gib(sm[id]))
+        for (i = 1; i <= n[id]; i++) out(size, id, i, n[id] > 1 ? "" : name[id], disk[id, i], pool[id, i], n[id] > 1 ? "" : state[id], gib(used[id, i]), gib(max[id, i])) } }' <<<"$disk_facts" \
+    | sort -t$'\t' -k1,1gr -k2,2 -k3,3n | cut -f4- | disk_columns "BOX,DISK,POOL,STATE,USED,MAX" 5
+  TZ=UTC0 awk -F'\t' -v only="${1:-}" -v me="$disk_project" '
+    $1 != "snap" || (only != "" && ($4 != only || $3 != me)) { next }
+    { t = $6; gsub(/[-T:Z.]/, " ", t); split(t, a, " "); age = systime() - mktime(a[1] " " a[2] " " a[3] " " a[4] " " a[5] " " a[6]); if (age < 0) age = 0
+      printf("%d\t%s\t%s\t%s\t%s\n", age, ($3 == me ? "" : $3 "/") $4 "/" $5, $2, age >= 172800 ? int(age / 86400) " days" : age >= 7200 ? int(age / 3600) " hours" : int(age / 60) " min", $7 == "?" ? "unknown" : sprintf("%.1f GiB", $7 / 1073741824)) }' <<<"$disk_facts" \
+    | sort -rn | cut -f2- | disk_columns "SNAPSHOT,POOL,AGE,ITS OWN" 4 sep
+  [ -z "${1:-}" ] || return 0
+  awk -F'\t' '$1 == "grant" { printf "%s\t%s\t%.1f GiB\t%.1f GiB\n", $3, $2, $4 / 1073741824, $5 / 1073741824 }' <<<"$disk_facts" | disk_columns "GRANT,POOL,LIMIT,LEFT" 3 sep
+  awk -F'\t' 'function gib(n) { return n == "?" ? "not visible to you" : sprintf("%.1f GiB", n / 1073741824) }
+    $1 == "pool" { print $2 "\t" gib($4) "\t" gib($5) "\t" gib($6) "\t" gib($7) "\t" gib($8) "\t" gib($9) }' <<<"$disk_facts" | disk_columns "POOL,TOTAL,USED,FREE,PROMISED,RESERVE,CAN BE PROMISED" 2 sep
+  disk_hosts | awk -F'\t' '{ printf "%s\t%.1f GiB\t%.1f GiB\t%.1f GiB\t%.1f GiB\n", $1, $2 / 1073741824, $3 / 1073741824, $4 / 1073741824, $5 / 1073741824 }' | disk_columns "HOST,TOTAL,USED,FREE,RESERVE" 2 sep
+}
+# This host's file system with the pools' files. Not another machine's, and no business
+# of a granted user.
+disk_hosts() {
+  local size used avail at
+  [ -z "$remote" ] && [ "$disk_admin" -eq 1 ] || return 0
+  read -r size used avail at < <(host_df) || return 0
+  printf '%s\t%s\t%s\t%s\t%s\n' "$at" "$size" "$used" "$avail" "$(host_reserve "$size")"
+}
+# Tab-separated lines as columns, the figures (from column $2 on) to the right.
+disk_columns() {
+  strip_ansi | awk -F'\t' -v head="$1" -v right="$2" -v sep="${3:-}" '
+    BEGIN { k = split(head, h, ","); for (i = 1; i <= k; i++) { c[0, i] = h[i]; w[i] = length(h[i]) } }
+    { for (i = 1; i <= k; i++) { c[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) } }
+    END { if (!NR) exit; if (sep != "") print ""
+      for (r = 0; r <= NR; r++) { line = ""; for (i = 1; i <= k; i++) line = line sprintf(i >= right ? "%" w[i] "s  " : "%-" w[i] "s  ", c[r, i]); sub(/ +$/, "", line); print line } }'
+}
+
+# Names are as Incus's own JSON had them, so they are escaped already.
+disk_json() {
+  { printf '%s\n' "$disk_facts"; disk_hosts | sed 's/^/host\t/'; disk_verdict | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/say\t/'; } | awk -F'\t' '
+    function num(n) { return n ~ /^-?[0-9]+$/ ? n : "null" }
+    function str(s) { return s == "" ? "null" : "\"" s "\"" }
+    function put(k, s) { l[k] = l[k] (l[k] == "" ? "" : ",") "\n    " s }
+    $1 == "disk" { put("disks", "{\"project\": " str($3) ", \"box\": " str($4) ", \"disk\": " str($8) ", \"kind\": " str($9) ", \"pool\": " str($2) ", \"type\": " str($12) ", \"state\": " str($6) ", \"is_box\": " ($7 == 1 ? "true" : "false") ", \"used\": " num($10) ", \"max\": " num($11) "}") }
+    $1 == "snap" { put("snapshots", "{\"project\": " str($3) ", \"box\": " str($4) ", \"snapshot\": " str($5) ", \"pool\": " str($2) ", \"created_at\": " str($6) ", \"its_own\": " num($7) "}") }
+    $1 == "grant" { put("grants", "{\"project\": " str($3) ", \"pool\": " str($2) ", \"limit\": " num($4) ", \"left\": " num($5) "}") }
+    $1 == "pool" { put("pools", "{\"pool\": " str($2) ", \"driver\": " str($3) ", \"total\": " num($4) ", \"used\": " num($5) ", \"free\": " num($6) ", \"promised\": " num($7) ", \"reserve\": " num($8) ", \"can_be_promised\": " num($9) ", \"shared\": " num($10) "}") }
+    $1 == "host" { put("hosts", "{\"path\": " str($2) ", \"total\": " num($3) ", \"used\": " num($4) ", \"free\": " num($5) ", \"reserve\": " num($6) "}") }
+    $1 == "say" { t = $2; sub(/^[a-z]+ /, "", t); put("warnings", str(t)) }
+    END { k = split("disks snapshots grants pools hosts warnings", o, " "); print "{"; for (i = 1; i <= k; i++) printf "  \"%s\": [%s]%s\n", o[i], l[o[i]] (l[o[i]] == "" ? "" : "\n  "), i < k ? "," : ""; print "}" }'
+}
+
+# The disk of that name in the caller's own project: sets d_pool, d_box, d_state,
+# d_kind, d_max and d_type (VM or CT). False when there is none.
+disk_find() {
+  local rows
+  rows="$(awk -F'\t' -v g="$disk_project" -v n="$1" '$1 == "disk" && $3 == g && $9 != "root" && $8 == n { print $2 "|" $4 "|" $6 "|" $9 "|" $11 "|" $12 }' <<<"$disk_facts")"
+  [ -n "$rows" ] || return 1
+  [ "$(wc -l <<<"$rows")" -eq 1 ] || die "there is more than one disk '$1', on the pools: $(cut -d'|' -f1 <<<"$rows" | paste -sd' '). box cannot tell which. Nothing was changed"
+  IFS='|' read -r d_pool d_box d_state d_kind d_max d_type <<<"$rows"
+  [ "$d_kind" = disk ] || die "box did not make the disk '$1' (pool $d_pool), so it leaves it alone. For that: incus storage volume --help"
+}
+kind_of() { case "$1" in VM) echo "a VM" ;; *) echo "a container" ;; esac; }
+
+disk_stopped=""   # what this run stopped, for the message when it fails
+disk_die() { [ -z "$disk_stopped" ] || echo "box: $disk_stopped was stopped and not started again: box start $disk_stopped$at_remote" >&2; die "$*"; }
+# Off the box that has it, which is stopped for that: box cannot know whether something
+# in it still writes to the disk.
+disk_off() {   # disk_off <disk> <the command, for the message>
+  local i; i="$(iname_of "$d_box")"
+  if [ "$d_state" != stopped ]; then
+    [ "$restart" -eq 1 ] || die "$d_box has $1 and is ${d_state:-not stopped}; nothing was changed. To stop $d_box for this and start it again: $2 --restart"
+    trap 'disk_die "interrupted. What is now: box disk"' INT TERM
+    echo "box: stopping $d_box"
+    wake_for_stop "$i"
+    disk_stopped="$d_box"
+    bounded 330 incus stop "$i" --timeout 300 </dev/null || { disk_stopped=""; die "$d_box did not stop, so it keeps $1. Shut it down from inside, then run this again"; }
+  fi
+  bounded 60 incus config device remove "$i" "$1" </dev/null >/dev/null || disk_die "$d_box keeps $1: Incus did not take it off"
+  [ -n "$disk_stopped" ] || return 0
+  echo "box: starting $d_box"
+  bounded 600 incus start "$i" </dev/null || disk_die "$d_box has $1 no more, but it did not start"
+  disk_stopped=""; trap 'exit 130' INT; trap - TERM
+}
+
+disk_pools() {   # one line for each pool, for a refusal
+  awk -F'\t' '$1 == "pool" { printf "box:   %s   %.1f GiB can be promised\n", $2, $9 / 1073741824 }' <<<"$disk_facts"
+}
+
+disk_give() {
+  local box="${args[1]}" d="${args[2]}" i type want="" again at=() made="" n now
+  # A name for Incus and for a directory. The first three are devices that a box has.
+  [[ "$d" =~ ^[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?$ ]] || usage_error "not a name for a disk: '$d' (small letters, digits and '-', at most 15)"
+  case "$d" in root|eth0|"$SOCKET_DEV") usage_error "'$d' is a device that every box has. Take another name for the disk" ;; esac
+  i="$(resolve_box "$box")"
+  if [ -n "$size" ]; then { want="$(size_bytes "$size")" && [ "$want" -gt 0 ]; } || usage_error "not a size for a disk: '$size' (say 100GiB)"; fi
+  disk_read || die "the incus daemon is not answering — diagnose it: box doctor"
+  type="$(awk -F'\t' -v g="$disk_project" -v b="$box" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" { print $12 }' <<<"$disk_facts")"
+  [ -n "$type" ] || die "Incus does not say where $box is. Nothing was changed"
+  [ "$type" = VM ] || at=(path="/mnt/$d")
+  again="box disk give $box $d$at_remote"
+  if disk_find "$d"; then
+    [ -z "$size" ] || die "there is a disk '$d' already, of $(disk_human "$d_max") on pool $d_pool. --size is for a new one. To give that one: $again"
+    [ -z "$pool" ] || [ "$pool" = "$d_pool" ] || die "the disk '$d' is on pool $d_pool, and stays there. Nothing was changed"
+    if [ "$d_box" = "$box" ]; then echo "box: $box has $d already"; return 0; fi
+    [ "$d_type" = "$type" ] || die "$d is a disk for $(kind_of "$d_type"), and $box is $(kind_of "$type"). That is fixed when a disk is made. Nothing was changed"
+    ! grep -qx "$d" <<<"$(bounded 60 incus config device list "$i" </dev/null)" || die "$box has another device named '$d'. Nothing was changed"
+    [ -z "$d_box" ] || disk_off "$d" "$again"
+  else
+    [ -n "$size" ] || usage_error "there is no disk '$d'$([ "$disk_project" = default ] || echo " in your project"). To make one, say how large: $again --size 100GiB"
+    ! grep -qx "$d" <<<"$(bounded 60 incus config device list "$i" </dev/null)" || die "$box has another device named '$d'. Nothing was changed"
+    n="$(grep -c '^pool' <<<"$disk_facts" || true)"
+    if [ -n "$pool" ]; then
+      [ -n "$(disk_of pool "$pool" 2)" ] || { echo "box: there is no pool '$pool'$([ "$disk_admin" -eq 1 ] || echo " for you"). Nothing was made. The pools:" >&2; disk_pools >&2; exit 1; }
+    elif [ "$n" -eq 1 ]; then pool="$(awk -F'\t' '$1 == "pool" { print $2 }' <<<"$disk_facts")"
+    else echo "box: there is more than one pool, so say which: $again --size $size --pool <pool>" >&2; disk_pools >&2; exit 1
+    fi
+    disk_room "$pool" "$want" "$d asks for $(disk_human "$want")" || exit 1
+    bounded 600 incus storage volume create "$remote$pool" "$d" --type="$([ "$type" = VM ] && echo block || echo filesystem)" size="$want" user.box.disk=1 </dev/null >/dev/null \
+      || die "Incus did not make the disk, and said why above"
+    disk_unlock
+    d_pool="$pool"; made=1
+  fi
+  if ! bounded 60 incus config device add "$i" "$d" disk pool="$d_pool" source="$d" ${at[@]+"${at[@]}"} </dev/null >/dev/null; then
+    disk_full_hint "$box"
+    # Incus can fail after it noted the device, in a container that is full say.
+    if bounded 60 incus config device get "$i" "$d" source </dev/null >/dev/null 2>&1; then now="could not give $d to $box completely, and said why above. $box has it on record: box disk take $d$at_remote"
+    elif [ -z "$made" ]; then now="did not give $d to $box, and said why above. The disk is with nobody now, and keeps its data"
+    elif bounded 60 incus storage volume delete "$remote$d_pool" "$d" </dev/null >/dev/null; then now="did not give $d to $box, and said why above. The new disk was deleted again"
+    else now="did not give $d to $box, and said why above. The new disk is with nobody: box disk rm $d$at_remote"
+    fi
+    die "Incus $now"
+  fi
+  if [ "$type" = CT ]; then echo "box: $box has the disk $d, at /mnt/$d. It keeps it until: box disk take $d$at_remote"
+  else
+    echo "box: $box has the disk $d. It keeps it until: box disk take $d$at_remote"
+    local dev="/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_incus_${d//-/--}"
+    if [ -n "$made" ]; then echo "box: It is empty. To use it, in the box as root:"; echo "  mkfs.ext4 $dev"; else echo "box: To use it, in the box as root:"; fi
+    echo "  mkdir -p /mnt/$d && mount $dev /mnt/$d"
+    echo "  echo '$dev /mnt/$d ext4 nofail 0 2' >> /etc/fstab   # again at every start"
+  fi
+  disk_warn "$i"
+}
+
+disk_take() {
+  local d="${args[1]}"
+  disk_read || die "the incus daemon is not answering — diagnose it: box doctor"
+  disk_find "$d" || die "there is no disk '$d' (see: box disk$at_remote)"
+  if [ -z "$d_box" ]; then echo "box: $d is with nobody already"; return 0; fi
+  disk_off "$d" "box disk take $d$at_remote"
+  echo "box: $d is with nobody now, and keeps its data. To give it: box disk give <box> $d$at_remote. To delete it: box disk rm $d$at_remote"
+}
+
+disk_rm() {
+  local d="${args[1]}"
+  disk_read || die "the incus daemon is not answering — diagnose it: box doctor"
+  disk_find "$d" || die "there is no disk '$d' (see: box disk$at_remote)"
+  [ -z "$d_box" ] || die "$d_box has $d. Nothing was deleted. First: box disk take $d$at_remote"
+  confirm "delete the disk $d ($(disk_human "$d_max") on pool $d_pool) and all its data"
+  bounded 600 incus storage volume delete "$remote$d_pool" "$d" </dev/null >/dev/null || die "Incus did not delete $d, and said why above"
+  echo "box: deleted the disk $d"
+}
+
+cmd_disk() {
+  local word="${args[0]:-}" kind text
+  case "$word:${#args[@]}" in :0|give:3|take:2|rm:2) ;; *) usage_error "usage: $(synopsis_of disk)" ;; esac
+  [ "$word" = give ] || [ -z "$size$pool" ] || usage_error "--size and --pool are for 'box disk give'"
+  case "$word:$restart" in :1|rm:1) usage_error "--restart is for 'box disk give' and 'box disk take'" ;; esac
+  [ "$word" = rm ] || [ "$force" -eq 0 ] || usage_error "--force is for 'box disk rm'"
+  [ -z "$word" ] || [ "$json" -eq 0 ] || usage_error "--json is for 'box disk' without other words"
+  if [ -n "$word" ]; then "disk_$word"; return; fi
+  disk_read all || die "the incus daemon is not answering — diagnose it: box doctor"
+  if [ "$json" -eq 1 ]; then disk_json; return; fi
+  disk_table
+  while read -r kind text; do
+    [ -z "$kind" ] || echo "box: $([ "$kind" = bad ] && echo "PROBLEM" || echo warning): $text" >&2
+  done <<<"$(disk_verdict)"
 }
 
 # --- expose (#324): a door to one port of a box, over 'incus exec' ----------
@@ -5094,7 +5506,10 @@ case ",$pre," in *,box,*)
 esac
 case ",$pre," in *,arg2,*)    need_arg2 ;; esac
 case ",$pre," in *,stopped,*) require_stopped "$inst" "${args[0]}" ;; esac
-[ "$cmd" != restore ] || refuse_old_socket "${args[0]}" "${args[1]}"
+if [ "$cmd" = restore ]; then
+  refuse_old_socket "${args[0]}" "${args[1]}"
+  refuse_other_disks "${args[0]}" "${args[1]}"
+fi
 # The prompt comes from the ROW, never from here. A shared string can only be
 # right for one verb, and it was rm's — which is why 'restore' could not be
 # gated by adding the token alone (#105). A row with 'confirm' and no words is
@@ -5130,7 +5545,7 @@ esac
 # (#338). So every other verb has none from here on; confirm() has asked by now. What
 # those that keep it call beside their own work needs a </dev/null of its own.
 case "$cmd" in
-  exec|shell|root|cp|incus|expose|doctor|setup-host|updates|teardown-host|grant|revoke|uninstall) ;;
+  exec|shell|root|cp|incus|expose|disk|doctor|setup-host|updates|teardown-host|grant|revoke|uninstall) ;;
   *) exec </dev/null ;;
 esac
 
@@ -5144,22 +5559,24 @@ case "$action" in
       # The exit status is the aggregate (#179 D4): non-zero if any box
       # failed, and 'exit' rather than a bare call so the status is the one
       # the operator sees whatever set -e would otherwise make of it.
-      run_fleet "$sub" "$ok" "$force_flag" || exit $?
-      exit 0
+      rc=0; run_fleet "$sub" "$ok" "$force_flag" || rc=$?
+      [ "$sub" != start ] || disk_warn ""
+      exit "$rc"
     fi
     case "$sub$force_flag" in stop|restart) wake_for_stop "$inst" ;; esac
     # word-split intentionally: a subcommand may carry a flag ("delete -f"),
     # and $force_flag is one word or the empty string (#236 D1)
     # shellcheck disable=SC2086
-    incus $sub $force_flag "$inst" "${args[@]:1}"
+    incus $sub $force_flag "$inst" "${args[@]:1}" || { rc=$?; case "$sub" in start|restart) disk_full_hint "${args[0]}" ;; esac; exit "$rc"; }
     if [ -n "$ok" ]; then
       echo "box: $(fill "$ok" "${args[0]}")"
     fi
     # Incus starts a box again after a restore only if it was running.
     case "$cmd" in start|restart|restore)
       if [ -z "$no_wait" ] && { [ "$cmd" != restore ] || instance_is_running "$inst"; }; then
-        wait_started "${args[0]}" || exit $?
+        wait_started "${args[0]}" || { rc=$?; disk_warn "$inst"; exit "$rc"; }   # a full pool is why, often (#340)
       fi ;;
     esac
+    case "$sub" in start|"snapshot restore") disk_warn "$inst" ;; esac
     ;;
 esac

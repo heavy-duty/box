@@ -41,6 +41,8 @@ case "${1:-}" in
   *) echo "usage: doctor.sh [--fix | --pin-dns]"; exit 2 ;;
 esac
 
+# shellcheck source=SCRIPTDIR/../host/disk.sh
+. "$(dirname "$0")/../host/disk.sh"
 # shellcheck source=SCRIPTDIR/interrupt.sh
 . "$(dirname "$0")/interrupt.sh"
 
@@ -663,6 +665,50 @@ elif [ "$FRESH" = 1 ]; then
   inf "no pool yet (a fresh host — setup-host.sh creates it; BOX_STORAGE_SOURCE decides where)"
 else
   inf "cannot read the storage pool '$POOL' from here"
+fi
+
+# --- Disk space (#340): the same sums and the same words as 'box disk' --------
+if [ -n "$POOL_SHOW" ]; then
+  head_ "Disk space — what is promised, and what there is (box disk)"
+  if disk_load ""; then
+    disk_facts="$(disk_sums "")"; disk_bad=$bad
+    while read -r kind text; do
+      case "$kind" in
+        bad) no "$text"; inf "new space is refused until that is less. Who holds it:  box disk" ;;
+        note) inf "warning: $text. See:  box disk" ;;
+      esac
+    done <<<"$(disk_verdict)"
+    if [ "$disk_admin" -eq 1 ]; then
+      while IFS= read -r p; do
+        # A limit that is missing: Incus then takes whatever plain incus asks for.
+        if [ -z "$(incus project get default "limits.disk.pool.$p" 2>/dev/null </dev/null)" ]; then
+          no "Incus has no limit for pool $p in the default project, so what is made with plain incus is not checked"
+          disk_wall 2>&1 >/dev/null </dev/null | grep -v '^$' | while IFS= read -r line; do inf "$line"; done
+          inf "fix:  give a size to what has none, then box setup-host"
+        fi
+        # Only root sees the file. A sudo that asks would stop this here.
+        if [ -n "$SUDO" ] && ! $SUDO -n true 2>/dev/null; then inf "$p: is its file reserved on the host? Only root can see that"; continue; fi
+        missing="$(pool_missing "$p")" || { inf "$p: could not read its file"; continue; }
+        [ -n "$missing" ] || continue   # a disk of its own, or a directory
+        file="$(incus storage get "$p" source </dev/null)"
+        if [ "$missing" -gt 0 ]; then
+          no "the file of pool $p is not reserved in full: $(disk_human "$missing") are missing, so the pool can fill the host's disk"
+          if [ "$p" = default ]; then inf "fix:  box setup-host"
+          elif [ "$missing" -gt "$(($(host_room) + missing))" ]; then inf "the host has no room for that and its own reserve. Make room first"
+          else inf "fix:  sudo fallocate -l $($SUDO stat -L -c %s "$file") $file"
+          fi
+        fi
+        case ",$(incus storage get "$p" btrfs.mount_options </dev/null)," in *,nodiscard,*) ;; *)
+          no "pool $p gives the space of deleted data back to the host, and so loses what is reserved for it"
+          inf "fix:  incus storage set $p btrfs.mount_options=$POOL_MOUNT" ;;
+        esac
+      done < <(awk -F'\t' '$1 == "pool" { print $2 }' <<<"$disk_facts")
+      [ -e "$DISK_LOCK" ] || { no "$DISK_LOCK is missing: two box commands at once can promise the same space"; inf "fix:  box setup-host"; }
+    fi
+    [ "$bad" -ne "$disk_bad" ] || ok "no pool has promised more than it has"
+  else
+    no "Incus does not say how much disk there is, and box makes nothing new then"
+  fi
 fi
 
 # Config is a claim; the bridge port is the fact. Incus can accept

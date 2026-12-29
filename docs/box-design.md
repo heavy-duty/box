@@ -231,6 +231,29 @@ The rule that keeps this honest: **isolation claims are tested, never reasoned
 about.** The box→box hole existed because a plausible code reading said it could
 not. See `drill/RUNS.md`.
 
+## Disk: no more is promised than there is (#340)
+
+A full disk took a whole host down. So every disk has a maximum, and the sum of all
+maximums, the unused part of all grants, what snapshots and images hold, and a
+reserve is never more than the pool. `host/disk.sh` computes that once; `box disk`,
+`box doctor`, the warnings and every refusal use it.
+
+- **Incus is the judge.** box sets `limits.disk` per pool on the `default` project
+  before it makes something, and Incus checks it in the transaction that makes the
+  record. That settles two callers at once, and plain `incus`. It is why each
+  instance needs a root size.
+- **Snapshots count with all they refer to**: what a pool uses less what the live
+  disks have to themselves. Nobody but root can ask btrfs per snapshot, and this
+  sum is never too low.
+- **The pool's file is reserved in full** (`fallocate`, and `nodiscard` so that it
+  stays so). `df` is asked before, never found out by filling the host.
+- **Btrfs can lose count** when snapshots are deleted, and then does not hold the
+  size of a container. Only root can count anew, so the nightly update does, and
+  box says it meanwhile. A pool that is reserved keeps the host safe in any case.
+  Its simple quotas do not lose count, but were worse (Incus 7.0.2, kernel 6.12): a
+  restored container has no limit at all, and one with a snapshot is full once it has
+  rewritten its own data, as what the snapshot keeps stays on the box's account.
+
 ## Multi-user hosts: access tiers
 
 The daemon socket is binary — `incus-admin` holds everything on the machine —
@@ -297,5 +320,3 @@ an un-narrowed socket.
 - Interactive-first: install and setup prompt by default (`BOX_YES=1` and the
   CI rehearsal job are the sanctioned unattended paths).
 - No credential storage or injection by the tool.
-- No per-user resource quotas on the restricted tier (Incus's
-  `limits.*`/`restricted.*` project keys exist when someone needs them).

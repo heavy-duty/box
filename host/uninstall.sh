@@ -163,7 +163,11 @@ read_incus() {
         [ "$kind" = bucket ] || [ ! -d "$at" ] || bytes="$(usage "$at")"
         case "$granted" in
           *" $p "*) entry items "$kind" "$pool/$n" "$p" "$bytes" ;;
-          *) [ -n "$stays" ] || entry others "$kind" "$pool/$n" "$p" "$bytes" ;;
+          *) # 'box disk give' marks what it makes (#340).
+            if [ "$kind" = volume ] && [ "$p" = default ] && [ "$(incus storage volume get "$pool" "$n" user.box.disk 2>/dev/null </dev/null)" = 1 ]; then
+              entry items "$kind" "$pool/$n" "$p" "$bytes" "an extra disk, up to $(incus storage volume get "$pool" "$n" size </dev/null) bytes"
+            else [ -n "$stays" ] || entry others "$kind" "$pool/$n" "$p" "$bytes"
+            fi ;;
         esac
       done <<<"$rows"
     done
@@ -496,7 +500,14 @@ drop_pool() {   # with the images that Incus keeps on it
 # What box gave an Incus that goes, or, on one that stays, what the record names. The
 # pool goes through Incus, as it may be on another disk or path (BOX_STORAGE_SOURCE).
 drop_init() {
-  local list d
+  local list d pool
+  # The extra disks of 'box disk give' (#340).
+  for pool in $(incus storage list -f csv -c n); do
+    list="$(incus storage volume list "$pool" -f csv -c tn | sed -n 's/^custom,//p')"
+    for d in $list; do
+      [ "$(incus storage volume get "$pool" "$d" user.box.disk)" != 1 ] || drop volume "$pool/$d" default
+    done
+  done
   if [ -z "$stays" ]; then
     list="$(incus image list -f csv -c F)"
     for d in $list; do incus image delete "$d"; done

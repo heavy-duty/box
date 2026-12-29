@@ -287,14 +287,14 @@ state (a gateway held as a local address, duplicate uplink routes) on the
 machine it runs on and inside every box it probes.
 
 **Where the boxes live.** The storage pool carries every box's root device,
-and with no `source:` Incus builds it as a loop-backed image inside its own
-state directory — on the root filesystem. A fleet of 60GiB boxes is then
-charged against `/`, competing with the operating system for one partition
-([#180](https://github.com/heavy-duty/box/issues/180)).
+and by default it is one file on the root filesystem. `box setup-host` reserves
+its whole size at once, so boxes can never fill the host: all that is free, less
+10 % of the filesystem and at least 20 GiB, or `BOX_STORAGE_SIZE=200GiB`. `df`
+then shows the host as nearly full; `box disk` shows what is really used.
 `BOX_STORAGE_SOURCE=/dev/sdb box setup-host` places the pool on a disk of its
 own (Incus formats and owns it outright — the recommended form), and
 `BOX_STORAGE_SOURCE=/data/bulk/incus` places it on an already-mounted
-filesystem. Unset is exactly today's pool, so upgrading changes nothing. The
+filesystem ([#180](https://github.com/heavy-duty/box/issues/180)). The
 value must be an absolute path and reaches Incus exactly as typed, so a
 directory whose name contains a space or a `#` is placed — and reported —
 as the path you named rather than as the part before it. The one shape it
@@ -374,6 +374,11 @@ reaches its project through incus-user's socket (`unix.socket.user`) with
 its groups once at start, and one that reaches incus-user before the grant
 creates an unhardened project. This is how other tools mint instances under
 box's contract without admin rights (heavy-duty/handbook proposal 0011).
+
+**A grant's disk** (#340). `box grant ann --disk 100GiB` is all that ann can have,
+in boxes, extra disks, snapshots and images together. It counts in full at once,
+so it is refused when the pool cannot promise it. The first grant needs `--disk`,
+or a pool of its own.
 
 **A grant's pool and caps** (#282, #283). `--pool NAME --pool-size SIZE`
 gives the grant a btrfs loop pool of its own and confines the project to it,
@@ -707,6 +712,47 @@ agent logins, git PATs, SSH keys, shell history. Export scrubs nothing (a
 "scrubbed" disk image would be a lie) and shouts instead, every time. Store
 and move the file like the secret it is.
 
+## Who uses how much disk: `box disk`
+
+```
+box disk                                # per pool, box and extra disk; --json: bytes
+box disk give work data --size 100GiB   # an extra disk for work; --pool: on which pool
+box disk give lab data --restart        # now for lab, with its data
+box disk take data --restart            # nobody has it
+box disk rm data                        # delete it; asks first
+```
+
+Every box, extra disk and grant has a maximum, containers too, and all of them
+count in full. **A box, clone, import, snapshot, disk or grant that could take a
+pool past what it has is refused**, and nothing is made. 5 % of a pool stays free
+(at least 1 GiB), and 10 % of the host (at least 20 GiB). Incus holds the same
+limit, so plain `incus` and two commands at once cannot get past it. If you make an
+instance with plain `incus`, give its root disk a size: Incus refuses one without.
+
+From 85 % used on, box warns after each command that makes or starts something, and
+in `box disk` and `box doctor`.
+
+An extra disk is for one box at a time, a container's at `/mnt/<disk>`, a VM's as an
+empty disk that you format (`box help disk` has its path):
+
+| Command | An extra disk |
+|---|---|
+| `box disk give` | goes into a running box at once; from a box that runs only with `--restart` |
+| `box disk take` | needs its box stopped, or `--restart`; the data stays |
+| `box snapshot`, `box new --from` | is not in it, and box says so |
+| `box restore` | refused when the box has other disks now than in the snapshot |
+| `box export` | refused until `box disk take` |
+| `box rm` | stays with its data, and box names it |
+| `box rename`, `down`, `start`, `restart` | stays with the box |
+| `box revoke --purge`, `box uninstall --everything` | is deleted, and named before |
+
+**Known limits.** A container that has filled its own size may not start again;
+box then says how to make it larger. After several snapshots were deleted or
+restored btrfs can lose count, and then a container can write more than its size
+until it is counted anew. Meanwhile box counts too much rather than too little, and
+may refuse what would fit. It says so, with the command, and counts anew each night.
+VMs are not affected, and a reserved pool still cannot fill the host.
+
 ## See a dev server: `box expose`
 
 The isolation contract says no inbound path exists — which is one "no" too
@@ -764,6 +810,11 @@ box exec [--user <u>] <box> -- <cmd...>   # run a command in the box (root by de
 box cp [--user <u>] <src> <dst>           # copy files host ↔ box, scp-style (<box>:<path>)
 box snapshot <box> [label]   # checkpoint (label defaults to manual-<epoch>)
 box snapshot rm <box> <label> [--force]   # delete one checkpoint
+box disk [--json]            # who uses how much disk, and what is left
+box disk give <box> <disk> [--size <size>] [--pool <pool>] [--restart]
+                             # an extra disk: a new one, or one that is there
+box disk take <disk> [--restart] | rm <disk> [--force]
+                             # from its box, data kept | delete it and its data
 box restore <box> <snap> [--force] [--no-wait]
                              # roll back to a snapshot — destructive, asks first
                              # 'pristine' is auto-marked at mint: back to

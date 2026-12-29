@@ -1685,6 +1685,9 @@ else
   inf "host has ${ram}GiB RAM — drilling the medium role resources (8GiB/4cpu) unchanged"
 fi
 
+# Every box counts on the pool with its whole size, clones too (#340).
+export BOX_DISK=20GiB
+
 KVM=0; [ -e /dev/kvm ] && KVM=1
 [ "$KVM" = 1 ] && inf "/dev/kvm present — boxes will be VMs (the real trust boundary)" \
                || note "NO /dev/kvm on this host — box will fall back to CONTAINER mode, so this run does NOT validate the VM trust boundary"

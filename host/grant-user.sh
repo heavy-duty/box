@@ -34,9 +34,11 @@ self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 here="$(dirname "$(dirname "$self")")"
 # shellcheck source=SCRIPTDIR/profile-update.sh
 . "$here/host/profile-update.sh"
+# shellcheck source=SCRIPTDIR/disk.sh
+. "$here/host/disk.sh"
 
 usage() {
-  echo "usage: box grant [--service [--share GROUP | --unshare]] [--pool NAME --pool-size SIZE] [--memory SIZE|none] [--cpu N|none] [--instances N|none] <user>" >&2
+  echo "usage: box grant [--service [--share GROUP | --unshare]] [--disk SIZE | --pool NAME --pool-size SIZE] [--memory SIZE|none] [--cpu N|none] [--instances N|none] <user>" >&2
   exit 2
 }
 
@@ -57,7 +59,7 @@ user=""
 # --pool/--pool-size (#282) and the caps (#283) converge only when given: a
 # re-run without them leaves what an earlier grant set (the pool is read back
 # from the project's user.box.pool marker for the profile's root, below).
-pool=""; pool_size=""; cap_memory=""; cap_cpu=""; cap_instances=""
+pool=""; pool_size=""; disk=""; cap_memory=""; cap_cpu=""; cap_instances=""
 # --share GROUP / --unshare (#287): a shared tenant is a service grant a group
 # operates through 'box --as'. Converged only when given, like the pool.
 share_group=""; unshare=0
@@ -70,6 +72,7 @@ while [ "$#" -gt 0 ]; do
     --service) service=1 ;;
     --pool)        need_val "$@"; pool="$2"; shift ;;
     --pool-size)   need_val "$@"; pool_size="$2"; shift ;;
+    --disk)        need_val "$@"; disk="$2"; shift ;;
     --memory)      need_val "$@"; cap_memory="$2"; shift ;;
     --cpu)         need_val "$@"; cap_cpu="$2"; shift ;;
     --instances)   need_val "$@"; cap_instances="$2"; shift ;;
@@ -96,21 +99,7 @@ share_bin="${BOX_SHARE_BIN:-/usr/local/bin/box}"
 share_dir="${BOX_SHARE_DIR:-/etc/box/shares}"
 sudoers_d="${BOX_SUDOERS_D:-/etc/sudoers.d}"
 
-# Sizes are Incus's own spelling (bytes, or N with kB/MB/GB/TB or KiB/MiB/GiB/
-# TiB); to_bytes is the one reader, so a check and a comparison never disagree.
 size_re='^[0-9]+(B|kB|KB|MB|GB|TB|KiB|MiB|GiB|TiB)?$'
-to_bytes() {
-  local v="$1" n u
-  n="${v%%[!0-9]*}"; u="${v#"$n"}"
-  case "$u" in
-    ""|B) echo "$n" ;;
-    kB|KB) echo $((n*1000)) ;;      MB) echo $((n*1000**2)) ;;
-    GB) echo $((n*1000**3)) ;;      TB) echo $((n*1000**4)) ;;
-    KiB) echo $((n*1024)) ;;        MiB) echo $((n*1024**2)) ;;
-    GiB) echo $((n*1024**3)) ;;     TiB) echo $((n*1024**4)) ;;
-    *) return 1 ;;
-  esac
-}
 if [ -n "$pool" ] || [ -n "$pool_size" ]; then
   if [ -z "$pool" ] || [ -z "$pool_size" ]; then echo "box grant: --pool and --pool-size go together" >&2; exit 2; fi
   [[ "$pool" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || { echo "box grant: --pool must be a lower-case name (letters, digits, '-'), got '$pool'" >&2; exit 2; }
@@ -118,6 +107,13 @@ if [ -n "$pool" ] || [ -n "$pool_size" ]; then
   if ! [[ "$pool_size" =~ $size_re ]] || [ "${#pool_size}" -gt 12 ]; then
     echo "box grant: --pool-size must be a size like 200GiB, got '$pool_size'" >&2; exit 2
   fi
+fi
+if [ -n "$pool" ] && [ "$(size_bytes "$pool_size")" -lt $((2 * GiB)) ]; then
+  echo "box grant: --pool-size must be 2GiB or more, as 1 GiB of a pool is kept for images and metadata" >&2; exit 2
+fi
+if [ -n "$disk" ]; then
+  [ -z "$pool" ] || { echo "box grant: --disk is a share of the pool 'default', and --pool gives a pool of its own. Take one" >&2; exit 2; }
+  if ! [[ "$disk" =~ $size_re ]] || [ "${#disk}" -gt 12 ]; then echo "box grant: --disk must be a size like 200GiB, got '$disk'" >&2; exit 2; fi
 fi
 [ -z "$cap_memory" ] || [ "$cap_memory" = none ] || { [[ "$cap_memory" =~ $size_re ]] && [ "${#cap_memory}" -le 12 ]; } \
   || { echo "box grant: --memory must be a size like 16GiB, or none — got '$cap_memory'" >&2; exit 2; }
@@ -153,6 +149,42 @@ if [ -n "$share_group" ]; then
 fi
 uid="$(id -u "$user")"
 [ "$uid" -eq 0 ] && { echo "box grant: root does not need a tier — UID 0 owns the daemon socket outright." >&2; exit 1; }
+
+# Every grant has a limit for disk, which counts as promised in full (#340). Looked at
+# before anything is changed, and again where it is set.
+grant_disk() {   # grant_disk <pool> <bytes>: false, with the reason, when the pool has less
+  local used free
+  disk_project="user-$uid"
+  { disk_load "" && disk_facts="$(disk_sums "")"; } || { echo "box grant: Incus does not say how much disk there is" >&2; return 1; }
+  used="$(awk -F'\t' -v p="$1" -v g="$disk_project" '$1 == "disk" && $2 == p && $3 == g { n += $11 == "-" ? $10 : $11 } END { printf "%.0f", n }' <<<"$disk_facts")"
+  # What is left for others, and what this grant holds already.
+  free="$(awk -F'\t' -v p="$1" -v g="$disk_project" -v u="$used" '$1 == "grant" && $2 == p && $3 == g { n += $5 } $1 == "pool" && $2 == p { n += $9 } END { printf "%.0f", n + u }' <<<"$disk_facts")"
+  if [ "$2" -gt "$free" ]; then
+    echo "box grant: pool '$1' cannot promise $(disk_human "$2") to $user: $(disk_human "$free") are left for this grant (see: box disk)" >&2; return 1
+  elif [ "$2" -lt "$used" ]; then
+    echo "box grant: $user's boxes and disks may take $(disk_human "$used") already, more than $(disk_human "$2") (see: box disk)" >&2; return 1
+  fi
+}
+had_pool=""; had_limit=""
+if incus project show "user-$uid" >/dev/null 2>&1 </dev/null; then
+  { had_pool="$(incus project get "user-$uid" user.box.pool </dev/null)" && had_limit="$(incus project get "user-$uid" limits.disk </dev/null)"; } ||
+    { echo "box grant: Incus does not say what $user has already. Nothing was changed." >&2; exit 1; }
+fi
+if [ -n "$disk" ]; then
+  [ -z "$had_pool" ] || { echo "box grant: $user has a pool of its own, '$had_pool', so --disk does not go with it" >&2; exit 1; }
+  grant_disk default "$(size_bytes "$disk")" || { echo "  Nothing was changed." >&2; exit 1; }
+elif [ -z "$pool$had_pool$had_limit" ]; then
+  echo "box grant: say how much disk $user's boxes may take together: --disk 200GiB, of the pool 'default'," >&2
+  echo "  or a pool of its own: --pool NAME --pool-size SIZE. What is left: box disk. Nothing was changed." >&2
+  exit 2
+elif [ -n "$pool" ] && ! incus storage show "$pool" >/dev/null 2>&1 </dev/null; then
+  room="$(host_room)" || { echo "box grant: could not read the free space of this host. Nothing was changed." >&2; exit 1; }
+  if [ "$(size_bytes "$pool_size")" -gt "$room" ]; then
+    echo "box grant --pool: $pool_size does not fit on this host: it can give $(disk_human $((room > 0 ? room : 0))) and keep its reserve. Nothing was changed." >&2
+    echo "  A share of the pool 'default' needs none of that: --disk SIZE" >&2
+    exit 1
+  fi
+fi
 
 # --unshare first of all: whatever fails below, the group's way in is gone
 # (#318). The rule before its record, so a rule is never live without one.
@@ -448,7 +480,7 @@ echo "backups: allowed ('box export' rides them, #70)"
 # Nothing of the project may live on another pool: Incus takes a limit of 0 under
 # it, and then refuses every later change in the project (#317). Before 6b, so
 # that a refusal leaves the grant as it was.
-target="${pool:-$(incus project get "$project" user.box.pool </dev/null)}"
+target="${pool:-$(incus project get "$project" user.box.pool </dev/null)}"; target="${target:-default}"
 if [ -n "$target" ]; then
   others="$(incus storage list --format csv -c n </dev/null)"
   while read -r other; do
@@ -476,6 +508,9 @@ fi
 # user made it (the user.box.grant marker); anything else is refused and never
 # resized or deleted here. Confinement is limits.disk.pool.<other>=0 for every
 # other pool, in 7b.
+# Incus sets no limit while an instance has no size, and incus-user's profile has none.
+[ -n "$(incus --project "$project" profile device get default root size 2>/dev/null </dev/null)" ] \
+  || incus --project "$project" profile device set default root size=10GiB >/dev/null 2>&1 </dev/null || true
 if [ -n "$pool" ]; then
   if incus storage show "$pool" >/dev/null 2>&1 </dev/null; then
     driver="$(incus storage show "$pool" </dev/null | awk '/^driver:/{print $2}')"
@@ -483,25 +518,43 @@ if [ -n "$pool" ]; then
     have="$(incus storage get "$pool" size </dev/null 2>/dev/null || true)"
     [ "$owner" = "$user" ] || { echo "box grant --pool: pool '$pool' exists and is not $user's grant pool (user.box.grant=${owner:-unset}) — choose another name" >&2; exit 1; }
     [ "$driver" = btrfs ] || { echo "box grant --pool: pool '$pool' is $driver, not btrfs" >&2; exit 1; }
-    if [ -z "$have" ] || [ "$(to_bytes "$have" 2>/dev/null || echo 0)" -lt "$(to_bytes "$pool_size")" ]; then
+    if [ -z "$have" ] || [ "$(size_bytes "$have" 2>/dev/null || echo 0)" -lt "$(size_bytes "$pool_size")" ]; then
       echo "box grant --pool: pool '$pool' is ${have:-of unknown size}, smaller than $pool_size — box never resizes a pool; grow it by hand or pick a smaller --pool-size" >&2; exit 1
     fi
     echo "pool: $pool already exists ($have, btrfs, $user's)"
   else
-    if ! err="$(incus storage create "$pool" btrfs size="$pool_size" user.box.grant="$user" </dev/null 2>&1)"; then
+    if ! err="$(incus storage create "$pool" btrfs size="$pool_size" btrfs.mount_options="$POOL_MOUNT" user.box.grant="$user" </dev/null 2>&1)"; then
       echo "box grant --pool: could not create pool '$pool': $err" >&2; exit 1
     fi
     echo "pool: created $pool ($pool_size btrfs loop file) for $user"
   fi
+  pool_reserve "$pool" || { echo "box grant --pool: the pool is not reserved in full, so $user does not get it" >&2; exit 1; }
   # Incus enforces per-pool limits ONLY when the project also sets limits.disk
   # (AllowVolumeCreation returns early without it — measured in the
   # rehearsal, and read in internal/server/project/permissions.go). So the
-  # pool's size is the project's total disk budget too; without it the zero
-  # limits of 7b would bind nothing.
-  if ! err="$(incus project set "$project" limits.disk="$pool_size" </dev/null 2>&1)"; then
-    echo "box grant --pool: could not set limits.disk=$pool_size on $project: $err" >&2; exit 1
+  # pool's size is the project's total disk budget too, but for the reserve (#340);
+  # without it the zero limits of 7b would bind nothing.
+  { disk_load "" && disk_facts="$(disk_sums "")"; } || { echo "box grant --pool: Incus does not say how large '$pool' is" >&2; exit 1; }
+  budget=$(($(disk_of pool "$pool" 4) - $(disk_of pool "$pool" 8)))
+  if ! err="$(incus project set "$project" limits.disk="$budget" </dev/null 2>&1)"; then
+    echo "box grant --pool: could not set limits.disk=$budget on $project: $err" >&2; exit 1
   fi
   incus project set "$project" user.box.pool="$pool" </dev/null
+  echo "disk: $user's boxes and disks may take $(disk_human "$budget") on $pool. The rest is for images and metadata"
+elif [ -n "$disk" ]; then
+  # The admin's own limit goes down first, so that nothing takes the space in between.
+  bytes="$(size_bytes "$disk")"
+  disk_lock
+  grant_disk default "$bytes" || exit 1
+  err="$(disk_facts="$(awk -F'\t' -v OFS='\t' -v more="$bytes" -v g="$project" '
+    $1 == "grant" && $2 == "default" && $3 == g { more -= $5 } $1 == "disk" && $2 == "default" && $3 == g { more -= $11 }
+    $1 == "wall" && $2 == "default" { $3 = sprintf("%.0f", more > 0 ? $3 - more : $3) } { print }' <<<"$disk_facts")"; disk_wall 2>&1)" \
+    || case "$err" in *"maximum aggregate"*) echo "box grant: something else took the disk space just now: ${err##*$'\n'}" >&2; exit 1 ;; esac
+  if ! err="$(incus project set "$project" limits.disk="$bytes" </dev/null 2>&1)"; then
+    echo "box grant: could not set limits.disk=$disk on $project: $err" >&2; exit 1
+  fi
+  disk_unlock
+  echo "disk: $user's boxes and disks may take $disk on the pool 'default'"
 fi
 
 # 6c. Caps (#283): the project's own limits.* — 'none' unsets. Incus then
@@ -552,8 +605,8 @@ incus --project "$project" profile show box-profile >/dev/null 2>&1 </dev/null \
 # read that fails ends the grant: taken for "no pool", it would put the tenant on
 # the shared one (#312).
 grant_pool="$(incus project get "$project" user.box.pool </dev/null)"
+pools="$(incus storage list --format csv -c n </dev/null)"   # for 7b, read before anything changes
 if [ -n "$grant_pool" ]; then
-  pools="$(incus storage list --format csv -c n </dev/null)"   # for 7b, read before anything changes
   # A pool that an earlier grant moved away from still has the limit 0, and Incus 7
   # lets no profile root there (#317).
   incus project unset "$project" "limits.disk.pool.$grant_pool" </dev/null 2>/dev/null || true
@@ -565,14 +618,15 @@ else
   echo "profile: box-profile installed in $project"
 fi
 
-# 7b. The confinement itself, on EVERY grant of a pooled project — given
-# --pool or read back from the marker — so a pool added to the host since is
-# zeroed by a plain re-run, exactly as the help promises.
+# 7b. The confinement itself, on EVERY grant, so a pool added to the host since is
+# zeroed by a plain re-run, exactly as the help promises. Without a pool of its own a
+# project is confined to 'default' (#340): its limit is a share of that one.
 #
 # After the profiles: with one of them still rooted on a pool whose limit is 0,
 # Incus 7 refuses every change to a profile, volume or instance in the project
 # (#317). So the default profile, which incus-user roots on 'default', moves too.
-if [ -n "$grant_pool" ]; then
+: "${grant_pool:=default}"
+if [ -n "$pools" ]; then
   if incus --project "$project" profile device get default root pool >/dev/null 2>&1 </dev/null \
      && ! err="$(incus --project "$project" profile device set default root pool="$grant_pool" 2>&1 </dev/null)"; then
     echo "box grant: could not move $project's default profile to pool '$grant_pool': $err" >&2; exit 1

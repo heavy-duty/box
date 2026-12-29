@@ -68,6 +68,9 @@ On a host with less than 20GiB of RAM the drill exports `BOX_MEMORY=3GiB
 BOX_CPU=2` and says so — `--size medium`'s own 8GiB/4cpu is then what was *not*
 drilled.
 
+Its boxes have disks of 20GiB. Each counts on the pool with its whole size (#340),
+so the drill needs about 220GiB that `box disk` says can be promised.
+
 ## What it checks
 
 The script prints **nine ledgered phases**, in this order, plus unkeyed

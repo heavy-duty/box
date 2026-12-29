@@ -12,6 +12,8 @@ here="$(dirname "$(dirname "$self")")"
 . "$here/host/profile-update.sh"
 # shellcheck source=SCRIPTDIR/record.sh
 . "$here/host/record.sh"
+# shellcheck source=SCRIPTDIR/disk.sh
+. "$here/host/disk.sh"
 
 # The restricted tier has nothing to do on a host that an admin has set up. On one
 # that nobody has, sudo says whether this user may.
@@ -224,6 +226,23 @@ case "$BOX_STORAGE_SOURCE" in
      exit 1 ;;
 esac
 
+# The size of a pool in a file (#340).
+no_room() {
+  echo "ERROR: no room for the pool 'default', so it was not made: $(disk_human "$host_free") are free on this host, which" >&2
+  echo "       keeps $(disk_human "$(host_reserve "$host_size")") for itself. ${BOX_STORAGE_SIZE:+You asked for $BOX_STORAGE_SIZE. }A pool has 5 GiB or more." >&2
+  echo "       Make room, or give the boxes a disk of their own: BOX_STORAGE_SOURCE=/dev/sdb box setup-host" >&2
+}
+BOX_STORAGE_SIZE="${BOX_STORAGE_SIZE:-}"; pool_size=""
+if [ -n "$BOX_STORAGE_SIZE" ]; then
+  if [ -n "$BOX_STORAGE_SOURCE" ]; then echo "ERROR: BOX_STORAGE_SIZE is for a pool in a file of this host. BOX_STORAGE_SOURCE gives it another place, so take one. Nothing was changed." >&2; exit 1; fi
+  pool_size="$(size_bytes "$BOX_STORAGE_SIZE")" || { echo "ERROR: BOX_STORAGE_SIZE must be a size such as 200GiB, not '$BOX_STORAGE_SIZE'. Nothing was changed." >&2; exit 1; }
+fi
+# Here for the message before anything is changed, and again when the pool is made.
+if [ -z "$BOX_STORAGE_SOURCE" ] && [ ! -d "$INCUS_DISKS" ] && read -r host_size _ host_free _ < <(host_df "$(dirname "${INCUS_DISKS%/disks}")"); then
+  room=$((host_free - $(host_reserve "$host_size")))
+  if [ "$room" -lt "${pool_size:-$((5 * GiB))}" ]; then no_room; echo "       Nothing was changed." >&2; exit 1; fi
+fi
+
 # The host: Debian 13 with Incus 7.0 LTS, or none yet (#317). Decided here with
 # the other gates, before anything is written. BOX_OS_RELEASE is for the tests.
 # shellcheck disable=SC1090
@@ -392,6 +411,11 @@ fi
 # a setup-host variable and not a 'box new' flag — box new owns no resize verb
 # for the same reason (docs/box-design.md).
 
+# Without BOX_STORAGE_SOURCE the pool is a file, as large as the host can give (#340):
+# all that is free, minus a tenth of the file system and at least 20 GiB, which stay
+# the host's. BOX_STORAGE_SIZE makes it smaller. The file is reserved in full at once,
+# so that a full pool is the boxes' trouble and never the host's.
+
 # The preseed's storage_pools block, composed in one place so test/cli.sh can
 # drive every driver/source combination against it — and so the unset case is
 # provably the same bytes it has always been.
@@ -414,10 +438,13 @@ fi
 #
 # Unset still emits no 'source:' line at all, so an upgraded host's preseed is
 # byte-for-byte the one it has always had.
+#
+# A pool in a file has a size, and 'nodiscard' keeps what is reserved for it (#340).
 pool_block() {
   local src="$2"
   printf 'storage_pools:\n- name: default\n  driver: %s\n' "$1"
   [ -z "$src" ] || printf "  config:\n    source: '%s'\n" "${src//\'/\'\'}"
+  [ -z "${3:-}" ] || printf '  config:\n    size: "%s"\n    btrfs.mount_options: %s\n' "$3" "$POOL_MOUNT"
 }
 
 # One YAML scalar, off a 'key: value' line, with none of it lost. Reading such
@@ -575,6 +602,16 @@ pool_placed_at() {
   return 1
 }
 
+# An existing pool keeps its size (#340).
+if [ -n "$pool_size" ]; then
+  have="$(incus storage get default size 2>/dev/null </dev/null || true)"
+  if incus storage show default >/dev/null 2>&1 </dev/null && [ "$(size_bytes "$have")" != "$pool_size" ]; then
+    echo "ERROR: the pool 'default' is there already, with ${have:-no size of its own}. It was not changed. To enlarge it:" >&2
+    echo "       incus storage set default size=$BOX_STORAGE_SIZE, and then run this again without BOX_STORAGE_SIZE" >&2
+    exit 1
+  fi
+fi
+
 if incus storage show default >/dev/null 2>&1; then
   # The pool exists, so the preseed below is skipped — and with it any chance
   # of honoring a placement. That skip used to be SILENT: setting
@@ -663,12 +700,21 @@ else
     echo "storage: btrfs-progs was not installed — falling back to dir, for good (every clone is a full disk copy)" >&2
     driver=dir
   fi
+  if [ "$driver" = btrfs ] && [ -z "$BOX_STORAGE_SOURCE" ]; then
+    room="$(host_room)" || { echo "ERROR: could not read the free space of this host" >&2; exit 1; }
+    [ -n "$pool_size" ] || pool_size=$((room / 1048576 * 1048576))
+    if [ "$pool_size" -gt "$room" ] || [ "$pool_size" -lt $((5 * GiB)) ]; then
+      read -r host_size _ host_free _ < <(host_df "${INCUS_DISKS%/disks}") || true
+      no_room
+      exit 1
+    fi
+  fi
   [ ! -b "$BOX_STORAGE_SOURCE" ] || echo "disk $BOX_STORAGE_SOURCE" | record
   { echo "incus-init pool"
     incus profile device list default 2>/dev/null | grep -qx root || echo "incus-init profile"
     incus network show incusbr0 >/dev/null 2>&1 || echo "incus-init network"; } | record
   if ! incus admin init --preseed <<PRESEED
-$(pool_block "$driver" "$BOX_STORAGE_SOURCE")
+$(pool_block "$driver" "$BOX_STORAGE_SOURCE" "$pool_size")
 networks:
 - name: incusbr0
   type: bridge
@@ -678,6 +724,7 @@ profiles:
     root:
       path: /
       pool: default
+      size: 10GiB
       type: disk
     eth0:
       name: eth0
@@ -729,6 +776,9 @@ PRESEED
          "on the root filesystem; BOX_STORAGE_SOURCE places a FRESH host's pool elsewhere (#180)"
   fi
 fi
+
+# On every run, for one that was cut short, and for a pool that was enlarged since.
+pool_reserve default || { echo "ERROR: the pool 'default' is not reserved in full (see above), so it could fill this host's disk." >&2; exit 1; }
 
 # Incus loads its own rules, boxnet's NAT among them, when it starts and not again. So
 # after something removed every rule on the host, only a start of it brings them back:
@@ -862,6 +912,17 @@ if ! incus --project default profile show box-profile >/dev/null 2>&1; then
   incus --project default profile create box-profile </dev/null   # it reads one that is open
 fi
 profile_update default "$(cat "$here/profiles/box-profile.yaml")"
+
+# The limits of the default project (#340). The lock is for all who are in incus-admin.
+# A new file would not be the one that a box command holds just now.
+[ -e "$DISK_LOCK" ] || install -D -m 640 -g incus-admin /dev/null "$DISK_LOCK"
+disk_lock
+if disk_load "" && disk_facts="$(disk_sums "")" && err="$(disk_wall 2>&1)"; then echo "disk: Incus refuses what does not fit on the pools"
+else
+  echo "WARNING: Incus did not take limits for the disks, so what is made with plain incus is not checked:" >&2
+  echo "         ${err:-it did not say how much there is}" >&2
+fi
+disk_unlock
 
 # The one contract key this run deliberately left drifted, restated where it
 # will still be on screen: the detection happens ~100 lines of install output

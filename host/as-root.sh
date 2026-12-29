@@ -8,7 +8,7 @@ as_root() {
   if [ "$(id -u)" -ne 0 ]; then
     command -v sudo >/dev/null ||
       { echo "box: this needs root, and 'sudo' was not found. Nothing was changed. Run it as root: bash $*" >&2; exit 1; }
-    exec sudo -H --preserve-env=BOX_SUBNET,BOX_DNS,BOX_STORAGE_SOURCE -- bash "$@"
+    exec sudo -H --preserve-env=BOX_SUBNET,BOX_DNS,BOX_STORAGE_SOURCE,BOX_STORAGE_SIZE -- bash "$@"
   fi
   export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"   # for a root who came by a plain 'su'
   umask 022   # sudo keeps a stricter one

@@ -43,6 +43,81 @@ check() {
 
 BOX="$ROOT/bin/box"
 
+# What Incus says about disks (#340), for every incus stub that sources this. 'box'
+# asks before it makes anything. Sizes in GiB:
+#   DISK_POOLS   <pool>=<total>[=<used>] ...            (default=1000)
+#   DISK_BOXES   <box>=<size or ->[=<used>[=<snapshots>[=VM]]] ...   on 'default';
+#                without it the names that the checks use, of 20 each
+#   DISK_VOLS    <pool>/<disk>=<size>[=<box>[=hand]] ...   for VMs when DISK_VM is set
+#   DISK_SNAP    the extra disks, <pool>/<disk>, that a snapshot of a box had
+#   DISK_USER    <project>=<its limits.disk>: the caller sees only that one
+#   DISK_GRANTS  <project>=<its limits.disk> ...
+#   DISK_DEAD    no answer
+export DISK_STUB; DISK_STUB="$(mktemp)"
+cat > "$DISK_STUB" <<'STUB'
+disk_stub() {   # 9: not a question about disks, so the stub's own
+  local at="${2#*:}" v p n u s mine IFS=' '
+  [ "${1:-}" = query ] || return 9
+  local some="work=20 src=20 rm=20 w=20 w1=20 w2=20 w3=20 w5=20 w9=20 late=20"
+  field() { cut -d= -f"$1" <<<"$2="; }
+  b() { awk -v n="$1" 'BEGIN { printf "%.0f", n * 1073741824 }'; }
+  mine="$(field 1 "${DISK_USER:-default}")"
+  devices() {   # devices <box> <tabs> [<its extra disks>]
+    local v t="$2" d list="${3-}"
+    [ $# -gt 2 ] || for v in ${DISK_VOLS:-}; do [ "$(field 3 "$v")" != "$1" ] || list+=" $(field 1 "$v")"; done
+    printf '%s"expanded_devices": {\n' "$t"
+    for v in $list; do d="${v#*/}"; printf '%s\t"%s": {\n%s\t\t"pool": "%s",\n%s\t\t"source": "%s",\n%s\t\t"type": "disk"\n%s\t},\n' "$t" "$d" "$t" "${v%%/*}" "$t" "$d" "$t" "$t"; done
+    for v in ${DISK_BOXES-$some}; do
+      [ "$(field 1 "$v")" = "$1" ] || continue
+      printf '%s\t"root": {\n%s\t\t"path": "/",\n%s\t\t"pool": "default",\n' "$t" "$t" "$t"
+      [ "$(field 2 "$v")" = - ] || printf '%s\t\t"size": "%sGiB",\n' "$t" "$(field 2 "$v")"
+      printf '%s\t\t"type": "disk"\n%s\t}\n' "$t" "$t"
+    done
+    printf '%s}\n' "$t"
+  }
+  case "$at" in
+    "/1.0/storage-pools?recursion=1") echo '['
+      for v in ${DISK_POOLS:-default=1000}; do printf '\t{\n\t\t"driver": "btrfs",\n\t\t"name": "%s"\n\t},\n' "$(field 1 "$v")"; done; echo ']' ;;
+    "/1.0/projects?recursion=1") echo '['
+      for v in ${DISK_USER:-default ${DISK_GRANTS:-}}; do
+        printf '\t{\n\t\t"config": {\n'; [ -z "$(field 2 "$v")" ] || printf '\t\t\t"limits.disk": "%sGiB",\n' "$(field 2 "$v")"
+        printf '\t\t\t"user.x": "1"\n\t\t},\n\t\t"name": "%s"\n\t},\n' "$(field 1 "$v")"; done; echo ']' ;;
+    "/1.0/instances?"*) echo '['
+      for v in ${DISK_BOXES-$some}; do
+        printf '\t{\n\t\t"expanded_config": {\n\t\t\t"user.box": "1"\n\t\t},\n'; devices "$(field 1 "$v")" $'\t\t'
+        printf '\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"status": "%s"\n\t},\n' "$(field 1 "$v")" "$mine" "${DISK_STATE:-Running}"; done; echo ']' ;;
+    /1.0/instances/*/snapshots\?*) echo '[]' ;;
+    /1.0/instances/*/snapshots/*\?project=*) echo '{'; v="${at#/1.0/instances/}"; devices "${v%%/*}" $'\t' "${DISK_SNAP:-}"; echo '}' ;;
+    /1.0/instances/*\?project=*) case "$at" in */logs/*|*recursion*) return 9 ;; esac
+      echo '{'; v="${at#/1.0/instances/}"; devices "${v%%\?*}" $'\t'; echo '}' ;;
+    /1.0/storage-pools/*/resources) p="${at#/1.0/storage-pools/}"; p="${p%%/*}"
+      for v in ${DISK_POOLS:-default=1000}; do [ "$(field 1 "$v")" != "$p" ] || { u="$(field 3 "$v")"; printf '{\n\t"space": {\n\t\t"total": %s,\n\t\t"used": %s\n\t}\n}\n' "$(b "$(field 2 "$v")")" "$(b "${u:-1}")"; }; done ;;
+    /1.0/storage-pools/*/volumes?*) p="${at#/1.0/storage-pools/}"; p="${p%%/*}"; echo '['
+      [ "$p" != default ] || for v in ${DISK_BOXES-$some}; do
+        s=""; for n in $(seq "$(field 4 "$v" | grep . || echo 0)"); do s+=$'\n\t\t\t{\n\t\t\t\t"name": "s'"$n"$'"\n\t\t\t},'; done
+        printf '\t{\n\t\t"content_type": "filesystem",\n\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"snapshots": [%s\n\t\t],\n\t\t"state": {\n\t\t\t"usage": {\n\t\t\t\t"used": %s\n\t\t\t}\n\t\t},\n\t\t"type": "%s"\n\t},\n' \
+          "$(field 1 "$v")" "$mine" "$s" "$(b "$(field 3 "$v" | grep . || echo 0)")" "$([ "$(field 5 "$v")" = VM ] && echo virtual-machine || echo container)"; done
+      for v in ${DISK_VOLS:-}; do n="$(field 1 "$v")"; [ "${n%%/*}" = "$p" ] || continue
+        printf '\t{\n\t\t"config": {\n\t\t\t"size": "%s"%s\n\t\t},\n\t\t"content_type": "%s",\n\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"state": {\n\t\t\t"usage": {\n\t\t\t\t"total": 1\n\t\t\t}\n\t\t},\n\t\t"type": "custom"\n\t},\n' \
+          "$(b "$(field 2 "$v")")" "$([ "$(field 4 "$v")" = hand ] || printf ',\n\t\t\t"user.box.disk": "1"')" "$([ -n "${DISK_VM:-}" ] && echo block || echo filesystem)" "${n#*/}" "$mine"; done
+      echo ']' ;;
+    *) return 9 ;;
+  esac
+}
+if [ "${1:-}" = query ]; then
+  disk_stub "$@" > "$DISK_STUB.$$"; case $? in 9) rm -f "$DISK_STUB.$$" ;; *) said="$(cat "$DISK_STUB.$$")"; rm -f "$DISK_STUB.$$"; [ -z "${DISK_DEAD:-}" ] || exit 1; printf '%s\n' "$said"; exit 0 ;; esac
+fi
+STUB
+# The host's file system for df: its size and what is free, in GiB.
+DISK_DF="$(mktemp)"; cat > "$DISK_DF" <<'STUB'
+#!/usr/bin/env bash
+read -r s f <<<"${FAKE_HOST:-500 400}"; G=1073741824
+printf 'head\n%s %s %s /\n' $((s * G)) $(((s - f) * G)) $((f * G))
+STUB
+chmod +x "$DISK_DF"
+# No check here looks at this machine's own pools.
+export BOX_BTRFS_SYS=/nonexistent BOX_INCUS_DISKS=/nonexistent/disks BOX_DISK_LOCK; BOX_DISK_LOCK="$(mktemp)"
+
 # ---------------------------------------------------------------------------
 # The CLI contract: dispatch, help, usage errors. No incus needed — these all
 # resolve before any daemon call. Exit codes are box's own (0 ok / 1 wrong /
@@ -376,7 +451,7 @@ SHIM
 # shellcheck disable=SC2016  # expands in the stub
 printf '#!/bin/sh\necho "$*" >> "$IR/asked"\nif [ -e "$IR/stopping" ]; then cat "$IR/stopping"; exit 3; fi\nprintf "active\\nactive\\n"\n' > "$IR/systemctl"
 chmod +x "$IR/incus" "$IR/systemctl"
-sed "s|^INCUS_RUN=.*|INCUS_RUN=$IR/run|" "$BOX" > "$IR/box"; chmod +x "$IR/box"
+sed "s|^INCUS_RUN=.*|INCUS_RUN=$IR/run|; s|^\. \"\$root/host/disk.sh\"|. \"$ROOT/host/disk.sh\"|" "$BOX" > "$IR/box"; chmod +x "$IR/box"
 under() {   # under [VAR=val ...] -- <box args...>
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   rm -f "$IR/stopping" "$IR/asked"; ln -sfn one "$IR/run"; echo 1 > "$IR/pid"
@@ -2024,6 +2099,7 @@ pris() { # pris <driver> <instance> [VAR=VAL...]
       esac
     }
     . "$PRISFN"
+    disk_snapshot() { incus snapshot create "$1" "$2"; }
     snapshot_pristine "$INSTANCE" boxname
   ' 2>&1
 }
@@ -2075,7 +2151,7 @@ check "pristine: 'box help new' documents the mark and the opt-out" 0 "BOX_SNAPS
 
 # One auto-mark policy and the explicit snapshot verb are the only two create
 # sites. A second automatic mark would make this count three.
-check "pristine: exactly one auto-mark policy — 'incus snapshot create' twice in bin/box" 0 "2" \
+check "pristine: exactly one way to take a snapshot — 'incus snapshot create' once in bin/box (#340)" 0 "1" \
   bash -c 'grep -c "incus snapshot create" "'"$ROOT"'/bin/box"'
 
 # --- only offer a rollback that EXISTS -------------------------------------
@@ -2105,6 +2181,7 @@ took() { # took <driver> <label> [VAR=VAL...] — did THIS run create the mark?
     }
     marks=""
     . "$PRISFN"
+    disk_snapshot() { incus snapshot create "$1" "$2"; }
     snapshot_mark "$INSTANCE_X" boxname "$LABEL" "${ENABLED:-1}" "some state" >/dev/null 2>&1
     mark_taken "$LABEL" && echo TAKEN || echo ABSENT
   ' 2>&1
@@ -2175,7 +2252,7 @@ as_user() {   # as_user <script> [VAR=val ...] -- <args...>: all that it does, w
   local f="$1" e=(); shift; while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   env FAKE_UID=1000 FAKE_GROUPS=users PATH="$AR:$SHIMDIR:$NOSUDO" "${e[@]+"${e[@]}"}" bash "$ROOT/host/$f" "$@" </dev/null 2>&1; }
 as_user_is() { local want="$1" got; shift; got="$(as_user "$@")"; [ "$got" = "$want" ] || { echo "$got"; return 1; }; }
-SUDOS='sudo [-H] [--preserve-env=BOX_SUBNET,BOX_DNS,BOX_STORAGE_SOURCE] [--] [bash]'
+SUDOS='sudo [-H] [--preserve-env=BOX_SUBNET,BOX_DNS,BOX_STORAGE_SOURCE,BOX_STORAGE_SIZE] [--] [bash]'
 for c in "setup-host.sh" "teardown-host.sh --purge-incus" "grant-user.sh --service --cpu 2 gig" "revoke-user.sh gig --purge" "uninstall.sh --dry-run -- /a"; do
   # shellcheck disable=SC2086  # words of a command line
   set -- $c; f="$1"; shift
@@ -2307,11 +2384,16 @@ gs_stub gpasswd 'echo "gpasswd $*" >>"$GS/log"; echo svc >"$GS/state/groups"'
 gs_stub systemctl 'exit 0'
 gs_stub pgrep 'exit 1'
 gs_stub chown 'exit 0'
-gs_stub timeout 'shift 2; exec "$@"'
+gs_stub timeout 'while [[ "$1" = -* || "$1" =~ ^[0-9]+$ ]]; do shift; done; exec "$@"'
 gs_stub sleep 'echo "sleep $*" >>"$GS/log"'
 gs_stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 gs_stub incus '[ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 st="$GS/state"; log() { echo "incus $*" >>"$GS/log"; }
+if [ "$1" = query ]; then
+  DISK_POOLS="${GS_POOLS:-default=1000}"; for f in "$st"/pool-*.size; do [ ! -e "$f" ] || { n="${f##*/pool-}"; DISK_POOLS+=" ${n%.size}=$(tr -dc 0-9 <"$f")"; }; done
+  DISK_GRANTS="user-1500=$(sed "s/GiB//" "$st/proj.limits.disk" 2>/dev/null)"; DISK_BOXES="${DISK_BOXES-}"
+  . "$DISK_STUB"
+fi
 p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 case "$*" in
   "network show boxnet") exit 0 ;;
@@ -2337,7 +2419,7 @@ case "$*" in
   "storage show "*) [ -e "$st/pool-$3" ] || exit 1; echo "driver: $(cat "$st/pool-$3")" ;;
   "storage get "*) cat "$st/pool-$3.$4" 2>/dev/null; exit 0 ;;
   "storage create "*) [ -z "${GS_CREATE_FAIL:-}" ] || { echo "Error: no space"; exit 1; }
-    echo btrfs >"$st/pool-$3"; echo "${5#size=}" >"$st/pool-$3.size"; echo "${6#user.box.grant=}" >"$st/pool-$3.user.box.grant"; log "$*" ;;
+    echo btrfs >"$st/pool-$3"; echo "${5#size=}" >"$st/pool-$3.size"; echo "${7#user.box.grant=}" >"$st/pool-$3.user.box.grant"; log "$*" ;;
   "storage set "*) echo "$5" >"$st/pool-$3.$4"; log "$*" ;;
   "$GS_NOREAD") echo "Error: connection refused" >&2; exit 1 ;;
   "project get user-1500 "*) cat "$st/proj.$4" 2>/dev/null; exit 0 ;;
@@ -2352,7 +2434,9 @@ case "$*" in
   *) echo "STUB: unexpected incus ${p:+--project $p }$*" >&2; exit 3 ;;
 esac'
 }
-gs_reset() { rm -rf "$GS/state" "$GS/log"; mkdir -p "$GS/state"; : >"$GS/log"; }
+cp "$DISK_DF" "$GS/bin/df"
+# With a limit for disk from an earlier grant: the first one has to say it (#340).
+gs_reset() { rm -rf "$GS/state" "$GS/log"; mkdir -p "$GS/state"; : >"$GS/log"; echo 300GiB >"$GS/state/proj.limits.disk"; }
 gs_grant() { env PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" "$@"; }
 gs_log() { cat "$GS/log"; }
 # ^C while a grant makes its pool, and again while the rollback takes the group (#312).
@@ -2381,11 +2465,11 @@ gs_reset
 check "grant --pool: creates the btrfs pool, marks it, confines and roots the project" 0 "pool: created gig (200GiB btrfs loop file) for svc" \
   gs_grant --service --pool gig --pool-size 200GiB svc
 check "grant --pool: the pool is created at the asked size" 0 "storage create gig btrfs size=200GiB" gs_log
-check "grant --pool: the pool is marked as this user's" 0 "storage create gig btrfs size=200GiB user.box.grant=svc" gs_log
+check "grant --pool: the pool is marked as this user's" 0 "user.box.grant=svc" gs_log
 check "grant --pool: every other pool is limited to 0" 0 "project set user-1500 limits.disk.pool.default=0" gs_log
 check "grant --pool: the project's default profile moves to the pool too (#317)" 0 "profile device set default root pool=gig" gs_log
 check "grant --pool: its own pool is never limited" 1 "" grep -q "limits.disk.pool.gig=0" "$GS/log"
-check "grant --pool: limits.disk is the pool size — Incus enforces per-pool limits only under it" 0 "project set user-1500 limits.disk=200GiB" gs_log
+check "grant --pool: limits.disk is the pool size less its reserve — Incus enforces per-pool limits only under it (#340)" 0 "project set user-1500 limits.disk=204010946560" gs_log
 check "grant --pool: the project carries the pool marker" 0 "project set user-1500 user.box.pool=gig" gs_log
 gs_pool() { grep -E '^ +pool:' "$GS/profile"; [ "$(grep -c ' profile edit ' "$GS/log")" = 1 ]; }   # what the ONE edit was fed
 check "grant --pool: box-profile roots on the grant pool, in one edit (#318)" 0 "    pool: gig" gs_pool
@@ -2411,22 +2495,22 @@ check "grant --pool: a pool box did not make is refused" 1 "user.box.grant=unset
 for on in instances/work profiles/gig storage-pools/default/volumes/custom/cache; do
   gs_reset
   check "grant --pool: refuses while the project still has $on on another pool (#317)" 1 "    $on" \
-    env GS_ON_DEFAULT="  - /1.0/$on?project=user-1500\n" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 1GiB svc
+    env GS_ON_DEFAULT="  - /1.0/$on?project=user-1500\n" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 2GiB svc
   check "grant --pool: ...with no pool made, and none marked (#317)" 1 "" grep -E "storage create|user.box.pool" "$GS/log"
 done
 gs_reset
 check "grant --pool: a failed create says why" 1 "could not create pool 'gig': Error: no space" \
-  env GS_CREATE_FAIL=1 PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 1GiB svc
+  env GS_CREATE_FAIL=1 PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 2GiB svc
 check "grant --pool without --pool-size is a usage error" 2 "--pool and --pool-size go together" gs_grant --pool gig svc
-check "grant --pool default is refused" 2 "the host's shared pool" gs_grant --pool default --pool-size 1GiB svc
+check "grant --pool default is refused" 2 "the host's shared pool" gs_grant --pool default --pool-size 2GiB svc
 gs_reset; gs_grant --service --pool gig --pool-size 200GiB svc >/dev/null 2>&1
 echo 0 >"$GS/state/proj.limits.disk.pool.old"; echo 0 >"$GS/state/proj.limits.disk.pool.older"
 check "grant: limits on pools that were deleted by hand do not stop the next grant (#335)" 0 "the limits of old, older went" gs_grant --service svc
 gs_limits() { (cd "$GS/state" && echo proj.limits.disk.pool.*) | grep -v 'pool\.old'; }
 check "grant: ...they are gone, and the others are not (#335)" 0 "proj.limits.disk.pool.default" gs_limits
-check "grant --pool with a bad name is refused" 2 "lower-case name" gs_grant --pool 'Gig;x' --pool-size 1GiB svc
+check "grant --pool with a bad name is refused" 2 "lower-case name" gs_grant --pool 'Gig;x' --pool-size 2GiB svc
 check "grant --pool-size must be a size" 2 "a size like 200GiB" gs_grant --pool gig --pool-size lots svc
-check "grant --pool needs a value" 2 "--pool needs a value" gs_grant --pool --pool-size 1GiB svc
+check "grant --pool needs a value" 2 "--pool needs a value" gs_grant --pool --pool-size 2GiB svc
 gs_reset
 check "grant caps: sets limits.memory, limits.cpu, limits.instances" 0 "caps: limits.instances=6" \
   gs_grant --service --memory 16GiB --cpu 6 --instances 6 svc
@@ -2440,6 +2524,29 @@ check "grant caps: a cap below use is refused with the reason" 1 "Incus refuses 
 check "grant caps: --cpu must be a whole number" 2 "--cpu must be a whole number" gs_grant --cpu 2.5 svc
 check "grant caps: --instances must be a whole number" 2 "--instances must be a whole number" gs_grant --instances 0 svc
 check "grant caps: --memory must be a size" 2 "--memory must be a size" gs_grant --memory 16G svc
+# --- a grant's share of the disk (#340) ---
+gs_none() { ! grep -vE '^incus (project (show|get)|storage (get|list))' "$GS/log"; }   # nothing was changed
+gs_reset; rm "$GS/state/proj.limits.disk"
+check "grant: the first one has to say how much disk (#340)" 2 "--disk 200GiB, of the pool 'default'" gs_grant svc
+check "grant: ...and changes nothing without (#340)" 0 "" gs_none
+check "grant --disk: more than the pool can promise (#340)" 1 "pool 'default' cannot promise 960.0 GiB to svc: 949.0 GiB are left" gs_grant --disk 960GiB svc
+check "grant --disk: ...changes nothing (#340)" 0 "" gs_none
+check "grant --disk with --pool is a usage error (#340)" 2 "Take one" gs_grant --disk 5GiB --pool gig --pool-size 5GiB svc
+check "grant --disk must be a size (#340)" 2 "--disk must be a size" gs_grant --disk lots svc
+check "grant --disk: an Incus that does not answer (#340)" 1 "does not say how much disk" env DISK_DEAD=1 PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --disk 5GiB svc
+check "grant --disk: ...changes nothing (#340)" 0 "" gs_none
+check "grant --pool: more than the host can give (#340)" 1 "60GiB does not fit on this host: it can give 30.0 GiB and keep its reserve. Nothing was changed" \
+  env FAKE_HOST="500 80" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --pool gig --pool-size 60GiB svc
+check "grant --pool: ...makes none (#340)" 0 "" gs_none
+check "grant --pool: one too small to hold anything (#340)" 2 "2GiB or more" gs_grant --pool gig --pool-size 1GiB svc
+check "grant --disk: the share is the project's limit (#340)" 0 "boxes and disks may take 200GiB" gs_grant --disk 200GiB svc
+check "grant --disk: ...as Incus has it (#340)" 0 "project set user-1500 limits.disk=214748364800" gs_log
+check "grant --disk: ...on the pool default (#340)" 0 "confined to default" gs_grant svc
+check "grant: a plain re-run keeps it (#340)" 0 "214748364800" cat "$GS/state/proj.limits.disk"
+echo 200GiB >"$GS/state/proj.limits.disk"
+check "grant --disk: what the user has already counts as theirs (#340)" 0 "may take 900GiB" gs_grant --disk 900GiB svc
+echo 900GiB >"$GS/state/proj.limits.disk"; echo gig >"$GS/state/proj.user.box.pool"
+check "grant --disk: not for one with a pool of its own (#340)" 1 "has a pool of its own, 'gig'" gs_grant --disk 5GiB svc
 # --share / --unshare (#287): sudoers drop-in validated before it lands, the
 # world-readable share record, the warning, and the refusals.
 mkdir -p "$GS/sudoers.d" "$GS/shares"; : >"$GS/box"; chmod +x "$GS/box"
@@ -2518,11 +2625,11 @@ check "grant: ...with nine waits of two seconds (#318)" 0 "9" gs_count "sleep 2"
 check "grant --share: ...the share that stood is untouched (#318)" 0 "" gs_same "$gs_before"
 check "grant: one busy instance and one that failed otherwise is no wait (#318)" 1 "Cannot update key" gs_refuse 99 "$gs_busy\n$gs_other" --service svc
 check "grant: ...after one try (#318)" 0 "1" gs_count "profile edit box-profile"
-gs_share --service --pool gig --pool-size 1GiB svc >/dev/null 2>&1
+gs_share --service --pool gig --pool-size 2GiB svc >/dev/null 2>&1
 check "grant --pool: a failed profile update (#318)" 1 "Cannot update key" gs_refuse 99 "$gs_other" --service svc
 check "grant --pool: ...has not fed the shared pool to the profile (#318)" 0 "    pool: gig" gs_pool
 for k in "project get user-1500 user.box.pool" "storage list --format csv -c n"; do
-  check "grant: a pool that cannot be read is not 'no pool': '$k' (#312)" 1 "FAILED" env GS_NOREAD="$k" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service svc
+  check "grant: a pool that cannot be read is not 'no pool': '$k' (#312)" 1 "$([ "$k" = "storage list --format csv -c n" ] && echo FAILED || echo "Nothing was changed")" env GS_NOREAD="$k" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service svc
   check "grant: ...the tenant stays on its own: '$k' (#312)" 0 "    pool: gig" gs_pool
 done
 gs_share --service --share staging svc >/dev/null 2>&1
@@ -2573,7 +2680,7 @@ rm -rf "$SA"
 # their script verbatim. box's own --memory/--cpu/--force must not be parsed
 # out first — the rehearsal on real Incus found 'box grant --memory 3GiB'
 # landing with no cap, because box had eaten the flag.
-PT="$(mktemp -d)"; mkdir -p "$PT/bin" "$PT/host"; cp "$ROOT/bin/box" "$PT/bin/box"; cp "$ROOT/VERSION" "$PT/VERSION"
+PT="$(mktemp -d)"; mkdir -p "$PT/bin" "$PT/host"; cp "$ROOT/host/disk.sh" "$PT/host/"; cp "$ROOT/bin/box" "$PT/bin/box"; cp "$ROOT/VERSION" "$PT/VERSION"
 printf '#!/usr/bin/env bash\necho "SCRIPT-ARGS: $*"\n' >"$PT/host/grant-user.sh"
 printf '#!/usr/bin/env bash\necho "SCRIPT-ARGS: $*"\n' >"$PT/host/revoke-user.sh"
 check "box grant passes --memory/--cpu/--instances through verbatim (#283)" 0 \
@@ -2588,7 +2695,7 @@ rm -rf "$PT"
 # whose defaults exceed the grant's caps refuses BEFORE minting and names the
 # sizes that fit; a resource the caller chose is never second-guessed.
 CLFN="$(mktemp)"
-awk '/^size_bytes\(\) \{/,/^\}/; /^check_grant_caps\(\) \{/,/^\}/' "$BOX" > "$CLFN"
+awk '/^size_bytes\(\) \{/,/^\}/; /^check_grant_caps\(\) \{/,/^\}/' "$ROOT/host/disk.sh" "$BOX" > "$CLFN"
 # shellcheck disable=SC2016  # $-strings expand in the child shell, by design
 capcheck() { env "$@" bash -c '
   . "$0"
@@ -2622,9 +2729,6 @@ check "new: cmd_new checks the caps after load_seed" 0 "" bash -c '
   awk "/^cmd_new\(\) \{/,/^\}/" "$1" | grep -A1 "^    load_seed$" | grep -q "check_grant_caps"' _ "$BOX"
 rm -f "$CLFN"
 check "help grant documents --pool and the caps" 0 "--pool NAME --pool-size SIZE gives the grant a storage pool" "$BOX" help grant
-# shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "new: a pooled grant sizes a container's root too (#282)" 0 "" bash -c '
-  awk "/^cmd_new\(\) \{/,/^\}/" "'"$ROOT"'/bin/box" | grep -q "box_grant_pool)\" \]; then extra+=(--device \"root,size=\$T_DISK\")"'
 rm -rf "$GS"
 
 # --- revoke of a SERVICE grant, driven (#285) --------------------------------
@@ -2647,6 +2751,7 @@ p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 [ ! -e "$st/hang" ] || exec /usr/bin/sleep 5
 [ ! -e "$st/dies" ] || [ "$*" != "$(cat "$st/dies")" ] || : >"$st/down"
 [ ! -e "$st/down" ] || { echo "Error: connection refused" >&2; exit 1; }
+[ -z "${DISK_GRANTS:-}" ] || . "$DISK_STUB"
 case "$*" in
   "project list -f csv -c n") echo "default (current)"; [ -e "$st/project-gone" ] || echo user-1500; echo user-1600 ;;
   "project get user-1600 limits.disk.pool.gig") echo 0 ;;
@@ -2713,6 +2818,9 @@ check "revoke: the refusal says to stop it first" 1 "stop them first, so it drai
 check "revoke: the user's own systemd manager is not the service" 1 "" bash -c 'env PATH="'"$RS"'/bin:$PATH" RS="'"$RS"'" bash "'"$ROOT"'/host/revoke-user.sh" svc 2>&1 | grep -q "  user@"'
 check "revoke: the running-unit refusal comes first, even with --purge --purge-pool" 1 "garm.service" rs_revoke svc --purge --purge-pool
 check "revoke: --force revokes anyway, loudly" 0 "WARNING: --force" rs_revoke svc --force
+rs_reset
+check "revoke --purge: an extra disk is named before (#340)" 0 "this deletes the disk data too: 7.0 GiB, on pool default" \
+  env DISK_GRANTS="user-1500=30" DISK_USER="user-1500=30" DISK_BOXES= DISK_VOLS="default/data=7" bash -c "$(declare -f rs_revoke); RS='$RS' ROOT='$ROOT'; rs_revoke svc --purge"
 rs_reset
 check "revoke --purge on a service: every tool profile and custom volume goes, then the project" 0 "kept: grant pool gig" rs_revoke svc --purge
 check "revoke --purge: a tool's profile is deleted" 0 "profile delete gig-untrusted" rs_log
@@ -2863,6 +2971,7 @@ check "revoke: purge removes the trust-store certificate" 0 "" \
 GSHIM="$(mktemp -d)"; W99="$(mktemp -d)"
 cat > "$GSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 # Fake incus for the driven grant/revoke: logs every call, answers the
 # existence probes from FAKE_*, and models the two state changes the scripts
 # depend on — the project appearing after the incus-user touch, and
@@ -2911,7 +3020,7 @@ rungrant() { # rungrant <groups> <state-dir> [VAR=val ...] — the real grant, s
   env FAKE_UID=0 FAKE_ID=1000 FAKE_GROUPS="$groups" FAKE_STATE="$state" \
       FAKE_HAVE_BOXNET=1 FAKE_PROJECT_LAZY=1 INCUS_DIR="$W99/incusdir" \
       FAKE_INCUS_LOG="$state/incus.log" FAKE_ROOT_LOG="$state/root.log" \
-      PATH="$GSHIM:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/grant-user.sh" dev1
+      PATH="$GSHIM:$SHIMDIR:$PATH" "$@" bash "$ROOT/host/grant-user.sh" --disk 200GiB dev1
 }
 
 check "grant: says why Incus does not show boxnet (#312)" 1 "Error: daemon is down" rungrant "users incus-admin" "$W99/down" FAKE_HAVE_BOXNET=
@@ -3074,6 +3183,7 @@ check "restore: dispatches 'incus snapshot restore'" 0 "" \
 CSHIM="$(mktemp -d)"; CWORK="$(mktemp -d)"
 cat > "$CSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 # Fake incus for the destructive-path drive. Logs every call, and answers the
 # one probe resolve_box makes so a box called 'work' exists and is ours.
 [ -n "${FAKE_INCUS_LOG:-}" ] && printf 'incus %s\n' "$*" >> "$FAKE_INCUS_LOG"
@@ -3645,6 +3755,7 @@ check "rm --force: ...via 'incus delete -f'" 0 "" \
 RDIR="$(mktemp -d)"
 cat > "$RDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 printf '%s\n' "$*" >> "$RSTATE/log"
 case "$*" in
   "config get --expanded "*" user.box") echo 1 ;;
@@ -3666,7 +3777,7 @@ esac
 exit 0
 SHIM
 # The bound is driven on a copy of box whose 30 seconds are one.
-sed 's/SECONDS + 30/SECONDS + 1/' "$BOX" > "$RDIR/box"; chmod +x "$RDIR/box"
+sed 's/SECONDS + 30/SECONDS + 1/; '"s|^\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$RDIR/box"; chmod +x "$RDIR/box"
 cat > "$RDIR/sleep" <<'SHIM'
 #!/usr/bin/env bash
 exec /bin/sleep 0.05
@@ -3757,6 +3868,7 @@ rm -rf "$RDIR"
 WRDIR="$(mktemp -d)"
 cat > "$WRDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 printf '%s\n' "$*" >> "$WRLOG"
 case "$*" in
   "config get --expanded work user.box")
@@ -3802,7 +3914,7 @@ esac
 SHIM
 chmod +x "$WRDIR/incus"
 # shellcheck disable=SC2016  # bin/box's
-sed 's/rest=$((30 - /rest=$((1 - /; s/left < 15 ? left : 15/left < 5 ? left : 5/; s/bounded 15 /bounded 4 /' "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
+sed 's/rest=$((30 - /rest=$((1 - /; s/left < 15 ? left : 15/left < 5 ? left : 5/; s/bounded 15 /bounded 4 /; '"s|^\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$WRDIR/box"; chmod +x "$WRDIR/box"
 wready() {   # wready [VAR=val ...] -- [flags]
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   : > "$WRDIR/log"; rm -f "$WRDIR/log.up"
@@ -3845,7 +3957,7 @@ check "wait-ready: one call that hangs is given up, and the next one answers (#3
 check "wait-ready: ...within the time that was asked for, when that is shorter (#310)" 3 "within 2 seconds" wready FAKE_AGENT_HANGS=9 -- --timeout 2
 check "wait-ready: time running out is exit 3 (#310)" 3 "not ready within 1 seconds" wready FAKE_AGENT_AFTER=99 -- --timeout 1
 check "wait-ready: a box that is stopped is exit 4 (#310)" 4 "is not running" wready FAKE_AGENT_AFTER=99 FAKE_STATE=STOPPED --
-check "wait-ready: ...so is one that an error has paused, with what to do (#339)" 4 "Make room there, then: box incus work -- resume {}" \
+check "wait-ready: ...so is one that an error has paused, with what to do (#339)" 4 "Make room there (what holds it: box disk), then: box incus work -- resume {}" \
   wready FAKE_AGENT_AFTER=99 FAKE_STATE=ERROR --
 check "wait-ready: ...and it was not started (#310)" 0 "" wr_lacks '^start'
 check "wait-ready: a box still stopped when a short time runs out is 3, and the message says so (#310)" 3 "within 3 seconds (it is stopped or failed)" \
@@ -3999,6 +4111,7 @@ rm -rf "$WRDIR"
 HS="$(mktemp -d)"
 cat > "$HS/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 in=""; [ "$(readlink "/proc/$$/fd/0")" != "$(cat "$HS/pipe" 2>/dev/null)" ] || in=" < pipe"
 printf '%s\n' "$*$in" >> "$HS/log"
 case "$*" in
@@ -4042,7 +4155,7 @@ got_stdin() {   # got_stdin <box args...>: the calls that got the caller's stdin
 }
 # Every verb of the table is here: one that takes no input, or one that passes it on.
 NO_INPUT="new list info checkup snapshot restore export import rename down start restart wait-ready rm socket versions use help"
-TAKES_INPUT="exec shell root cp incus expose doctor setup-host updates teardown-host grant revoke uninstall"
+TAKES_INPUT="exec shell root cp incus expose disk doctor setup-host updates teardown-host grant revoke uninstall"
 all_verbs() { sed -n '/^CMDS=(/,/^)/s/^  "\([a-z-]*\)^.*/\1/p' "$BOX" | sort | paste -sd' '; }
 # shellcheck disable=SC2086  # two lists of words
 check "stdin: this test knows every verb (#338)" 0 "" is_just "$(printf '%s\n' $NO_INPUT $TAKES_INPUT | sort | paste -sd' ')" all_verbs
@@ -4066,11 +4179,12 @@ done
 check "stdin: 'box cp -' gives it to the push (#338)" 0 "file push" got_stdin cp - work:f
 rm -rf "$HS"
 
-# A 'timeout' for the front of PATH that makes every limit of box one second.
+# A 'timeout' for the front of PATH that makes every limit of box one second, and
+# five for the disk figures, whose stub does some work (#340).
 quick_limits() {   # quick_limits <directory>
   mkdir -p "$1"
   # shellcheck disable=SC2016  # expands in the stub
-  printf '#!/bin/bash\n[ "$1" != --foreground ] || set -- --foreground -k 5 1 "${@:5}"\nexec /usr/bin/timeout "$@"\n' > "$1/timeout"
+  printf '#!/bin/bash\n[ "$1" != --foreground ] || { l=1; [ "$6" != query ] || l=5; set -- --foreground -k 5 $l "${@:5}"; }\nexec /usr/bin/timeout "$@"\n' > "$1/timeout"
   chmod +x "$1/timeout"
 }
 
@@ -4080,6 +4194,7 @@ quick_limits() {   # quick_limits <directory>
 DR="$(mktemp -d)"; mkdir -p "$DR/bin" "$DR/run" "$DR/shares" "$DR/none"
 cat > "$DR/bin/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 printf '%s\n' "$*" | head -1 >> "$DR/log"
 case "$*" in
   "config get --expanded "*" user.box") echo 1 ;;
@@ -4220,6 +4335,7 @@ kill "$DRSRV"; wait "$DRSRV" 2>/dev/null; rm -rf "$DR"
 PXDIR="$(mktemp -d)"
 cat > "$PXDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 printf '%s\n' "$*" >> "$PXDIR/log"
 case "$*" in
   "config get --expanded "*" user.box")
@@ -4259,6 +4375,7 @@ rm -rf "$PXDIR"
 SKDIR="$(cd "$(mktemp -d)" && pwd -P)"
 cat > "$SKDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 printf '%s\n' "$*" >> "$SKDIR/log"
 dev() { [ -z "$1" ] || printf '  host-socket:\n    bind: instance\n    connect: unix:%s\n    listen: unix:%s\n    type: proxy\n' "${1%:*}" "${1#*:}"; }
 case "$*" in
@@ -4338,6 +4455,7 @@ rm -rf "$SKDIR"
 VSDIR="$(mktemp -d)"
 cat > "$VSDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 case "$*" in
   "config get --expanded work user.box") echo 1 ;;
   # Incus takes a bare word as the beginning of a name.
@@ -4413,6 +4531,7 @@ rm -rf "$PNDIR"
 SDIR="$(mktemp -d)"
 cat > "$SDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 printf '%s\n' "$*" >> "$SLOG"
 case "$*" in
   "config get --expanded work user.box"|"config get --expanded rm user.box") echo 1 ;;
@@ -4660,6 +4779,7 @@ check "grant: allows backups (the export workflow)" 0 "" \
 MSHIM="$(mktemp -d)"; MWORK="$(mktemp -d)"
 cat > "$MSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 # Fake incus for the mint-stamp drive. Knobs, all optional:
 #   FAKE_BASE_IMAGE  what 'config get <i> volatile.base_image' resolves to;
 #                    empty = incus does not know it (the degraded mint)
@@ -5110,6 +5230,7 @@ rm "$IDQUICK/timeout"
 # and exits 1, as Incus's client does for some of its calls.
 cat > "$IDQUICK/incus" <<'SHIM'
 #!/bin/bash
+. "$DISK_STUB"
 if [[ "$*" = ${FAKE_HANGS_ON}* ]]; then
   echo $$ >> "$FAKE_PIDS"
   [ -z "${FAKE_OWN:-}" ] || { trap 'kill $!; exit 1' INT; /bin/sleep 30 & wait; }
@@ -5194,6 +5315,7 @@ LOST="$(mktemp -d)"
 printf '#!/bin/sh\nexit 0\n' > "$LOST/sleep"
 cat > "$LOST/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 up() { [ "$(grep -cE '^incus start (lab:)?w5' "$FAKE_INCUS_LOG")" -ge "$FAKE_UP_AT" ]; }
 a="$*"; a="${a/lab: /}"   # an argument of its own for a list, else before the name
 case "${a/lab:/}" in
@@ -5497,18 +5619,15 @@ check "clone sizing: --force does NOT buy past it (#171 D3)" \
   mintbox "$SIZELOG4" new --name w9 --from work --disk 20GiB --force
 check "clone sizing: ...and forced or not, no copy ran (#171 D3)" 1 "" \
   grep -q '^incus copy ' "$SIZELOG4"
-# D4: container mode keeps the answer it has had since #57 — note, no -d, and
-# the copy PROCEEDS. The difference from D3 is principled: here the flag is
-# categorically inapplicable, there it is merely unservable for this source.
+# D4: a container has a size like a VM since #340.
 SIZELOG5="$MWORK/size-ct.log"
 export FAKE_TYPE=CONTAINER
-check "clone sizing: a container source fires the note and CLONES (#171 D4)" \
-  0 "--disk applies to VM mode only" \
-  mintbox "$SIZELOG5" new --name w9 --from work --cpu 2 --disk 20GiB
+FAKE_SHOW="$(cat "$LOCALROOT")" check "clone sizing: a container's size rides the copy like a VM's (#340)" \
+  0 "ready" mintbox "$SIZELOG5" new --name w9 --from work --cpu 2 --disk 20GiB
 check "clone sizing: ...the copy really ran (#171 D4)" 0 "" \
   grep -q '^incus copy ' "$SIZELOG5"
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
-check "clone sizing: ...carrying no -d, because there is no size to set (#171 D4)" 1 "" \
+check "clone sizing: ...with the size (#340)" 0 "" \
   bash -c 'grep -m1 "^incus copy " "$1" | grep -qF "root,size"' _ "$SIZELOG5"
 check "clone sizing: ...while --cpu still rides it (#171 D4)" 0 "-c limits.cpu=2" \
   copyline "$SIZELOG5"
@@ -5747,6 +5866,7 @@ unset FAKE_SNAPS
 FSHIM="$(mktemp -d)"
 cat > "$FSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 # Fake incus for the forensics drive. Knobs, all optional:
 #   FAKE_CONSOLE_RC   the status 'console --show-log' exits with (default 0)
 #   FAKE_CONSOLE      what it writes to stdout — default empty, which is the
@@ -6066,6 +6186,7 @@ check "clone identity: the reset restarts outright, after a sync (#311)" 0 "" ba
 WDIR="$(mktemp -d)"
 cat > "$WDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 printf '%s\n' "$*" >> "$WSTATE/log"
 case "$1" in
   list) [[ "$*" == "list ${FAKE_FILTER:-^work\$} --"* ]] || exit 0   # another name, or a remote nobody has
@@ -6366,6 +6487,7 @@ check "the tree's VERSION has a single reader, box_version() (#103)" 0 "" \
 ISHIM="$(mktemp -d)"; IWORK="$(mktemp -d)"
 cat > "$ISHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 # Fake incus for the import drive. FAKE_CFG answers 'config get' with a file
 # of "<key> <value>" lines — it stands in for the config that rode inside the
 # artifact and that 'incus import' has just restored.
@@ -7198,7 +7320,7 @@ check "import: a name that begins with a digit" 0 "imported 2nd-box" importfile 
 rm "$IWORK/named.tar.gz"
 # In a tree whose host scripts only say that they ran: without the refusal the
 # real ones would start on the machine under test.
-RTREE="$(mktemp -d)"; cp -r "$ROOT/bin" "$ROOT/VERSION" "$RTREE/"; mkdir "$RTREE/host" "$RTREE/drill"
+RTREE="$(mktemp -d)"; cp -r "$ROOT/bin" "$ROOT/VERSION" "$RTREE/"; mkdir "$RTREE/host" "$RTREE/drill"; cp "$ROOT/host/disk.sh" "$RTREE/host/"
 for f in host/setup-host.sh host/teardown-host.sh host/grant-user.sh host/revoke-user.sh host/box-incus-update.sh drill/doctor.sh; do
   printf '#!/bin/sh\necho ran\n' > "$RTREE/$f"; chmod +x "$RTREE/$f"
 done
@@ -7423,6 +7545,7 @@ SETUPSHIM="$(mktemp -d)"
 cat > "$SETUPSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
 [ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
+. "$DISK_STUB"
 # Fake incus for the driven setup-host: records every call (and, for the
 # stdin verbs, the stdin) to $FAKE_INCUS_LOG, answers the existence probes
 # from FAKE_HAVE_*, and never goes near a daemon.
@@ -7479,6 +7602,8 @@ case "$*" in
   "nft list chain inet incus pstrt.boxnet") echo "$PATH:" > "${FAKE_PATH_LOG:-/dev/null}"; [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || exit 1 ;;
   "systemctl restart box-firewall.service") /usr/bin/rm -f "${FAKE_HELD:-/nonexistent}" ;;
   "ufw status") [ -z "${FAKE_UFW_ON:-}" ] || echo "Status: active" ;;
+  "stat -L -c %s %b "*) echo "${FAKE_POOL_FILE:-0 0}" ;;
+  "stat -L -c %s "*) echo "${FAKE_POOL_FILE:-0 0}" | cut -d' ' -f1 ;;
   "systemctl restart incus") [ -n "${FAKE_RACE_LOST:-}" ] || /usr/bin/rm -f "${FAKE_FLUSHED:-/nonexistent}" ;;
 esac
 exit 0
@@ -7500,8 +7625,9 @@ SHIM
 # Which 'incus' package the host has: Debian's, unless FAKE_INCUS_PKG says otherwise (#317).
 # shellcheck disable=SC2016  # expands in the stub
 printf '#!/bin/sh\n[ "${FAKE_INCUS_PKG:-}" != none ] || exit 1\nprintf %%s "${FAKE_INCUS_PKG:-7.0.2-1~bpo13+1}"\n' > "$SETUPSHIM/dpkg-query"
+cp "$DISK_DF" "$SETUPSHIM/df"
 chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/root" "$SETUPSHIM/lsblk" "$SETUPSHIM/dpkg-query"
-SETUPCMDS=(install rm usermod nft systemctl apt-get apt-mark box-firewall); root_cmds "$SETUPSHIM" "${SETUPCMDS[@]}"
+SETUPCMDS=(install rm usermod nft systemctl apt-get apt-mark box-firewall stat fallocate btrfs); root_cmds "$SETUPSHIM" "${SETUPCMDS[@]}"
 echo accounts-done > "$SETUPSHIM/record"   # a host that has its record
 # The host these runs are on: Debian 13, whatever this machine is (#317).
 printf 'ID=debian\nVERSION_ID="13"\n' > "$SETUPSHIM/os-release"
@@ -7579,6 +7705,7 @@ check "setup-host: ...in one write of boxnet, whatever it holds (#330)" 0 "1" bo
 NSDIR="$(mktemp -d)"
 cat > "$NSDIR/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 echo "$*" >> "$NSLOG"
 [ "$(wc -l < "$NSLOG")" -gt "${FAKE_REFUSE:-0}" ] || { echo "Error: ${FAKE_REASON:-The DNS and DHCP service exited prematurely: exit status 2 (\"dnsmasq: fallo al crear socket de escucha para 10.88.0.1: La dirección ya se está usando\")}" >&2; exit 1; }
 SHIM
@@ -7825,7 +7952,7 @@ rm -rf "$W313"
 # What host setup writes down for 'box uninstall --everything' (#321). What root
 # runs there does nothing, and Incus is there once apt has "installed" it.
 REC="$(mktemp -d)"; mkdir "$REC/bin" "$REC/etc" "$REC/sys" "$REC/box"
-cp "$SETUPSHIM"/{lsblk,dpkg-query} "$REC/bin/"
+cp "$SETUPSHIM"/{lsblk,dpkg-query,df} "$REC/bin/"
 cat > "$REC/bin/root" <<'SHIM'
 #!/usr/bin/env bash
 case "$*" in
@@ -7988,6 +8115,15 @@ op() {   # op <description> <status> <instance> [<word of the command>], as Incu
 did() { grep -qx installed "$U/log"; }
 kept() { ! did; }
 
+# The nightly count (#340).
+fresh323; mkdir -p "$U/sys/u/qgroups" "$U/pools/p"; echo p > "$U/sys/u/label"; echo 1 > "$U/sys/u/qgroups/inconsistent"
+# shellcheck disable=SC2016  # expands in the stub
+printf '#!/bin/sh\necho "btrfs $*" >> "$U/log"\n' > "$U/btrfs"; chmod +x "$U/btrfs"
+upd BOX_BTRFS_SYS="$U/sys" BOX_POOLS="$U/pools" now >/dev/null
+check "updates: a pool where btrfs lost count is counted anew, once what is deleted is gone (#340)" 0 "" \
+  test "$(grep '^btrfs' "$U/log" | paste -sd' ')" = "btrfs subvolume sync $U/pools/p btrfs quota rescan -w $U/pools/p"
+echo 0 > "$U/sys/u/qgroups/inconsistent"; upd BOX_BTRFS_SYS="$U/sys" BOX_POOLS="$U/pools" now >/dev/null
+check "updates: ...and no other (#340)" 1 "" grep '^btrfs' "$U/log"
 fresh323; check "updates: nothing new (#323)" 0 "Incus 7.0.2-1 is the newest build" upd now
 check "updates: ...is remembered (#323)" 0 "nothing new" upd
 check "updates: ...and no session is asked for (#323)" 1 "" grep -q '^incus' <(upd now; cat "$U/log")
@@ -8542,7 +8678,21 @@ check "setup-host: with the variable unset an existing pool is not judged at all
            BOX_SUBNET=10.89.0.0/24 FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" \
            FAKE_INCUS_LOG="$W180/p4.log"
 check "setup-host: ...not even reading the live source" 1 "" \
-  grep -q 'storage get' "$W180/p4.log"
+  grep -q 'storage get default volatile' "$W180/p4.log"
+# --- the size of the pool (#340) ---
+sized() { runsetup BOX_SUBNET=10.89.0.0/24 FAKE_IP4_DEFAULT="$D_INBOX" FAKE_IP4_ADDRS="$A_GUEST" FAKE_INCUS_LOG="$W180/sized.log" "$@"; }
+check "setup-host: the pool is what the host can give (#340)" 0 "Host ready" sized
+check "setup-host: ...free less the reserve (#340)" 0 'size: "375809638400"' cat "$W180/sized.log"
+check "setup-host: ...mounted so that it keeps its space (#340)" 0 "btrfs.mount_options: user_subvol_rm_allowed,nodiscard" cat "$W180/sized.log"
+check "setup-host: BOX_STORAGE_SIZE (#340)" 0 "Host ready" sized BOX_STORAGE_SIZE=60GiB
+check "setup-host: ...is the pool's size (#340)" 0 'size: "64424509440"' cat "$W180/sized.log"
+rm -f "$W180/sized.log"
+check "setup-host: more than the host can give (#340)" 1 "You asked for 90GiB" sized BOX_STORAGE_SIZE=90GiB FAKE_HOST="200 100"
+check "setup-host: ...is refused before anything is changed (#340)" 1 "" test -e "$W180/sized.log"
+check "setup-host: a host with no room for a pool (#340)" 1 "Nothing was changed" sized FAKE_HOST="40 22"
+check "setup-host: BOX_STORAGE_SIZE with BOX_STORAGE_SOURCE (#340)" 1 "so take one. Nothing was changed" sized BOX_STORAGE_SIZE=60GiB BOX_STORAGE_SOURCE=/dev/sdb
+check "setup-host: a BOX_STORAGE_SIZE that is no size (#340)" 1 "must be a size such as 200GiB" sized BOX_STORAGE_SIZE=lots
+check "setup-host: ...or for a pool that is there with another (#340)" 1 "is there already" sized BOX_STORAGE_SIZE=60GiB FAKE_HAVE_STORAGE=1
 # The value dies at the gate, before anything is touched: a relative path would
 # be resolved by the DAEMON, somewhere nobody named.
 check "setup-host: a relative BOX_STORAGE_SOURCE is refused by name" 1 "must be an absolute path" \
@@ -8903,7 +9053,7 @@ check "doctor: the pool is read off the box-profile profile, not guessed" 0 "" \
 check "doctor: the placement section reports through pool_findings" 0 "" \
   grep -qF 'pool_findings "$POOL_SHOW"' "$ROOT/drill/doctor.sh"
 check "doctor: the placement section judges nothing (no DIRTY line in it)" 1 "" bash -c '
-  awk "/^head_ \"Storage pool/,/^head_ \"Bridge/" "'"$ROOT"'/drill/doctor.sh" | grep -qE "^ *no \""'
+  awk "/^head_ \"Storage pool/,/^# --- Disk space/" "'"$ROOT"'/drill/doctor.sh" | grep -qE "^ *no \""'
 # The 'df' line measures the pool's own filesystem, so it reads the source the
 # same way the report does: '$2' of "  source: /data/bulk/box pool" is
 # "/data/bulk/box", and '[ -d ]' on that either says nothing or measures a
@@ -9006,6 +9156,7 @@ DOCSHIM="$(mktemp -d)"
 DOCSTATE="$(mktemp -d)"
 cat > "$DOCSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 [ -z "${LABLOG:-}" ] || echo "${INCUS_REMOTE:-} ${INCUS_PROJECT:-}" >> "$LABLOG"
 # Fake incus for the driven doctor: a healthy host except for boxnet's keys,
 # which live in $FAKE_NET_STATE as one file per key so a 'set' is visible to
@@ -9025,6 +9176,9 @@ case "$1 $2" in
     exit 0 ;;
 esac
 case "$*" in
+  "project get default limits.disk.pool."*) echo "${FAKE_WALL-1}" ;;
+  "storage get default source") echo "${FAKE_POOL_SOURCE:-}" ;;
+  "storage get default btrfs.mount_options") echo "${FAKE_POOL_MOUNT:-user_subvol_rm_allowed,nodiscard}" ;;
   "info") printf 'environment:\n  server_version: %s\n' "${FAKE_INCUS_VERSION-7.0.2}" ;;
   "network show boxnet")  printf '%s\n' "${FAKE_BOXNET_SHOW:-}" ;;
   # FAKE_DOC_NO_PROFILE is the restricted tier's project WITHOUT the contract.
@@ -9051,6 +9205,7 @@ cat > "$DOCSHIM/sudo" <<'SHIM'
 # ufw absent from its own answer. The doctor must never touch this machine.
 [ "$*" != "bridge -d link show" ] || printf '%b' "${FAKE_DOC_PORTS:-}"
 [ "$*" != "ufw status verbose" ] || printf '%s\n' "${FAKE_DOC_UFW:-Status: inactive}"
+[ "$1" != stat ] || echo "${FAKE_POOL_FILE:-0 0}"
 # The nft rules (#312). FAKE_DOC_CHAINS=none is a host where Incus's were flushed;
 # =unreadable is a reader without root.
 if [ "$*" = "nft list ruleset" ]; then
@@ -9242,6 +9397,24 @@ drifted "$D1"
 # motivated the issue, observable without a full drill run.
 check "doctor: ...so 'incus network get boxnet ipv6.address' answers C6 correctly" 0 "" \
   dockey "$D1" ipv6.address none
+
+# Disk space (#340).
+docdisk() { env "$@" bash -c "$(declare -f rundoctor); $(declare -p ROOT DOCSHIM SHIMDIR D_LAN A_HOSTSTACK); rundoctor '$DFW'" | sed -n '/^Disk space/,/^$/p'; }
+PF="BOX_INCUS_DISKS=/nonexistent/disks FAKE_POOL_SOURCE=/nonexistent/disks/default.img"
+check "doctor: disk space in order (#340)" 0 "OK    no pool has promised more than it has" docdisk A=1
+check "doctor: more promised than there is, with both numbers (#340)" 0 "DIRTY pool default has 40.0 GiB, and 44.0 GiB is promised" docdisk DISK_POOLS="default=40=4" DISK_BOXES="work=20 web=20"
+check "doctor: ...and where to look (#340)" 0 "Who holds it:  box disk" docdisk DISK_POOLS="default=40=4" DISK_BOXES="work=20 web=20"
+check "doctor: a pool that is getting full, in the words of 'box disk' (#340)" 0 "warning: pool default is getting full: 85.0 GiB of 100.0 GiB used" docdisk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20"
+check "doctor: ...is no fault (#340)" 0 "OK    no pool has promised more" docdisk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20"
+check "doctor: a limit that Incus lacks (#340)" 0 "DIRTY Incus has no limit for pool default" docdisk FAKE_WALL=
+# shellcheck disable=SC2086  # two assignments
+check "doctor: a pool's file that is reserved (#340)" 0 "OK    no pool has promised more" docdisk $PF FAKE_POOL_FILE="1073741824 2097152"
+# shellcheck disable=SC2086
+check "doctor: ...and one that is not, in full (#340)" 0 "DIRTY the file of pool default is not reserved in full: 0.5 GiB are missing" docdisk $PF FAKE_POOL_FILE="1073741824 1048576"
+# shellcheck disable=SC2086
+check "doctor: ...or would lose it (#340)" 0 "DIRTY pool default gives the space of deleted data back" docdisk $PF FAKE_POOL_FILE="1073741824 2097152" FAKE_POOL_MOUNT=user_subvol_rm_allowed
+check "doctor: no lock file (#340)" 0 "DIRTY /nonexistent/lock is missing" docdisk BOX_DISK_LOCK=/nonexistent/lock
+check "doctor: figures that Incus does not give (#340)" 0 "DIRTY Incus does not say how much disk there is" docdisk DISK_DEAD=1
 
 # Attached: --fix must NOT renumber, and must say which key it left and why —
 # the doctor's version of a declared skip. The verdict has to distinguish the
@@ -11587,6 +11760,7 @@ rm -f "$LEDGERFN" "$VERDFN" "$SUMFN" "$RECFN" "$REEXECFN" "$SETFN"
 
 # The docs keep the new promises.
 check "help setup-host names BOX_SUBNET" 0 "BOX_SUBNET" "$BOX" help setup-host
+check "help setup-host names BOX_STORAGE_SIZE (#340)" 0 "BOX_STORAGE_SIZE=200GiB box setup-host" "$BOX" help setup-host
 check "help setup-host names the refusal" 0 "REFUSES" "$BOX" help setup-host
 check "help doctor names the #80 signature" 0 "#80" "$BOX" help doctor
 check "README documents BOX_SUBNET" 0 "" grep -qF 'BOX_SUBNET' "$ROOT/README.md"
@@ -11607,6 +11781,7 @@ FAKEHOME="$WORK/home"; mkdir -p "$FAKEHOME"
 ISHIM="$WORK/ishim"; mkdir -p "$ISHIM"
 cat > "$ISHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 # Fake incus: 'list' prints $FAKE_BOXES (whitespace-separated names, one per
 # line); everything else succeeds silently. Just enough for the existing-boxes
 # gate that guards version flips.
@@ -11620,7 +11795,7 @@ chmod +x "$ISHIM/incus"
 # A fabricated "newer release": the same CLI, a different VERSION — what an
 # upgrade actually is, from the installer's point of view.
 SRC9="$WORK/src-9.9.9"; mkdir -p "$SRC9/bin" "$SRC9/host"
-cp "$ROOT/bin/box" "$SRC9/bin/box"; chmod +x "$SRC9/bin/box"
+mkdir -p "$SRC9/host"; cp "$ROOT/host/disk.sh" "$SRC9/host/"; cp "$ROOT/bin/box" "$SRC9/bin/box"; chmod +x "$SRC9/bin/box"
 echo "9.9.9-drill" > "$SRC9/VERSION"
 # A stub host/setup-host.sh that only announces itself: enough to prove WHETHER
 # the installer ran host setup, and from WHICH version's tree, with no Incus and
@@ -11631,7 +11806,7 @@ echo "SETUP-HOST-RAN-FROM 9.9.9-drill"
 STUB
 chmod +x "$SRC9/host/setup-host.sh"
 SRC8="$WORK/src-8.8.8"; mkdir -p "$SRC8/bin"
-cp "$ROOT/bin/box" "$SRC8/bin/box"; chmod +x "$SRC8/bin/box"
+mkdir -p "$SRC8/host"; cp "$ROOT/host/disk.sh" "$SRC8/host/"; cp "$ROOT/bin/box" "$SRC8/bin/box"; chmod +x "$SRC8/bin/box"
 echo "8.8.8-drill" > "$SRC8/VERSION"
 
 inst() {  # inst <box_home> <box_bin> [VAR=val ...] — run install.sh for real
@@ -12031,6 +12206,8 @@ case "$*" in
     grep -q '^incus.* delete -f mine' "$TD_LOG" || printf '  - /1.0/instances/mine\n'
     [ -z "${TD_ON_PROFILE:-}" ] || printf '  - /1.0/%s\n' "$TD_ON_PROFILE" ;;
   "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || [ "$p" != "${TD_PROFILE_IN:-default}" ] || echo 'box-profile,,1' ;;
+  "project show default") printf 'config:\n  features.images: "true"\n  limits.disk: "9"\n  limits.disk.pool.default: "5"\n' ;;
+  "project edit default") cat > "$TD_LOG.project" ;;
   "project show "*) [ -n "${TD_NONAME:-}" ] || echo 'description: User restricted project for "gig" (4000000001)' ;;
   "list user.box=1 "*) [ -z "${TD_NOLIST:-}" ] || exit 1; [ "$p" != default ] || grep -q '^incus.* delete -f mine' "$TD_LOG" || echo mine ;;
   "info twin") [ "$p" = "${TD_TWIN:-}" ] && ! grep -q '^incus.* delete -f twin' "$TD_LOG" ;;
@@ -12087,6 +12264,7 @@ check "teardown-host: ...beside a granted user's project, and nothing of box's o
 check "teardown-host: deletes box's boxes (#312)" 0 "Teardown complete" teardown A=1
 td_deleted() { sed -n 's/^incus delete -f //p' "$TDW/log" | paste -sd' '; }
 check "teardown-host: ...really (#312)" 0 "" test "$(td_deleted)" = mine
+check "teardown-host: box's disk limits go, and nothing else of the project (#340)" 0 "" test "$(cat "$TDW/log.project")" = $'config:\n  features.images: "true"'
 for k in TD_KEEP TD_LINK; do
   check "teardown-host: a boxnet that stays ends it (#312): $k" 1 "its firewall was left in place" teardown $k=1
   check "teardown-host: ...with the firewall still there (#312): $k" 1 "" grep -v '^incus ' "$TDW/log"
@@ -12312,7 +12490,10 @@ case "$*" in
   "storage show default") grep -q '^default,' "$h/pools" || exit 1; [ -z "${UE_POOLUSED:-}" ] || echo '  - /1.0/instances/theirs' ;;
   "storage delete "*) [ -z "${UE_POOLSTAYS:-}" ] || exit 1; gone "^$3," pools "pool $3" ;;
   "storage volume list "*" --all-projects -f csv -c etn") grep "^[^,]*,[^,]*,[^,]*,$4\$" "$h/volumes" | cut -d, -f1-3 || true ;;
-  "storage volume list "*) ;;
+  "storage volume list "*) sed -n "s/^default,custom,\([^,]*\),$4\$/custom,\1/p" "$h/volumes" ;;
+  "storage volume get default data user.box.disk") echo 1 ;;
+  "storage volume get default data size") echo 5368709120 ;;
+  "storage volume get "*) ;;
   "storage volume delete "*) gone "^$p,custom,$5,$4\$" volumes "volume $4/$5" ;;
   "storage bucket list "*) ;;
   "list --all-projects -f csv -c en,user.box") cat "$h/instances" ;;
@@ -12481,6 +12662,13 @@ check "uninstall --everything: a host whose setup was cut short is cleaned too (
 check "uninstall --everything: ...of the accounts that its packages make, and no other new one (#321)" 0 "root svc root" \
   bash -c 'cut -d: -f1 "$1/passwd" "$1/group" | paste -sd" "' _ "$UE/h/etc"
 
+# An extra disk of 'box disk give' is box's own (#340).
+ue_host; echo default,custom,data,default >> "$UE/h/volumes"
+ue_json items > "$UE/list"
+check "uninstall --everything: an extra disk is box's own (#340)" 0 "" grep -q '^volume:default/data:default' "$UE/list"
+check "uninstall --everything: ...so nothing else has to be said (#340)" 0 "box is gone from this host" ue -- --yes
+check "uninstall --everything: ...and it is deleted (#340)" 0 "" ue_log "^incus default: volume default/data\$"
+
 # What box did not make.
 own_things() { ue_host; ( cd "$UE/h" && echo lab >> projects && printf '%s\n' default,db,, lab,web,, >> instances && echo default,custom,photos,default >> volumes && echo default,bbb,no >> images && echo default,labnet,bridge,YES,x >> networks && echo default,mine >> profiles && echo bulk, >> pools ); }
 for a in "-- --yes" "BOX_YES=1 --"; do
@@ -12613,6 +12801,7 @@ check "drill: ...and never through a hard-coded per-user path (#225)" 1 "" \
 FSHIM="$(mktemp -d)"; FWORK="$(mktemp -d)"
 cat > "$FSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
+. "$DISK_STUB"
 # Fake incus for the fleet drive (#179).
 #   FAKE_BOXES   space-separated names 'incus list' reports as box-tagged
 #   FAKE_FAIL    space-separated names whose lifecycle call fails, as incus
@@ -12846,7 +13035,7 @@ check "mixed: ...and starts only the stopped one" 0 "started two" \
 check "mixed: ...one call, not two" 0 "1" fleet_calls start
 
 # --- 'all' waits once every box is started (#336) ---------------------------
-FBOX="$FWORK/box"; sed 's/SECONDS + 300/SECONDS + 3/; s/ : 15))/ : 2))/; s/"${2:-300}" 1/"${2:-3}" 1/; s/rest=$((30 - /rest=$((1 - /' "$BOX" > "$FBOX"; chmod +x "$FBOX"
+FBOX="$FWORK/box"; sed 's/SECONDS + 300/SECONDS + 3/; s/ : 15))/ : 2))/; s/"${2:-300}" 1/"${2:-3}" 1/; s/rest=$((30 - /rest=$((1 - /; '"s|^\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$FBOX"; chmod +x "$FBOX"
 waitbox() {   # waitbox <mute> <boxes> <failing> <box args...>
   local mute="$1"; shift; FAKE_MUTE="$mute" BOX="$FBOX" fleetbox "$@"
 }
@@ -13812,6 +14001,181 @@ scope_descriptions_fit_githubs_cap() {   # [<labels.conf>]
 check "scope: every description fits GitHub's 100-char cap" 0 "" \
   scope_descriptions_fit_githubs_cap
 rm -rf "$SCOPEWORK"
+
+# ---------------------------------------------------------------------------
+# Disk space (#340): no more is promised than there is. Driven over a stub of
+# Incus's own answers (DISK_STUB), with every change that box asks for in a log.
+# ---------------------------------------------------------------------------
+DK="$(mktemp -d)"; mkdir "$DK/bin"; cp "$DISK_DF" "$DK/bin/df"
+cat > "$DK/bin/incus" <<'SHIM'
+#!/usr/bin/env bash
+. "$DISK_STUB"
+case "$*" in
+  "--debug monitor "*) echo 'level=debug msg="Connected to the websocket: ws://unix.socket/1.0/events"'; exec sleep 30 ;;
+  "project get-current") echo "${DISK_USER:-default}" | cut -d= -f1; exit ;;
+  "project show default") printf 'config:\n  features.images: "true"\n  limits.disk.pool.gone: "5"\ndescription: ""\n'; exit ;;
+  "project edit default") cat > "$DK/project"; exit "${DK_EDIT_RC:-0}" ;;
+  "config get "*" user.box") echo 1; exit ;;
+  "config device list "*) printf 'eth0\nroot\n'; exit ;;
+  "config device get work data source") [ -n "${DK_ADD_HALF:-}" ]; exit ;;
+  "config show old") exit 1 ;;
+  "config show "*) printf 'devices:\n  root:\n    path: /\n    pool: default\n    type: disk\n'; exit ;;
+  "profile device get box-profile root pool") echo default; exit ;;
+  "list "*"-c s"*|"list "*"columns s"*) echo "${DISK_STATE:-RUNNING}" | tr a-z A-Z; exit ;;
+  "list "*"-c n"*|"list "*"columns n"*) for b in ${DISK_BOXES:-}; do echo "${b%%=*}"; done; exit ;;
+  "list "*"-c t"*|"list "*"columns t"*) echo CONTAINER; exit ;;
+  "start "*) [ -z "${DK_START_FAIL:-}" ] || { echo "Error: no" >&2; exit 1; } ;;
+  "config device add"*) [ -z "${DK_ADD_FAIL:-}" ] || { echo "$*" >> "$DK/log"; echo "Error: no" >&2; exit 1; } ;;
+  "config "*" get "*|"config get "*|"list "*|"info "*|"storage show "*|"storage list"*|"profile show "*|"network show "*|"snapshot list"*|"exec "*) exit 0 ;;
+esac
+echo "$*" >> "$DK/log"
+SHIM
+cat > "$DK/bin/id" <<'SHIM'
+#!/usr/bin/env bash
+case "$*" in -nG*) echo "${DK_GROUPS:-users incus-admin}" ;; *) exec /usr/bin/id "$@" ;; esac
+SHIM
+chmod +x "$DK/bin/"*
+dk() {   # dk [VAR=val ...] -- <box args...>
+  local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+  rm -f "$DK/log" "$DK/project"; : > "$DK/log"
+  env DK="$DK" PATH="$DK/bin:$PATH" DISK_POOLS="default=100=10" DISK_BOXES="work=20=4 web=30=2=2" "${e[@]+"${e[@]}"}" "$BOX" "$@" </dev/null 2>&1
+}
+dk_did() { cat "$DK/log"; }
+dk_nothing() { [ ! -s "$DK/log" ] || { cat "$DK/log"; return 1; }; }
+dk_line() { local l; l="$(grep -E "$1" <<<"$(shift; dk "$@")")" || return 1; tr -s ' ' <<<"$l"; }
+dk_refuses() {   # dk_refuses <description> <exit> <what it says> [VAR=val ...] -- <box args...>: and changes nothing
+  local d="$1" rc="$2" say="$3"; shift 3
+  check "$d (#340)" "$rc" "$say" dk "$@"; check "$d: nothing was changed (#340)" 0 "" dk_nothing
+}
+
+# 100 total, 5 reserve, 50 promised to two boxes, 10 - 4 - 2 = 4 shared: 41 left.
+check "disk: what can be promised (#340)" 0 "default 100.0 GiB 10.0 GiB 90.0 GiB 54.0 GiB 5.0 GiB 41.0 GiB" dk_line ^default -- disk
+check "disk: the box with the most comes first (#340)" 0 "web root default running 2.0 GiB 30.0 GiB" dk_line ^web -- disk
+check "disk: what no box has to itself has a line (#340)" 0 "(snapshots, images, shared) default 4.0 GiB 4.0 GiB" dk_line '^\(snap' -- disk
+check "disk: the host's own file system (#340)" 0 "/ 500.0 GiB 100.0 GiB 400.0 GiB 50.0 GiB" dk_line '^/' -- disk
+check "disk: a disk without a limit is said to be that (#340)" 0 "4.0 GiB no limit" dk_line ^work DISK_BOXES="work=-=4" -- disk
+check "disk: ...and warned of (#340)" 0 "has 1 disk(s) without a limit" dk DISK_BOXES="work=-=4" -- disk
+check "disk: a grant counts in full before it is used (#340)" 0 "default 100.0 GiB 10.0 GiB 90.0 GiB 84.0 GiB 5.0 GiB 11.0 GiB" dk_line ^default DISK_GRANTS="user-1500=30" -- disk
+check "disk: no more than is really free, whoever took it (#340)" 0 "default 100.0 GiB 60.0 GiB 40.0 GiB 60.0 GiB 5.0 GiB 35.0 GiB" dk_line ^default DISK_POOLS="default=100=60" DISK_BOXES= -- disk
+check "disk: promised more than there is (#340)" 0 "PROBLEM: pool default has 40.0 GiB, and 54.0 GiB is promised" dk DISK_POOLS="default=40=10" -- disk
+check "disk: an extra disk with nobody (#340)" 0 "(nobody) data default 0.0 GiB 7.0 GiB" dk_line nobody DISK_VOLS="default/data=7" -- disk
+check "disk: a box with an extra disk has a line for both (#340)" 0 "work running 4.0 GiB 27.0 GiB" dk_line ^work DISK_VOLS="default/data=7=work" -- disk
+check "disk: a volume that box did not make is said to be by hand (#340)" 0 "x (by hand)" dk DISK_VOLS="default/x=7==hand" -- disk
+check "disk: a granted user sees their own, and not what is promised (#340)" 0 "default 100.0 GiB 10.0 GiB 90.0 GiB not visible to you 5.0 GiB 10.0 GiB" dk_line ^default DK_GROUPS=users DISK_USER="user-1500=30" DISK_BOXES="work=20=4" -- disk
+check "disk: ...nor the host (#340)" 1 "" dk_line ^HOST DK_GROUPS=users DISK_USER="user-1500=30" -- disk
+dk_json() { dk "$@" -- disk --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d["pools"][0]; print(p["can_be_promised"], p["promised"], len(d["disks"]), len(d["warnings"]))'; }
+check "disk --json: bytes (#340)" 0 "44023414784 57982058496 2 0" dk_json
+check "disk --json: is valid with a warning too, and null for what is not known (#340)" 0 "None 1 1" dk_json DK_GROUPS=users DISK_USER="user-1500=30" DISK_BOXES="work=20=4" DISK_POOLS="default=100=90"
+mkdir -p "$DK/sys/u/qgroups"; echo default > "$DK/sys/u/label"; echo 1 > "$DK/sys/u/qgroups/inconsistent"
+check "disk: where btrfs lost count nothing is made up (#340)" 0 "work root default running unknown 20.0 GiB" dk_line ^work BOX_BTRFS_SYS="$DK/sys" -- disk
+check "disk: ...all of it counts as shared, the safe side (#340)" 0 "60.0 GiB 5.0 GiB 35.0 GiB" dk_line ^default BOX_BTRFS_SYS="$DK/sys" -- disk
+check "disk: ...and that sizes do not hold then is said, with the way out (#340)" 0 "a container can write more than its size" dk BOX_BTRFS_SYS="$DK/sys" -- disk
+check "disk: ...which is no alarm (#340)" 1 "" grep PROBLEM <(dk BOX_BTRFS_SYS="$DK/sys" DISK_POOLS="default=60=30" -- disk)
+check "new: ...but a refusal, with the way out (#340)" 1 "sudo btrfs quota rescan -w" dk BOX_BTRFS_SYS="$DK/sys" DISK_POOLS="default=60=30" -- new --name w --container --disk 5GiB
+check "info: has the disk of that box (#340)" 0 "web root default running 2.0 GiB 30.0 GiB" dk_line ^web -- info web
+check "info: ...and no other's (#340)" 1 "" dk_line ^work -- info web
+
+# --- the refusals ---
+dk_refuses "new: more than is left" 1 "w asks for 50.0 GiB, and 41.0 GiB can still be promised. Nothing was made" -- new --name w --container --disk 50GiB
+check "new: ...names who holds the most, and where to look (#340)" 1 "web: 30.0 GiB, work: 20.0 GiB" dk -- new --name w --container --disk 50GiB
+check "new: a VM's state beside its disk counts (#340)" 1 "w asks for 41.5 GiB" dk BOX_FORCE_KVM=1 -- new --name w --vm --disk 41GiB
+dk_refuses "new: something that is no size" 2 "not a size for a disk: '5XB'" -- new --name w --container --disk 5XB
+dk_refuses "new: figures that cannot be read" 1 "does not say how much disk there is, so nothing was made" DISK_DEAD=1 -- new --name w --container --disk 5GiB
+dk_refuses "new --from: a clone counts in full" 1 "w asks for 30.0 GiB, and 22.0 GiB can still be promised" DISK_POOLS="default=80=10" -- new --name w --from web/s1
+dk_refuses "new --from: a source without a size" 1 "work has no size" DISK_BOXES="work=-=4" -- new --name w --from work
+dk_art() {   # dk_art <snapshots>: an export of a box of 15GiB
+  mkdir -p "$DK/art/backup"; { printf 'name: old\nbackend: btrfs\npool: default\nsnapshots:\n'; for n in $1; do echo "    - $n"; done
+    printf 'optimized: false\ntype: container\nconfig:\n  container:\n    devices:\n      root:\n        path: /\n        size: 15GiB\n        type: disk\n'; } > "$DK/art/backup/index.yaml"
+  tar -czf "$DK/art.tar.gz" -C "$DK/art" backup/index.yaml; }
+dk_art ""
+dk_refuses "import: more than is left, twice as Incus counts it" 1 "the file asks for 15.0 GiB, and Incus wants twice that free" DISK_POOLS="default=80=10" -- import "$DK/art.tar.gz"
+dk_art "pristine a"
+dk_refuses "import: with its snapshots" 1 "each of its 2 snapshot(s) can hold as much, 45.0 GiB together" -- import "$DK/art.tar.gz"
+dk_refuses "snapshot: what it keeps, and what the box can write anew" 1 "a snapshot keeps all that work has now, 15.0 GiB" DISK_POOLS="default=60=20" DISK_BOXES="work=20=15 web=20" -- snapshot work a
+check "snapshot: one that fits is made (#340)" 0 "snapshot create work a" bash -c "$(declare -f dk dk_did); DK='$DK' BOX='$BOX'; dk -- snapshot work a >/dev/null; dk_did"
+check "snapshot: ...with Incus's own limit set before (#340)" 0 'limits.disk.pool.default: "93415538688"' cat "$DK/project"
+check "snapshot: ...and a limit on a pool that is gone dropped (#340)" 1 "" grep -q pool.gone "$DK/project"
+check "snapshot: an extra disk is said not to be in it (#340)" 0 "this one is without: data" dk DISK_VOLS="default/data=7=work" -- snapshot work a
+dk_refuses "restore: a snapshot from before an extra disk" 1 "work has the extra disks: data. In 's1' it had: none" DISK_VOLS="default/data=7=work" -- restore work s1 --force
+dk_refuses "restore: a snapshot with a disk that the box gave away" 1 "work has the extra disks: none. In 's1' it had: data" DISK_SNAP=default/data -- restore work s1 --force
+check "restore: with the same extra disks it goes through (#340)" 0 "restored work to s1" dk DISK_VOLS="default/data=7=work" DISK_SNAP=default/data -- restore work s1 --force --no-wait
+dk_refuses "export: a box with an extra disk" 1 "First: box disk take data" DISK_STATE=Stopped DISK_VOLS="default/data=7=work" -- export work "$DK/x.tar.gz"
+check "rm: names the extra disks that are left (#340)" 0 "with nobody now, and keep their data: data" dk DISK_VOLS="default/data=7=work" -- rm work --force
+
+# --- the warning ---
+check "warning: from 85% on (#340)" 0 "box: warning: pool default is getting full: 85.0 GiB of 100.0 GiB used" dk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20 web=30=60" -- start work --no-wait
+check "warning: ...the command has done its work (#340)" 0 "start work" dk_did
+no_warning() { ! grep "warning" <<<"$(dk "$@")"; }
+check "warning: not below (#340)" 0 "" no_warning DISK_POOLS="default=100=84" DISK_BOXES="work=20=20 web=30=60" -- start work --no-wait
+check "start: a container that is full does not start, and box says why (#340)" 1 "the disk of work may be full" dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL=1 -- start work --no-wait
+# shellcheck disable=SC2016  # bin/box's
+sed 's/rest=$((30 - /rest=$((1 - /; '"s|^\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$DK/box"; chmod +x "$DK/box"
+dk_error() { BOX="$DK/box" dk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20 web=30=60" DISK_STATE="ERROR,1," -- start work; }
+check "warning: also when the start ends in state ERROR, as a full pool makes it (#340)" 4 "warning: pool default is getting full" dk_error
+check "start: ...with the way out, which names box disk (#339, #340)" 4 "what holds it: box disk" dk_error
+check "warning: 'box disk' has the same words (#340)" 0 "box: warning: pool default is getting full: 85.0 GiB of 100.0 GiB used" dk DISK_POOLS="default=100=85" DISK_BOXES="work=20=20 web=30=60" -- disk
+check "warning: a host that has what setup-host leaves it (#340)" 0 "" no_warning FAKE_HOST="100 20" -- start work --no-wait
+check "warning: a host with less than half of that (#340)" 0 "the host is getting full: 9.0 GiB free of 100.0 GiB" dk FAKE_HOST="100 9" -- start work --no-wait
+check "warning: ...is no business of a granted user (#340)" 0 "" no_warning DK_GROUPS=users DISK_USER="user-1500=30" FAKE_HOST="100 9" -- start work --no-wait
+check "warning: figures that cannot be read stop nothing (#340)" 0 "" no_warning DISK_DEAD=1 -- start work --no-wait
+
+check "incus: a new size is judged by what is free now (#340)" 0 "config device set work root size=60GiB" dk -- incus work -- config device set {} root size=60GiB
+check "incus: ...so Incus's limit is set before (#340)" 0 'limits.disk.pool.default: "97710505984"' cat "$DK/project"
+
+# --- extra disks ---
+dk_refuses "disk give: a new one needs a size" 2 "say how large: box disk give work data --size 100GiB" -- disk give work data
+dk_refuses "disk give: two pools and none named" 1 "there is more than one pool" DISK_POOLS="default=100 fast=50" -- disk give work data --size 5GiB
+check "disk give: ...lists them with what is left (#340)" 1 "fast   46.5 GiB can be promised" dk DISK_POOLS="default=100 fast=50" -- disk give work data --size 5GiB
+dk_refuses "disk give: a pool that is not there" 1 "there is no pool 'nope'" -- disk give work data --size 5GiB --pool nope
+dk_refuses "disk give: more than is left" 1 "data asks for 42.0 GiB, and 41.0 GiB can still be promised" -- disk give work data --size 42GiB
+dk_refuses "disk give: a device that every box has" 2 "is a device that every box has" -- disk give work eth0 --size 5GiB
+dk_refuses "disk give: a name for no disk" 2 "not a name for a disk" -- disk give work 'A/b' --size 5GiB
+dk_refuses "disk give: a volume that box did not make" 1 "box did not make the disk 'x'" DISK_VOLS="default/x=7==hand" -- disk give work x
+dk_refuses "disk give: a VM's disk to a container" 1 "data is a disk for a VM, and work is a container" DISK_VM=1 DISK_VOLS="default/data=7" -- disk give work data
+dk_refuses "disk give: --size for one that is there" 1 "--size is for a new one" DISK_VOLS="default/data=7" -- disk give work data --size 9GiB
+dk_refuses "disk give: another box has it, and runs" 1 "web has data and is running; nothing was changed" DISK_VOLS="default/data=7=web" -- disk give work data
+check "disk give: a new one, marked as box's, at its own path (#340)" 0 "work has the disk data, at /mnt/data" dk -- disk give work data --size 5GiB
+check "disk give: ...made with its size (#340)" 0 "storage volume create default data --type=filesystem size=5368709120 user.box.disk=1" dk_did
+check "disk give: ...and given (#340)" 0 "config device add work data disk pool=default source=data path=/mnt/data" dk_did
+check "disk give: one that Incus does not attach is said so (#340)" 1 "The new disk was deleted again" dk DK_ADD_FAIL=1 -- disk give work data --size 5GiB
+check "disk give: ...and it was (#340)" 0 "storage volume delete default data" dk_did
+check "disk give: ...or that it is on record all the same (#340)" 1 "work has it on record: box disk take data" dk DK_ADD_FAIL=1 DK_ADD_HALF=1 -- disk give work data --size 5GiB
+check "disk give: ...then it stays (#340)" 1 "" grep "volume delete" "$DK/log"
+check "disk give --restart: from the box that has it (#340)" 0 "work has the disk data" dk DISK_VOLS="default/data=7=web" -- disk give work data --restart
+# shellcheck disable=SC2016  # $1 expands in the child shell
+check "disk give --restart: ...stopped, without it, started, then given (#340)" 0 "stop web --timeout 300 config device remove web data start web config device add work data disk pool=default source=data path=/mnt/data" bash -c 'paste -sd" " "$1"' _ "$DK/log"
+check "disk give: from a box that is stopped, without --restart (#340)" 0 "work has the disk data" dk DISK_STATE=Stopped DISK_VOLS="default/data=7=web" -- disk give work data
+dk_refuses "disk take: from a running box" 1 "box disk take data --restart" DISK_VOLS="default/data=7=web" -- disk take data
+check "disk take: from a stopped one (#340)" 0 "keeps its data" dk DISK_STATE=Stopped DISK_VOLS="default/data=7=web" -- disk take data
+check "disk take: ...is one call (#340)" 0 "config device remove web data" dk_did
+dk_refuses "disk rm: one that a box has" 1 "web has data. Nothing was deleted" DISK_VOLS="default/data=7=web" -- disk rm data --force
+dk_refuses "disk rm: asks first" 2 "without --force" DISK_VOLS="default/data=7" -- disk rm data
+dk_refuses "disk rm: one that is not there" 1 "there is no disk 'data'" -- disk rm data --force
+check "disk rm: with nobody (#340)" 0 "deleted the disk data" dk DISK_VOLS="default/data=7" -- disk rm data --force
+check "disk rm: ...is one call (#340)" 0 "storage volume delete default data" dk_did
+for a in "disk frob" "disk give work" "disk --size 5GiB" "disk rm x --restart" "disk take x --force" "disk take x --json" "list --pool x" "start work --restart"; do
+  # shellcheck disable=SC2086  # words of a command line
+  dk_refuses "box $a is a usage error" 2 "" -- $a
+done
+
+# --- host/disk.sh: the pool's file ---
+# shellcheck disable=SC2016  # expands in the stubs
+pool_file() {   # pool_file <function> <size and blocks of the file> <size and free of the host>
+  printf '#!/bin/sh\ncase "$*" in "storage get p source") echo "$BOX_INCUS_DISKS/p.img" ;; "storage get p btrfs.mount_options") echo "${MOUNT:-user_subvol_rm_allowed,nodiscard}" ;; *) echo "incus $*" ;; esac\n' > "$DK/bin2/incus"
+  root_cmds "$DK/bin2" stat find fallocate btrfs
+  printf '#!/bin/sh\ncase "$1" in stat) [ "$4" = %%s ] && echo "${FILE%%%% *}" || echo "$FILE" ;; find) echo "$FILE" ;; *) echo "$*" ;; esac\n' > "$DK/bin2/root"
+  chmod +x "$DK/bin2/"*
+  FILE="$2" FAKE_HOST="$3" PATH="$DK/bin2:$DK/bin:$PATH" bash -c 'set -euo pipefail; . "$1"; "$2" p' _ "$ROOT/host/disk.sh" "$1"
+}
+mkdir "$DK/bin2"
+check "pool: the file is reserved in full (#340)" 0 "fallocate -l 53687091200 /nonexistent/disks/p.img" pool_file pool_reserve "53687091200 0" "500 400"
+no_fallocate() { ! grep fallocate <<<"$(pool_file "$@" 2>&1)"; }
+check "pool: not where the host would lose its reserve (#340)" 1 "needs 50.0 GiB more on the host, which can give 30.0 GiB" pool_file pool_reserve "53687091200 0" "500 80"
+check "pool: ...and df is asked before, so nothing was filled (#340)" 0 "" no_fallocate pool_reserve "53687091200 0" "500 80"
+check "pool: nothing to do for one that is (#340)" 0 "" no_fallocate pool_reserve "53687091200 104857600" "500 10"
+check "pool: a mount that would give the space back is changed (#340)" 0 "incus storage set p btrfs.mount_options=user_subvol_rm_allowed,nodiscard" env MOUNT=user_subvol_rm_allowed bash -c "$(declare -f pool_file); DK='$DK' ROOT='$ROOT'; pool_file pool_reserve '53687091200 104857600' '500 400'"
+
+rm -rf "$DK"
 
 # ---------------------------------------------------------------------------
 # One pin, everywhere this repository writes it (#219). ceremony's docs-sync

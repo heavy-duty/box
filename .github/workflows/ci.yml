@@ -280,7 +280,8 @@ jobs:
           /usr/local/bin/box versions
       - name: setup-host
         shell: bash test/debian-vm.sh run {0}
-        run: sudo bash /opt/box/current/host/setup-host.sh
+        # Room stays for the rehearsal's own pool.
+        run: sudo BOX_STORAGE_SIZE=85GiB bash /opt/box/current/host/setup-host.sh
       - name: doctor — the baseline is provable before anything is judged
         shell: bash test/debian-vm.sh run {0}
         run: sudo BOX_TIER=admin bash /opt/box/current/drill/doctor.sh
@@ -433,7 +434,10 @@ jobs:
         shell: bash test/debian-ctr.sh run {0}
         run: |
           BOX_YES=1 BOX_SKIP_SETUP_HOST=1 BOX_INSTALL_SOURCE="$GITHUB_WORKSPACE" bash install.sh
-          bash /opt/box/current/host/setup-host.sh
+          # Boxes get no more disk than there is (#340), and the runner has too little
+          # for a round of them: a disk that only says it is large.
+          truncate -s 200G /var/lib/pool.img
+          BOX_STORAGE_SOURCE="$(losetup -f --show /var/lib/pool.img)" bash /opt/box/current/host/setup-host.sh
       - name: new VMs come up, three at once, ten times
         shell: bash test/debian-ctr.sh run {0}
         run: bash /opt/box/current/drill/parallel-new.sh 10 3
@@ -452,7 +456,7 @@ jobs:
         shell: bash test/debian-ctr.sh run {0}
         run: |
           useradd -m -s /bin/bash dooruser
-          BOX_YES=1 box grant dooruser
+          BOX_YES=1 box grant dooruser --disk 25GiB
           runuser -u dooruser -- box new --name w --vm --cpu 2 --memory 2GiB
           bash /opt/box/current/drill/door.sh w dooruser
           BOX_YES=1 box revoke dooruser --purge

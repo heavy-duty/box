@@ -71,6 +71,7 @@ check "resolve: a curl failure fails" 1 "" \
 FAKEHOME="$WORK/home"; mkdir -p "$FAKEHOME"
 SRC="$WORK/box-9.9.9"; mkdir -p "$SRC/bin"
 cp "$ROOT/bin/box" "$SRC/bin/box"; chmod +x "$SRC/bin/box"
+mkdir -p "$SRC/host"; cp "$ROOT/host/disk.sh" "$SRC/host/"
 printf '9.9.9\n' > "$SRC/VERSION"
 tar -C "$WORK" -czf "$WORK/gh.tar.gz" box-9.9.9
 
