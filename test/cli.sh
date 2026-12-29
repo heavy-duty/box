@@ -59,11 +59,13 @@ BOX="$ROOT/bin/box"
 #   DISK_DEAD    no answer
 #   DISK_AWAY    <pool>, which is not available
 #   DISK_FAILS   how often a list of volumes fails, as while a box is deleted
+#   DISK_MUTE    no answer about a snapshot
 #   DISK_OLD     like DISK_BOXES: what a snapshot says of the boxes
 export DISK_STUB; DISK_STUB="$(mktemp)"
 cat > "$DISK_STUB" <<'STUB'
 disk_stub() {   # 9: not a question about disks, so the stub's own
   local at="${2#*:}" v p n u s mine IFS=' '
+  at="${at%%#*}"   # as a server sees it (#356)
   [ "${1:-}" = query ] || return 9
   local some="work=20 src=20 rm=20 w=20 w1=20 w2=20 w3=20 w5=20 w9=20 late=20"
   field() { cut -d= -f"$1" <<<"$2="; }
@@ -71,7 +73,7 @@ disk_stub() {   # 9: not a question about disks, so the stub's own
   mine="$(field 1 "${DISK_USER:-default}")"
   devices() {   # devices <box> <tabs> [<its extra disks>]
     local v t="$2" d list="${3-}"
-    [ $# -gt 2 ] || for v in ${DISK_VOLS:-}; do [ "$(field 3 "$v")" != "$1" ] || list+=" $(field 1 "$v")"; done
+    [ $# -gt 2 ] || for v in ${DISK_VOLS:-}; do [[ ",$(field 3 "$v")," != *",$1,"* ]] || list+=" $(field 1 "$v")"; done
     printf '%s"expanded_devices": {\n' "$t"
     for v in $list; do d="${v#*/}"; printf '%s\t"%s": {\n%s\t\t"pool": "%s",\n%s\t\t"source": "%s",\n%s\t\t"type": "disk"\n%s\t},\n' "$t" "$d" "$t" "${v%%/*}" "$t" "$d" "$t" "$t"; done
     for v in ${DISK_BOXES-$some}; do
@@ -95,7 +97,7 @@ disk_stub() {   # 9: not a question about disks, so the stub's own
         printf '\t{\n\t\t"expanded_config": {\n\t\t\t"user.box": "1"\n\t\t},\n'; devices "$(field 1 "$v")" $'\t\t'
         printf '\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"status": "%s"\n\t},\n' "$(field 1 "$v")" "$mine" "${DISK_STATE:-Running}"; done; echo ']' ;;
     /1.0/instances/*/snapshots\?*) echo '[]' ;;
-    /1.0/instances/*/snapshots/*\?project=*) echo '{'; v="${at#/1.0/instances/}"; DISK_BOXES="${DISK_OLD:-${DISK_BOXES-$some}}"; devices "${v%%/*}" $'\t' "${DISK_SNAP:-}"; echo '}' ;;
+    /1.0/instances/*/snapshots/*\?project=*) [ -z "${DISK_MUTE:-}" ] || { rm -f "$DISK_STUB.$$"; echo "Error: no answer" >&2; exit 1; }; echo '{'; v="${at#/1.0/instances/}"; DISK_BOXES="${DISK_OLD:-${DISK_BOXES-$some}}"; devices "${v%%/*}" $'\t' "${DISK_SNAP:-}"; echo '}' ;;
     /1.0/instances/*\?project=*) case "$at" in */logs/*|*recursion*) return 9 ;; esac
       echo '{'; v="${at#/1.0/instances/}"; devices "${v%%\?*}" $'\t'; echo '}' ;;
     /1.0/storage-pools/*/resources) p="${at#/1.0/storage-pools/}"; p="${p%%/*}"
@@ -4586,6 +4588,11 @@ cat > "$MSHIM/incus" <<'SHIM'
 # newlines flattened — an assertion about "the launch line" must see one line.
 printf 'incus %s\n' "$*" | tr '\n' ' ' >> "$FAKE_INCUS_LOG"
 printf '\n' >> "$FAKE_INCUS_LOG"
+# Where a clone comes from is a box (#356). 'box info' has its own say, and no log.
+case "$FAKE_INCUS_LOG:$*" in
+  /dev/null:*) ;;
+  *:"config get --expanded "*work" user.box") echo 1; exit ;;
+esac
 case "$*" in
   snapshot\ create\ *\ pristine)
     if [ "${FAKE_PRISTINE_FAIL:-0}" = 1 ]; then
@@ -4627,6 +4634,7 @@ case "$*" in
     [ -z "${FAKE_ID_HANGS:-}" ] || /bin/sleep 6
     [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] && echo ok ;
     exit ;;
+  "config device "*" work root size="*) [ -z "${FAKE_BIG_DISK:-}" ] || { echo "Error: Block volumes cannot be shrunk" >&2; exit 1; } ;;
   "config device list "*)
     [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
     printf '%s\n' "${FAKE_DEVICES-}" ;;
@@ -5707,7 +5715,7 @@ forensics() {   # forensics <instance> [bundle-root] — agent_forensics, out of
     eval "$(awk "/^strip_ansi\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^forensic_line\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^client_project\(\) \{/,/^\}/" "$1")"
-    eval "$(awk "/^keep_qemu_logs\(\) \{/,/^\}/" "$1")"
+    eval "$(awk "/^keep_qemu_logs\(\) \{/,/^\}/" "$1"; awk "/^in_url\(\) \{/,/^\}/" "${1%/bin/box}/host/disk.sh")"
     eval "$(awk "/^agent_forensics\(\) \{/,/^\}/" "$1")"
     agent_forensics "$2" "the finding this bundle was opened for." ${STILL:-}
   ' _ "$BOX" "$1" 2>&1
@@ -6316,6 +6324,7 @@ case "$*" in
   "--debug monitor "*) echo "Connected to the websocket"; exec /bin/sleep 30 ;;
   "list "*"--columns s,user.box,user.box.id") echo RUNNING,1, ;;
   "list "*"--columns n") [ -z "${FAKE_LIST_DEAD:-}" ] || exit 1; echo "${FAKE_LEFT:-}" ;;
+  "config device "*" work root size="*) [ -z "${FAKE_BIG_DISK:-}" ] || { echo "Error: Block volumes cannot be shrunk" >&2; exit 1; } ;;
   "config device list "*)
     [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
     printf '%s\n' "${FAKE_DEVICES-}" ;;
@@ -6405,7 +6414,8 @@ write_import_index() {  # write_import_index <path> <container|instance> <used> 
     echo 'name: work'
     echo 'backend: dir'
     echo 'pool: default'
-    echo 'type: virtual-machine'
+    echo 'optimized: false'
+    echo "type: ${INDEX_TYPE:-container}"
     echo 'config:'
     printf '  %s:\n' "$record_key"
     echo '    architecture: x86_64'
@@ -6425,6 +6435,7 @@ write_import_index() {  # write_import_index <path> <container|instance> <used> 
     echo '      root:'
     echo '        path: /'
     echo '        pool: default'
+    echo '        size: 20GiB'
     echo '        type: disk'
     echo '  profiles:'
     for profile in $defined; do printf '  - name: %s\n' "$profile"; done
@@ -6454,6 +6465,7 @@ importbox() {  # the real box, shimmed
   local stack="${5:-1}"
   local flags=()
   if [ "$#" -gt 5 ]; then shift 5; flags=("$@"); fi
+  [ "${INDEX_TYPE:-container}" != container ] || flags+=(--container)
   : > "$log"
   write_import_index "$PROFILE_INDEX" container "$art"
   cp "$PROFILE_INDEX" "$IWORK/profile-art/backup/index.yaml"
@@ -6512,7 +6524,7 @@ import_starts() {   # import_starts <line of the box> <line of its snapshot>
   write_import_index "$d/all" container box-profile
   { sed "/^      image.os/i\\      $1" "$d/all" | sed "/^    profiles:/i\\    expanded_config:\n      $2"; printf '  snapshots:\n  - name: s\n    config:\n      %s\n' "$2"; } > "$d/backup/index.yaml"
   tar -czf "$d/a.tar.gz" -C "$d" backup/index.yaml; : > "$d/log"
-  env FAKE_INCUS_LOG="$d/log" PATH="$ISHIM:$PATH" "$BOX" import "$d/a.tar.gz" </dev/null >/dev/null 2>&1
+  env FAKE_INCUS_LOG="$d/log" PATH="$ISHIM:$PATH" "$BOX" import "$d/a.tar.gz" --container </dev/null >/dev/null 2>&1
   grep -o 'unfinished= .*' "$d/log"
 }
 check "import: what the file says about autostart comes then (#349)" 0 "boot.autostart=true" import_starts 'boot.autostart: "true"' 'boot.autostart: "false"'
@@ -6718,7 +6730,7 @@ importfile() {  # importfile <logfile> <artifact> [flags...] — the real box, s
   : > "$log"
   env FAKE_INCUS_LOG="$log" FAKE_CFG="" \
     PATH="${SHIM_PREFIX:+$SHIM_PREFIX:}$ISHIM:$PATH" \
-    "$BOX" import "$art" "$@" </dev/null >"$log.out" 2>&1
+    "$BOX" import "$art" --container "$@" </dev/null >"$log.out" 2>&1
   local rc=$?
   cat "$log.out"
   return "$rc"
@@ -6824,7 +6836,7 @@ check "import: an artifact already on the contract is not re-homed" 1 "" \
 CLOG="$IWORK/foreign.log"
 carries() {   # carries <python that changes the instance> [container|virtual-machine]
   instance_json "${2:-container}" "$1" > "$IWORK/instance.json"
-  FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" ""
+  INDEX_TYPE="${2:-container}" FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" ""
 }
 calls() { grep -cE "^incus ($1) " "$CLOG" || true; }
 check "import: a container with all that box and Incus write comes in" 0 "imported work" carries ""
@@ -6835,7 +6847,7 @@ again="config.update({'user.box.imported': 'x', 'user.box.imported.count': '1', 
 check "import: a box that was imported comes in again" 0 "imported work" carries "$again"
 # A granted user's: judged in their own project.
 granted() { instance_json virtual-machine "$1" > "$IWORK/instance.json"
-            BOX_USER_SOCKET="$OPEN" SHIM_PREFIX="$RESTRICTED" FAKE_PROJECT=user-1000 FAKE_INSTANCE="$IWORK/instance.json" \
+            BOX_USER_SOCKET="$OPEN" SHIM_PREFIX="$RESTRICTED" INDEX_TYPE=virtual-machine FAKE_PROJECT=user-1000 FAKE_INSTANCE="$IWORK/instance.json" \
               importbox "$CLOG" ""; }
 check "import: a granted user's box comes in (#351)" 0 "imported work" granted ""
 check "import: ...read in their project" 0 "" grep -q '^incus query /1.0/instances/work?recursion=1&project=user-1000 ' "$CLOG"
@@ -6879,12 +6891,27 @@ unreadable() { FAKE_INSTANCE="$1" importbox "$CLOG" ""; }
 check "import: what cannot be read is not started" 1 "so it was not started" unreadable "$IWORK/none.json"
 check "import: ...nor when Incus gives no answer" 1 "so it was not started" unreadable "$IWORK/missing.json"
 check "import: ...no start at all" 0 "0" calls start
+calls_after_plain() { carries "" >/dev/null; calls "config set work limits"; }
+# shellcheck disable=SC2329  # check runs it
+sized() { carries "" virtual-machine >/dev/null; [ "$(grep -o 'root size=.*' "$CLOG" | paste -sd' ' | tr -s ' ')" = "root size=21474836480 root size=20GiB " ]; }
 forced() { instance_json container "config['raw.lxc'] = 'x'" > "$IWORK/instance.json"
            FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" "" box-profile box-profile 1 --force; }
+# What has to be there (#356).
+check "import: a box without limits gets those of box new, and it is said (#356)" 0 "gets what box new gives: limits.cpu=2 limits.memory=2GiB" carries "del config['limits.cpu']; del config['limits.memory']"
+check "import: ...before it starts (#356)" 0 "" awk '/config set work limits.cpu=2 limits.memory=2GiB/ { s = NR } /^incus start / { exit !s }' "$CLOG"
+check "import: ...only the one that is missing (#356)" 0 "gives: limits.memory=2GiB" carries "del config['limits.memory']"
+check "import: ...nothing where both are there (#356)" 0 "0" calls_after_plain
+check "import: a snapshot without a limit is refused (#356)" 1 "snapshot authed: no limits.memory" carries "del s2['config']['limits.memory']"
+check "import: another type than the file says is refused (#356)" 1 "type virtual-machine, and the file says container" carries "i['type'] = 'virtual-machine'"
+shrinks() { FAKE_BIG_DISK=1 carries "" "$1"; }
+check "import: a VM with a larger disk than the file says is refused (#356)" 1 "not of the size that the file says, 20GiB" shrinks virtual-machine
+# shellcheck disable=SC2016  # expands in the child shell
+check "import: ...not started, and removed again (#356)" 0 "" bash -c '! grep "^incus start" "$1" && grep -qx "incus delete work " "$1"' _ "$CLOG"
+check "import: ...one of the right size keeps it as written (#356)" 0 "" sized
 check "import: a box that goes when it stops is refused" 1 "  ephemeral: true" carries "i['ephemeral'] = True"
 check "import: ...and one that would start from saved memory" 1 "snapshot authed: stateful: true" carries "s2['stateful'] = True"
 # The name in the file. Incus reads the one at the top level.
-named_art() { printf '%b' "$1" > "$IWORK/profile-art/backup/index.yaml"; tar -czf "$IWORK/named.tar.gz" -C "$IWORK/profile-art" backup/index.yaml; }
+named_art() { printf '%b' "$1"'optimized: false\ntype: container\nconfig:\n  container:\n    devices:\n      root:\n        size: 20GiB\n' > "$IWORK/profile-art/backup/index.yaml"; tar -czf "$IWORK/named.tar.gz" -C "$IWORK/profile-art" backup/index.yaml; }
 decoy() { named_art 'x-note:\n  name: decoy\nname: evil\npool: default\n'
           instance_json container "config['raw.lxc'] = 'x'" > "$IWORK/instance.json"
           FAKE_INSTANCE="$IWORK/instance.json" importfile "$CLOG" "$IWORK/named.tar.gz"; }
@@ -13280,12 +13307,14 @@ rm -rf "$SCOPEWORK"
 DK="$(mktemp -d)"; mkdir "$DK/bin"; cp "$DISK_DF" "$DK/bin/df"
 cat > "$DK/bin/incus" <<'SHIM'
 #!/usr/bin/env bash
+[ ! -e "$DK/gave" ] || . "$DK/gave"   # what 'config device add' did
 . "$DISK_STUB"
 case "$*" in
   "--debug monitor "*) echo 'level=debug msg="Connected to the websocket: ws://unix.socket/1.0/events"'; exec sleep 30 ;;
   "project get-current") echo "${DISK_USER:-default}" | cut -d= -f1; exit ;;
   "project show default") printf 'config:\n  features.images: "true"\n  limits.disk.pool.gone: "5"\n  limits.disk.pool.p2: "42"\ndescription: ""\n'; exit ;;
   "project edit default") cat > "$DK/project"; exit "${DK_EDIT_RC:-0}" ;;
+  "config get --expanded plain user.box") exit ;;
   "config get "*" user.box") echo 1; exit ;;
   "config device list "*) printf 'eth0\nroot\n'; exit ;;
   "config device get work data source") [ -n "${DK_ADD_HALF:-}" ]; exit ;;
@@ -13297,7 +13326,9 @@ case "$*" in
   "list "*"-c t"*|"list "*"columns t"*) echo CONTAINER; exit ;;
   "start "*) [ -z "${DK_GONE:-}" ] || ln -sfn two "$DK/run"
              [ -z "${DK_START_FAIL:-}" ] || { echo "Error: no" >&2; exit 1; } ;;
-  "config device add"*) [ -z "${DK_ADD_FAIL:-}" ] || { echo "$*" >> "$DK/log"; echo "Error: no" >&2; exit 1; } ;;
+  "config device add"*) [ -z "${DK_ADD_FAIL:-}" ] || { echo "$*" >> "$DK/log"; echo "Error: no" >&2; exit 1; }
+    left=""; for v in ${DISK_VOLS:-}; do [ "${v%%=*}" = "${7#pool=}/${8#source=}" ] || left+=" $v"; done
+    printf 'DISK_VOLS=%q\n' "$left ${7#pool=}/${8#source=}=5=$4${DK_RACE:+,$DK_RACE}" > "$DK/gave" ;;
   "config "*" get "*|"config get "*|"list "*|"info "*|"storage show "*|"storage list"*|"profile show "*|"network show "*|"snapshot list"*|"exec "*) exit 0 ;;
 esac
 echo "$*" >> "$DK/log"
@@ -13309,7 +13340,7 @@ SHIM
 chmod +x "$DK/bin/"*
 dk() {   # dk [VAR=val ...] -- <box args...>
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
-  rm -f "$DK/log" "$DK/project"; : > "$DK/log"
+  rm -f "$DK/log" "$DK/project" "$DK/gave"; : > "$DK/log"
   env DK="$DK" PATH="$DK/bin:$PATH" DISK_POOLS="default=100=10" DISK_BOXES="work=20=4 web=30=2=2" "${e[@]+"${e[@]}"}" "$BOX" "$@" </dev/null 2>&1
 }
 dk_did() { cat "$DK/log"; }
@@ -13327,6 +13358,14 @@ check "disk: what no box has to itself has a line (#340)" 0 "(snapshots, images,
 check "disk: the host's own file system (#340)" 0 "/ 500.0 GiB 100.0 GiB 400.0 GiB 50.0 GiB" dk_line '^/' -- disk
 check "disk: a disk without a limit is said to be that (#340)" 0 "4.0 GiB no limit" dk_line ^work DISK_BOXES="work=-=4" -- disk
 check "disk: ...and warned of (#340)" 0 "has 1 disk(s) without a limit" dk DISK_BOXES="work=-=4" -- disk
+# A disk that nothing holds to its size (#356): web uses 45 of 30, so 100 - 5 - (20 + 45) - 1.
+check "disk: one that uses more than its maximum counts with what it uses (#356)" 0 "default 100.0 GiB 50.0 GiB 50.0 GiB 66.0 GiB 5.0 GiB 29.0 GiB" dk_line ^default DISK_POOLS="default=100=50" DISK_BOXES="work=20=4 web=30=45" -- disk
+check "disk: ...its maximum is shown as it is (#356)" 0 "45.0 GiB 30.0 GiB" dk_line ^web DISK_POOLS="default=100=50" DISK_BOXES="work=20=4 web=30=45" -- disk
+check "disk: ...and it is named (#356)" 0 "warning: web uses 45.0 GiB, and its maximum is 30.0 GiB" dk DISK_POOLS="default=100=50" DISK_BOXES="work=20=4 web=30=45" -- disk
+check "disk: ...not for a few blocks (#356)" 1 "" grep "its maximum is" <(dk DISK_BOXES="work=20=21" -- disk)
+check "disk: ...a granted user gets nothing more after it (#356)" 1 "w asks for 1.0 GiB, and 0.0 GiB can still be promised" dk DK_GROUPS="users incus" DISK_USER="user-1500=40" DISK_POOLS="default=100=50" DISK_BOXES="web=30=45" -- new --name w --container --disk 1GiB
+dk_big_wall() { dk DISK_POOLS="default=100=50" DISK_BOXES="work=20=4 web=30=45" -- snapshot work a >/dev/null; grep pool.default "$DK/project"; }
+check "disk: ...Incus adds up maximums, so its limit is those and what is left (#356)" 0 '"80530636800"' dk_big_wall
 check "disk: a grant counts in full before it is used (#340)" 0 "default 100.0 GiB 10.0 GiB 90.0 GiB 84.0 GiB 5.0 GiB 11.0 GiB" dk_line ^default DISK_GRANTS="user-1500=30" -- disk
 check "disk: no more than is really free, whoever took it (#340)" 0 "default 100.0 GiB 60.0 GiB 40.0 GiB 60.0 GiB 5.0 GiB 35.0 GiB" dk_line ^default DISK_POOLS="default=100=60" DISK_BOXES= -- disk
 check "disk: promised more than there is (#340)" 0 "PROBLEM: pool default has 40.0 GiB, and 54.0 GiB is promised" dk DISK_POOLS="default=40=10" -- disk
@@ -13405,9 +13444,20 @@ dk_art() {   # dk_art <snapshots>: an export of a box of 15GiB
     printf 'optimized: false\ntype: container\nconfig:\n  container:\n    devices:\n      root:\n        path: /\n        size: 15GiB\n        type: disk\n'; } > "$DK/art/backup/index.yaml"
   tar -czf "$DK/art.tar.gz" -C "$DK/art" backup/index.yaml; }
 dk_art ""
-dk_refuses "import: more than is left, twice as Incus counts it" 1 "the file asks for 15.0 GiB, and Incus wants twice that free" DISK_POOLS="default=80=10" -- import "$DK/art.tar.gz"
+dk_refuses "import: more than is left, twice as Incus counts it" 1 "the file asks for 15.0 GiB, and Incus wants twice that free" DISK_POOLS="default=80=10" -- import "$DK/art.tar.gz" --container
+dk_index() { dk_art ""; sed -i "$1" "$DK/art/backup/index.yaml"; tar -czf "$DK/art.tar.gz" -C "$DK/art" backup/index.yaml; }
+for e in 's/^optimized: false/optimized: true/' '/^optimized:/d' 's/^optimized: false/&\noptimized: true/' 's/^optimized: false/&\n---\noptimized: true/'; do
+  dk_index "$e"
+  dk_refuses "import: a file in the pool's own form ($e)" 1 "without --optimized-storage" -- import "$DK/art.tar.gz" --container
+done
+dk_index '/size:/d'
+dk_refuses "import: a file that gives its disk no size" 1 "does not say how large its disk may be" -- import "$DK/art.tar.gz" --container
+dk_art ""
+dk_refuses "import: a container has to be asked for" 1 "box import $DK/art.tar.gz --container" -- import "$DK/art.tar.gz"
+dk_index 's/^type: container/type: virtual-machine/'
+dk_refuses "import: ...and a VM does not become one" 2 "holds a VM, and stays one" -- import "$DK/art.tar.gz" --container
 dk_art "pristine a"
-dk_refuses "import: with its snapshots" 1 "each of its 2 snapshot(s) can hold as much, 45.0 GiB together" -- import "$DK/art.tar.gz"
+dk_refuses "import: with its snapshots" 1 "each of its 2 snapshot(s) can hold as much, 45.0 GiB together" -- import "$DK/art.tar.gz" --container
 dk_refuses "snapshot: what it keeps, and what the box can write anew" 1 "a snapshot keeps all that work has now, 15.0 GiB" DISK_POOLS="default=60=20" DISK_BOXES="work=20=15 web=20" -- snapshot work a
 check "snapshot: one that fits is made (#340)" 0 "snapshot create work a" bash -c "$(declare -f dk dk_did); DK='$DK' BOX='$BOX'; dk -- snapshot work a >/dev/null; dk_did"
 check "snapshot: ...with Incus's own limit set before (#340)" 0 'limits.disk.pool.default: "93415538688"' cat "$DK/project"
@@ -13415,6 +13465,14 @@ check "snapshot: ...and a limit on a pool that is gone dropped (#340)" 1 "" grep
 check "snapshot: an extra disk is said not to be in it (#340)" 0 "this one is without: data" dk DISK_VOLS="default/data=7=work" -- snapshot work a
 dk_refuses "restore: a snapshot from before an extra disk" 1 "work has the extra disks: data. In 's1' it had: none" DISK_VOLS="default/data=7=work" -- restore work s1 --force
 dk_refuses "restore: a snapshot with a disk that the box gave away" 1 "work has the extra disks: none. In 's1' it had: data" DISK_SNAP=default/data -- restore work s1 --force
+dk_refuses "restore: ...also when its label has a '#'" 1 "In 's1#2' it had: data" DISK_SNAP=default/data -- restore work 's1#2' --force
+dk_refuses "restore: a snapshot that cannot be read is not taken for one without disks" 1 "work was not restored" DISK_MUTE=1 -- restore work s1 --force
+dk_refuses "new --from: ...nor for a clone" 1 "it is not known which extra disks work/s1 has" DISK_MUTE=1 -- new --name w --from work/s1
+dk_refuses "new --from: an instance that is no box" 1 "no such box: plain" DISK_BOXES="work=20 plain=20" -- new --name w --from plain
+in_url_of() { (. "$ROOT/host/disk.sh"; in_url "$1"); }
+check "a label goes into an API path as a URL has it (#356)" 0 "v1%232%25a%2Fb%C3%A9_~.-" in_url_of 'v1#2%a/bé_~.-'
+# shellcheck disable=SC2016  # the text that is looked for
+check "...no name or label is put there as it is (#356)" 1 "" grep -nE '(query|disk_get|at=|json=).*/1\.0/(instances|storage-pools|projects)/\$[^(]' "$ROOT/bin/box" "$ROOT/host/disk.sh" "$ROOT/host/gpu.sh"
 check "restore: with the same extra disks it goes through (#340)" 0 "restored work to s1" dk DISK_VOLS="default/data=7=work" DISK_SNAP=default/data -- restore work s1 --force --no-wait
 dk_refuses "export: a box with an extra disk" 1 "First: box disk take data" DISK_STATE=Stopped DISK_VOLS="default/data=7=work" -- export work "$DK/x.tar.gz"
 check "rm: names the extra disks that are left (#340)" 0 "with nobody now, and keep their data: data" dk DISK_VOLS="default/data=7=work" -- rm work --force
@@ -13469,6 +13527,15 @@ check "disk give --restart: from the box that has it (#340)" 0 "work has the dis
 # shellcheck disable=SC2016  # $1 expands in the child shell
 check "disk give --restart: ...stopped, without it, started, then given (#340)" 0 "stop web --timeout 300 config device remove web data start web config device add work data disk pool=default source=data path=/mnt/data" bash -c 'paste -sd" " "$1"' _ "$DK/log"
 check "disk give: from a box that is stopped, without --restart (#340)" 0 "work has the disk data" dk DISK_STATE=Stopped DISK_VOLS="default/data=7=web" -- disk give work data
+check "disk give: another gives it at the same time: taken off again (#356)" 1 "so work does not get it" dk DK_RACE=web DISK_VOLS="default/data=7" -- disk give work data
+check "disk give: ...off this box alone (#356)" 0 "config device remove work data" dk_did
+dk_locked() { dk PATH="$DK/held:$DK/bin:$PATH" "$@"; cat "$DK/log"; }
+for c in "disk give work data" "disk take data" "incus work -- config device set {} root size=30GiB"; do
+  # shellcheck disable=SC2086  # words of a command line
+  check "lock: '${c%% --*}' waits for it (#356)" 0 "nothing was made" dk_locked DISK_STATE=Stopped DISK_VOLS="default/data=7=web" -- $c
+  # shellcheck disable=SC2086
+  check "lock: ...and does nothing without it (#356)" 0 "" dk_nothing
+done
 dk_refuses "disk take: from a running box" 1 "box disk take data --restart" DISK_VOLS="default/data=7=web" -- disk take data
 check "disk take: from a stopped one (#340)" 0 "keeps its data" dk DISK_STATE=Stopped DISK_VOLS="default/data=7=web" -- disk take data
 check "disk take: ...is one call (#340)" 0 "config device remove web data" dk_did
@@ -14476,7 +14543,7 @@ check "export: ...goes without the snapshots" 0 "exported lab" g export lab "$GW
   echo '. "$1/host/disk.sh"; masked=(); size=""; disk_for_clone() { :; }'
   sed -n '/^bounded() {/,/^}/p; /^client_project() {/,/^}/p; /^gpu_used() {/,/^}/p; /^hardware_of() {/,/^}/p; /^extra_disks() {/,/^}/p; /^leave_devices() {/,/^}/p' "$BOX"
   echo 'die() { echo "box: $*" >&2; exit 1; }; one() { copyargs=()'
-  sed -n '/^    local d hardware$/,/^    incus copy/p; /^    leave_devices "$instance"/p' "$BOX"; echo '}; one'; } > "$GW/clone"
+  sed -n '/^    local d hardware disks$/,/^    incus copy/p; /^    leave_devices "$instance"/p' "$BOX"; echo '}; one'; } > "$GW/clone"
 gpu_clone() { gpu_env srcref="$1" src="$1" snap="" instance=copy bash "$GW/clone" "$GT"; }
 check "clone: leaves the card and an extra disk with their box, and says so" 0 "not taken along: data gpu" gpu_clone work
 check "clone: ...the copy itself was made without" 0 "" grep -q '^incus copy .*-d gpu,type=none -d data,type=none' "$GH/log"

@@ -8,7 +8,8 @@
 #   shared   used - what each disk has to itself: snapshots, images, metadata, and
 #            what a disk still has in common with one of them. No box can write there,
 #            and it does not grow while boxes write.
-#   promised the maximum of every disk + shared + what grants may still take
+#   promised the maximum of every disk, or what it uses where that is more (#356),
+#            + shared + what grants may still take
 #   can      total - reserve - promised, and never more than is really free
 #
 # So a snapshot counts with all that it refers to, and data that two of them refer
@@ -69,8 +70,8 @@ ask() {
     END { if (at != "") out() }' <<<"$raw"
 }
 used_by() { disk_get "/1.0/$1" x 2>/dev/null | sed -n 's|^x\tused_by/[0-9]*\t/1\.0/||p'; }
-in_url() {   # a name as a URL has it
-  local i c
+in_url() {   # a name or a label as a URL has it: Incus takes '#' and '%' in a label (#356)
+  local LC_ALL=C i c
   for ((i = 0; i < ${#1}; i++)); do c="${1:i:1}"
     case "$c" in [A-Za-z0-9._~-]) printf %s "$c" ;; *) printf '%%%02X' "$(($(printf %d "'$c") & 255))" ;; esac
   done
@@ -108,7 +109,7 @@ disk_load() {   # disk_load [all]
       # Incus fails the whole list when a box in it is deleted meanwhile (#350). One in
       # four did, with two deletions a second; nothing else is worth another try.
       for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if one="$({ disk_get "/1.0/storage-pools/$p/volumes?recursion=2&all-projects=true" "vol:$p" && disk_get "/1.0/storage-pools/$p/resources" "space:$p"; } 2>&1)"; then why=""; break; fi
+        if one="$({ disk_get "/1.0/storage-pools/$(in_url "$p")/volumes?recursion=2&all-projects=true" "vol:$p" && disk_get "/1.0/storage-pools/$(in_url "$p")/resources" "space:$p"; } 2>&1)"; then why=""; break; fi
         one="${one##*$'\n'}"; why="gives no figures: ${one:-Incus does not answer}"
         [[ "$one" == *"not found"* ]] || break
       done
@@ -127,7 +128,7 @@ disk_load() {   # disk_load [all]
       for (k in s) if (t[k] ~ /^(container|virtual-machine)$/ && (all || p[k] in limited)) print p[k] "\t" n[k] }' <<<"$disk_raw")"
   while IFS=$'\t' read -r p d; do
     [ -n "$d" ] || continue
-    one="$(disk_get "/1.0/instances/$d/snapshots?recursion=1&project=$p" "snap:$p/$d")" || continue   # it may be gone by now
+    one="$(disk_get "/1.0/instances/$(in_url "$d")/snapshots?recursion=1&project=$(in_url "$p")" "snap:$p/$d")" || continue   # it may be gone by now
     disk_raw+=$'\n'"$one"
   done <<<"$want"
 }
@@ -217,8 +218,11 @@ disk_sums() {
         if (m == "" && type == "VM" && vtotal[j] > 0) m = vtotal[j]
         if (kind == "root" && type == "VM" && m != "") m += state == "" ? 524288000 : bytes(state)
         mine = used == "?" || (driver[p] != "btrfs" && driver[p] != "dir") ? 0 : used   # others count snapshots in
+        # Incus holds an import to the size that the file says, not to that of the disk in it.
+        real = m; if (m != "" && mine > m) real = mine
         if (share != "" && key == share) { mine = 0; if (snapped != "") vsnaps[j]++ }
-        if (m == "") { open[p]++; m = mine; shown = "-" } else shown = num(m)
+        if (m == "") { open[p]++; m = mine; shown = "-" } else { shown = num(m); m = real }
+        said[p, g] += shown == "-" ? 0 : shown
         sum[p] += m; sumown[p] += mine; psum[p, g] += m; full[p, g] += (kind == "root" ? vsnaps[j] : 0) * m
         print "disk", p, g, box, i == "" ? "" : type, i == "" ? "" : ist[i], i == "" ? 0 : ibox[i] + 0, name, kind, used == "?" ? "?" : num(used), shown, type
         if (kind == "root") for (s = 1; s <= sc[key]; s++) {
@@ -250,8 +254,8 @@ disk_sums() {
         if (!admin && me in limit) print "grant", p, me, num(limit[me]), num(max(0, left[p]))
         print "pool", p, driver[p], num(total), num(used), num(total - used), admin ? num(promised) : "?", num(reserve), num(max(0, admin ? can : left[p])), num(shared), open[p] + 0, (p in wrong) + 0
         print "left", p, num(left[p])
-        # Not 0: Incus hides such a pool.
-        if (admin) print "wall", p, num(max(1, psum[p, "default"] + max(0, can)))
+        # Incus adds up the maximums, whatever is used. Not 0: it hides such a pool.
+        if (admin) print "wall", p, num(max(1, said[p, "default"] + max(0, can)))
       }
     }' <<<"$disk_raw"
 }
@@ -297,6 +301,10 @@ disk_verdict() {
   awk -F'\t' '$1 == "away" { print "bad pool " $2 " " $3 ". What is on it is not in these figures, and nothing new is made there" }' <<<"$disk_facts"
   awk -F'\t' '$1 == "disk" && $9 == "root" && $6 == "error" {
     print "note " $4 " is in state ERROR: the VM is paused after an error, most often because its pool or its host is full. Make room, then: " ($3 == "default" ? "box incus " $4 " -- resume {}" : "incus resume --project " $3 " " $4) }' <<<"$disk_facts"
+  # A tenth more is no accident: Incus holds a disk that it made to its size.
+  awk -F'\t' -v me="$disk_project" '$1 == "disk" && $10 ~ /^[0-9]+$/ && $11 ~ /^[0-9]+$/ && $11 > 0 && $10 > $11 * 1.1 {
+    printf "note %s uses %.1f GiB, and its maximum is %.1f GiB. Nothing holds it to that, so it can fill pool %s. What it uses is what counts. Most often it came with an import that was not made by box export: remove it, or ask its user\n",
+      ($3 == me ? "" : $3 "/") ($4 == "" ? "" : $4 ($9 == "root" ? "" : ":")) ($9 == "root" ? "" : $8), $10 / 1073741824, $11 / 1073741824, $2 }' <<<"$disk_facts"
   if [ "$disk_admin" -eq 1 ] && [ -z "$disk_remote" ]; then disk_host_short | sed 's/^/note /'; fi
 }
 
@@ -352,8 +360,9 @@ disk_holder() {
   read -r stat who args < <(ps -o stat=,user=,args= -p "${pid:-0}" 2>/dev/null) || { echo "it does not say which"; return 0; }
   echo "process $pid, $who $args$(case "$stat" in T*) echo ". It is stopped (^Z): 'fg' in its terminal lets it go on, and sudo kill -9 $pid ends it" ;; esac)"
 }
+disk_fd=""
 disk_lock() {   # false, with the reason, when it stays taken
-  disk_fd=""
+  [ -z "$disk_fd" ] || return 0   # this command has it already
   [ -z "$disk_remote" ] && [ -w "$DISK_LOCK" ] || return 0
   exec {disk_fd}<>"$DISK_LOCK"
   if ! flock -n "$disk_fd"; then
@@ -362,7 +371,7 @@ disk_lock() {   # false, with the reason, when it stays taken
   fi
   echo "$$" >"$DISK_LOCK"
 }
-disk_unlock() { [ -z "${disk_fd:-}" ] || { exec {disk_fd}<&-; disk_fd=""; }; }
+disk_unlock() { [ -z "$disk_fd" ] || { exec {disk_fd}<&-; disk_fd=""; }; }
 
 # --- on the host, as root -----------------------------------------------------
 

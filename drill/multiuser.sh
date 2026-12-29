@@ -600,14 +600,14 @@ for f in own admin; do
     no "(x) Incus and the file ($f), uuid in it '${was:-none}', then '${now:-none}': $(tail -n 1 <<<"$out")"
   fi
   as_u "$U1" incus delete back >/dev/null 2>&1
-  if out="$(as_u "$U1" box import "$FILES/$f" --name back 2>&1)" && as_u "$U1" box exec back -- true >/dev/null 2>&1; then
+  if out="$(as_u "$U1" box import "$FILES/$f" --name back ${MODE[@]+"${MODE[@]}"} 2>&1)" && as_u "$U1" box exec back -- true >/dev/null 2>&1; then
     ok "(x) box import brings it in ($f), and it runs"
   else
     no "(x) box import ($f): $(tail -n 2 <<<"$out" | tr '\n' ' ')"
   fi
   as_u "$U1" box rm back --force >/dev/null 2>&1
 done
-out="$(as_u "$U1" box import "$FILES/hostdir" --name back 2>&1)"; rc=$?
+out="$(as_u "$U1" box import "$FILES/hostdir" --name back ${MODE[@]+"${MODE[@]}"} 2>&1)"; rc=$?
 [ "$rc" -ne 0 ] && grep -q hostdir <<<"$out" && [ -z "$(incus --project "$p1" list '^back$' --format csv --columns n)" ] \
   && ok "(x) a file with a folder of this host is refused, and nothing is left" \
   || no "(x) a file with a folder of this host: rc=$rc, $(tail -n 2 <<<"$out" | tr '\n' ' ')"

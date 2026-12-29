@@ -2261,17 +2261,17 @@ phase X "X. A used box out with box export, and back in"
 # that has been used shows that none is missing: one with a snapshot taken while
 # it ran, and a restart. Then what came back makes the trip again, as an import
 # has stamps of its own. Not in /tmp, which may be small.
-used_trip() {   # used_trip <box>
-  local b="$1" f="$TRIP/$1"
+used_trip() {   # used_trip <box> <VM|container>
+  local b="$1" f="$TRIP/$1" ct=(); [ "$2" != container ] || ct=(--container)
   box snapshot "$b" trip && box restart "$b" && wait_box "$b" \
     && in_box "$b" sh -c 'echo survives >/root/trip; sync' && box down "$b" \
-    && box export "$b" "$f.1" && box import "$f.1" --name tripback && rm -f "$f.1" \
+    && box export "$b" "$f.1" && box import "$f.1" --name tripback "${ct[@]}" && rm -f "$f.1" \
     && box down tripback && box export tripback "$f.2" && box rm tripback --force \
-    && box import "$f.2" --name tripback && [ "$(in_box tripback cat /root/trip)" = survives ]
+    && box import "$f.2" --name tripback "${ct[@]}" && [ "$(in_box tripback cat /root/trip)" = survives ]
 }
 TRIP="$(mktemp -d /var/tmp/box-drill.XXXXXX)"
 trip() {   # trip <box> <what it is>
-  if used_trip "$1" >"$TRIP/log" 2>&1 </dev/null; then
+  if used_trip "$1" "$2" >"$TRIP/log" 2>&1 </dev/null; then
     ok "a used $2 survives export and import, twice (#334)"
   else
     no "a used $2 did not survive export and import, twice (#334)"

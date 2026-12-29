@@ -635,7 +635,11 @@ configures on the host's side, in the box and in each of its snapshots. Only
 what box writes itself and what Incus stamps may be there. A shared host folder,
 a `raw.lxc` key, a second network card or a snapshot with a profile that is not
 `box-profile` is refused by name, and the import is removed again. The box itself
-is put on `box-profile`, whatever profile the file names. There is no override:
+is put on `box-profile`, whatever profile the file names. A file that sets no limit
+for CPU or memory gets the one of `box new`, and box says so. One that holds a
+container needs `--container`, as with `box new`. A file made with
+`incus export --optimized-storage`, one that gives its disk no size and one whose VM
+disk is larger than it says are refused. There is no override:
 take it off your own box before `box export`, and add it again after the import. What is
 _inside_ the box stays its maker's: programs, users, keys and whatever runs at
 boot. Import a stranger's file as you would run their program in a box, and give
@@ -660,8 +664,8 @@ Every box, extra disk and grant has a maximum, containers too, and all of them
 count in full. **A box, clone, import, snapshot, disk or grant that could take a
 pool past what it has is refused**, and nothing is made. 5 % of a pool stays free
 (at least 1 GiB), and 10 % of the host (at least 20 GiB). Incus holds the same
-limit, so plain `incus` and two commands at once cannot get past it. If you make an
-instance or a volume with plain `incus`, give it a size: Incus refuses one without.
+limit, so two commands at once cannot get past it, nor what you make with plain
+`incus` (but see the limits below). Give that a size: Incus refuses one without.
 
 From 85 % used on, box warns after each command that makes or starts something, and
 in `box disk` and `box doctor`.
@@ -687,6 +691,13 @@ until it is counted anew. Meanwhile box counts too much rather than too little, 
 may refuse what would fit. It says so, with the command. The nightly update has it
 count anew, unless you turned that off. VMs are not affected, and a reserved pool
 still cannot fill the host.
+
+Two things are not held to a size, and can fill the pool, but not the host: a file
+that a granted user takes in with plain `incus import`, whose disk can be larger than
+it says, and btrfs subvolumes that root in a container box makes. box counts what they
+really use, so such a user gets nothing more from box, and names a disk that is over
+its maximum. For users you do not trust that far, give the grant a pool of its own
+(`box grant --pool`): then only that one can fill up.
 
 ## See a dev server: `box expose`
 
@@ -869,7 +880,7 @@ box restore <box> <snap> [--force] [--no-wait]
                              # converged it
 box export <box> [<file>] [--instance-only]
                              # one portable file (snapshots incl.) — survives rm & host
-box import <file> [--name <box>]
+box import <file> [--name <box>] [--container]
                              # mint a box back from an exported file, re-stamped
 box rename <box> <new>       # rename a box (stop it first)
 box down <box>|all [--force]

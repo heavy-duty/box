@@ -372,7 +372,7 @@ jobs:
           sudo box export keeper /tmp/keeper.tar.gz
           sudo test -s /tmp/keeper.tar.gz
           sudo box rm keeper --force
-          sudo box import /tmp/keeper.tar.gz --name keeper2
+          sudo box import /tmp/keeper.tar.gz --name keeper2 --container
           test "$(sudo incus config get keeper2 user.box)" = 1
           # Importing is minting: the artifact carried keeper's id, and the box
           # it came from could still be running here — so the id is re-minted,
@@ -385,7 +385,7 @@ jobs:
           sudo box exec keeper2 -- cat /root/proof | grep -qx survives
           sudo incus snapshot list keeper2 --format csv | grep -q '^pre-export'
           # the collision boundary, live: the name is taken, import must refuse
-          if sudo box import /tmp/keeper.tar.gz --name keeper2; then
+          if sudo box import /tmp/keeper.tar.gz --name keeper2 --container; then
             echo 'collision was not refused'; exit 1
           fi
           sudo box rm keeper2 --force

@@ -66,9 +66,9 @@ default, that survives `rm`, a host teardown, an upgrade, a move. The split
 of truths is the design: everything `incus import` restores is the artifact's
 (disk, config, snapshots); everything box re-stamps on import is the current
 host's (the `user.box=1` boundary tag, the `box-profile` placement, a fresh
-machine identity via the same `reset_identity` a clone gets, and the record
-that the trip happened). That last one is #131, and it is deliberately *not*
-`origin=import`: `origin` says how the instance came into **being** — mint or
+machine identity via the same `reset_identity` a clone gets, limits for CPU and
+memory where the file has none, and the record that the trip happened). That last
+one is #131, and it is deliberately *not* `origin=import`: `origin` says how the instance came into **being** — mint or
 clone — and the import is a third, orthogonal fact. Overwriting `origin` would
 make an exported clone come back claiming to be an import, with its
 `origin.from` lineage left unreadable, so the import gets its own keys and the
@@ -223,6 +223,19 @@ reserve is never more than the pool. `host/disk.sh` computes that once; `box dis
   before it makes something, and Incus checks it in the transaction that makes the
   record. That settles two callers at once, and plain `incus`. It is why each
   instance needs a root size.
+- **What Incus takes on trust** (#356). An import is held to the size that the file
+  states, and not always to that of the disk in it. In Incus 7.0.2 that is an optimized
+  file (`--optimized-storage`), and a normal one whose `expanded_devices` state another
+  size than its `devices`; custom volumes have the same import. A disk of 30 GiB came in
+  as one of 4 and could be filled. No project setting stops an import
+  (`restricted.backups` is about making them), and a btrfs limit set again is that of the
+  image as it is. So `box import` refuses the first, and has Incus compare the size with
+  the image before the first start. For plain `incus import` there is no wall. The sums
+  take what a disk uses where that is more than its maximum, and `box disk` and
+  `box doctor` name it. The limit that box gives Incus still adds up maximums, as
+  Incus does. Only a pool of its own (`box grant --pool`) holds such a user.
+- **Root in a container can make btrfs subvolumes**, and those are not in the count of
+  the container (Incus's own documentation says so). box sees them as shared.
 - **Snapshots count with all they refer to**: what a pool uses less what the live
   disks have to themselves. Nobody but root can ask btrfs per snapshot, and this
   sum is never too low.
