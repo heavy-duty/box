@@ -279,6 +279,11 @@ bkups="$(incus project get "$p1" restricted.backups 2>/dev/null)"
 [ "$bkups" = allow ] && ok "backups allowed in $p1 (box export works at this tier)" \
                      || no "restricted.backups = '$bkups' — box export will refuse"
 
+# incus-user opens the host's graphics cards to every user (#346).
+gpus="$(incus project get "$p1" restricted.devices.gpu 2>/dev/null)"
+[ "$gpus" = block ] && ok "(h) no graphics card of the host may be attached in $p1" \
+                    || no "(h) restricted.devices.gpu = '$gpus' — $U1 can attach the host's graphics cards"
+
 incus --project "$p1" profile device get default eth0 type >/dev/null 2>&1 \
   && no "(h) $p1's default profile still carries the private-bridge eth0" \
   || ok "(h) $p1's default profile places no network — box-profile is the only door"
@@ -592,6 +597,14 @@ if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qi 'restricted'; then
   ok "(h) a restricted certificate cannot widen its own project"
 else
   no "(h) project-widen attempt: rc=$rc, said: $(printf '%s' "$out" | head -1)"
+fi
+# Incus asks the project before it looks for a card, so a host without one will do.
+out="$(as_u "$U1" incus config device add mine card gpu 2>&1)"; rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qi 'forbidden'; then
+  ok "(h) a graphics card is refused by plain incus (#346)"
+else
+  no "(h) graphics card attempt: rc=$rc, said: $(printf '%s' "$out" | head -1)"
+  as_u "$U1" incus config device remove mine card >/dev/null 2>&1
 fi
 out="$(as_u "$U1" incus network set boxnet dns.mode=managed 2>&1)"; rc=$?
 if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qiE 'permission|restricted'; then

@@ -21,8 +21,8 @@
 #   5. allow snapshots (incus-user blocks them; box's clone workflow is built
 #      on them)
 #   6. allow backups (blocked too; 'box export' rides the backup API — #70)
-#   6a. where 'box gpu' was used: block graphics cards (incus-user allows them
-#      all), but for the project that has one
+#   6a. block graphics cards (incus-user allows them all), but for a project that
+#      has one of 'box gpu' (#346)
 #   7. install the shipped box-profile profile into their project
 #
 # Idempotent: every step converges, so re-running (including after a box
@@ -480,21 +480,22 @@ echo "snapshots: allowed"
 incus project set "$project" restricted.backups=allow </dev/null
 echo "backups: allowed ('box export' rides them, #70)"
 
-# 6a. Graphics cards. incus-user lets its projects attach any card of the host,
+# 6a. Graphics cards (#346). incus-user lets its projects attach any card of the host,
 # to a container beside the host's own driver, or to a VM, which takes the card from
-# whoever has it. 'box gpu give' opens this for the project that gets one, and
-# closes it when the card leaves. Incus refuses to close it under a device. A host
-# where 'box gpu' was never used stays as it is: the first give closes them all.
-if [ ! -e "${BOX_GPU_ROOT:-}/etc/box/gpu.lock" ]; then :
-elif err="$(incus project set "$project" restricted.devices.gpu=block 2>&1 </dev/null)"; then
+# whoever has it. It opens no other way to one: pci, usb and unix-* devices and raw.*
+# keys are blocked in a restricted project that does not name them (allRestrictions in
+# Incus 7.0.2). 'box gpu give' opens this for the project that gets a card, and closes
+# it when the card leaves. Incus refuses to close it under a device.
+if err="$(incus project set "$project" restricted.devices.gpu=block 2>&1 </dev/null)"; then
   echo "graphics cards: none may be attached, but for one of 'box gpu give'"
-elif [[ "$err" == *"GPU devices are forbidden"* ]]; then
-  echo "NOTE: $user can attach any graphics card of this host, because an instance or profile in $project has one:"
+elif [[ "$err" == *"GPU devices are forbidden"* ]] && held="$(bash "$here/host/gpu.sh" holders)" && grep -qE "^$project\|([^|]*\|){6}1\|" <<<"$held"; then
+  echo "NOTE: $user can attach any graphics card of this host, as a box of theirs has one of 'box gpu':"
   echo "        $err"
-  echo "      A card of 'box gpu': closed again by 'box gpu take'. Any other: take the device off, then re-run."
+  echo "      'box gpu take' closes that again."
 else
   echo "box grant: could not close the graphics cards for $project:" >&2
   echo "  $err" >&2
+  echo "  (an instance or profile with a card blocks this — take that device off, then re-run)" >&2
   exit 1
 fi
 

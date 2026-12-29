@@ -3090,6 +3090,8 @@ check "grant: their project still gets snapshots" 0 "" \
   grep -qF 'project set user-1000 restricted.snapshots=allow' "$A/incus.log"
 check "grant: their project still gets backups" 0 "" \
   grep -qF 'project set user-1000 restricted.backups=allow' "$A/incus.log"
+check "grant: their project may attach no graphics card (#346)" 0 "" \
+  grep -qF 'project set user-1000 restricted.devices.gpu=block' "$A/incus.log"
 check "grant: box-profile is still installed INTO their project" 0 "" \
   grep -qF -- '--project user-1000 profile edit box-profile' "$A/incus.log"
 # The socket pin (#99's teeth): incus's client takes the DAEMON socket when it
@@ -15348,14 +15350,20 @@ gpu_revoke() { sed -n '/^if .*gpu.lock" \] && has_project; then/,/^fi/p' "$ROOT/
 check "revoke --purge: a box with a card" 1 "dev in user-1001 has a graphics card or PCI device" gpu_revoke user-1001
 check "revoke --purge: ...of another project does not count" 0 "went on" gpu_revoke user-1002
 # shellcheck disable=SC2016  # expands in there
-gpu_grant() { sed -n '/^if .*gpu.lock" \]; then :/,/^fi/p' "$ROOT/host/grant-user.sh" > "$GT/host/grant-part.sh"; gpu_env bash -c 'user=u; project=$2; . "$1"' _ "$GT/host/grant-part.sh" "$1"; }
+gpu_grant() { sed -n '/^if err=.*restricted.devices.gpu=block/,/^fi/p' "$ROOT/host/grant-user.sh" > "$GT/host/grant-part.sh"; gpu_env bash -c 'set -e; user=u; project=$2; here=$3; . "$1"' _ "$GT/host/grant-part.sh" "$1" "$GT"; }
 check "grant: with a card in the project it says what stays open" 0 "u can attach any graphics card of this host" gpu_grant user-1001
 check "grant: ...and leaves it" 0 "user-1001=allow" gpu_may
 echo allow > "$GH/proj/user-1002/gpu"
+printf 'gputype=physical\npci=0000:0b:00.0\ntype=gpu\n' > "$GH/proj/user-1002/inst/dev/devices/mine"
+check "grant: a card that box did not give is in the way: it fails and names it (#346)" 1 'Invalid device "mine" on virtual-machine "dev"' gpu_grant user-1002
+check "doctor: ...and names the project (#346)" 1 "user-1002 may attach any graphics card of this host, and none of its boxes has one of 'box gpu'" gpu_env bash "$GT/drill/doctor.sh"
+# shellcheck disable=SC2016  # expands in there
+check "doctor: ...not the one with a card of 'box gpu' (#346)" 1 "" bash -c 'grep "user-1001 may attach" <<<"$1"' _ "$(gpu_env bash "$GT/drill/doctor.sh" 2>&1)"
+rm "$GH/proj/user-1002/inst/dev/devices/mine"
 check "grant: closes what incus-user opened" 0 "none may be attached" gpu_grant user-1002
 check "grant: ...really" 0 "user-1002=block" gpu_may
 # shellcheck disable=SC2016  # expands in there
-check "grant: an Incus that does not answer ends it" 1 "could not close the graphics cards" gpu_env FAKE_DEAD=1 bash -c 'user=u; project=user-1002; . "$1"' _ "$GT/host/grant-part.sh"
+check "grant: an Incus that does not answer ends it" 1 "could not close the graphics cards" gpu_env FAKE_DEAD=1 bash -c 'set -e; user=u; project=user-1002; here=$2; . "$1"' _ "$GT/host/grant-part.sh" "$GT"
 check "gpu: nothing hung in all of this" 1 "" grep . "$GH/crimes"
 
 # What is in the way of closing a project is named, and the card stays with nobody.
@@ -15513,13 +15521,19 @@ check "gpu unused: rm goes as ever" 0 "" grep -qx 'incus delete -f lab' "$GH/log
 gpu_clone_unused() { : > "$GH/log"; gpu_clone work && grep -q '^incus copy' "$GH/log" && ! grep -E 'config show --expanded|type=none|gpu' "$GH/log"; }
 check "gpu unused: a clone: nothing about cards" 0 "" gpu_clone_unused
 gpu_box dev Stopped virtual-machine user-1001; echo allow > "$GH/proj/user-1001/gpu"
-check "gpu unused: grant leaves the project as it is" 0 "" gpu_grant user-1001
-check "gpu unused: ...really" 0 "user-1001=allow" gpu_may
+check "gpu unused: grant closes the cards all the same (#346)" 0 "none may be attached" gpu_grant user-1001
+check "gpu unused: ...really" 0 "user-1001=block" gpu_may
 check "gpu unused: revoke --purge asks nothing" 0 "went on" gpu_revoke user-1001
 : > "$GH/log"
 check "gpu unused: doctor says nothing of cards" 1 "" grep -iE 'graphics|gpu' <(gpu_env bash "$GT/drill/doctor.sh" 2>&1)
-check "gpu unused: ...and asks nothing" 1 "" grep gpu "$GH/log"
+# shellcheck disable=SC2016  # expands in there
+check "gpu unused: ...and only for what the grant closes" 1 "" bash -c 'grep gpu "$1" | grep -v "project get user-1001 restricted.devices.gpu"' _ "$GH/log"
 mv "$GT/host/gpu.was" "$GT/host/gpu.sh"
+echo allow > "$GH/proj/user-1001/gpu"
+check "gpu unused: doctor names a granted project that is open (#346)" 1 "user-1001 may attach any graphics card of this host" gpu_env bash "$GT/drill/doctor.sh"
+gpu_box dev Running virtual-machine user-1001; printf 'gputype=physical\npci=0000:08:00.0\ntype=gpu\n' > "$GH/proj/user-1001/inst/dev/devices/mine"
+check "gpu unused: ...also where its user has attached one (#346)" 1 "user-1001 may attach any graphics card of this host" gpu_env bash "$GT/drill/doctor.sh"
+rm "$GH/proj/user-1001/inst/dev/devices/mine"
 check "gpu unused: the list makes no file" 0 "" gpu_unused 'sudo|<-|rmmod|modprobe' gpu
 # shellcheck disable=SC2016  # expands in there
 check "setup-host: brings the service of a kept card back" 0 "" \

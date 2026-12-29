@@ -297,19 +297,23 @@ So box moves a card once, and keeps it:
   old host. `box export` refuses, rather than import making an exception.
 - **Nothing is different where nobody uses it.** The first `give` or `take` makes
   `/etc/box/gpu.lock`. Without that file no other command asks Incus or the host
-  about cards, `box grant` and `box doctor` included.
+  about cards, but for the grants below.
 
 Only VMs: a container with a card has the host's own driver in it, which is a door
 through the isolation. Moving a card is root's, as it is the whole host's; the box
 can be in any project.
 
-Once a host uses this, `restricted.devices.gpu` of a granted project is `block`, and `allow` only while a box
-in it has a card, since Incus refuses to add the device otherwise. The key
-has no list of addresses, unlike the one for PCI devices. While it is open the user can
-act at any moment, so nothing that box read earlier counts. `give` and `take` close the
-project before the card goes on: Incus refuses that as long as an instance or a profile
-there has a card, and that refusal is a failure of the command. At the end they read once
-more who has the card. An interruption is put right by the next `give` or `take`.
+`box grant` always sets `restricted.devices.gpu` to `block` (#346): incus-user makes its
+projects with `allow`. It opens nothing else that leads to a card. Incus 7.0.2 blocks
+`pci`, `usb` and `unix-*` devices and `raw.*` keys in a restricted project unless the
+project allows them. While a box in it has a card, a project is on `allow`, since Incus
+refuses to add the device otherwise, and `box doctor` names one that is open without.
+The key has no list of addresses, unlike the one for PCI devices. While it is open the
+user can act at any moment, so nothing that box read earlier counts. `give` and `take`
+close the project before the card goes on: Incus refuses that as long as an instance or
+a profile there has a card, and that refusal is a failure of the command. At the end
+they read once more who has the card. An interruption is put right by the next `give` or
+`take`.
 
 ## Multi-user hosts: access tiers
 
@@ -329,13 +333,14 @@ own Task-0 rehearsal:
   (`incusbr-<uid>`) — a stock NAT bridge with **none** of the hardening: no
   firewall, no `dns.mode=none`, no resolver pin, IPv6 on;
 - it blocks snapshots — box's entire reuse workflow;
+- it allows every graphics card of the host, in a container too (#346);
 - the `box-profile` profile lives in the default project, invisible to theirs.
 
 So the tier is an **admin-run convergence** (`box grant <user>`), not a
 group membership: put them in `incus`, touch incus-user once as them (the
 project is created lazily; nothing exists to converge until it does), then
 rewire the project — network access narrowed to `boxnet` **and only
-`boxnet`**, snapshots allowed, the shipped profile installed. Narrowing is
+`boxnet`**, snapshots allowed, graphics cards blocked, the shipped profile installed. Narrowing is
 the load-bearing decision: granting `boxnet,incusbr-<uid>` (the obvious fix)
 would leave an unhardened NAT bridge one `--network` flag away from any box
 they mint. With the private bridge unreferenced (its `eth0` is removed from

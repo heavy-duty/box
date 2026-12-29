@@ -352,16 +352,18 @@ box revoke dev1 --purge     # ...or end their sessions and delete everything the
 ```
 
 `grant` is an idempotent convergence, not a flag flip, because incus-user's
-defaults miss box's contract three ways (measured on Debian 13 / Incus 6.0.4,
-with the same defaults in 7.0; see [the plan doc](docs/plans/2026-07-18-restricted-tier.md)): it pins each
-user to a private _unhardened_ NAT bridge, it blocks snapshots, and it cannot
-see the `box-profile` profile. Granting rewires all three: the user's project is
-restricted to `boxnet` **and only boxnet** — the hardened network is not their
-default placement but the only one their certificate can express — snapshots
-and backups are allowed (the clone and `box export` workflows), and the
-shipped profile is installed into their project. Re-run
-`box grant <user>` after upgrading box to refresh the profile, like
-`setup-host` for the stack.
+defaults miss box's contract four ways (measured on Debian 13 / Incus 6.0.4, with
+the same defaults in 7.0; see [the plan
+doc](docs/plans/2026-07-18-restricted-tier.md)): it pins each user to a private
+_unhardened_ NAT bridge, it blocks snapshots, it cannot see the `box-profile`
+profile, and it lets each user attach every graphics card of the host. Granting
+rewires all four: the user's project is restricted to `boxnet` **and only boxnet**
+— the hardened network is not their default placement but the only one their
+certificate can express — snapshots and backups are allowed (the clone and `box
+export` workflows), graphics cards are blocked but for a project with one from
+`box gpu` (#346), and the shipped profile is installed into their project. Re-run
+`box grant <user>` after upgrading box to refresh the profile, like `setup-host`
+for the stack.
 
 **Services get the same tier** (#281). `box grant --service gig --disk 200GiB` grants a
 no-login system account a daemon runs as: its project is fenced exactly like a
@@ -821,14 +823,14 @@ stops and restarts the box with the card; without `sudo` they can neither move t
 card nor take it back. Their `box start` cannot see whether another user's box runs
 with the same card.
 
-Incus lets granted users attach any card with plain `incus`. The first `give` or `take`
-closes that for all of them, `box grant` does from then on, and `give` opens it for the
-one project. Incus knows only all of the host's cards or none. So **as long as a box
-of a user has a card, that user can attach every other graphics card of the host**, to
-a container too, copy the device to other boxes of theirs, or take it off. A second
-card that must stay out of their reach means: give the first to nobody but an admin's
-box. What they do beside a `give` or `take` is seen: those fail as long as anything of
-theirs holds a card that box did not give, and name it.
+`box grant` closes the host's cards for its user, and `give` opens them for the
+one project that gets a card. Incus knows only all of the host's cards or none. So
+**as long as a box of a user has a card, that user can attach every other graphics
+card of the host**, to a container too, copy the device to other boxes of theirs,
+or take it off. A second card that must stay out of their reach means: give the
+first to nobody but an admin's box. What they do beside a `give` or `take` is
+seen: those fail as long as anything of theirs holds a card that box did not give,
+and name it.
 
 A snapshot from that time still names the card. When the card has gone elsewhere,
 `box restore` refuses it, and so does Incus for a granted user. `box new --from

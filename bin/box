@@ -4905,7 +4905,8 @@ GPU_ROOT="${BOX_GPU_ROOT:-}"   # the tests' fake host
 GPU_RECORD="$GPU_ROOT/etc/box/gpus"
 # There since the first give or take, until teardown. Snapshots of that time bring a
 # card back, so it outlasts the last take. Without it, nothing outside this command
-# asks about cards: no call to Incus, no look at the host.
+# asks about cards: no call to Incus, no look at the host. But for 'box grant', which
+# always closes them for its user, and 'box doctor', which looks at that (#346).
 GPU_LOCK="$GPU_ROOT/etc/box/gpu.lock"
 gpu_used() {   # not behind --remote: neither the file nor the card is here
   case "$remote" in ""|local:) [ -e "$GPU_LOCK" ] ;; *) return 1 ;; esac

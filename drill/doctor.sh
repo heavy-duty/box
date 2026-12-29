@@ -827,10 +827,9 @@ done
 # here is a finding unless a grant pool is missing.
 grants="$(incus project list --format csv --columns n 2>/dev/null | sed 's/ (current)$//' | grep '^user-' || true)"
 gpu_sh="$(dirname "$0")/../host/gpu.sh"
-gpu_used=""; gpu_unknown=""; gpu_held=""; gpu_cards=""
+gpu_held=""; gpu_cards=""
 if [ -e "${BOX_GPU_ROOT:-}/etc/box/gpu.lock" ]; then   # not where 'box gpu' was never used
-  gpu_used=1
-  gpu_held="$(bash "$gpu_sh" holders 2>/dev/null)" || gpu_unknown=1
+  gpu_held="$(bash "$gpu_sh" holders 2>/dev/null)"
   gpu_cards="$(bash "$gpu_sh" list 2>/dev/null)"
 fi
 if [ -n "$grants" ]; then
@@ -863,12 +862,13 @@ if [ -n "$grants" ]; then
         no "$gp's grant pool $g_pool is missing — re-run: box grant ${g_user:-<user>}$([ "$g_svc" = true ] && echo " --service") --pool $g_pool --pool-size <size>"
       fi
     fi
-    if [ -n "$gpu_used" ] && [ "$(incus project get "$gp" restricted.devices.gpu 2>/dev/null || true)" = allow ]; then
-      if [ -n "$gpu_unknown" ]; then no "Incus does not say which boxes have a graphics card, and $gp may attach them"
-      elif grep -qE "^$gp\|([^|]*\|){4}gpu\|" <<<"$gpu_held"; then inf "  graphics cards: may attach any of this host, as long as an instance of it has one"
+    # Open is right only where 'box gpu' gave a card (#346).
+    if [ "$(incus project get "$gp" restricted.devices.gpu 2>/dev/null || true)" = allow ]; then
+      if ! g_held="$(bash "$gpu_sh" holders 2>/dev/null)"; then no "Incus does not say which boxes have a graphics card, and $gp may attach them"
+      elif grep -qE "^$gp\|([^|]*\|){6}1\|" <<<"$g_held"; then inf "  graphics cards: may attach any of this host, as long as an instance of it has one"
       else
-        no "$gp may attach any graphics card of this host, and none of its boxes has one"
-        inf "fix:  incus project set $gp restricted.devices.gpu=block"
+        no "$gp may attach any graphics card of this host, and none of its boxes has one of 'box gpu'"
+        inf "fix:  incus project set $gp restricted.devices.gpu=block   (Incus names a device that is in the way)"
       fi
     fi
     if [ -n "$g_user" ] && [ -e "$share_dir/$g_user" ]; then
