@@ -96,6 +96,43 @@ disk_uncounted() {
   done
 }
 
+# btrfs writes a delete down up to half a minute later. A power cut before that brings the
+# volume back, with its data, and Incus knows nothing of it (#360). This waits for it as
+# 'btrfs subvolume delete --commit-after' does, by START_SYNC and WAIT_SYNC, which every
+# user may ask for. 'sync' would write out all that the boxes and the host write meanwhile:
+# seconds, and this takes a tenth of one.
+delete_kept() {
+  local mounts=() l
+  while IFS= read -r l; do case "$l" in "${INCUS_DISKS%/disks}/storage-pools/"*) mounts+=("$l") ;; esac; done < <(findmnt -rn -t btrfs -o TARGET)
+  [ "${#mounts[@]}" -eq 0 ] || perl -e '
+    for (@ARGV) { my $t = pack "Q", 0; open my $d, "<", $_ or exit 1; ioctl $d, 0x80089418, $t or exit 1; ioctl $d, 0x40089416, $t or exit 1 }' "${mounts[@]}" || sync
+}
+
+# What is in a pool of this host and Incus does not know, a path a line. For root: $1 is
+# 'sudo' or ''. False when that is not sure: Incus notes an import only when it is unpacked.
+disk_strays() {   # disk_strays <sudo or ''> <pool>
+  local at="${INCUS_DISKS%/disks}/storage-pools/$2" there busy known l
+  # shellcheck disable=SC2016  # expands in the child shell
+  there="$($1 sh -c 'cd "$1" && find containers virtual-machines custom -mindepth 1 -maxdepth 1 -type d && find containers-snapshots virtual-machines-snapshots custom-snapshots -mindepth 2 -maxdepth 2 -type d' _ "$at" 2>/dev/null)" || return 1
+  [ -n "$there" ] || return 0
+  # In this order: what begins after the list is not in it, and what has ended is known.
+  busy="$(timeout --foreground -k 5 60 incus operation list --all-projects --format csv --columns ts </dev/null)" || return 1
+  ! grep -qi '^task,\(running\|pending\)' <<<"$busy" || return 1
+  known="$(disk_get "/1.0/storage-pools/$(in_url "$2")/volumes?recursion=2&all-projects=true" x)" || return 1
+  known="$(awk -F'\t' '
+    { split($2, a, "/"); i = a[1]; v = $3
+      gsub(/\\\\/, "\001", v); gsub(/\\"/, "\"", v); gsub(/\\u0026/, "\\&", v); gsub(/\\u003c/, "<", v); gsub(/\\u003e/, ">", v); gsub(/\001/, "\\", v)
+      if (a[2] == "name") n[i] = v; if (a[2] == "project") p[i] = v; if (a[2] == "type") t[i] = v; if (a[2] == "content_type") c[i] = v
+      if (a[2] == "snapshots" && a[4] == "name") s[i, ++m[i]] = v }
+    END { for (i in n) { d = t[i] == "container" ? "containers" : t[i] == "custom" ? "custom" : "virtual-machines"
+        x = (t[i] != "custom" && p[i] == "default" ? "" : p[i] "_") n[i] (c[i] == "iso" ? ".iso" : ""); print d "/" x
+        for (j = 1; j <= m[i]; j++) print d "-snapshots/" x "/" s[i, j] } }' <<<"$known")"
+  while IFS= read -r l; do
+    # Deleted meanwhile, with its record.
+    [ -z "$l" ] || ! $1 test -e "$at/$l" || printf '%s\n' "$at/$l"
+  done < <(grep -vxF -f <(printf '%s\n' "$known") <<<"$there")
+}
+
 # Everything the sums need, in disk_raw. 'all' reads every snapshot; without it only
 # those in projects with a limit, which the sums need too.
 disk_load() {   # disk_load [all]

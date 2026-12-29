@@ -761,6 +761,18 @@ if [ -n "$POOL_SHOW" ]; then
         fi
         # Only root sees the file. A sudo that asks would stop this here.
         if [ -n "$SUDO" ] && ! $SUDO -n true 2>/dev/null; then inf "$p: is its file reserved on the host? Only root can see that"; continue; fi
+        # A box that was removed just before a power cut comes back like this (#360).
+        if [ "$(disk_of pool "$p" 3)" != btrfs ]; then :
+        elif strays="$(disk_strays "$SUDO" "$p")"; then
+          if [ -n "$strays" ]; then
+            no "pool $p holds what Incus does not know, with the data and the logins that are in it: $(plain "$(paste -sd' ' <<<"${strays//"${INCUS_DISKS%/disks}/storage-pools/$p/"/}")")"
+            inf "most often what was removed just before a power cut. Its name cannot be used again before it is deleted, for ever:"
+            # Not every btrfs has -R, which an attempt to use the name again makes necessary.
+            recursive=""; case "$(btrfs subvolume delete --help 2>&1)" in *--recursive*) recursive="-R " ;; esac
+            while IFS= read -r line; do inf "fix:  sudo btrfs subvolume delete -c $recursive$(printf %q "$line")"; done <<<"$strays"
+          fi
+        else inf "$p: not looked for what Incus does not know, as Incus is at work on something or does not answer"
+        fi
         missing="$(pool_missing "$p")" || { inf "$p: could not read its file"; continue; }
         [ -n "$missing" ] || continue   # a disk of its own, or a directory
         file="$(incus storage get "$p" source </dev/null)"

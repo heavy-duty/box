@@ -3530,6 +3530,55 @@ check "rm --force: still deletes" 0 "removed work" runbox "$CWORK/rmf.log" rm wo
 check "rm --force: ...via 'incus delete -f'" 0 "" \
   grep -qF 'incus delete -f work' "$CWORK/rmf.log"
 
+# --- a delete is written down before box says so (#360) ----------------------
+# After a power cut btrfs has a volume again that was deleted in the last half minute.
+KEEP="$(mktemp -d)"; mkdir "$KEEP/bin" "$KEEP/real"
+printf '#!/bin/sh\necho KEPT >&2\n' > "$KEEP/bin/findmnt"
+# shellcheck disable=SC2016  # expands in the stub
+{ printf '#!/bin/sh\nprintf "%%s\\n" "$KEEP/storage-pools/a" /srv "$KEEP/storage-pools/b"\n' > "$KEEP/real/findmnt"
+  printf '#!/bin/sh\nshift 2; echo "asked $*"; exit "${KEEP_RC:-0}"\n' > "$KEEP/real/perl"; printf '#!/bin/sh\necho synced\n' > "$KEEP/real/sync"; }
+chmod +x "$KEEP"/bin/* "$KEEP"/real/*; export KEEP
+noted_first() {   # noted_first <command...>: what box says next, or else all that it said
+  local o PATH="$KEEP/bin:$PATH"; o="$("$@" 2>&1)" || true
+  grep -A1 '^KEPT' <<<"$o" | paste -sd' ' | grep . || { printf '%s\n' "$o"; return 1; }
+}
+# shellcheck disable=SC2016  # expands in the bash it starts
+keeps() { env BOX_INCUS_DISKS="$KEEP/disks" PATH="$KEEP/real:$PATH" bash -c '. "$1"; delete_kept' _ "$ROOT/host/disk.sh" | paste -sd,; }
+check "delete: it asks the pools of Incus, and no other file system (#360)" 0 "asked $KEEP/storage-pools/a $KEEP/storage-pools/b" keeps
+keeps_sync() { KEEP_RC=1 keeps; }
+check "delete: ...and one that does not know the question gets a sync (#360)" 0 "/b,synced" keeps_sync
+check "rm: is written down before box says so (#360)" 0 "KEPT box: removed work" noted_first runbox "$CWORK/rmk.log" rm work --force
+kept_away() { ! noted_first runbox "$CWORK/rmk.log" rm work --force --remote lab | grep KEPT; }
+check "rm: ...on another host box has nothing to ask (#360)" 0 "" kept_away
+
+# What is on a pool and Incus does not know. A label can have a space, and Incus writes '&' as \u0026.
+mkdir -p "$KEEP/storage-pools/a"/{images/x,containers/{w1,gone,user-1000_w1},containers-snapshots/w1/{s1,s2,"a & b"},virtual-machines/v1,virtual-machines-snapshots/v1/s1,custom/{default_d1,default_i1.iso,default_d2},custom-snapshots}
+cat > "$KEEP/real/incus" <<'SHIM'
+#!/usr/bin/env bash
+case "$*" in
+  "operation list "*) printf '%s\n' "${KEEP_BUSY:-}"; [ -z "${KEEP_ENDS:-}" ] || rm -r "$KEEP/storage-pools/a/containers/gone"; exit ;;
+  "query "*volumes*) [ -z "${KEEP_DEAD:-}" ] || exit 1 ;;
+  *) exit 1 ;;
+esac
+v() { printf '\t{\n\t\t"content_type": "%s",\n\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"snapshots": [\n' "$4" "$2" "$3"
+  for s in "${@:5}"; do printf '\t\t\t{\n\t\t\t\t"name": "%s"\n\t\t\t},\n' "$s"; done; printf '\t\t],\n\t\t"type": "%s"\n\t},\n' "$1"; }
+echo '['; v container w1 default filesystem s1 'a \u0026 b'; v container w1 user-1000 filesystem; v virtual-machine v1 default block s1
+v custom d1 default filesystem; v custom i1 default iso; echo ']'
+SHIM
+chmod +x "$KEEP/real/incus"
+# shellcheck disable=SC2016  # expands in the bash it starts
+strays() { env BOX_INCUS_DISKS="$KEEP/disks" PATH="$KEEP/real:$PATH" bash -c '. "$1"; disk_strays "" a' _ "$ROOT/host/disk.sh" | sed "s|$KEEP/storage-pools/a/||" | sort | paste -sd,; return "${PIPESTATUS[0]}"; }
+strays_are() { local got; got="$(strays)" || return 9; [ "$got" = "$1" ] || { echo "$got"; return 1; }; }
+check "strays: what Incus has no record of, and nothing else (#360)" 0 "" strays_are "containers-snapshots/w1/s2,containers/gone,custom/default_d2"
+strays_busy() { KEEP_BUSY="TASK,Running" strays; }
+check "strays: nothing is sure while Incus unpacks an import (#360)" 1 "" strays_busy
+strays_open() { KEEP_BUSY="WEBSOCKET,RUNNING" strays; }
+check "strays: ...an open shell is no reason (#360)" 0 "containers/gone" strays_open
+strays_dead() { KEEP_DEAD=1 strays; }
+check "strays: ...nor when Incus does not answer (#360)" 1 "" strays_dead
+strays_end() { KEEP_ENDS=1 strays_are "containers-snapshots/w1/s2,custom/default_d2"; }
+check "strays: one that is deleted meanwhile is none (#360)" 0 "" strays_end
+
 # --- rm while Incus is still starting the box (#307) ------------------------
 # The stub refuses the first FAKE_REFUSE deletes the way Incus does, and lists
 # the box until a delete went through (or until FAKE_GONE_AFTER tries). From the
@@ -4463,6 +4512,7 @@ chmod +x "$SDIR/incus"
 snap() { : > "$SDIR/log"; env PATH="$SDIR:$PATH" SLOG="$SDIR/log" "$BOX" snapshot "$@" </dev/null 2>&1; }
 snap_deleted() { grep '^snapshot delete' "$SDIR/log"; }
 check "snapshot rm: deletes one snapshot, asking nothing (#308)" 0 "deleted snapshot authed of work" snap rm work authed
+check "snapshot rm: ...written down before box says so (#360)" 0 "KEPT box: deleted snapshot authed" noted_first snap rm work authed
 check "snapshot rm: ...that one (#308)" 0 "" grep -qxF 'snapshot delete work authed' "$SDIR/log"
 check "snapshot rm: a label the box does not have is refused (#308)" 1 "no snapshot 'auth'" snap rm work auth
 check "snapshot rm: ...a part of a label is no match (#308)" 1 "" snap_deleted
@@ -4843,7 +4893,8 @@ cat > "$LATE/incus" <<'SHIM'
 #!/usr/bin/env bash
 case "$1 $2 $FAKE_THERE" in
   "launch "*" unstarted") grep -o 'user\.box\.id=[0-9a-f-]*' <<<"$*" | cut -d= -f2 > "$LATE/id"; echo "Error: no room to start it" >&2; exit 1 ;;
-  "launch "*) grep -o 'user\.box\.id=[0-9a-f-]*' <<<"$*" | cut -d= -f2 > "$LATE/id"; exec /bin/sleep 20 ;;
+  "launch "*) [ -z "${FAKE_WAY:-}" ] || { echo "Error: $FAKE_WAY" >&2; exit 1; }
+              grep -o 'user\.box\.id=[0-9a-f-]*' <<<"$*" | cut -d= -f2 > "$LATE/id"; exec /bin/sleep 20 ;;
   "config get dead"|"list "*" dead"|"info "*" dead"|"config get none"|"info "*" none") exit 1 ;;
   "config get ours"|"config get unstarted") [ "$4" != user.box.id ] || cat "$LATE/id"; exit ;;
   "config get other") [ "$4" != user.box.id ] || echo 11111111-2222-4333-8444-555555555555; exit ;;
@@ -4859,6 +4910,7 @@ late() { FAKE_THERE="$1" BOX_LAUNCH_TIMEOUT=1 SHIM_PREFIX="$LATE${2:+:$2}" mintb
 late_deleted() { late "$@" >/dev/null; grep -c '^incus delete' "$MWORK/late.log"; }
 check "launch overrun: what this run made is removed, and a retry is right (#93)" 1 "retry the same command" late ours
 check "launch overrun: ...removed once (#93)" 0 "1" late_deleted ours
+check "launch overrun: ...and that is written down (#360)" 0 "KEPT box: if it persists" noted_first late ours
 late_stuck() { FAKE_STUCK=1 late ours; }
 check "launch overrun: ...and if it cannot be, box says so (#307)" 1 "Remove it, then retry: box rm late" late_stuck
 check "launch overrun: somebody else's box of that name is left alone (#307)" 1 "that this run did not make, and it was left alone" late other
@@ -4870,6 +4922,17 @@ check "launch overrun: ...nothing was deleted (#307)" 1 "0" late_deleted other "
 check "launch overrun: an Incus that does not answer is said to be that (#307)" 1 "does not say whether there is an instance 'late'" late dead
 check "launch overrun: ...nothing was deleted (#307)" 1 "0" late_deleted dead
 check "launch: a box that was made and did not start is named, with the way out (#335)" 1 "Remove it: box rm late" late unstarted
+check "launch: what Incus undid itself is written down too (#360)" 0 "KEPT" noted_first late unstarted
+late_way() { FAKE_WAY="$1" late "$2"; }
+WAY="Failed to run: btrfs subvolume snapshot /var/lib/incus/storage-pools/default/containers/late: exit status 1 (ERROR: Could not create subvolume: File exists)"
+check "launch: a volume that Incus does not know is said to be in the way (#360)" 1 "For an admin of the host: box doctor names it" late_way "$WAY" none
+check "launch: ...with what Incus said (#360)" 0 "Error: $WAY" cat "$MWORK/late.log.out"
+check "launch: ...also when Incus names each file of it (#360)" 1 "Incus does not know it: most often a box that was removed" late_way "disallowed entries: [/var/lib/incus/storage-pools/default/containers/late/x$(printf ' /x%.0s' {1..3000})]" none
+late_short() { [ "$(wc -c < "$MWORK/late.log.out")" -lt 3000 ]; }
+check "launch: ...but not all of them (#360)" 0 "" late_short
+check "launch: ...and not when there is a box of that name (#360)" 1 "launch failed" late_way "$WAY" other
+late_other() { grep -c 'does not know it' "$MWORK/late.log.out"; }
+check "launch: ...as that is another reason (#360)" 1 "0" late_other
 check "launch overrun: no instance is the wedge, and a retry is right (#93)" 1 "retry the same command" late none
 check "launch overrun: ...told as such (#93)" 0 "there is no instance 'late'" cat "$MWORK/late.log.out"
 check "launch overrun: ...and with the doctor as the next move (#93)" 0 "box doctor" cat "$MWORK/late.log.out"
@@ -5263,7 +5326,7 @@ unlimited() {
        on && !/^ *#/ && !/(echo|die|agent_forensics) .*incus/ && /(^|[ (])incus [a-z]/ && !/bounded [^ ]+ incus / { sub(/^ +/, ""); print }' "$BOX"
 }
 unlimited_count() { unlimited | wc -l; }
-limits_missing() { unlimited | grep -vE '^(incus copy |incus import |\{ said="\$\(incus exec .*cloud-init status --wait )'; }
+limits_missing() { unlimited | grep -vE '^(\{ err="\$\(incus (copy|import) |\{ said="\$\(incus exec .*cloud-init status --wait )'; }
 check "new, import: every other call on the way to the handover has a limit (#307)" 1 "" limits_missing
 check "new, import: ...and those three are the ones the source has (#357)" 0 "3" unlimited_count
 # A fixed address stays with the source (#311).
@@ -7010,6 +7073,7 @@ check "import: a granted user's box comes in (#351)" 0 "imported work" granted "
 check "import: ...read in their project" 0 "" grep -q '^incus query /1.0/instances/work?recursion=1&project=user-1000 ' "$CLOG"
 check "import: ...and is refused like any other" 1 "device data: " granted "devices['data'] = {'type': 'disk', 'source': '/', 'path': '/host'}"
 check "import: ...and removed, by the id that this run gave it (#351)" 0 "" grep -qx 'incus delete work ' "$CLOG"
+check "import: ...which is written down before box says so (#360)" 0 "KEPT box: refused, and 'work' was removed again" noted_first granted "devices['data'] = {'type': 'disk', 'source': '/', 'path': '/host'}"
 check "import: a setting that box does not write is refused by name" 1 "  config raw.lxc" \
   carries "config['raw.lxc'] = 'lxc.hook.pre-start=/x'; config['security.privileged'] = 'true'"
 check "import: ...all of them" 0 "  config security.privileged" cat "$CLOG.out"
@@ -9048,6 +9112,7 @@ cat > "$DOCSHIM/sudo" <<'SHIM'
 [ "$*" != "bridge -d link show" ] || printf '%b' "${FAKE_DOC_PORTS:-}"
 [ "$*" != "ufw status verbose" ] || printf '%s\n' "${FAKE_DOC_UFW:-Status: inactive}"
 [ "$1" != stat ] || echo "${FAKE_POOL_FILE:-0 0}"
+[[ "$*" != "sh -c cd "* ]] || printf '%b' "${FAKE_DOC_STRAYS:-}"
 # The nft rules (#312). FAKE_DOC_CHAINS=none is a host where Incus's were flushed;
 # =unreadable is a reader without root.
 if [ "$*" = "nft list ruleset" ]; then
@@ -9316,6 +9381,10 @@ check "doctor: ...so 'incus network get boxnet ipv6.address' answers C6 correctl
 
 # Disk space (#340).
 docdisk() { env "$@" bash -c "$(declare -f rundoctor); $(declare -p ROOT DOCSHIM SHIMDIR D_LAN A_HOSTSTACK); rundoctor '$DFW'" | sed -n '/^Disk space/,/^$/p'; }
+strayed() { FAKE_DOC_STRAYS="containers/old\\n${1:-}" rundoctor "$DFW"; }
+check "doctor: a volume that Incus does not know is a finding (#360)" 1 "pool default holds what Incus does not know, with the data and the logins that are in it: containers/old" strayed
+check "doctor: ...with the command (#360)" 1 "subvolume delete -c " strayed
+check "doctor: ...for each, whatever its label is (#360)" 1 "/nonexistent/storage-pools/default/containers-snapshots/w/a\\ b\\;c" strayed "containers-snapshots/w/a b;c"
 PF="BOX_INCUS_DISKS=/nonexistent/disks FAKE_POOL_SOURCE=/nonexistent/disks/default.img"
 check "doctor: disk space in order (#340)" 0 "OK    no pool has promised more than it has" docdisk A=1
 check "doctor: more promised than there is, with both numbers (#340)" 0 "DIRTY pool default has 40.0 GiB, and 44.0 GiB is promised" docdisk DISK_POOLS="default=40=4" DISK_BOXES="work=20 web=20"
@@ -13919,6 +13988,7 @@ dk_refuses "disk rm: one that a box has" 1 "web has data. Nothing was deleted" D
 dk_refuses "disk rm: asks first" 2 "without --force" DISK_VOLS="default/data=7" -- disk rm data
 dk_refuses "disk rm: one that is not there" 1 "there is no disk 'data'" -- disk rm data --force
 check "disk rm: with nobody (#340)" 0 "deleted the disk data" dk DISK_VOLS="default/data=7" -- disk rm data --force
+check "disk rm: ...written down before box says so (#360)" 0 "KEPT box: deleted the disk data" noted_first dk DISK_VOLS="default/data=7" -- disk rm data --force
 check "disk rm: ...is one call (#340)" 0 "storage volume delete default data" dk_did
 if command -v script >/dev/null 2>&1 && script --version 2>/dev/null | grep -q util-linux; then
   echo y > "$DK/yes"
@@ -14937,7 +15007,7 @@ check "export: ...goes without the snapshots" 0 "exported lab" g export lab "$GW
   echo '. "$1/host/disk.sh"; masked=(); size=""; disk_for_clone() { :; }'
   sed -n '/^bounded() {/,/^}/p; /^client_project() {/,/^}/p; /^gpu_used() {/,/^}/p; /^hardware_of() {/,/^}/p; /^extra_disks() {/,/^}/p; /^leave_devices() {/,/^}/p' "$BOX"
   echo 'die() { echo "box: $*" >&2; exit 1; }; one() { copyargs=()'
-  sed -n '/^    local d hardware disks$/,/^    incus copy/p; /^    leave_devices "$instance"/p' "$BOX"; echo '}; one'; } > "$GW/clone"
+  sed -n '/^    local d hardware disks$/,/^    { err="$(incus copy/p; /^    leave_devices "$instance"/p' "$BOX"; echo '}; one'; } > "$GW/clone"
 gpu_clone() { gpu_env srcref="$1" src="$1" snap="" instance=copy bash "$GW/clone" "$GT"; }
 check "clone: leaves the card and an extra disk with their box, and says so" 0 "not taken along: data gpu" gpu_clone work
 check "clone: ...the copy itself was made without" 0 "" grep -q '^incus copy .*-d gpu,type=none -d data,type=none' "$GH/log"
