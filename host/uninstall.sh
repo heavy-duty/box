@@ -116,9 +116,7 @@ if [ -n "$stays" ] && recorded package | grep -qx incus-base; then keep_incus=1;
 given() { [ "$keep_incus" -eq 0 ] && { [ -z "$stays" ] || grep -qx "incus-init $1" "$box_record"; }; }
 
 # --- what goes, what is not box's, and what stays ----------------------------
-# Three lists of entries: kind, name, project, bytes, why. The separator is one that
-# is no white space, or 'read' would drop empty fields.
-S=$'\x1f'
+# Three lists of entries: kind, name, project, bytes, why, with the $S of disk.sh between.
 items=(); others=(); keep=()
 entry() {   # entry <list> <kind> <name> [project] [bytes] [why]
   local -n list="$1"
@@ -134,27 +132,6 @@ uses=""          # packages that others' things need, in an Incus that stays
 granted=" "      # the projects of box's users, with spaces around each
 bridge_of() { local b="incusbr-$1"; [ "${#b}" -le 15 ] || b="user-$1"; echo "$b"; }   # as in revoke-user.sh
 
-# ask <list> <key>...: each thing in a list of Incus, as the values of these keys with $S
-# between. From its JSON, as names have commas and descriptions line breaks.
-ask() {
-  local raw
-  raw="$(disk_get "/1.0/$1" x)" || return 1; shift
-  awk -F '\t' -v S="$S" -v keys="$*" '
-    function out(  i, s) { for (i = 1; i <= n; i++) { s = s (i > 1 ? S : "") v[keep[i]]; v[keep[i]] = "" } print s }
-    BEGIN { n = split(keys, keep, " ") }
-    NF < 3 { next }
-    { i = $2; sub(/\/.*/, "", i); if (i != at && at != "") out(); at = i
-      gsub(/\\\\/, "\001", $3); gsub(/\\"/, "\"", $3); gsub(/\\u0026/, "\\&", $3); gsub(/\\u003c/, "<", $3); gsub(/\\u003e/, ">", $3); gsub(/\001/, "\\", $3)
-      v[substr($2, length(i) + 2)] = $3 }
-    END { if (at != "") out() }' <<<"$raw"
-}
-used_by() { disk_get "/1.0/$1" x 2>/dev/null | sed -n 's|^x\tused_by/[0-9]*\t/1\.0/||p'; }
-in_url() {   # a name as a URL has it
-  local i c
-  for ((i = 0; i < ${#1}; i++)); do c="${1:i:1}"
-    case "$c" in [A-Za-z0-9._~-]) printf %s "$c" ;; *) printf '%%%02X' "$(($(printf %d "'$c") & 255))" ;; esac
-  done
-}
 volumes() { ask "storage-pools/$(in_url "$1")/volumes?recursion=1&all-projects=true" type project name config/user.box.disk config/size; }
 images() { ask "images?recursion=1&all-projects=true" project fingerprint cached; }
 
@@ -180,10 +157,10 @@ read_incus() {
     return 0
   fi
 
-  # A project that 'box grant' made has box's profile in it.
-  rows="$(ask "profiles?recursion=1&all-projects=true" project name)" || no_answer
+  # 'box grant' confines a project to boxnet. Not by its box-profile: its user can rename that.
+  rows="$(ask "projects?recursion=1" name config/restricted.networks.access)" || no_answer
   while IFS="$S" read -r p n; do
-    if [[ "$p" =~ ^user-[0-9]+$ ]] && [ "$n" = box-profile ]; then granted+="$p "; fi
+    if [[ "$p" =~ ^user-[0-9]+$ ]] && [ "$n" = boxnet ]; then granted+="$p "; fi
   done <<<"$rows"
   while IFS= read -r p; do
     case "$granted" in *" $p "*)
@@ -194,6 +171,7 @@ read_incus() {
     [ "$p" = default ] || [ -n "$stays" ] || entry others project "$p" "" "" "with everything in it"
   done <<<"$projects"
   if [ -z "$stays" ]; then
+    rows="$(ask "profiles?recursion=1&all-projects=true" project name)" || no_answer
     while IFS="$S" read -r p n; do
       case "$granted" in *" $p "*) continue ;; esac
       case "$n" in ""|default|box-profile) ;; *) entry others profile "$n" "$p" ;; esac
@@ -532,7 +510,7 @@ as_text() {   # packages and kernel settings together, as there are many
       names+="$name "; total=$((total + ${bytes:-0})); count=$((count + 1)); continue
     fi
     if [ "$kind" = sysctl ] && [ "$1" = items ]; then settings+="$name ($why), "; continue; fi
-    printf '  %s %s%s%s%s\n' "$kind" "$name" "${project:+ (project $project)}" "${bytes:+, $(size "$bytes")}" "${why:+: $why}"
+    printf '  %s %s%s%s%s\n' "$kind" "$(plain "$name")" "${project:+ (project $project)}" "${bytes:+, $(size "$bytes")}" "${why:+: $why}"
   done
   [ -z "$settings" ] || printf '  kernel settings that Incus changed:\n%s\n' "$(fold -sw 90 <<<"${settings%, }" | sed 's/^/    /')"
   [ -z "$names" ] || printf '  %s packages, %s:\n%s\n' "$count" "$(size "$total")" "$(fold -sw 90 <<<"$names" | sed 's/^/    /')"
@@ -541,7 +519,7 @@ as_text() {   # packages and kernel settings together, as there are many
 # --- the work -------------------------------------------------------------------
 drop() {   # drop <kind> <name> <project>: one thing that box did not make
   local p=(--project "${3:-default}")
-  echo "deleting $1 $2${3:+ (project $3)}"
+  echo "deleting $1 $(plain "$2")${3:+ (project $3)}"
   case "$1" in
     # 'project delete --force' asks on a terminal.
     project) timeout --foreground -k 5 900 incus query --wait -X DELETE "/1.0/projects/$(in_url "$2")?force=1" </dev/null ;;

@@ -69,11 +69,10 @@ fi
 # through the project: a purge that removed the project and then failed to
 # delete the pool must still be able to finish on a re-run (#282, #285).
 if [ -n "$answers" ] && [ -z "$grant_pool" ]; then
-  pools="$(incus storage list --format csv -c n)" || answers=""
-  for p_ in $pools; do
-    owner="$(incus storage get "$p_" user.box.grant)" || { answers=""; break; }
+  pools="$(ask "storage-pools?recursion=1" name config/user.box.grant)" || answers=""
+  while IFS="$S" read -r p_ owner; do
     if [ "$owner" = "$user" ]; then grant_pool="$p_"; break; fi
-  done
+  done <<<"$pools"
 fi
 if [ -z "$answers" ]; then
   if [ "$purge" -eq 1 ]; then
@@ -148,7 +147,7 @@ if [ "$purge" -eq 1 ]; then
       awk -F'\t' '$1 == "away" { print "pool " $2 " " $3 ". Disks on it are not named here" }' <<<"$disk_facts"
       while IFS=$'\t' read -r p_ name size; do
         [ "$size" != - ] || size=0
-        [ -z "$name" ] || echo "this deletes the disk $name too: $(disk_human "$size"), on pool $p_"
+        [ -z "$name" ] || echo "this deletes the disk $(plain "$name") too: $(disk_human "$size"), on pool $p_"
       done < <(awk -F'\t' -v g="$project" '$1 == "disk" && $3 == g && $9 != "root" { print $2 "\t" $8 "\t" $11 }' <<<"$disk_facts")
     fi
   fi
@@ -278,50 +277,13 @@ if [ "$purge" -eq 0 ]; then
   exit 0
 fi
 
-# --purge: unmake what the tier made. Instances one at a time — a wildcard
-# delete that half-fails leaves a state nobody can name; a loop that fails
-# names the box it failed on (the wipe.sh discipline).
+# --purge: unmake what the tier made, in one call to Incus. Its user can put much there
+# that a delete one by one stops at: a box with delete protection, a bucket, a volume that
+# the project's default profile has. 'incus project delete --force' asks on a terminal.
 if has_project; then
   list="$(incus --project "$project" list --format csv --columns n)" || stopped "Incus did not list the boxes of $project"
-  while IFS=, read -r inst _; do
-    [ -n "$inst" ] || continue
-    echo "purge: deleting instance $inst"
-    incus --project "$project" delete -f "$inst" || stopped "instance $inst was not deleted"
-  done <<<"$list"
-
-  list="$(incus --project "$project" image list --format csv --columns f)" || stopped "Incus did not list the images of $project"
-  while IFS=, read -r fp _; do
-    [ -n "$fp" ] || continue
-    incus --project "$project" image delete "$fp" || stopped "image $fp was not deleted"
-  done <<<"$list"
-
-  # A service's project holds what its tool made: profiles beyond box's own (#285).
-  # And any project can hold custom volumes: 'box disk give' makes them (#340). Each
-  # blocks the project delete. All of them go — every profile but 'default' (which a
-  # project always has), and every custom volume on every pool the project used.
-  if [ "$service" -eq 1 ]; then
-    list="$(incus --project "$project" profile list --format csv --columns n)" || stopped "Incus did not list the profiles of $project"
-    while IFS=, read -r prof _; do
-      if [ -z "$prof" ] || [ "$prof" = default ]; then continue; fi
-      echo "purge: deleting profile $prof"
-      incus --project "$project" profile delete "$prof" || stopped "profile $prof was not deleted"
-    done <<<"$list"
-  fi
-  # Pool by pool: a volume that is missed here ends the purge at "Only empty
-  # projects can be removed".
-  pools="$(incus storage list --format csv -c n)" || stopped "Incus did not list its pools"
-  for vpool in $pools; do
-    list="$(incus --project "$project" storage volume list "$vpool" --format csv --columns tn)" || stopped "Incus did not list the volumes on $vpool"
-    while IFS=, read -r vtype vname _; do
-      [ "$vtype" = custom ] || continue
-      echo "purge: deleting custom volume $vpool/$vname"
-      incus --project "$project" storage volume delete "$vpool" "$vname" || stopped "volume $vpool/$vname was not deleted"
-    done <<<"$list"
-  done
-
-  incus --project "$project" profile delete box-profile >/dev/null 2>&1 || true
-  incus project delete "$project" \
-    || stopped "could not delete $project; if something is still in it: incus --project $project list / image list / storage volume list"
+  echo "purge: deleting $project and all that is in it${list:+, with the boxes ${list//$'\n'/ }}"
+  incus query --wait -X DELETE "/1.0/projects/$project?force=1" </dev/null || stopped "could not delete $project"
   echo "purge: project $project removed"
 fi
 
@@ -340,10 +302,8 @@ if [ -n "$grant_pool" ]; then
     # Incus takes no change to a project that names a pool it does not know (#317).
     # Under the lock, or another box command sets that one anew in between (#348).
     disk_lock
-    list="$(incus project list -f csv -c n)" || stopped "Incus did not list its projects"
-    while IFS= read -r other; do
-      other="${other% (current)}"
-      limit="$(incus project get "$other" "limits.disk.pool.$grant_pool")" || stopped "Incus did not say the limits of $other"
+    list="$(ask "projects?recursion=1" name "config/limits.disk.pool.$grant_pool")" || stopped "Incus did not list its projects"
+    while IFS="$S" read -r other limit; do
       [ -z "$limit" ] || incus project unset "$other" "limits.disk.pool.$grant_pool" || stopped "the limit on $grant_pool stayed in $other"
     done <<<"$list"
     incus storage delete "$grant_pool" \

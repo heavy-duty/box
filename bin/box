@@ -3362,11 +3362,14 @@ cmd_new() {
 # Boxes are ordinary Incus instances tagged user.box=1 — that tag is the only
 # thing that makes them ours, so every read below is filtered by it and we
 # never report on (or touch) an instance box didn't mint.
-# Emits: name,state,type,snapshot-count,mark (half_made has that one) — none of
-# which can contain a comma or a newline, so a plain -F, split is safe. (IPv4 can: a box running docker has
+# Emits: name,state,type,snapshot-count,mark (half_made has that one), a line each.
+# Only the mark, the last, can contain a comma, so a plain -F, split is safe. (IPv4 can: a box running docker has
 # several addresses and Incus quotes them across lines. It's fetched separately.)
 boxes_csv() {
-  bounded 30 incus list ${remote:+"$remote"} "user.box=1" --format csv --columns nstS,user.box.unfinished 2>/dev/null </dev/null
+  local rows
+  rows="$(bounded 30 incus list ${remote:+"$remote"} "user.box=1" --format csv --columns nstS,user.box.unfinished 2>/dev/null </dev/null)" || return 1
+  # Its user sets the mark too, and one with line breaks would add boxes to the list.
+  awk '{ row = row $0 } gsub(/"/, "&", row) % 2 == 0 { print row; row = "" }' <<<"$rows"
 }
 
 box_ipv4() {   # first address only; strips Incus's " (iface)" suffix. "-" if none.
@@ -3424,7 +3427,7 @@ cmd_list() {
 # exits 0 (audit B4) — so the '|| true' here covers the daemon refusing, not the
 # key being absent, and every caller below reads absence as an empty string.
 # Cleaned, as an import brings the values of a file from somewhere else.
-box_cfg() { { bounded 15 incus config get "$1" "$2" 2>/dev/null || true; } | strip_ansi; }
+box_cfg() { { bounded 15 incus config get "$1" "$2" 2>/dev/null || true; } | strip_ansi | paste -sd' '; }
 
 # The mint stamp (#103), read back for 'box info'. Every key is optional and so
 # is the whole block: a box that a tool made through the API (#284) carries none
@@ -3538,12 +3541,13 @@ cmd_info() {
   esac
   echo "SNAPSHOTS"
   local first="" sname taken
-  while IFS=, read -r sname taken _; do
+  while IFS=, read -r taken sname; do
+    sname="${sname//\"/}"   # CSV puts one with a comma in quotes; none has quotes of its own
     [ -n "$sname" ] || continue
     # A name out of a stranger's file goes into a command only when it is plain.
     [ -n "$first" ] || ! [[ "$sname" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || first="$sname"
     printf '  %-14s%s\n' "$sname" "$taken"
-  done < <(bounded 60 incus snapshot list "$inst" --format csv 2>/dev/null | strip_ansi)
+  done < <(bounded 60 incus snapshot list "$inst" --format csv --columns Tn 2>/dev/null | strip_ansi)
   echo
   echo "Clone one:  box new --name <new> --from $box/${first:-<snapshot>}$at_remote"
 }
@@ -5084,7 +5088,7 @@ disk_room() {   # disk_room <pool> <bytes> <what is asked> [<box that is copied 
         $1 == "grant" && $2 == p && $5 > 0 && $3 != me { m["kept for " $3] = $5 }
         $1 == "pool" && $2 == p && $7 != "?" { m["snapshots and images"] = $10 }
         END { for (b in m) printf "%.0f\t%s: %.1f GiB\n", m[b], b, m[b] / 1073741824 }' <<<"$disk_facts" \
-        | sort -rn | head -3 | cut -f2 | paste -sd, | sed 's/,/, /g; s/^/box: What holds the most: /'
+        | sort -rn | head -3 | cut -f2 | strip_ansi | paste -sd, | sed 's/,/, /g; s/^/box: What holds the most: /'
       if [ "$(disk_of pool "$1" 12)" = 1 ]; then echo "box: $(disk_lost_count "$1")"; fi
       echo "box: Take a smaller size, or remove something. All of it: box disk$at_remote"
     } >&2
@@ -5689,9 +5693,9 @@ cmd_socket() {
   [ "$(realpath -e -- "$host")" = "$host" ] || die "$host goes through a symlink — name $(realpath -e -- "$host")"
   # The host path is the box's name to the program, so no second box gets it, not
   # even after a rename. Stopped boxes and other projects count too.
-  others="$(bounded 30 incus list --all-projects --format csv --columns "ne,devices:$SOCKET_DEV.connect" </dev/null)" \
+  others="$(bounded 30 incus list --all-projects --format csv --columns "n,devices:$SOCKET_DEV.connect,e" </dev/null)" \
     || die "could not read which boxes have a host socket, incus said why above"
-  other="$(awk -F, -v at="unix:$host" '$3 == at { print $1 " (project " $2 ")"; exit }' <<<"$others")"
+  other="$(awk -F, -v at="unix:$host" '$2 == at { print $1 " (project " $3 ")"; exit }' <<<"$others")"
   [ -z "$other" ] || die "$host is the socket of $other already, and a program knows a box by it. Take it from that box first with box socket --remove, or use another"
   # Running, so that a path that does not work is an error now and not at the next start.
   [ "$(exact_state "$inst")" = RUNNING ] || die "$box is not running — first: box start $box"

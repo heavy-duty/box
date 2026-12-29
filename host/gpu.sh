@@ -117,7 +117,8 @@ holders() {
           if (type[i] == "gpu" && addr[i] == "" && vendor[i] != "" && vendor[i] != "10de") continue
           a = tolower(addr[i]); if (length(a) == 7) a = "0000:" a
           own = (its[dev[i]] && box && at_type == "virtual-machine" && dev[i] == "gpu" && props[i] == " gputype=physical pci=" a " type=gpu") ? 1 : ""
-          print project "|" name "|" at_type "|" status "|" box "|" type[i] "|" a "|" own "|" dev[i] "|" (its[dev[i]] ? "" : 1)
+          label = dev[i]; gsub(/[^A-Za-z0-9._-]/, "?", label)   # it goes into a command that is shown
+          print project "|" name "|" at_type "|" status "|" box "|" type[i] "|" a "|" own "|" label "|" (its[dev[i]] ? "" : 1)
           shown = 1
         }
         if (box && !shown) print project "|" name "|" at_type "|" status "|1|||||"

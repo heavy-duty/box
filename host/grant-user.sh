@@ -315,7 +315,7 @@ fi
 # box sets no limit per pool here (7b), but an admin can. One on a pool that was
 # deleted since stays, and Incus then refuses every change of the project, 'unset'
 # too (#335).
-all_pools="$(incus storage list --format csv -c n </dev/null)"
+all_pools="$(ask "storage-pools?recursion=1" name)"
 config="$(incus project show "$project" </dev/null)"
 gone="$(sed -n 's/^  limits\.disk\.pool\.\([^:]*\): .*/\1/p' <<<"$config" | grep -vxF -e "$all_pools" || true)"
 if [ -n "$gone" ]; then
@@ -383,7 +383,7 @@ fi
 # that a refusal leaves the grant as it was.
 target="${pool:-$(incus project get "$project" user.box.pool </dev/null)}"; target="${target:-default}"
 if [ -n "$target" ]; then
-  others="$(incus storage list --format csv -c n </dev/null)"
+  others="$(ask "storage-pools?recursion=1" name)"
   while read -r other; do
     if [ -z "$other" ] || [ "$other" = "$target" ]; then continue; fi
     refs="$(incus storage show "$other" </dev/null)"

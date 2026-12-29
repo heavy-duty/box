@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# Sourced by bin/box, setup-host.sh, grant-user.sh, revoke-user.sh and doctor.sh (#340).
+# Sourced by bin/box, doctor.sh, and setup-host.sh, teardown-host.sh, grant-user.sh,
+# revoke-user.sh and uninstall.sh (#340).
 #
 # The one place that computes disk space, for 'box disk', every refusal and 'box
 # doctor'. In each pool:
@@ -50,6 +51,31 @@ disk_get() {   # disk_get <API path> <tag>: "<tag> <path/of/keys> <value>", tabs
     gsub(/^"|"$/, "", v); p = at[1]; for (i = 2; i <= d; i++) p = p "/" at[i]
     print tag "\t" p "\t" v }' <<<"$json"
 }
+
+S=$'\x1f'
+# ask <list> <key>...: each thing in a list of Incus, as the values of these keys with $S
+# between. Not from its CSV: a granted user can put commas in names and line breaks in
+# descriptions.
+ask() {
+  local raw
+  raw="$(disk_get "/1.0/$1" x)" || return 1; shift
+  awk -F '\t' -v S="$S" -v keys="$*" '
+    function out(  i, s) { for (i = 1; i <= n; i++) { s = s (i > 1 ? S : "") v[keep[i]]; v[keep[i]] = "" } print s }
+    BEGIN { n = split(keys, keep, " ") }
+    NF < 3 { next }
+    { i = $2; sub(/\/.*/, "", i); if (i != at && at != "") out(); at = i
+      gsub(/\\\\/, "\001", $3); gsub(/\\"/, "\"", $3); gsub(/\\u0026/, "\\&", $3); gsub(/\\u003c/, "<", $3); gsub(/\\u003e/, ">", $3); gsub(/\001/, "\\", $3)
+      v[substr($2, length(i) + 2)] = $3 }
+    END { if (at != "") out() }' <<<"$raw"
+}
+used_by() { disk_get "/1.0/$1" x 2>/dev/null | sed -n 's|^x\tused_by/[0-9]*\t/1\.0/||p'; }
+in_url() {   # a name as a URL has it
+  local i c
+  for ((i = 0; i < ${#1}; i++)); do c="${1:i:1}"
+    case "$c" in [A-Za-z0-9._~-]) printf %s "$c" ;; *) printf '%%%02X' "$(($(printf %d "'$c") & 255))" ;; esac
+  done
+}
+plain() { local LC_ALL=C; printf '%s\n' "${1//[^ -~]/?}"; }   # what others named, for a terminal, which obeys some bytes above ASCII too
 
 # The pools of this host where btrfs has lost count, which Incus does not pass on: it
 # shows 0 then. Seen after a restore of a box with three snapshots (kernel 6.12). From

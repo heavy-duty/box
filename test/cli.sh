@@ -2109,6 +2109,7 @@ st="$GS/state"; log() { echo "incus $*" >>"$GS/log"; }
 if [ "$1" = query ]; then
   DISK_POOLS="${GS_POOLS:-default=1000}"; for f in "$st"/pool-*.size; do [ ! -e "$f" ] || { n="${f##*/pool-}"; DISK_POOLS+=" ${n%.size}=$(tr -dc 0-9 <"$f")"; }; done
   DISK_GRANTS="user-1500=$(sed "s/GiB//" "$st/proj.limits.disk" 2>/dev/null)"; DISK_BOXES="${DISK_BOXES-}"
+  [ "$*" != "${GS_NOREAD:-}" ] || exit 1
   . "$DISK_STUB"
 fi
 p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
@@ -2137,7 +2138,6 @@ case "$*" in
     # GS_TIMES: how often it is refused, with GS_REASON.
     [ "$(grep -c " profile edit " "$GS/log")" -le "${GS_TIMES:-0}" ] || exit 0
     printf "Error: The following instances failed to update (profile change still saved):\n%b\n" "$GS_REASON" >&2; exit 1 ;;
-  "storage list --format csv -c n") [ "$*" != "$GS_NOREAD" ] || exit 1; echo default; for f in "$st"/pool-*; do [ -e "$f" ] && basename "$f" | sed s/^pool-//; done; exit 0 ;;
   "storage show default") printf "driver: btrfs\nused_by:\n  - /1.0/images/a?project=user-1500\n  - /1.0/profiles/default?project=user-1500\n  - /1.0/instances/other?project=user-15001\n%b" "${GS_ON_DEFAULT:-}" ;;
   "storage show "*) [ -e "$st/pool-$3" ] || exit 1; echo "driver: $(cat "$st/pool-$3")" ;;
   "storage get "*) cat "$st/pool-$3.$4" 2>/dev/null; exit 0 ;;
@@ -2382,8 +2382,8 @@ check "grant: ...after one try (#318)" 0 "1" gs_count "profile edit box-profile"
 gs_share --service --pool gig --pool-size 2GiB svc >/dev/null 2>&1
 check "grant --pool: a failed profile update (#318)" 1 "Cannot update key" gs_refuse 99 "$gs_other" --service svc
 check "grant --pool: ...has not fed the shared pool to the profile (#318)" 0 "    pool: gig" gs_pool
-for k in "project get user-1500 user.box.pool" "storage list --format csv -c n"; do
-  check "grant: a pool that cannot be read is not 'no pool': '$k' (#312)" 1 "$([ "$k" = "storage list --format csv -c n" ] && echo FAILED || echo "Nothing was changed")" env GS_NOREAD="$k" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service svc
+for k in "project get user-1500 user.box.pool" "query /1.0/storage-pools?recursion=1"; do
+  check "grant: a pool that cannot be read is not 'no pool': '$k' (#312)" 1 "$([ "$k" = "query /1.0/storage-pools?recursion=1" ] && echo FAILED || echo "Nothing was changed")" env GS_NOREAD="$k" PATH="$GS/bin:$PATH" GS="$GS" bash "$ROOT/host/grant-user.sh" --service svc
   check "grant: ...the tenant stays on its own: '$k' (#312)" 0 "    pool: gig" gs_pool
 done
 gs_share --service --share staging svc >/dev/null 2>&1
@@ -2508,26 +2508,19 @@ p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 [ -z "${DISK_GRANTS:-}" ] || . "$DISK_STUB"
 case "$*" in
   "project list -f csv -c n") echo "default (current)"; [ -e "$st/project-gone" ] || echo user-1500; echo user-1600 ;;
-  "project get user-1600 limits.disk.pool.gig") echo 0 ;;
-  "project get "*" limits.disk.pool.gig") exit 0 ;;
-  "project unset user-1600 limits.disk.pool.gig") log "$*" ;;
+  "query /1.0/projects?recursion=1") printf "[\n\t{\n\t\t\"name\": \"default\"\n\t},\n\t{\n\t\t\"config\": {\n\t\t\t\"limits.disk.pool.gig\": \"0\"\n\t\t},\n\t\t\"name\": \"%s\"\n\t}\n]\n" "$(cat "$st/other" 2>/dev/null || echo user-1600)" ;;
+  "query /1.0/storage-pools?recursion=1") printf "[\n\t{\n\t\t\"name\": \"big, slow\"\n\t}"
+    [ -e "$st/pool-gone" ] || printf ",\n\t{\n\t\t\"config\": {\n\t\t\t\"user.box.grant\": \"%s\"\n\t\t},\n\t\t\"name\": \"gig\"\n\t}" "$(cat "$st/pool-owner" 2>/dev/null)"; printf "\n]\n" ;;
+  "project unset "*" limits.disk.pool.gig") log "$*" ;;
   "network list -f csv") echo "eth0,physical,NO,,,,0,"; [ ! -e "$st/bridge" ] || echo "incusbr-1500,bridge,YES,,,,0,CREATED" ;;
   "project get user-1500 user.box.service") cat "$st/service" 2>/dev/null; exit 0 ;;
   "project get user-1500 user.box.pool") cat "$st/pool" 2>/dev/null; exit 0 ;;
   "storage get gig user.box.grant") cat "$st/pool-owner" 2>/dev/null; exit 0 ;;
-  "storage get default user.box.grant") exit 0 ;;
-  "storage list --format csv -c n") echo default; [ -e "$st/pool-gone" ] || echo gig ;;
   "storage show gig") printf "name: gig\nused_by:\n  - /1.0/instances/r1?project=user-1500\n%s\nstatus: Created\n" "$(cat "$st/foreign" 2>/dev/null)" ;;
   "storage delete gig") log "$*"; : >"$st/pool-gone" ;;
   "list --format csv --columns n") echo r1 ;;
-  "delete -f r1") log "--project $p $*" ;;
-  "image list --format csv --columns f") : ;;
-  "profile list --format csv --columns n") printf "default\nbox-profile\ngig-untrusted\n" ;;
-  "profile delete "*) log "--project $p $*" ;;
-  "storage volume list gig --format csv --columns tn") printf "custom,cache\ncontainer,r1\n" ;;
-  "storage volume list default --format csv --columns tn") : ;;
   "storage volume delete "*) log "--project $p $*" ;;
-  "project delete user-1500") log "$*"; : >"$st/project-gone" ;;
+  "query --wait -X DELETE /1.0/projects/user-1500?force=1") log "$*"; : >"$st/project-gone" ;;
   "network delete "*) exit 1 ;;
   "config trust list --format csv --columns nf") : ;;
   *) echo "STUB: unexpected incus ${p:+--project $p }$*" >&2; exit 3 ;;
@@ -2562,7 +2555,7 @@ int_at() {   # int_at <the call> <dir of the next incus> <command...>: how it en
 }
 rs_reset
 check "revoke --purge: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" \
-  int_at "delete -f" "$RS/bin" env PATH="$INTSHIM:$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" svc --purge
+  int_at "-X DELETE" "$RS/bin" env PATH="$INTSHIM:$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" svc --purge
 rs_reset
 check "revoke --purge: with another default remote, deletes on this host (#312)" 0 "" here_only rs_revoke svc --purge
 rs_reset; printf 'garm.service\nuser@1500.service\n' >"$RS/state/units"
@@ -2576,17 +2569,22 @@ rs_reset
 check "revoke --purge: an extra disk is named before (#340)" 0 "this deletes the disk data too: 7.0 GiB, on pool default" \
   env DISK_GRANTS="user-1500=30" DISK_USER="user-1500=30" DISK_BOXES= DISK_VOLS="default/data=7" bash -c "$(declare -f rs_revoke); RS='$RS' ROOT='$ROOT'; rs_revoke svc --purge"
 rs_reset
-check "revoke --purge on a service: every tool profile and custom volume goes, then the project" 0 "kept: grant pool gig" rs_revoke svc --purge
-check "revoke --purge: a tool's profile is deleted" 0 "profile delete gig-untrusted" rs_log
-check "revoke --purge: a custom volume is deleted" 0 "--project user-1500 storage volume delete gig cache" rs_log
-check "revoke --purge: an instance's own volume is not deleted by hand" 1 "" grep -q "volume delete gig r1" "$RS/log"
-check "revoke --purge: 'default' is never deleted" 1 "" grep -q "profile delete default" "$RS/log"
+check "revoke --purge: ...whose name does nothing to the terminal (#332)" 0 "the disk d??2J too" \
+  env DISK_GRANTS="user-1500=30" DISK_USER="user-1500=30" DISK_BOXES= DISK_VOLS=$'default/d\302\2332J=7' bash -c "$(declare -f rs_revoke); RS='$RS' ROOT='$ROOT'; rs_revoke svc --purge"
+rs_reset
+check "revoke --purge: names what goes, and keeps the pool" 0 "deleting user-1500 and all that is in it, with the boxes r1" rs_revoke svc --purge
+# One by one a delete stops at what a granted user can make: a box with delete
+# protection, a bucket, a volume 'a,b', one that the default profile has (#332).
+check "revoke --purge: Incus deletes the project with all in it, whatever its user made (#332)" 0 "gpasswd -d svc incus,incus query --wait -X DELETE /1.0/projects/user-1500?force=1" \
+  paste -sd, "$RS/log"
 check "revoke --purge: the pool survives a plain purge" 1 "" grep -q "storage delete gig" "$RS/log"
 rs_reset
 check "revoke --purge --purge-pool deletes the grant pool" 0 "purge: grant pool gig removed" rs_revoke svc --purge --purge-pool
 # shellcheck disable=SC2016  # expands in the child shell
 check "revoke --purge-pool: ...after every limit on it, which would block those projects (#317)" 0 "incus project unset user-1600 limits.disk.pool.gig incus storage delete gig" \
   bash -c 'grep -E "project unset|storage delete" "$1" | paste -sd" "' _ "$RS/log"
+rs_reset; echo 'lab,x' >"$RS/state/other"; rs_revoke svc --purge --purge-pool >/dev/null 2>&1
+check "revoke --purge-pool: ...also in a project with a comma in its name (#332)" 0 "incus project unset lab,x limits.disk.pool.gig" rs_log
 # Under the lock of the box commands: one of them sets the limit of the default project anew.
 rs_locked() {
   local rc=0; rs_reset; exec 7<"$BOX_DISK_LOCK"; flock 7
@@ -2626,8 +2624,7 @@ for k in "project get user-1500 user.box.service" "project get user-1500 user.bo
   check "revoke --purge: an Incus that stops at '$k' (#312)" 1 "Nothing was purged" rs_dies "$k"
   check "revoke --purge: ...with nothing changed: '$k' (#312)" 1 "" grep . "$RS/log"
 done
-for k in "list --format csv --columns n" "delete -f r1" "image list --format csv --columns f" "profile list --format csv --columns n" "storage volume list gig --format csv --columns tn" \
-         "project delete user-1500" "storage delete gig" "config trust list --format csv --columns nf" "network list -f csv"; do
+for k in "list --format csv --columns n" "query --wait -X DELETE /1.0/projects/user-1500?force=1" "storage delete gig" "config trust list --format csv --columns nf" "network list -f csv"; do
   check "revoke --purge: an Incus that stops at '$k' is not a purge (#312)" 1 "NOT complete: run the same command again" rs_dies "$k"
   rm "$RS/state/down" "$RS/state/dies"
   check "revoke --purge: ...and the second run gets to the end: '$k' (#312)" 0 "everything the tier created is gone" rs_revoke svc --purge --purge-pool
@@ -2701,8 +2698,6 @@ check "rehearsal: grants an incus-admin-ONLY member on real Incus (criterion o)"
 check "rehearsal: ...and opens the user socket as them, not just the daemon" 0 "" \
   grep -qF 'INCUS_SOCKET="$sockdir/unix.socket.user"' "$ROOT/drill/multiuser.sh"
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
-check "revoke: purge deletes instances one at a time" 0 "" \
-  grep -qF 'delete -f "$inst"' "$ROOT/host/revoke-user.sh"
 check "revoke: purge removes the trust-store certificate" 0 "" \
   grep -qF 'config trust remove' "$ROOT/host/revoke-user.sh"
 
@@ -2741,7 +2736,7 @@ case "$*" in
     else
       [ -n "${FAKE_HAVE_PROJECT:-}" ] || exit 1
     fi ;;
-  "project delete "*) : > "$FAKE_STATE/deleted" ;;
+  "query --wait -X DELETE "*) : > "$FAKE_STATE/deleted" ;;
   *"restricted.networks.access"*)
     [ -z "${FAKE_FAIL_NARROW:-}" ] || { echo 'Instance "old" is on incusbr-1000' >&2; exit 1; } ;;
   *"network show "*) exit 1 ;;   # the private bridge: never there in these runs
@@ -2877,9 +2872,7 @@ check "revoke --purge: still unmakes the provisioning" 0 "purged:" \
 check "revoke --purge: ...and refuses to call an admin member 'out'" 0 "is NOT out" \
   runrevoke "$GRANTED" "$W99/p2" --purge
 check "revoke --purge: ...the project really was deleted (the log, not the summary)" 0 "" \
-  grep -qF 'project delete user-1000' "$P/incus.log"
-check "revoke --purge: ...deleting the contract" 0 "" \
-  grep -qF 'profile delete box-profile' "$P/incus.log"
+  grep -qF -- '-X DELETE /1.0/projects/user-1000?force=1' "$P/incus.log"
 rm -rf "$GSHIM" "$W99"
 # dnsmasq-base (#280): Incus needs it to serve boxnet. nftables: the firewall (#327).
 for p in dnsmasq-base nftables 'incus (>= 7.0)' 'incus (<< 7.1~)'; do
@@ -4180,9 +4173,10 @@ check "socket: a VM is sent to vsock (#309)" 1 "over vsock" sk_with FAKE_TYPE=VI
 check "socket: a type that cannot be read is no container (#309)" 1 "could not read the type" sk_with FAKE_TYPE= socket work "$SKDIR/s:/srv/c.sock"
 check "socket: a stopped box is refused (#309)" 1 "box start work" sk_with FAKE_STATE=STOPPED socket work "$SKDIR/s:/srv/c.sock"
 check "socket: ...and nothing was added (#309)" 1 "" sk_asked
-check "socket: another box's is refused, by name (#309)" 1 "is the socket of old (project p2) already" sk_with FAKE_OTHERS="old,p2,unix:$SKDIR/s" socket work "$SKDIR/s:/srv/c.sock"
+check "socket: another box's is refused, by name (#309)" 1 "is the socket of old (project p2) already" sk_with FAKE_OTHERS="old,unix:$SKDIR/s,p2" socket work "$SKDIR/s:/srv/c.sock"
 check "socket: ...and nothing was added (#309)" 1 "" sk_asked
-check "socket: ...one with a longer path is not that one (#309)" 0 "in work" sk_with FAKE_OTHERS="old,p2,unix:$SKDIR/s2" socket work "$SKDIR/s:/srv/c.sock"
+check "socket: ...also in a project with a comma in its name (#332)" 1 "is the socket of old (project" sk_with FAKE_OTHERS="old,unix:$SKDIR/s,\"a,b\"" socket work "$SKDIR/s:/srv/c.sock"
+check "socket: ...one with a longer path is not that one (#309)" 0 "in work" sk_with FAKE_OTHERS="old,unix:$SKDIR/s2,p2" socket work "$SKDIR/s:/srv/c.sock"
 check "socket: ...and a list that fails is no list without it (#309)" 1 "could not read which boxes" sk_with FAKE_LIST_FAILS=1 socket work "$SKDIR/s:/srv/c.sock"
 check "socket: one for each box (#309)" 1 "has a host socket already" sk_with FAKE_HAS=/a:/b socket work "$SKDIR/s:/srv/c.sock"
 check "socket: something else at the path in the box is left alone (#309)" 1 "something else at /srv/c.sock" sk_with FAKE_TAKEN=1 socket work "$SKDIR/s:/srv/c.sock"
@@ -6195,9 +6189,10 @@ check "info: a clone says so, and names the box it came from (#103)" \
 # TYPE above still reports VM off the instance type, so nothing is lost.
 info_has_mode() { infobox "$1" | grep -q '^MODE'; }
 info_snaps() { FAKE_SNAPS="$1" bash -c "$(declare -f infobox | sed 's/MACHINE,0/MACHINE,2/'); MSHIM='$MSHIM' BOX='$BOX'; infobox '$STAMPED'"; }
-check "info: a snapshot's name goes into the command to copy" 0 "--from work/authed" info_snaps $'authed,2026/01/01,,NO\nb,2026/01/01,,NO\n'
-check "info: ...but none with shell text, out of a stranger's file" 0 "--from work/b" info_snaps $'a;reboot,2026/01/01,,NO\nb,2026/01/01,,NO\n'
-info_esc() { info_snaps $'a\033]0;x\007,2026/01/01,,NO\n' | od -An -c | grep -c '033\|007'; }
+check "info: a snapshot's name goes into the command to copy" 0 "--from work/authed" info_snaps $'2026/01/01,authed\n2026/01/01,b\n'
+check "info: ...but none with shell text, out of a stranger's file" 0 "--from work/b" info_snaps $'2026/01/01,a;reboot\n2026/01/01,b\n'
+check "info: ...and one with a comma is one name (#332)" 0 "  a,b           2026/01/01" info_snaps $'2026/01/01,"a,b"\n'
+info_esc() { info_snaps $'2026/01/01,a\033]0;x\007\n' | od -An -c | grep -c '033\|007'; }
 check "info: ...and escape codes are not printed" 1 "0" info_esc
 check "info: a clone prints no MODE line — nobody asked IT anything (#103)" 1 "" \
   info_has_mode "$CLONECFG"
@@ -6239,6 +6234,12 @@ list_has_id() { listbox "$1" | grep -qE '(^|[[:space:]])ID([[:space:]]|$)|[0-9a-
 check "list: still prints the box it always did (#181)" 0 "work" listbox "$IDCFG"
 check "list: ...and never the id — that is what --json and 'info' are for (#181)" 1 "" \
   list_has_id "$IDCFG"
+# Its user can set what box reads from a box, with line breaks (#332).
+FORGED="$(mktemp)"; printf 'user.box 1\nuser.box.created 2026-07-19T14:22:07Z\nuser.box.image debian\nuser.box.image STATE\n' > "$FORGED"
+list_forged() { env FAKE_INCUS_LOG=/dev/null FAKE_ROW=$'work,RUNNING,CONTAINER,0,"x\nfake,RUNNING,CONTAINER,0,"' PATH="$MSHIM:$PATH" "$BOX" list </dev/null 2>&1 | grep -c '^fake'; }
+check "list: a value with line breaks adds no box (#332)" 1 "0" list_forged
+check "info: ...and no line (#332)" 0 "IMAGE      debian STATE" infobox "$FORGED"
+rm -f "$FORGED"
 # A snapshot and a restore are the SAME box, so neither writes the key. cmd_new
 # and cmd_import are the only minting doors, and only they re-stamp.
 snapshot_leaves_id_alone() {
@@ -11226,6 +11227,8 @@ case "$*" in
     grep -q '^incus.* delete -f mine' "$TD_LOG" || printf '  - /1.0/instances/mine\n'
     [ -z "${TD_ON_PROFILE:-}" ] || printf '  - /1.0/%s\n' "$TD_ON_PROFILE" ;;
   "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || [ "$p" != "${TD_PROFILE_IN:-default}" ] || echo 'box-profile,,1' ;;
+  "query /1.0/profiles?recursion=1") printf '[\n\t{\n\t\t"description": "two\\nboxnet,lines",\n\t\t"name": "%s"\n\t}\n]\n' "$([ "${TD_PROFILE_IN:-default}" != default ] || echo "${TD_PROFILE:+box-profile}")" ;;
+  "query /1.0/networks?recursion=1") printf '[\n\t{\n\t\t"name": "%s"\n\t}\n]\n' "$(! there || echo boxnet)" ;;
   "project show default") printf 'config:\n  features.images: "true"\n  limits.disk: "9"\n  limits.disk.pool.default: "5"\n' ;;
   "project edit default") cat > "$TD_LOG.project" ;;
   "project show "*) [ -n "${TD_NONAME:-}" ] || echo 'description: User restricted project for "gig" (4000000001)' ;;
@@ -11456,7 +11459,7 @@ used() { printf '{\n\t"used_by": [\n'; sed -n 's/^ *- \(.*\)/\t\t"\1",/p'; print
 p=default; [ "$1" != --project ] || { p="$2"; shift 2; }
 gone() { grep -q "$1" "$h/$2" || { echo "Error: not found" >&2; exit 1; }; echo "incus $p: $3" >> "$UE/log"; sed -i "/$1/d" "$h/$2"; }
 case "$*" in
-  "query /1.0/projects?"*) list "$h/projects" name ;;
+  "query /1.0/projects?"*) sed 's/^user-.*/&,boxnet/' "$h/projects" | list - name config/restricted.networks.access ;;
   "query /1.0/profiles?"*) list "$h/profiles" project name ;;
   "query /1.0/storage-pools?"*) sed 's/$/,btrfs/; s/^\(bulk,.*\),btrfs/\1,dir/' "$h/pools" | list - name config/user.box.grant driver ;;
   "query /1.0/storage-pools/"*/resources) printf '{\n\t"space": {\n\t\t"used": 4096\n\t}\n}\n' ;;
@@ -11729,6 +11732,10 @@ ue_host; ( cd "$UE/h" && echo 'lab;x' >> projects && echo 'default,custom,a;b,de
 ue_json others > "$UE/list"
 check "uninstall --everything: names with a comma are one name (#332)" 0 "profile:p,two:default:None project:lab,x:None:None volume:default/a,b:default:None" paste -sd" " "$UE/list"
 check "uninstall --everything: ...and go by it, after that yes (#332)" 0 "box is gone from this host" ue -- --yes --delete-others
+# A granted user can rename their box-profile, and put bytes in names that a terminal obeys.
+ue_host; sed -i 's/^user-1000,box-profile$/user-1000,mine/' "$UE/h/profiles"; printf 'user-1000,custom,a\302\2332Jb,default\n' >> "$UE/h/volumes"
+check "uninstall --everything: a granted user is one, whatever they call their profiles (#332)" 0 "" is_just "" ue_json others
+check "uninstall --everything: ...and their names do nothing to the terminal (#332)" 0 "volume default/a??2Jb (project user-1000)" ue -- --dry-run
 
 # A record that was cut off, and an account that was there under a name of box's.
 ue_host; sed -i '/^package incus$/,$d' "$UE/h/etc/box/host-record"
@@ -13214,6 +13221,7 @@ check "info: ...and no other's (#340)" 1 "" dk_line ^work -- info web
 dk_refuses "new: more than is left" 1 "w asks for 50.0 GiB, and 41.0 GiB can still be promised. Nothing was made" -- new --name w --container --disk 50GiB
 check "new: ...names who holds the most, and where to look (#340)" 1 "web: 30.0 GiB, work: 20.0 GiB" dk -- new --name w --container --disk 50GiB
 check "new: a VM's state beside its disk counts (#340)" 1 "w asks for 41.5 GiB" dk BOX_FORCE_KVM=1 -- new --name w --vm --disk 41GiB
+check "new: ...and what holds the most does nothing to the terminal (#332)" 1 "d2J (with nobody): 30.0 GiB" dk DISK_VOLS=$'default/d\302\2332J=30' -- new --name w --container --disk 50GiB
 dk_refuses "new: something that is no size" 2 "not a size for a disk: '5XB'" -- new --name w --container --disk 5XB
 dk_refuses "new: figures that cannot be read" 1 "does not say how much disk there is, so nothing was made" DISK_DEAD=1 -- new --name w --container --disk 5GiB
 dk_refuses "new --from: a clone counts in full" 1 "w asks for 30.0 GiB, and 22.0 GiB can still be promised" DISK_POOLS="default=80=10" -- new --name w --from web/s1
@@ -14453,6 +14461,8 @@ unset UID_NOW GROUPS_NOW
 check "clone: ...really, in a project that is closed" 0 "root user-1001=block user-1002=block" bash -c 'echo $(ls "$1") "$2"' _ "$GH/proj/user-1001/inst/copy/devices" "$(gpu_may)"
 check "restore: ...in place it is refused, and that way is named" 1 "box new --name <new> --from dev/old" g_as 1001 restore dev old --force
 check "gpu tests: ...so it is by Incus itself, as the project is closed" 1 "GPU devices are forbidden" as_user_does snapshot restore dev old
+rm "$GH/proj/user-1001/inst/dev/devices/"*; printf 'gputype=physical\npci=0000:08:00.0\ntype=gpu\n' > "$GH/proj/user-1001/inst/dev/devices/x;reboot|1"
+check "gpu: a device's name is no part of a command that is shown (#332)" 1 "config device remove dev x?reboot?1" g gpu take
 # shellcheck disable=SC2016  # expands in there
 check "gpu tests: a granted user sees no other project" 1 "" bash -c 'grep user-1002 <<<"$1"' _ "$(as_user_does query "local:/1.0/instances?recursion=1&all-projects=true")"
 

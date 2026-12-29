@@ -48,6 +48,8 @@ has_incus=""; ! command -v incus >/dev/null || has_incus=1
 # back with it, so box's firewall stays until Incus says they are gone.
 # shellcheck source=SCRIPTDIR/incus.sh
 . "$(dirname "$0")/incus.sh"
+# shellcheck source=SCRIPTDIR/disk.sh
+. "$(dirname "$0")/disk.sh"
 no_answer="Incus does not answer, or not to you (see: incus project list)"
 
 # A card given to a box is the operator's to take back, at a moment of their
@@ -117,9 +119,9 @@ if [ -n "$has_incus" ]; then
 
   # The verdict on those deletes. Whatever still holds boxnet may be running: its
   # firewall stays (#312).
-  now="$(incus profile list -f csv && incus network list -f csv)" \
+  now="$(ask "profiles?recursion=1" name && ask "networks?recursion=1" name)" \
     || fail "$no_answer. box's firewall was left in place."
-  left="$(cut -d, -f1 <<<"$now" | grep -xE 'box-profile|boxnet' | paste -sd' ')" || true
+  left="$(grep -xE 'box-profile|boxnet' <<<"$now" | paste -sd' ')" || true
   [ -z "$left" ] || fail "Incus still has: $left. Something uses it, so its firewall was left in place.
        See what ('used_by'), remove that, then run this again: incus network show boxnet
        If that says 'managed: false', the bridge is left from an Incus that is gone: sudo ip link delete boxnet"
