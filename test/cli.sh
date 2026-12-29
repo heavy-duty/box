@@ -12247,7 +12247,7 @@ drill_nonft() {
 # shellcheck disable=SC2016  # expands in the child shell
 drill_bg() { bash -c 'set -u; no_interrupt() { :; }; eval "$(sed -n "/^drill_restore() {/,/^}/p" "$1")"; trap drill_restore EXIT
   sleep 60 >/dev/null 2>&1 & echo "$!"' _ "$ROOT/drill/drill.sh"; }
-drill_bg_left() { local p; p="$(drill_bg)"; sleep 0.2; [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; }
+drill_bg_left() { local p; p="$(drill_bg)"; [ -n "$p" ] && timeout 20 tail --pid="$p" -f /dev/null; }
 check "drill: what it runs in the background ends with it (#335)" 0 "" drill_bg_left
 check "drill: a host with UFW and no nft has none (#313)" 0 "absent=1" drill_nonft ufw
 check "drill: ...and one whose nft is in sbin has it (#313)" 0 "absent=0" drill_nonft sbin
