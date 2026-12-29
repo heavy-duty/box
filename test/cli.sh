@@ -10742,7 +10742,8 @@ mk_git_tree() {   # mk_git_tree <dir> [<ignore pattern>] — the parts that a pa
   mkdir -p "$1"; cp -R "$ROOT"/{bin,deb,dist,guest,host,profiles,seed,VERSION,LICENSE,README.md} "$1/"
   mkdir "$1/drill"; cp "$ROOT"/drill/{ask-dns,doctor,interrupt}.sh "$1/drill/"
   [ -z "${2:-}" ] || printf '%s\n' "$2" > "$1/.gitignore"
-  git -C "$1" init -q -b main; git -C "$1" add -A; git -C "$1" -c user.name=t -c user.email=t@example.com commit -q -m tree
+  git -C "$1" init -q -b main; git -C "$1" config user.email drill@example.invalid; git -C "$1" config user.name drill
+  git -C "$1" add -A; git -C "$1" commit -q -m tree
 }
 PAYSRC="$PAYWORK/src"; mk_git_tree "$PAYSRC"
 PAYDEB="$(bash "$PAYSRC/dist/build-deb.sh" "$PAYWORK/a" "local:$PAYSRC")"
