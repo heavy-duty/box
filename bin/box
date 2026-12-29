@@ -1038,6 +1038,12 @@ disagrees with an existing bridge.
   box setup-host                           # picks/converges by itself
   BOX_SUBNET=10.90.0.0/24 box setup-host   # scripted hosts: pin it
 
+The DNS servers the boxes' names go to: 1.1.1.1 and 8.8.8.8, whatever the host
+itself uses. BOX_DNS names others, and later runs keep them. Back to the first:
+
+  BOX_DNS="9.9.9.9 1.0.0.1" box setup-host
+  BOX_DNS="1.1.1.1 8.8.8.8" box setup-host
+
 Where the boxes live: the storage pool carries every box's root device, and
 by default it is one file on the ROOT filesystem. Its whole size is reserved at
 once, so the boxes can never fill the host: all that is free, less 10% of the
@@ -1151,8 +1157,8 @@ EOF
 This host updates Incus by itself, within 7.0, once a night. Boxes keep running
 through an update, but an install restarts Incus. That ends every open
 'box shell' and 'box exec', and waits minutes for a running export, import or
-copy. So a new build waits for the first night on which there is none of these,
-in any project. One that has waited 7 days is a problem in
+copy of a box, and cuts off a file copy ('box cp', 'incus file'). So a new build
+waits for the first night on which there is none of these, in any project. One that has waited 7 days is a problem in
 'box doctor'.
 
   box updates               on or off, the last run and how it ended, and the
@@ -1179,7 +1185,7 @@ for a session or a task, and with anything else the update failed.
 box does not know whether a session works or idles, so it ends none by itself.
 A program that knows stops handing out work, waits for its sessions to end, and
 runs 'box updates now'. A session opened between the look and the install, some
-seconds, still ends.
+seconds, still ends, and so does a file copy begun in the 20 seconds before.
 EOF
 ;;
     grant) cat <<'EOF'

@@ -80,7 +80,7 @@ This wipes EVERY trace of box from this host ($(hostname)), in every project:
 $(sed '/./!d; s/^/      /' <<<"${found:-none}")
   · network boxnet
   · profile $PROFILES
-  · the firewall unit, its script, drop-ins and nft tables
+  · box's rules in UFW and Docker (box's package stays, with its firewall, and so does Incus)
 $( [ "$PURGE_STORAGE" = 1 ] && echo "  · the 'default' storage pool AND every image of the default project, your own ones too (--purge-storage)" \
                             || echo "  · (cached images are KEPT — the next mint stays fast; --purge-storage removes them with the pool)" )
 Uncommitted work inside any of them is LOST. Only do this on a drill host.

@@ -7159,6 +7159,7 @@ case "$*" in
   "network show boxnet")          [ -n "${FAKE_HAVE_BOXNET:-}" ]  || exit 1
                                   printf '%s\n' "${FAKE_BOXNET_SHOW:-}" ;;
   "network get boxnet ipv4.address") printf '%s\n' "${FAKE_BOXNET_IPV4:-}" ;;
+  "network get boxnet raw.dnsmasq") printf '%s\n' "${FAKE_BOXNET_DNS:-}" ;;
   "profile edit box-profile")
     if [ -n "${FAKE_BUSY:-}" ] && [ ! -e "$FAKE_BUSY" ]; then
       : > "$FAKE_BUSY"; echo 'Error: Instance is busy running a "stop" operation' >&2; exit 1
@@ -7415,6 +7416,14 @@ if python3 -c 'import yaml' 2>/dev/null; then
   runsetup FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_IP4_BOXNET="$B_88" BOX_DNS="9.9.9.9 1.0.0.1" FAKE_INCUS_LOG="$W227/dns.log" >/dev/null 2>&1
   check "setup-host: ...with the servers of BOX_DNS, as YAML has them (#33)" 0 "'no-resolv\ndhcp-ignore-names\nno-hosts\nno-ident\nserver=9.9.9.9\nserver=1.0.0.1'" boxnet_dns "$W227/dns.log"
 fi
+# The next run keeps them (#355).
+keepsdns() { rm -f "$W227/keep.log"; runsetup FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_IP4_BOXNET="$B_88" FAKE_BOXNET_DNS="${FAKE_BOXNET_DNS-$'no-resolv\nserver=9.9.9.9\nserver=/lan/10.0.0.1'}" FAKE_INCUS_LOG="$W227/keep.log" "$@"; }
+kept_dns() { boxnet_keys "$W227/keep.log" | sed -n 's/^ *server=//p' | paste -sd' '; }
+check "setup-host: without BOX_DNS boxnet keeps its DNS servers, and that is said (#355)" 0 "keeps its DNS servers: 9.9.9.9 /lan/10.0.0.1" keepsdns
+check "setup-host: ...really (#355)" 0 "" test "$(kept_dns)" = "9.9.9.9 /lan/10.0.0.1"
+keepsdns BOX_DNS="1.1.1.1 8.8.8.8" >/dev/null 2>&1
+check "setup-host: ...and BOX_DNS goes back to the defaults (#355)" 0 "" test "$(kept_dns)" = "1.1.1.1 8.8.8.8"
+check "help setup-host: says how (#355)" 0 'BOX_DNS="1.1.1.1 8.8.8.8" box setup-host' "$BOX" help setup-host
 check "setup-host: ...saying so, with the value it replaced" 0 "converges <unset> -> 10.88.0.1/24" \
   runsetup FAKE_IP4_DEFAULT="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="$B_88" \
            FAKE_HAVE_STORAGE=1 FAKE_HAVE_BOXNET=1 FAKE_HAVE_PROFILE=1 \
@@ -7563,6 +7572,7 @@ case "$*" in
   *" SubState "*) echo "${SUBSTATE:-dead}" ;;
   *" Result "*) echo "${RESULT:-success}" ;;
   *" NextElapse"*) echo "Tue 2026-12-29 05:12:00 UTC" ;;
+  "show -P MainPID incus.service") echo 6161 ;;
   *" ActiveState box-updates-now.service") echo "${BYHAND:-inactive}" ;;
 esac
 SHIM
@@ -7574,9 +7584,10 @@ while [ "$1" != bash ]; do case "$1" in StandardOutput=append:*) out="${1#*:}" ;
 exec "$@" >> "$out" 2>&1
 SHIM
 # The host has 7.0.2-1; apt has $NEW, if anything.
-cat > "$U/apt-get" <<'SHIM'
-#!/bin/sh
-echo "apt-get $*" >> "$U/log"
+# shellcheck disable=SC2016  # expands in the stubs
+HANGS='case "${HANG:+$*}" in ?*) case " $* " in *"$HANG"*) echo $$ > "$U/hung"; exec /bin/sleep 30 ;; esac ;; esac'
+# shellcheck disable=SC2016
+{ printf '#!/bin/sh\necho "apt-get $*" >> "$U/log"\n%s\n' "$HANGS"; cat <<'SHIM'
 case "$*" in
   *" update") exit "${UPDATE:-0}" ;;
   *" -s "*) [ -z "${NEW:-}" ] || printf 'Inst incus-base [7.0.2-1] (9 x [amd64])\nInst incus [7.0.2-1] (%s Debian:13 [amd64])\nConf incus (%s x)\n' "$NEW" "$NEW" ;;
@@ -7585,10 +7596,13 @@ case "$*" in
      [ "${INSTALL:-0}" = 0 ] || exit "$INSTALL"; echo "$NEW" > "$U/version"; echo installed >> "$U/log" ;;
 esac
 SHIM
+} > "$U/apt-get"
 # shellcheck disable=SC2016  # expands in the stubs
 {
 printf '#!/bin/sh\ncat "$U/version"\n' > "$U/dpkg-query"
-printf '#!/bin/sh\necho "sleep $*" >> "$U/log"\n[ -z "${SHORT:-}" ] || rm -f "$U/ops"\n' > "$U/sleep"
+printf '#!/bin/sh\necho "sleep $*" >> "$U/log"\n[ -z "${SHORT:-}" ] || rm -f "$U/ops"\n[ -z "${MOVES:-}" ] || sed -i "s/\\*:2/*:22/" "$U/ss.out"\n' > "$U/sleep"
+printf '#!/bin/sh\n[ "$*" != "-o pid=,args= --ppid 6161" ] || cat "$U/ps.out" 2>/dev/null\n' > "$U/ps"
+printf '#!/bin/sh\ncat "$U/ss.out" 2>/dev/null\n' > "$U/ss"
 printf '#!/bin/sh\necho "incus $*" >> "$U/log"\n[ -z "${MUTE:-}" ] || exit 1\ncat "$U/ops" 2>/dev/null || echo "[]"\n' > "$U/incus"
 printf '#!/bin/sh\necho "sudo $*" >> "$U/log"\n' > "$U/sudo"
 printf '#!/bin/sh\necho "${FAKE_UID:-0}"\n' > "$U/id"
@@ -7596,7 +7610,7 @@ printf '#!/bin/sh\necho "${FAKE_UID:-0}"\n' > "$U/id"
 chmod +x "$U"/*
 fresh323() { rm -f "$U/ops" "$U/state"; echo 7.0.2-1 > "$U/version"; : > "$U/log"; }
 upd() { local v=(); while [[ "${1:-}" == *=* ]]; do v+=("$1"); shift; done; : > "$U/log"
-  env U="$U" BOX_RUN="$U" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" "${v[@]}" bash "$BOX" updates "$@" 2>&1; }
+  env U="$U" BOX_RUN="$U" BOX_PROC="$U/proc" BOX_INCUS_RUN="$U/incus-run" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" "${v[@]}" bash "$BOX" updates "$@" 2>&1; }
 op() {   # op <description> <status> <instance> [<word of the command>], as Incus 7.0.2 prints it
   printf -- '- id: ed147255\n  class: websocket\n  description: %s\n  status: %s\n  status_code: 103\n  resources:\n    instances:\n      - /1.0/instances/%s\n  metadata:\n    command:\n      - bash\n      - %s\n  may_cancel: true\n  err: ""\n' "$1" "$2" "$3" "${4:--l}"; }
 did() { grep -qx installed "$U/log"; }
@@ -7605,10 +7619,25 @@ kept() { ! did; }
 # The nightly count (#340).
 fresh323; mkdir -p "$U/sys/u/qgroups" "$U/pools/p"; echo p > "$U/sys/u/label"; echo 1 > "$U/sys/u/qgroups/inconsistent"
 # shellcheck disable=SC2016  # expands in the stub
-printf '#!/bin/sh\necho "btrfs $*" >> "$U/log"\n' > "$U/btrfs"; chmod +x "$U/btrfs"
+printf '#!/bin/sh\necho "btrfs $*" >> "$U/log"\n%s\n' "$HANGS" > "$U/btrfs"; chmod +x "$U/btrfs"
 upd BOX_BTRFS_SYS="$U/sys" BOX_POOLS="$U/pools" now >/dev/null
 check "updates: a pool where btrfs lost count is counted anew, once what is deleted is gone (#340)" 0 "" \
   test "$(grep '^btrfs' "$U/log" | paste -sd' ')" = "btrfs subvolume sync $U/pools/p btrfs quota rescan -w $U/pools/p"
+# A stop comes in the middle of each of these: it ends at once, and with it what it ran (#355).
+stop_during() {   # stop_during <what hangs>
+  : > "$U/log"; rm -f "$U/hung"; mkfifo "$U/hung"
+  env U="$U" HANG="$1" NEW=7.0.3-1 BOX_RUN="$U" BOX_UPDATE_STATE="$U/state" BOX_BTRFS_SYS="$U/sys" BOX_POOLS="$U/pools" PATH="$U:$PATH" timeout 40 bash "$ROOT/host/box-incus-update.sh" install >/dev/null 2>&1 & local main=$! child s=$SECONDS
+  read -r child < "$U/hung" || true; kill -TERM "$(pgrep -P "$main")"; wait "$main"; echo "rc $?"
+  [ $((SECONDS - s)) -lt 15 ] || echo late
+  for _ in 1 2 3 4 5; do kill -0 "$child" 2>/dev/null || break; /bin/sleep 0.2; done
+  ! kill -0 "$child" 2>/dev/null || echo "still runs"; sed -n 's/^last [0-9]* //p' "$U/state"; }
+for k in "subvolume sync" "quota rescan" " update" "--download-only"; do
+  check "updates: a stop ends at once what is no install yet: $k (#355)" 0 "" test "$(stop_during "$k")" = "rc 143
+stopped before an install"
+done
+fresh323
+# shellcheck disable=SC2016
+check "updates: the count has a time limit (#355)" 0 "" grep -q 'timeout 1800 btrfs quota rescan' "$ROOT/host/box-incus-update.sh"
 echo 0 > "$U/sys/u/qgroups/inconsistent"; upd BOX_BTRFS_SYS="$U/sys" BOX_POOLS="$U/pools" now >/dev/null
 check "updates: ...and no other (#340)" 1 "" grep '^btrfs' "$U/log"
 fresh323; check "updates: 'now' does the work in a unit of its own, so that a lost ssh session ends nothing (#332)" 0 "is installed" upd NEW=7.0.3-1 now
@@ -7654,6 +7683,36 @@ fresh323; { op "Backing up instance" Success web; op "Executing command" Success
 check "updates: what has ended, and a token that waits to be used, are none (#323, #350)" 0 "is installed" upd NEW=7.0.3-1 now
 fresh323; op "Executing command" Running web > "$U/ops"
 check "updates: a short call of box's own does not cost a night (#323)" 0 "is installed" upd NEW=7.0.3-1 SHORT=1 now
+# File copies, which Incus has no operation for (#355). As ps and ss print them of Incus 7.0.2.
+copying() {   # copying <pid of the box> | vm <local port> <pid of the owner> [<state>]
+  if [ "$1" = vm ]; then printf 'v_str %s 0 0 *:%s 2458646663:8443 users:(("incusd",pid=%s,fd=7))\n' "${4:-ESTAB}" "$2" "$3" >> "$U/ss.out"
+  else echo "  13481 /usr/libexec/incus/incusd forkfile -- 3 4 5 $1" >> "$U/ps.out"; fi; }
+mkdir -p "$U/proc/11451" "$U/proc/11452" "$U/incus-run/user-1001_vm1"
+echo '0::/lxc.payload.c/init.scope' > "$U/proc/11451/cgroup"; echo '0::/lxc.payload.user-1001_ci/init.scope' > "$U/proc/11452/cgroup"
+echo 'guest-cid = "2458646663"' > "$U/incus-run/user-1001_vm1/qemu.conf"
+idle() { rm -f "$U/ps.out" "$U/ss.out"; printf '%s\n' '   6300 /usr/libexec/incus/incusd forkproxy -- 1 2' > "$U/ps.out"
+  echo 'v_str LISTEN 0 0 2:2930274305 *:* users:(("incusd",pid=6161,fd=24))' > "$U/ss.out"; }
+while IFS='|' read -r who what; do
+  # shellcheck disable=SC2086  # words
+  { fresh323; idle; copying $who; }
+  check "updates: a copy of files makes a build wait: $what (#355)" 3 "  $what: a file copy" upd NEW=7.0.3-1 now
+  check "updates: ...really: $what (#355)" 0 "" kept
+done <<'E'
+11451|c
+11452|ci (project user-1001)
+-1|a stopped box, or a volume
+vm 2930274325 6161|vm1 (project user-1001)
+E
+for who in "vm 2930274305 6161" "vm 2930274325 77" "vm 2930274325 6161 CLOSING"; do
+  # shellcheck disable=SC2086  # words
+  { fresh323; idle; copying $who; }
+  check "updates: ...not what a VM opened itself, another program's, or a closed one: $who (#355)" 0 "is installed" upd NEW=7.0.3-1 now
+done
+fresh323; idle; copying vm 2930274325 6161
+check "updates: ...nor what short sessions in a VM leave, a new one at each look (#355)" 0 "is installed" upd NEW=7.0.3-1 MOVES=1 now
+fresh323; idle; copying vm 2930274325 6161; op "Executing command" Running 'vm1?project=user-1001' > "$U/ops"
+check "updates: ...and an open session in a VM is named as one alone (#355)" 1 "" grep "file copy" <(upd NEW=7.0.3-1 now)
+rm -f "$U/ps.out" "$U/ss.out"
 fresh323; check "updates: an Incus that does not answer is not 'no sessions' (#323)" 1 "does not say what runs" upd NEW=7.0.3-1 MUTE=1 now
 check "updates: ...nothing is installed (#323)" 0 "" kept
 check "updates: ...and that is a failure (#323)" 0 "problem: the last Incus update failed" upd
@@ -11470,7 +11529,7 @@ SHIM
 cat > "$UE/bin/incus" <<'SHIM'
 #!/usr/bin/env bash
 # Lists are JSON, as 'incus query' prints it. In the files here a ; is a comma of a name.
-h="$UE/h"; [ -z "${UE_DEAD:-}" ] && [ ! -e "$h/no-incus" ] && [ -e "${INCUS_SOCKET:-$h/var/lib/incus/unix.socket}" ] || exit 1
+h="$UE/h"; [ -z "${UE_DEAD:-}" ] && [ ! -e "$h/no-incus" ] && [ -e "${INCUS_SOCKET:-$h/var/lib/incus/unix.socket}" ] || { echo "Error: The incus daemon doesn't appear to be started" >&2; exit 1; }
 [ "$1" = query ] || set -- "${@//,/;}"
 list() {   # list <file> <key of field 1> <key of field 2>...: stdin or a file of rows
   local f="$1"; shift
@@ -11550,7 +11609,7 @@ case "$me" in
       " purge -y "*|" remove -y "*) echo "$1 ${*:3}" >> "$UE/log"; [ -z "${UE_NOPURGE:-}" ] || exit 100; verb="$1"; shift 2
         for p in "$@" ${UE_NEEDS:-}; do echo "$p 1 < - **REMOVE**"; done | sh -c "$hook" || exit 100
         for p; do if [ "$verb" = remove ]; then sed -i "s/^$p .*/$p 1 config-files/" "$h/packages"; else sed -i "/^$p /d" "$h/packages"; fi; [ "$p" != incus-base ] || { : > "$h/no-incus"; rm -rf "$h/var/lib/incus"; }; [ "$p" != box ] || rm -f "$h/bin/box"; done
-        [ ! -e "$h/no-incus" ] || rm -rf "$UE/h/bin/incus" ;;
+        [ ! -e "$h/no-incus" ] || grep -q '^incus-client ' "$h/packages" || rm -rf "$UE/h/bin/incus" ;;
       *) echo "apt-get $*" >> "$UE/stray"; exit 1 ;;
     esac ;;
   apt-mark)
@@ -11560,6 +11619,7 @@ case "$me" in
     else echo "apt-mark $*" >> "$UE/log"; fi ;;
   apt-cache) for p in incus incus-base; do printf '%s\nReverse Depends:\n' "$p"; awk -v p="$p" '$2 == p { print "  " $1 }' "$h/needs"; done ;;
   dpkg-query) rc=0; f="$3"; shift 3
+      case "$f" in *Conffiles*) for p; do echo "$p"; sed -n "s/^$p / /p" "$h/conffiles" 2>/dev/null; done; exit ;; esac
       case "$f" in *Provides*) while read -r p _; do printf 'installed\t%s\t\t%s\n' "$p" "$(awk -v p="$p" '$1 == p { printf "%s,", $2 }' "$h/needs")"; done < "$h/packages"; exit ;; esac
       for p; do s="$(sed -n "s/^$p //p" "$h/packages")"; [ -n "$s" ] || { rc=1; continue; }
       case "$f $s" in *Status*config-files) echo "$p config-files" ;; *Status*) echo "$p installed" ;; *) echo "$p ${s%% *}" ;; esac; done; exit "$rc" ;;
@@ -11786,12 +11846,55 @@ check "uninstall --everything: ...the rest goes (#321)" 0 "" ue_log '^purge box 
 ue_host; echo 'theirs libnew recommends' >> "$UE/h/needs"; ue -- --yes >/dev/null
 check "uninstall --everything: ...one that is only recommended by what was here before goes (#332)" 0 "" ue_log '^purge .* libnew '
 ue_host; printf '%s\n' 'podman 9' 'common 1' >> "$UE/h/packages"; echo podman >> "$UE/h/manual"; printf '%s\n' 'podman common' 'common libnew recommends' >> "$UE/h/needs"
-check "uninstall --everything: ...but not when a package that came since uses it, by name (#332)" 0 "package libnew: podman, which came after box, uses it" ue -- --yes
+check "uninstall --everything: ...but not when a package that came since uses it, by name (#332)" 0 "package libnew: podman stays, and uses it" ue -- --yes
 check "uninstall --everything: ...really (#332)" 0 "" ue_log '^purge box incus incus-base incus-client lxcfs$'
 ue_host; echo libnew >> "$UE/h/manual"
 check "uninstall --everything: ...one that was asked for by name since stays (#321)" 0 "package libnew: something else needs it, or somebody asked apt" ue -- --yes
-ue_host; echo incus >> "$UE/h/manual"; ue -- --yes >/dev/null
+ue_host; printf '%s\n' incus incus-client >> "$UE/h/manual"; ue -- --yes >/dev/null
 check "uninstall --everything: ...but not Incus, which a refused 'apt remove incus' marks so (#332)" 0 "" ue_log '^purge box incus incus-base'
+check "uninstall --everything: ...nor a part of it (#355)" 0 "" ue_log '^purge .* incus-client '
+# What box brought and somebody has made their own since (#355).
+nft_host() {   # box's nftables, as Debian leaves it: its unit off, its file as it came
+  local i="$UE/h/var/lib/dpkg/info" u="$UE/h/etc/systemd/system/multi-user.target.wants"
+  ue_host; mkdir -p "$i" "$u"; echo 'flush ruleset' > "$UE/h/etc/nftables.conf"
+  printf '%s\n' 'nftables 3' 'libnft 2' >> "$UE/h/packages"; printf '%s\n' 'box nftables' 'nftables libnft' >> "$UE/h/needs"
+  printf '%s\n' 'package nftables' 'package libnft' >> "$UE/h/etc/box/host-record"
+  echo "nftables $UE/h/etc/nftables.conf $(md5sum < "$UE/h/etc/nftables.conf" | cut -d' ' -f1)" > "$UE/h/conffiles"
+  echo "nftables /etc/gone.conf 00000000000000000000000000000000" >> "$UE/h/conffiles"
+  echo /usr/lib/systemd/system/nftables.service > "$i/nftables.list"; echo /usr/lib/systemd/system/lxcfs.service > "$i/lxcfs.list"
+  echo /usr/lib/systemd/system/libnft@.service > "$i/libnft:amd64.list"; echo "deb-systemd-helper debian-installed 'libnft@.service'" > "$i/libnft:amd64.postinst"
+  printf '%s\n' "if deb-systemd-helper debian-installed 'nftables.service'; then" "if deb-systemd-helper --quiet was-enabled 'nftables.service'; then" > "$i/nftables.postinst"
+  echo "if deb-systemd-helper --quiet was-enabled 'lxcfs.service'; then" > "$i/lxcfs.postinst"
+  ln -s /usr/lib/systemd/system/lxcfs.service "$u/"
+  printf 'table inet box {\n}\ntable inet incus {\n}\n# Warning: table ip nat is managed by iptables-nft, do not touch!\ntable ip nat {\n}\n' > "$UE/h/nft"
+}
+own_unit() { ln -s /usr/lib/systemd/system/nftables.service "$UE/h/etc/systemd/system/multi-user.target.wants/"; }
+own_instance() { ln -s /usr/lib/systemd/system/libnft@.service "$UE/h/etc/systemd/system/multi-user.target.wants/libnft@lan.service"; }
+own_file() { echo 'table inet filter {}' >> "$UE/h/etc/nftables.conf"; }
+own_rules() { printf 'table inet filter {\n}\n' >> "$UE/h/nft"; }
+nft_host; ue -- --yes > /dev/null
+check "uninstall --everything: a package as Debian leaves it goes: units, files, rules of iptables (#355)" 0 "" ue_log '^purge box incus incus-base incus-client libnew libnft lxcfs nftables$'
+while read -r k why; do
+  nft_host; "own_$k"; ue -- --yes > "$UE/out"
+  check "uninstall --everything: ...one that somebody made their own stays, and it says why: $k (#355)" 0 "package nftables: $why" cat "$UE/out"
+  check "uninstall --everything: ...with what it needs: $k (#355)" 0 "package libnft: nftables stays, and uses it" cat "$UE/out"
+  # shellcheck disable=SC2016  # sed's own
+  check "uninstall --everything: ...also in its last words: $k (#355)" 0 "package nftables: $why" sed -n '/^== accounts/,$p' "$UE/out"
+  check "uninstall --everything: ...the rest goes: $k (#355)" 0 "" ue_log '^purge box incus incus-base incus-client libnew lxcfs$'
+  check "uninstall --everything: ...and no autoremove takes it later: $k (#355)" 0 "" ue_after '^apt-mark manual nftables' '^purge '
+done <<'E'
+unit somebody turned nftables.service on
+file somebody changed
+rules this host has nftables rules that are not box's
+E
+nft_host; own_instance
+check "uninstall --everything: ...likewise an instance of a unit (#355)" 0 "package libnft: somebody turned libnft@lan.service on" ue -- --yes
+nft_host; own_unit; echo 'enabled nftables.service' >> "$UE/h/etc/box/host-record"; ue -- --yes > /dev/null
+check "uninstall --everything: ...but not for a unit that box turned on (#355)" 0 "" ue_log '^purge .* nftables$'
+nft_host; own_unit; ue -- --yes --keep-incus > /dev/null
+check "uninstall --keep-incus: ...asked for by name there too (#355)" 0 "" ue_after '^apt-mark manual .*nftables' '^remove box$'
+nft_host; own_unit; ue UE_DEAD=1 -- --yes > /dev/null
+check "uninstall --everything: ...and where Incus does not answer (#355)" 0 "" ue_after '^apt-mark manual .*nftables' '^purge '
 ue_host; echo 'nft 2' >> "$UE/h/packages"; printf '%s\n' 'box nft' 'theirs nft recommends' >> "$UE/h/needs"; ue -- --yes >/dev/null
 check "uninstall --everything: what was there before box stays, though apt would take it (#332)" 0 "nft 2" cat "$UE/h/packages"
 ue_host; echo 'theirs incus' >> "$UE/h/needs"
@@ -11904,6 +12007,17 @@ rm -r "$UE/h/var/lib/incus"
 check "uninstall --everything: goes on where Incus's client is gone already (#321)" 0 "box is gone from this host" ue -- --yes
 fresh -- --yes >/dev/null; check "uninstall --everything: a dpkg that is whole is left alone (#332)" 0 "" ue_not '^dpkg'
 fresh UE_CHECK=100 -- --yes >/dev/null; check "uninstall --everything: ...one that was cut short is mended first, once apt has waited for the lock (#332)" 0 "" ue_after '^dpkg .*--configure -a$' '^purge '
+# Two that agree at the same time: the second waits, and does not empty the copy of the first (#355).
+two_starts() { ue_host; exec 8>"$UE/box-uninstall.lock"; flock 8; ( ue -- --yes; echo "rc $?" ) 8>&- > "$UE/out" &
+  timeout 60 sh -c "until grep -q ^Goes: '$UE/out'; do sleep 0.1; done"; sleep 1
+  grep -q '^unit' "$UE/log" && echo "did not wait"; mkdir -p "$UE/h/var/lib/box-uninstall"; echo first > "$UE/h/var/lib/box-uninstall/packages"; rm "$UE/h/etc/box/host-record"; exec 8>&-; wait
+  cat "$UE/out"; echo "the copy: $(cat "$UE/h/var/lib/box-uninstall/packages")"; ! grep -q '^unit' "$UE/log" || echo "began"; }
+check "uninstall --everything: two at the same moment go one after the other (#355)" 0 "another one has ended meanwhile" two_starts
+check "uninstall --everything: ...and the copy of the first is whole (#355)" 0 "the copy: first" two_starts
+check "uninstall --everything: ...as the second begins nothing (#355)" 1 "" grep -E "did not wait|began" <(two_starts)
+client_was; sed -i '/^default,db,,$/d' "$UE/h/instances"; sed -i '/^own,$/d' "$UE/h/pools"; ue -- --yes > "$UE/out"
+check "uninstall --everything: a client that stays is not asked about an Incus that is gone (#355)" 1 "" grep "Error: The incus daemon" "$UE/out"
+check "uninstall --everything: ...really, as its command is there (#355)" 0 "" test -e "$UE/h/bin/incus"
 ue_host; mkdir "$UE/run"; echo "so far" > "$UE/run/log"; echo 7 > "$UE/run/exit"
 check "uninstall --everything: while one runs, a second follows it and ends as it does (#321)" 7 "so far" ue UE_RUNNING=1 -- --yes
 check "uninstall --everything: ...and starts nothing (#321)" 0 "" test ! -s "$UE/log"

@@ -150,7 +150,7 @@ read_incus() {
     [ -z "$unknown" ] || entry others incus incus "" "$(usage "$var/lib/incus")" "its command is gone, so nobody can say what is in it"
     return 0
   fi
-  if ! projects="$(ask "projects?recursion=1" name)" || ! grep -qx default <<<"$projects"; then
+  if ! projects="$([ -n "$unknown$stays" ] || exec 2>/dev/null; ask "projects?recursion=1" name)" || ! grep -qx default <<<"$projects"; then
     [ -z "$stays" ] || no_answer
     broken=1
     [ -z "$unknown" ] || entry others incus incus "" "$(usage "$var/lib/incus")" "it does not answer, so nobody can say what is in it (see: incus project list)"
@@ -301,6 +301,7 @@ simulate() { apt-get -s "$@" || fail "apt cannot say what a removal would do, an
 would_remove() { simulate "$@" | awk '$1 == "Remv" || $1 == "Purg" { sub(/:.*/, "", $2); print $2 }' | sort -u; }
 less() { grep -vxF -f <(printf '%s' "$1") || true; }   # stdin without the lines of $1
 packages=()   # the ones to purge
+own=""        # of the others, those that own_packages names
 not_held() {
   local held
   held="$(apt-mark showhold | grep -xF -f <(lines "$@") | paste -sd' ')" || true
@@ -320,25 +321,59 @@ wanted() {
         for (j = 1; j <= k; j++) { m = split(by[a[j]], b, " ")
           for (l = 1; l <= m; l++) if (!(b[l] in who) && !(b[l] in had)) { who[b[l]] = who[q[i]]; q[++n] = b[l]; print b[l], who[b[l]] } } } }' "$box_record" -
 }
+# What box brought and somebody has made their own since, "<package> <why>": a unit of it is
+# turned on that its scripts leave off, or a file of it under /etc is changed. Its purge
+# would take both, and of nftables that is this host's own firewall (#355).
+own_packages() {
+  local p u f link names ours files=() info="$var/lib/dpkg/info"
+  # shellcheck disable=SC2046  # package names
+  ours="$(present $(recorded package) | grep -vxE 'box|incus(-.*)?')" || return 0
+  for p in $ours; do for f in "$info/$p.list" "$info/$p":*.list; do [ ! -e "$f" ] || files+=("$f"); done; done
+  # A line a link: the unit's package, the unit, and the name of the link: of foo@.service that is foo@bar.service.
+  names="$(awk -F '\t' 'NF == 2 { link[$2] = $1; next }
+    /\/systemd\/system\/[^\/]+$/ { u = $0; sub(/.*\//, "", u); if (u in link) { p = FILENAME; sub(/.*\//, "", p); sub(/(:[^:]*)?\.list$/, "", p); print p, u, link[u] } }' \
+    <(find "$box_etc/systemd/system" -type l -printf '%f\t%l\n' 2>/dev/null | sed 's#\t.*/#\t#') ${files[@]+"${files[@]}"})"
+  while read -r p u link; do
+    if [ -z "$p" ] || recorded enabled | grep -qxF "$link"; then continue; fi
+    # Debian's scripts turn a unit on with the first of these alone. Where one is to stay
+    # off, the second stands before it.
+    f="$(cat "$info/$p.postinst" "$info/$p":*.postinst 2>/dev/null)" || true
+    if grep -qF "was-enabled '$u'" <<<"$f" && ! grep -qF "debian-installed '$u'" <<<"$f"; then continue; fi
+    echo "$p somebody turned $link on"
+  done <<<"$names"
+  # Rules that something else loads with its tool. The ones of iptables need it not.
+  if grep -qx nftables <<<"$ours" && nft -s list ruleset 2>/dev/null | awk '
+    /managed by iptables-nft/ { theirs = 1 } $1 == "table" { if (!theirs && $3 !~ /^(incus|box)$/) own = 1; theirs = 0 } END { exit !own }'; then
+    echo "nftables this host has nftables rules that are not box's"
+  fi
+  # shellcheck disable=SC2016,SC2086  # dpkg-query fills it in; package names
+  names="$(dpkg-query -W -f '${Package}\n${Conffiles}\n' $ours | awk '/^[^ ]/ { p = $1 } /^ / && NF == 2 { print $2 "  " $1 "\t" p }')"
+  { cut -f1 <<<"$names" | md5sum -c --quiet 2>/dev/null || true; } | sed -n 's/: FAILED$//p' |
+    awk -F '\t' 'NR == FNR { changed[$0]; next } substr($1, 35) in changed { print $2, "somebody changed " substr($1, 35) }' - <(echo "$names")
+}
 # box, and of what it brought, that which nothing needs any more. What a person has asked
 # apt for since stays, by apt's own marks, and so does what that recommends. By default apt
 # would keep all that anything recommends, and that is nearly all of it (#332).
 read_packages() {
   local go more p left bytes held="" why opt=(-o APT::AutoRemove::RecommendsImportant=false -o APT::AutoRemove::SuggestsImportant=false)
   # Decided once: a run that goes on after its first removal cannot ask any more.
+  own=""; [ -e "$here/packages" ] || own="$(own_packages | awk '!seen[$1]++')"
   # shellcheck disable=SC2046  # package names
   if [ -e "$here/packages" ]; then mapfile -t packages < <(installed $(<"$here/packages"))
   elif [ "$keep_incus" -eq 1 ]; then packages=(box); not_held box
   else
-    # A refused 'apt remove incus' leaves it marked as asked for. It came with box, so in
-    # a copy of the marks it is a dependency again. A package that needs it still keeps it.
+    # A refused 'apt remove incus' leaves it and its parts marked as asked for. They came with
+    # box, so in a copy of the marks they are dependencies again. A package that needs one
+    # still keeps it.
     marks="$(mktemp)"; cp "$var/lib/apt/extended_states" "$marks"
     opt+=(-o "Dir::State::extended_states=$marks")
-    if [ -z "$stays" ]; then apt-mark "${opt[@]}" auto incus incus-base >/dev/null
+    if [ -z "$stays" ]; then apt-mark "${opt[@]}" auto $(present incus incus-base $(recorded package | grep '^incus-')) >/dev/null
     else
       # shellcheck disable=SC2046,SC2086
       apt-mark "${opt[@]}" manual incus-base $(present incus incus-client incus-extra | less "$(recorded package)") $(present $uses) >/dev/null
     fi
+    # shellcheck disable=SC2046
+    [ -z "$own" ] || apt-mark "${opt[@]}" manual $(cut -d' ' -f1 <<<"$own") >/dev/null
     # shellcheck disable=SC2046
     held="$(wanted $(apt-mark "${opt[@]}" showmanual | less "$(recorded had-package)" | less box) | awk 'NR == FNR { ours[$1]; next } $1 in ours' <(recorded package) -)"
     # shellcheck disable=SC2046
@@ -357,7 +392,8 @@ read_packages() {
     not_held "${packages[@]}"
     # shellcheck disable=SC2046
     for p in $(installed $(recorded package) | less "$go"); do
-      why="$(sed -n "s/^$p \(.*\)/\1, which came after box, uses it/p" <<<"$held")"
+      why="$(sed -n "s/^$p //p" <<<"$own")"
+      [ -n "$why" ] || why="$(sed -n "s/^$p \(.*\)/\1 stays, and uses it/p" <<<"$held")"
       entry keep package "$p" "" "" "${why:-something else needs it, or somebody asked apt for it since}"
     done
   fi
@@ -647,6 +683,15 @@ kill_incus() {
 # install that has begun is done, and the stop waits for that (#323).
 stop_updates() { stop_units box-incus-update.timer box-incus-update.service box-updates-now.service; }
 
+# The packages that go are written down. What stays of the others is asked for by name from
+# now on, or the next 'apt autoremove' takes it.
+decided() {
+  # shellcheck disable=SC2046,SC2086
+  { [ -z "$stays" ] || present incus-base $([ "$keep_incus" -eq 0 ] || echo incus) $uses | awk 'NR == FNR { ours[$1]; next } $1 in ours' <(recorded package) -
+    cut -d' ' -f1 <<<"$own"; } | xargs -r apt-mark manual >/dev/null
+  lines ${packages[@]+"${packages[@]}"} > "$copy/packages"
+}
+
 purge_packages() {
   local disabled="" verb=purge new
   # Its purge deletes all that is in Incus.
@@ -732,7 +777,7 @@ stuck() {   # Incus keeps something: because of what others made, or for the rea
 }
 
 everything() {
-  local e kind name left=() f
+  local e kind name left=() stay=() f
   # Not beside an install or a host setup. Those that come now see this unit, and end.
   for f in install setup; do
     exec {e}>"${BOX_RUN:-/run}/box-$f.lock"
@@ -747,7 +792,7 @@ everything() {
 
   if [ -n "$broken" ]; then
     step "Incus does not answer: ending it"
-    read_packages; lines "${packages[@]}" > "$copy/packages"
+    read_packages; decided
     kill_incus
     rm -f "$var/lib/box/stack"
     purge_packages; finished
@@ -766,9 +811,9 @@ everything() {
   step "packages"; begun=""
   shut_door; read_all
   if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
-  lines ${packages[@]+"${packages[@]}"} > "$copy/packages"
-  # shellcheck disable=SC2046,SC2086
-  [ -z "$stays" ] || present incus-base $([ "$keep_incus" -eq 0 ] || echo incus) $uses | awk 'NR == FNR { ours[$1]; next } $1 in ours' <(recorded package) - | xargs -r apt-mark manual >/dev/null
+  decided
+  # After the purge nobody can say any more which packages stay, and why.
+  for e in ${keep[@]+"${keep[@]}"}; do [[ "$e" != "package$S"* ]] || stay+=("$e"); done
   rm -f "$var/lib/box/stack"
   grep -qx accounts-done "$box_record" || { cut_short_accounts | sed 's/^/made-/'; echo accounts-done; } | record
   begun="packages"; purge_packages; finished
@@ -776,7 +821,7 @@ everything() {
   step "accounts and kernel settings"; take_back
 
   # The host itself is asked, and not the steps.
-  read_all
+  read_all; keep+=(${stay[@]+"${stay[@]}"})
   for e in ${items[@]+"${items[@]}"}; do
     IFS="$S" read -r kind name _ <<<"$e"
     case "$kind $name" in "file $box_record"|box\ *) continue ;; esac
@@ -828,8 +873,11 @@ if [ "$yes" -eq 0 ]; then
   case "$a" in y|Y|yes|YES|Yes) ;; *) echo "aborted"; exit 1 ;; esac
 fi
 
-# The copy: box's own tree is among what goes. The name of the unit is the lock.
-if systemctl is-active --quiet "$unit" 2>/dev/null; then follow; fi   # started while this one asked
+# The copy: box's own tree is among what goes. One at a time up to the unit, whose name is
+# the lock from then on: a second one that agreed meanwhile would empty the first one's copy.
+exec 9>"${BOX_RUN:-/run}/box-uninstall.lock"; flock 9
+if systemctl is-active --quiet "$unit" 2>/dev/null; then exec 9>&-; follow; fi   # started while this one asked
+[ -e "$box_record" ] || fail "another one has ended meanwhile, and this host's record is gone with it. If that one failed: sudo bash $copy/uninstall.sh --work"
 rm -rf "$run" "$copy"; mkdir -m 0700 "$run" "$copy"
 cp "$here"/*.sh "$copy/"; cp "$box_record" "$copy/host-record"
 sync -f "$copy"
@@ -843,6 +891,7 @@ systemd-run --quiet --unit="$unit" --description="box uninstall --everything" --
   bash -c 'rc=0; bash "$@" || rc=$?; echo "$rc" > "$0/exit"; exit "$rc"' \
   "$run" "$copy/uninstall.sh" "${args[@]}" \
   || fail "systemd did not start the work. Nothing was removed."
+exec 9>&-
 echo "This goes on when the connection is lost. Log: $run/log"
 echo "After a power cut, when 'box' is gone already: sudo bash $copy/uninstall.sh ${args[*]}"
 follow

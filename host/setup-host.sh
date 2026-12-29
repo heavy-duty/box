@@ -714,8 +714,14 @@ fi
 # at that moment. On a Tailscale/VPN host that is MagicDNS: box DNS flaps with
 # the tailnet (this is what killed cold mints), and tailnet peer names and
 # split-DNS zones RESOLVE from inside a box. no-resolv detaches dnsmasq from the
-# host's resolver entirely; server= pins a stable public upstream (override:
-# BOX_DNS="ip ip…"). The bridge has no key of its own for that.
+# host's resolver entirely; server= pins a stable public upstream. The bridge has no key
+# of its own for that. BOX_DNS="ip ip…" names others, and a later run without it keeps
+# what is there, as with the subnet and the pool (#355).
+dns="${BOX_DNS:-}"
+if [ -z "$dns" ] && incus network show boxnet >/dev/null 2>&1; then
+  dns="$(incus network get boxnet raw.dnsmasq | sed -n 's/^server=//p' | paste -sd' ')"
+  case "$dns" in ""|"1.1.1.1 8.8.8.8") ;; *) echo "boxnet: keeps its DNS servers: $dns (the defaults: BOX_DNS=\"1.1.1.1 8.8.8.8\" box setup-host)" ;; esac
+fi
 network_input="networks:
 - name: boxnet
   type: bridge
@@ -730,7 +736,7 @@ network_input="networks:
       no-hosts
       no-ident
 $(# shellcheck disable=SC2086  # a word a server
-  printf '      server=%s\n' ${BOX_DNS:-1.1.1.1 8.8.8.8})"
+  printf '      server=%s\n' ${dns:-1.1.1.1 8.8.8.8})"
 network_try boxnet incus admin init --preseed
 
 # --- Beside other firewalls ---------------------------------------------------

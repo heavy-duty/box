@@ -108,7 +108,7 @@ again() { rm -f "$WORK/log" "$WORK/urls"; env -u BOX_REF -u BOX_REPO -u BOX_HOME
   BOX_HOST_RECORD="$WORK/record/host-record" BOX_PROC_SYS="$WORK/sys" LATEST="https://github.com/heavy-duty/box/releases/tag/9.9.9" BOX_YES=1 "$@" bash "$ROOT/install.sh" </dev/null; }
 inst() { fresh; again "$@"; }
 from() { dpkg-deb --fsys-tarfile "$WORK/installed.deb" | tar -xO ./usr/share/box/INSTALLED_FROM; }
-nothing() { [ ! -e "$WORK/installed.deb" ] && [ ! -e "$WORK/record" ] && [ -z "$(ls -A "$WORK/etc/apt/sources.list.d")" ] && ! grep -qE '^(sudo|apt|dpkg|box)' "$WORK/log" 2>/dev/null; }
+nothing() { [ ! -e "$WORK/installed.deb" ] && [ ! -e "$WORK/record" ] && [ -z "$(ls -A "$WORK/etc/apt/sources.list.d")" ] && ! grep -v '^sudo -H sh .*/DEBIAN/preinst ' "$WORK/log" 2>/dev/null | grep -qE '^(sudo|apt|dpkg|box)'; }
 
 # --- from where ---
 check "install: takes the latest release" 0 "installed: box 9" inst
@@ -154,6 +154,7 @@ for p in incus incus-base incus-client; do
 done
 ln -s stub "$B/incus"; refused "an Incus that is not Debian's (#317)" "not Debian's package" A=1; rm "$B/incus"
 touch "$WORK/old"; refused "a host with a box from before the package" "$WORK/old" A=1
+check "install: ...which root looks for, as other people's homes are closed (#355)" 0 "" grep -q "^sudo -H sh .*/DEBIAN/preinst install" "$WORK/log"
 fresh; echo 'incus installed 6.0.4-2' >> "$WORK/dpkg"
 check "install: ...which it names before its old Incus (#332)" 1 "$WORK/old" again
 check "install: ...with nothing changed: both" 0 "" nothing

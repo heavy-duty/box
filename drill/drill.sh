@@ -1639,6 +1639,23 @@ fi
 seedenv="$BOX_SHARE/seed/box.env"
 # What the drill plants on the host comes back out on ANY exit — an aborted
 # run must not leave a seed that kills every 'box new', or an open gateway port.
+# A private network behind this host, for C3: a listener in a namespace of its own. A box
+# would reach it over the host, as it would the host's LAN.
+PRIVATE=172.31.255.254
+private_net_on() {
+  { sudo ip netns add boxdrill && sudo ip link add boxdrill0 type veth peer name eth0 netns boxdrill &&
+    sudo ip addr add 172.31.255.253/30 dev boxdrill0 && sudo ip link set boxdrill0 up &&
+    sudo ip -n boxdrill addr add "$PRIVATE/30" dev eth0 && sudo ip -n boxdrill link set eth0 up &&
+    sudo ip -n boxdrill route add default via 172.31.255.253; } || return 1
+  sudo ip netns exec boxdrill timeout 300 python3 -m http.server 80 --directory /usr/share/box >/dev/null 2>&1 &
+  curl -s -m 5 --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null "http://$PRIVATE"
+}
+private_net_off() {   # its listener too
+  # shellcheck disable=SC2046  # one word a process
+  sudo kill $(sudo ip netns pids boxdrill 2>/dev/null) 2>/dev/null || true
+  sudo ip link delete boxdrill0 2>/dev/null || true
+  sudo ip netns delete boxdrill 2>/dev/null || true
+}
 drill_restore() {
   no_interrupt
   [ ! -f /tmp/cbdrill-seed.env ] || { sudo cp /tmp/cbdrill-seed.env "$seedenv" && rm -f /tmp/cbdrill-seed.env; }
@@ -1649,6 +1666,7 @@ drill_restore() {
   local bg; bg="$(jobs -p) ${DROPIN_PID:-}"   # ^C does not end what runs beside the drill
   # shellcheck disable=SC2086  # one word a process
   [ -z "${bg// }" ] || kill $bg 2>/dev/null || true
+  private_net_off
 }
 trap drill_restore EXIT
 cp "$seedenv" /tmp/cbdrill-seed.env && printf 'BOX_NETWORK="lan"\n' | sudo tee -a "$seedenv" >/dev/null
@@ -2080,15 +2098,22 @@ case "$hv" in
     skipped C 1 "C2 box→host was inconclusive ($hv) — no verdict on the firewall" ;;
 esac
 
-# C3 — RFC1918 (#15 A2)
-case "$(box_probe archive http://192.168.1.1)" in
-  reachable|refused)
-    no "box REACHED a private-range address — the host firewall is not dropping RFC1918"
-    aud "A2 RFC1918: FAIL" ;;
-  *)
-    ok "box → RFC1918 is dropped by the host firewall"
-    aud "A2 RFC1918: dropped" ;;
-esac
+# C3 — RFC1918 (#15 A2). At an address that answers this host: silence from one where
+# nothing listens says nothing about the firewall (#355).
+if ! private_net_on; then
+  no "the listener on a private network did not answer this host — the RFC1918 drop was not measured"
+  aud "A2 RFC1918: UNMEASURED"
+else
+  case "$(box_probe archive "http://$PRIVATE")" in
+    reachable|refused)
+      no "box REACHED a private-range address — the host firewall is not dropping RFC1918"
+      aud "A2 RFC1918: FAIL" ;;
+    *)
+      ok "box → RFC1918 is dropped by the host firewall"
+      aud "A2 RFC1918: dropped" ;;
+  esac
+fi
+private_net_off
 
 # C4 — SIBLING isolation (#15 A3): the central claim of #12, and the one probe
 # three runs failed to fire. NO listener on the peer, deliberately — a closed

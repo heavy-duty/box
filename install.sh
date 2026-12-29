@@ -94,9 +94,11 @@ main() {
   get_package
   dpkg-deb -R "$work/box.deb" "$work/tree"
   # An install from before 0.12.0, and then its Incus, which is of another series too. As
-  # dpkg calls it: with the version of box's package that is here.
+  # dpkg calls it: with the version of box's package that is here, and as root, which alone
+  # can look into every home (#355).
   have="$(dpkg-query -W -f '${Version}' box 2>/dev/null)" || true
-  sh "$work/tree/DEBIAN/preinst" install ${have:+"$have"} || exit 1
+  "${sudo[@]}" sh "$work/tree/DEBIAN/preinst" install ${have:+"$have"} </dev/null ||
+    die "box cannot be installed here: the reason stands above. Nothing was changed."
   # Whatever state a package is in: an install that was cut short can be gone on with, and
   # one that was removed and not purged has left its data.
   have="$(dpkg-query -W -f '${Package} ${db:Status-Status} ${Version}\n' incus-base incus incus-client 2>/dev/null)" || true
