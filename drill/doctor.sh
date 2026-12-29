@@ -514,8 +514,9 @@ elif ! rules="$($SUDO nft list ruleset 2>/dev/null)"; then
 else
   is="$($SUDO sh -c "$own_tables" 2>/dev/null)" || is=""
   # What box would load, listed by nft in a network namespace of its own, where it
-  # touches nothing: the same words for the same rules.
-  want="$(bash "$FW_BIN" --print 2>"$fw_err" | $SUDO unshare -n sh -c "nft -f - && $own_tables" 2>>"$fw_err")" || want=""
+  # touches nothing: the same words for the same rules. Both sides of the pipe append
+  # to $fw_err, or one would empty it under the other.
+  want="$(bash "$FW_BIN" --print 2>>"$fw_err" | $SUDO unshare -n sh -c "nft -f - && $own_tables" 2>>"$fw_err")" || want=""
   if [ -z "$is" ]; then
     no "box's nft tables are MISSING — boxes reach this host and the private networks behind it, and those reach them"
     inf "fix:  sudo systemctl restart box-firewall"
