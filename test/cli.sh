@@ -4016,7 +4016,7 @@ esac
 exec "$WRDIR/incus" "$@"
 SHIM
 mkdir "$WRDIR/again"; mv "$WRDIR/restore" "$WRDIR/again/incus"; chmod +x "$WRDIR/again/incus"
-# shellcheck disable=SC2317  # check calls it
+# shellcheck disable=SC2317,SC2329  # check calls it
 again() { started PATH="$WRDIR/again:$WRDIR:$PATH" WRDIR="$WRDIR" "$@" -- restore work s1 --force; }
 check "restore: a running box notes when it was started (#349)" 0 "restored work" again
 check "restore: ...before Incus is asked (#349)" 0 "" awk '/^config set work user.box.restoring=2026\/12\/29 04:31 UTC/ { n = NR } /^snapshot restore/ { r = NR } END { exit !(n && r && n < r) }' "$WRDIR/log"
@@ -4910,7 +4910,7 @@ check "mint: that sole automatic snapshot is pristine (#213)" 0 "" \
 
 # --- cut off in the middle (#349) --------------------------------------------
 CUTLOG="$MWORK/cut.log"
-# shellcheck disable=SC2317  # check calls it
+# shellcheck disable=SC2317,SC2329  # check calls it
 order() {   # order <log> <ere>...: a line for each, in this order
   local log="$1" at=0 n; shift
   for p; do n="$(grep -nE -e "$p" "$log" | cut -d: -f1 | awk -v at="$at" '$1 > at { print; exit }')"; [ -n "$n" ] || { echo "missing: $p"; return 1; }; at="$n"; done
@@ -4939,7 +4939,7 @@ echo 'user.box.unfinished clone' > "$MWORK/taken.cfg"
 mkdir "$MWORK/taken"
 # shellcheck disable=SC2016  # expands in the stub
 printf '#!/bin/sh\ncase "$1" in copy|launch) echo "Error: Instance already exists" >&2; exit 1 ;; esac\nexec "%s/incus" "$@"\n' "$MSHIM" > "$MWORK/taken/incus"; chmod +x "$MWORK/taken/incus"
-# shellcheck disable=SC2317  # check calls it
+# shellcheck disable=SC2317,SC2329  # check calls it
 cut_taken() { FAKE_CFG="$MWORK/taken.cfg" SHIM_PREFIX="$MWORK/taken" mintbox "$CUTLOG" new --name w1 "$@"; }
 check "mint: a name that such a box has is said to be that (#349)" 1 "w1 is not finished: 'box new' is still making it, or was ended too early. If it was, remove it: box rm w1" cut_taken --container
 mint_from() { cut_taken --from work; }
