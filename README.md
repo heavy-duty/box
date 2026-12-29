@@ -727,7 +727,7 @@ count in full. **A box, clone, import, snapshot, disk or grant that could take a
 pool past what it has is refused**, and nothing is made. 5 % of a pool stays free
 (at least 1 GiB), and 10 % of the host (at least 20 GiB). Incus holds the same
 limit, so plain `incus` and two commands at once cannot get past it. If you make an
-instance with plain `incus`, give its root disk a size: Incus refuses one without.
+instance or a volume with plain `incus`, give it a size: Incus refuses one without.
 
 From 85 % used on, box warns after each command that makes or starts something, and
 in `box disk` and `box doctor`.

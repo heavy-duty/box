@@ -46,7 +46,7 @@ case "${1:-}" in
     sudo env BOX_YES=1 box grant tenant --disk 40GiB
     sudo -i -u tenant box new --name theirs --container
     # Not box's: named, and never deleted without a yes of its own.
-    sudo incus storage volume create default photos
+    sudo incus storage volume create default photos size=1GiB
     rc=0; out="$(sudo env BOX_YES=1 box uninstall --everything 2>&1)" || rc=$?
     test "$rc" -eq 3
     grep -F 'volume default/photos' <<<"$out"
