@@ -113,7 +113,7 @@ fi
 if [ -n "$has_incus" ]; then
   # Incus would lose track of snapshots, and then it cannot delete the box (#362).
   does="$(incus_does default read)" || fail "$no_answer. Nothing was removed."
-  [ -z "$does" ] || fail "Incus is ${does//$'\n'/, }. Run this again when that has ended (see: incus operation list). Nothing was removed."
+  [ -z "$does" ] || fail "Incus is ${does//$'\n'/, }. Run this again when that has ended (see: incus operation list). Nothing was removed.$(end="$(end_export "$does")"; echo "${end:+$'\n'       $end}")"
   # One delete at a time: a multi-name 'incus delete' aborts at the first missing
   # name.
   for i in $boxes; do

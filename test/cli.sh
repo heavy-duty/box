@@ -2174,7 +2174,8 @@ case "$*" in
     [ "$(grep -c " profile edit " "$GS/log")" -le "${GS_TIMES:-0}" ] || exit 0
     printf "Error: The following instances failed to update (profile change still saved):\n%b\n" "$GS_REASON" >&2; exit 1 ;;
   "storage show default") printf "driver: btrfs\nused_by:\n  - /1.0/images/a?project=user-1500\n  - /1.0/profiles/default?project=user-1500\n  - /1.0/instances/other?project=user-15001\n%b" "${GS_ON_DEFAULT:-}" ;;
-  "storage show "*) [ -e "$st/pool-$3" ] || exit 1; echo "driver: $(cat "$st/pool-$3")" ;;
+  "storage show "*) [ -e "$st/pool-$3" ] || exit 1; echo "driver: $(cat "$st/pool-$3")"; [ ! -e "$st/unmade" ] || cat "$st/unmade" ;;
+  "storage delete "*) rm -f "$st/pool-$3"* "$st/unmade"; log "$*" ;;
   "storage get "*) cat "$st/pool-$3.$4" 2>/dev/null; exit 0 ;;
   "storage create "*) [ -z "${GS_CREATE_FAIL:-}" ] || { echo "Error: no space"; exit 1; }
     echo btrfs >"$st/pool-$3"; echo "${5#size=}" >"$st/pool-$3.size"; echo "${7#user.box.grant=}" >"$st/pool-$3.user.box.grant"; log "$*" ;;
@@ -2207,6 +2208,18 @@ gs_cut() { rm -f "$GS/calls"; env --default-signal=INT setsid -w env PATH="$GS/i
 gs_reset
 check "grant: ^C half way says that it gave no access (#312, #350)" 130 "this gave svc no access" gs_cut INT 12
 gs_bare() { GS_BARE=1 GS_POOLS="default=1" gs_grant "$@" svc; cat "$GS/log"; }
+# A power cut while Incus made the pool (#364): it is not available, and has no source.
+gs_unmade() {   # gs_unmade <whose> [<source>]
+  gs_reset; echo btrfs >"$GS/state/pool-gig"; echo 200GiB >"$GS/state/pool-gig.size"; echo "$1" >"$GS/state/pool-gig.user.box.grant"
+  printf 'config:\n%sstatus: Unavailable\n' "${2:+  source: $2$'\n'}" >"$GS/state/unmade"
+  gs_grant --service --pool gig --pool-size 200GiB svc; }
+check "grant --pool: a pool of theirs that was never finished is made anew (#364)" 0 "granted:" gs_unmade user-1500
+gs_pools() { grep -oE 'storage (delete|create) gig' "$GS/log" | paste -sd' '; }
+check "grant --pool: ...really (#364)" 0 "storage delete gig storage create gig" gs_pools
+gs_unmade user-1500 /var/lib/incus/disks/gig.img >/dev/null 2>&1
+check "grant --pool: ...never one that was finished, whose file is away (#364)" 1 "" grep 'storage delete' "$GS/log"
+check "grant --pool: ...nor one of somebody else (#364)" 1 "is not svc's grant pool" gs_unmade user-1600
+check "grant --pool: ...really not (#364)" 1 "" grep 'storage delete' "$GS/log"
 gs_reset; rm "$GS/state/proj.limits.disk"
 check "grant: a host that is not set up is told that, before any sum (#362)" 0 "build it first: box setup-host" gs_bare --disk 5GiB
 gs_sums() { ! gs_bare --disk 5GiB 2>&1 | grep left; }
@@ -2587,6 +2600,8 @@ rs_stub id 'case "$*" in "-u") echo 0 ;; "-u svc") echo 1500 ;; "-nG svc") echo 
 rs_stub getent '[ "$2" = svc ]'
 rs_stub setfacl 'echo "closed" >>"$RS/log"'
 rs_stub pgrep '[ -e "$RS/state/alive" ]'
+rs_stub pkill 'echo "pkill $*" >>"$RS/log"'
+rs_stub ip 'echo "ip $*" >>"$RS/log"; rm "$RS/state/bridge"'
 rs_stub systemctl '[ "$*" != "is-active --quiet box-uninstall" ] || { [ -e "$RS/state/uninstalls" ]; exit; }
 echo "systemctl $*" >>"$RS/log"'
 rs_stub ps 'cat "$RS/state/units" 2>/dev/null; exit 0'
@@ -2615,6 +2630,7 @@ case "$*" in
   "storage volume delete "*) log "--project $p $*" ;;
   "query --wait -X DELETE /1.0/projects/user-1500?force=1") log "$*"; : >"$st/project-gone" ;;
   "network delete "*) exit 1 ;;
+  "network show incusbr-1500") [ -e "$st/bridge" ] || exit 1; printf "name: incusbr-1500\nmanaged: %s\n" "$(cat "$st/bridge")" ;;
   "config trust remove ab12") log "$*"; [ -e "$st/stuck" ] || rm "$st/cert" ;;
   "config trust list --format csv --columns nf") [ ! -e "$st/cert" ] || printf "other,ff00\nincus-user-1500,ab12\n" ;;
   "query -X PATCH "*) log "$*" ;;
@@ -2671,6 +2687,22 @@ check "revoke --purge: ...with the command for later (#363)" 1 "box revoke svc -
 check "revoke --purge: ...or to give it back (#363)" 1 "box grant --service svc" rs_revoke svc --purge
 rm "$RS/state/ops"; : >"$RS/log"
 check "revoke --purge: ...and that command gets to the end (#363)" 0 "everything the tier created is gone" rs_revoke svc --purge
+# An export whose reader waits never ends, and Incus does not cancel it (#364).
+rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"
+check "revoke --purge: ...what ends an export of theirs (#364)" 1 "sudo pkill -u svc" rs_revoke svc --purge
+check "revoke --purge: ...or of another one (#364)" 1 "pgrep -af 'incus.* export '" rs_revoke svc --purge
+no_pkill() { ! SUDO_USER=svc rs_revoke svc "$@" 2>&1 | grep pkill; }
+check "revoke --purge: ...never the processes of the one who asks (#364)" 0 "" no_pkill --purge
+rs_reset; : >"$RS/state/alive"
+check "revoke: what ends the processes of a user, with a login or not (#364)" 0 "sudo pkill -u svc" rs_revoke svc
+check "revoke: ...but not of the one who asks (#364)" 0 "" no_pkill
+# What a power cut in the grant leaves: Incus forgets the network, and its bridge stays (#364).
+rs_reset; echo false >"$RS/state/bridge"
+check "revoke --purge: a bridge that Incus does not know any more goes too (#364)" 0 "everything the tier created is gone" rs_revoke svc --purge
+check "revoke --purge: ...by its name (#364)" 0 "ip link delete incusbr-1500" rs_log
+rs_reset; echo true >"$RS/state/bridge"
+check "revoke --purge: ...one that Incus has is Incus's to delete (#364)" 1 "still present: incusbr-1500" rs_revoke svc --purge
+check "revoke --purge: ...really (#364)" 1 "" grep '^ip ' "$RS/log"
 rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"
 check "revoke: ...without --purge it ends the access all the same (#362)" 0 "revoked: svc no longer has" rs_revoke svc
 rs_reset; : >"$RS/state/uninstalls"
@@ -4586,6 +4618,8 @@ for c in "removed|rm work --force" "deleted|snapshot rm work s1 --force" "rename
   # shellcheck disable=SC2086
   check "box ${c#*|}: ...an export that has ended is no reason (#361)" 0 "work" atwork ${c#*|}
 done
+op_of "Backing up instance" running work
+check "rm: ...with what ends an export that nobody reads (#364)" 1 "To see it: incus operation list. An export that nobody reads never ends. To end one, end its process, which this shows: pgrep -af 'incus.* export '" atwork rm work --force
 op_of "Backing up instance" running work2
 check "rm: ...nor is one of another box (#361)" 0 "removed work" atwork rm work --force
 op_of "Executing command" running work
@@ -7561,7 +7595,9 @@ if [ "${1:-}" = --project ]; then proj="$2"; shift 2; fi
 case "$*" in
   "info local:")                  [ "${FAKE_INCUS_VERSION:-7.0.2}" != none ] && [ ! -e "${FAKE_HELD:-/nonexistent}" ] && [ ! -e "${FAKE_DEAF:-/nonexistent}" ] || exit 1
                                   printf 'environment:\n  server: incus\n  server_version: %s\n' "${FAKE_INCUS_VERSION:-7.0.2}" ;;
-  "storage show default")         [ -n "${FAKE_HAVE_STORAGE:-}" ] || exit 1 ;;
+  "storage show default")         [ -n "${FAKE_HAVE_STORAGE:-}" ] && [ ! -e "${FAKE_DELETED:-/nonexistent}" ] || exit 1
+                                  [ -z "${FAKE_POOL_AWAY:-}" ] || printf 'config:\n  size: "1"\n%bname: default\nstatus: Unavailable\n' "${FAKE_POOL_SOURCE:+  source: $FAKE_POOL_SOURCE\n}" ;;
+  "storage delete default")       [ -z "${FAKE_POOL_USED:-}" ] || { echo "Error: The storage pool is currently in use" >&2; exit 1; }; : > "$FAKE_DELETED" ;;
   # The live pool's placement (#180): FAKE_POOL_SOURCE unset answers the way a
   # pool whose source was never recorded does — an empty line, not a refusal.
   "storage get default source")   printf '%s\n' "${FAKE_POOL_SOURCE:-}" ;;
@@ -8757,6 +8793,27 @@ in_groups() { ! unmade SUDO_USER=ann FAKE_HAVE_STORAGE=1 BOX_STORAGE_SIZE=60GiB 
 check "setup-host: ...another size than the pool has changes no group either (#362)" 0 "" in_groups
 runsetup "${READY[@]}" FAKE_ROOT_LOG="$W180/unit.log" >/dev/null 2>&1
 check "setup-host: turns its firewall's unit on again (#362)" 0 "" grep -qx 'systemctl enable --quiet box-firewall.service' "$W180/unit.log"
+# A power cut in the first run, while Incus made the pool (#364): it is not available, and
+# has no source.
+mkdir -p "$W180/half/storage-pools/default"
+halfpool() { rm -f "$W180/deleted" "$W180/sized.log"; echo "${HALF_BY:-incus-init pool}" > "$W180/record"
+  sized BOX_HOST_RECORD="$W180/record" FAKE_HAVE_STORAGE=1 FAKE_POOL_AWAY=1 FAKE_DELETED="$W180/deleted" "$@"; }
+pool_calls() { grep -oE 'storage delete default|admin init' "$W180/sized.log" | paste -sd' '; }
+check "setup-host: a pool that was never finished is made anew (#364)" 0 "Host ready" halfpool
+check "setup-host: ...really (#364)" 0 "storage delete default admin init" pool_calls
+halfpool FAKE_POOL_SIZE=20GiB >/dev/null 2>&1
+check "setup-host: ...as large as the first run made it (#364)" 0 'size: "21474836480"' cat "$W180/sized.log"
+halfpool FAKE_POOL_SIZE=900GiB >/dev/null 2>&1
+check "setup-host: ...or as there is room by now (#364)" 0 'size: "375809638400"' cat "$W180/sized.log"
+check "setup-host: ...also of another size (#364)" 0 "Host ready" halfpool BOX_STORAGE_SIZE=60GiB
+check "setup-host: ...on a disk only when nothing is on that (#364)" 1 "there is something on /dev/sdb already (ext4)" halfpool BOX_STORAGE_SOURCE=/dev/sdb FAKE_ON_DISK=ext4 BOX_INCUS_DISKS="$W180/half/disks"
+check "setup-host: ...with the pool as it was (#364)" 1 "" test -e "$W180/deleted"
+check "setup-host: ...one that Incus does not delete has the way out (#364)" 1 "First run: box teardown-host" halfpool FAKE_POOL_USED=1
+HALF_BY=none check "setup-host: ...one that box did not make is left to the admin (#364)" 1 "Delete it, then run this again: sudo incus storage delete default" halfpool
+check "setup-host: ...really (#364)" 1 "" test -e "$W180/deleted"
+check "setup-host: a pool whose disk is away is not 'ready' (#364)" 1 "the pool 'default' is not available" halfpool FAKE_POOL_SOURCE=/data/pool
+check "setup-host: ...nor made anew (#364)" 1 "" test -e "$W180/deleted"
+check "setup-host: ...and the rest of the host is set up (#364)" 0 "" grep 'profile edit box-profile' "$W180/sized.log"
 # The value dies at the gate, before anything is touched: a relative path would
 # be resolved by the DAEMON, somewhere nobody named.
 check "setup-host: a relative BOX_STORAGE_SOURCE is refused by name" 1 "must be an absolute path" \
@@ -9273,7 +9330,11 @@ case "$*" in
   "profile show box-profile") [ -z "${FAKE_DOC_NO_PROFILE:-}" ] || exit 1 ;;
   "profile device get box-profile eth0 security.port_isolation") printf 'true\n' ;;
   "profile device get box-profile root pool")                    printf 'default\n' ;;
-  "storage show default") printf 'config: {}\ndriver: dir\nname: default\n' ;;
+  "storage show default") printf 'config: {}\ndriver: dir\nname: default\n%s\n' "${FAKE_DOC_UNMADE:+status: Unavailable}" ;;
+  "storage show gig") printf 'config:\n  size: "5"\nstatus: Unavailable\n' ;;
+  "storage get gig user.box.grant") echo "${FAKE_DOC_GIG:-}" ;;
+  "storage get gig size") echo 5GiB ;;
+  "project get user-1001 limits.disk") echo "${FAKE_DOC_LIMIT:-}" ;;
   "config show "*)        [[ " ${FAKE_DOC_LEFT:-} " == *" $3 "* ]] || exit 1 ;;   # instances with a name of the drill's
   "config get archive user.box") echo 1 ;;
   "delete "*)             echo "$*" >> "$FAKE_NET_STATE/deleted" ;;
@@ -9345,9 +9406,10 @@ case "$1" in is-enabled) echo enabled ;; is-active) echo active ;; show) echo su
 SHIM
 chmod +x "$DOCSHIM/dns" "$DOCSHIM/ufw" "$DOCSHIM/incus" "$DOCSHIM/pgrep" "$DOCSHIM/sudo" "$DOCSHIM/systemctl"
 
+export BOX_USER_LIST="$DOCSHIM/users.acl"; : > "$BOX_USER_LIST"
 rundoctor() { # rundoctor <state-dir> [--fix] — the real doctor, under shims
   local state="$1"; shift
-  env BOX_UPDATE_STATE="${BOX_UPDATE_STATE:-/nonexistent}" BOX_FIREWALL_BIN="$ROOT/host/box-firewall.sh" \
+  env BOX_UPDATE_STATE="${BOX_UPDATE_STATE:-/nonexistent}" BOX_FIREWALL_BIN="$ROOT/host/box-firewall.sh" BOX_PROC_SYS="${BOX_PROC_SYS:-/nonexistent}" \
       BOX_FIREWALL_D="${BOX_FIREWALL_D:-/nonexistent}" BOX_INCUS_HOLD="${BOX_INCUS_HOLD:-$DOCSHIM/incus}" BOX_FIREWALL_RUN="${BOX_FIREWALL_RUN:-$DOCSHIM/run}" FAKE_NET_STATE="$state" FAKE_BOXNET_SHOW="${DOC_SHOW:-}" \
       FAKE_IP4_ROUTES="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" \
       FAKE_IP4_BOXNET="${DOC_LIVE-5: boxnet    inet 10.88.0.1/24 scope global boxnet}" \
@@ -9485,6 +9547,10 @@ check "doctor: ...also a number that is no uid, which setfacl makes another one 
 check "doctor: ...and one that only setfacl knows to be wrong (#354)" 0 "Invalid argument in line 1" docacl "$SHUT" 1001 FAKE_BAD="Invalid argument in line 1"
 check "doctor: ...before it says to restart the socket (#354)" 0 "the list first, as above" docacl "$SHUT" "1001 bob"
 check "doctor: a socket that is down (#354)" 0 "DIRTY incus-user.socket is not running" docacl "$SHUT" 1001 FAKE_DOC_UNIT="is-active --quiet failed"
+docnolist() { docfw PATH="$DFW/acl:$PATH" BOX_USER_LIST="$DFW/acl/none" FAKE_ACL="$SHUT" FAKE_DOC_PROJECTS='default\nuser-1001\nuser-1002\n' "$@"; }
+check "doctor: a list that is missing (#364)" 1 "DIRTY $DFW/acl/none is missing" docnolist
+check "doctor: ...with what brings it back (#364)" 1 "fix:  sudo touch $DFW/acl/none && sudo systemctl restart incus-user.socket" docnolist
+check "doctor: ...and who may have had access (#364)" 1 "        bob" docnolist
 mkdir "$DFW/d" "$DFW/old" "$DFW/bad"; echo 'tcp 9997' > "$DFW/d/a.conf"; printf 'tcp 1\nfoo\n' > "$DFW/bad/crew.conf"
 check "doctor: lists the drop-in ports (#279)" 0 "listed, for boxes at the gateway only: tcp 9997" docfw BOX_FIREWALL_D="$DFW/d"
 check "doctor: ...and one that is only in its file is a problem (#312)" 1 ">     tcp dport 9997 accept" docfw BOX_FIREWALL_D="$DFW/d" FAKE_DOC_LIVE_D="$DFW/old"
@@ -9494,6 +9560,13 @@ check "doctor: ...once, and the rules are not called wrong for it (#330)" 1 "1 p
 # What keeps Incus down (#327), and a drop-in that makes systemd leave the firewall out
 # of a boot (#330).
 check "doctor: an Incus that would start without the rules is a problem (#327)" 1 "/nonexistent is missing, so Incus would start boxes also without box's rules" docfw BOX_INCUS_HOLD=/nonexistent
+check "doctor: ...which only box's package brings back (#364)" 1 "fix:  install box again" docfw BOX_INCUS_HOLD=/nonexistent
+mkdir -p "$DFW/sys/net/ipv4/conf/boxnet"; echo 0 > "$DFW/sys/net/ipv4/conf/boxnet/forwarding"
+check "doctor: a host that forwards nothing has its command (#364)" 1 "fix:  sudo sysctl -w net.ipv4.ip_forward=1" docfw BOX_PROC_SYS="$DFW/sys"
+no_80() { ! docfw BOX_PROC_SYS="$DFW/sys" "$D_BOX" FAKE_DOC_CUT=internet | grep 'is #80'; }
+check "doctor: ...and is not taken for #80 (#364)" 0 "" no_80
+echo 1 > "$DFW/sys/net/ipv4/conf/boxnet/forwarding"
+check "doctor: ...one that forwards is fine (#364)" 0 "clean" docfw BOX_PROC_SYS="$DFW/sys"
 printf '[Unit]\nWants=incus.service\nAfter=incus.service\n' > "$DFW/order.conf"; printf '[Unit]\nDescription=not incus\n' > "$DFW/other.conf"
 docorder() { docfw FAKE_DOC_AFTER="incus.service" FAKE_DOC_DROPINS="$DFW/other.conf $DFW/order.conf"; }
 check "doctor: a drop-in that orders the firewall after Incus is a problem (#330)" 1 "DIRTY box-firewall.service is ordered after Incus" docorder
@@ -9665,6 +9738,10 @@ check "doctor: ...or would lose it (#340)" 0 "DIRTY pool default gives the space
 check "doctor: a pool that is not available is a fault (#350)" 0 "DIRTY pool default is not available: Incus does not find its file or its disk" docdisk DISK_AWAY=default
 check "doctor: ...with what brings it back (#350)" 0 "fix:  bring its file or its disk back" docdisk DISK_AWAY=default
 check "doctor: ...and no OK beside it (#350)" 1 "" grep "OK    no pool" <(docdisk DISK_AWAY=default)
+# Incus was cut off while it made the pool, so no file and no disk brings it back (#364).
+check "doctor: ...or what makes one anew that was never finished (#364)" 0 "fix:  box setup-host" docdisk DISK_AWAY=default FAKE_DOC_UNMADE=1
+check "doctor: ...one of a grant (#364)" 0 "fix:  box grant ann --pool gig --pool-size 5GiB" docdisk DISK_POOLS="default=100=5 gig=5" DISK_AWAY=gig FAKE_DOC_GIG=user-1001 PATH="$DFW/acl:$PATH"
+check "doctor: ...one that box did not make (#364)" 0 "fix:  sudo incus storage delete gig" docdisk DISK_POOLS="default=100=5 gig=5" DISK_AWAY=gig
 check "doctor: no lock file (#340)" 0 "DIRTY /nonexistent/lock is missing" docdisk BOX_DISK_LOCK=/nonexistent/lock
 # Who may use which pool (#348).
 A348="DISK_GRANTS=user-4000000001=30 user-4000000002=30"; P348="DISK_POOLS=default=100=5 p2=50=5"
@@ -9672,6 +9749,9 @@ K1=user-4000000001=restricted.storage-pools.access K2=user-4000000002=restricted
 check "doctor: every granted user on their own pool (#348)" 0 "OK    every granted user is kept to their own pool" docdisk "$A348" "$P348" DISK_CONFIG="$K1=default $K2=p2 $O2"
 check "doctor: one who may use somebody else's (#348)" 0 "DIRTY user-4000000001 may use pool p2, which is not theirs" docdisk "$A348" "$P348" DISK_CONFIG="$K1=default,p2 $K2=p2 $O2"
 check "doctor: one who may use them all (#348)" 0 "DIRTY user-4000000002 may use every pool" docdisk "$A348" "$P348" DISK_CONFIG="$K1=default $O2"
+docopen() { docdisk DISK_GRANTS="user-1001=30" "$P348" PATH="$DFW/acl:$PATH" "$@" | sed -n 's/^ *fix:  \(box grant.*\)/\1./p'; }
+check "doctor: ...a grant that was cut off before its limit asks for one (#364)" 0 "box grant ann --disk <size>   (or" docopen
+check "doctor: ...and one that has it does not (#364)" 0 "box grant ann." docopen FAKE_DOC_LIMIT=5
 check "doctor: a limit for a pool that is gone (#335, #348)" 0 "DIRTY project default names pool p3, which is gone" docdisk "$A348" "$P348" DISK_CONFIG="$K1=default $K2=p2 $O2 default=limits.disk.pool.p3=5GiB"
 check "doctor: ...and what takes it away (#348)" 0 "fix:  box setup-host" docdisk DISK_CONFIG="default=limits.disk.pool.p3=5GiB"
 check "doctor: figures that Incus does not give (#340)" 0 "DIRTY Incus does not say how much disk there is" docdisk DISK_DEAD=1
@@ -11978,6 +12058,7 @@ for k in TD_DEAD=1 TD_HANG=1 TD_NOLIST=1 TD_PROJECT=user-1000; do
   check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -vE '^incus .*(list|show)( |$)' "$TDW/log"
 done
 check "teardown-host: not while Incus exports a box, whose snapshots it would lose (#362)" 1 "Incus is exporting r1. Run this again when that has ended" teardown TD_OPS="$BACKS_UP"
+check "teardown-host: ...with what ends one that nobody reads (#364)" 1 "pgrep -af 'incus.* export '" teardown TD_OPS="$BACKS_UP"
 check "teardown-host: ...before anything is removed (#362)" 1 "" grep -vE '^incus (.*(list|show)|query [^ ]*)( |$)' "$TDW/log"
 check "teardown-host: an Incus that stops answering keeps the firewall (#312)" 1 "firewall was left in place" teardown TD_DIES=1
 check "teardown-host: ...all of it (#312)" 1 "" grep -v '^incus ' "$TDW/log"

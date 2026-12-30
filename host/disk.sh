@@ -130,6 +130,18 @@ incus_does() {   # incus_does <project> read|deleted
     END { for (k in box) if (does[k] in is && (does[k] != "Creating instance" || nth[k] > 1)) print is[does[k]], box[k] }' <<<"$ops" | sort -u
 }
 
+# An export goes on for as long as something reads it, and Incus does not cancel one (#364).
+end_export() {   # end_export <what incus_does said>: how to end it, or nothing
+  case "$1" in *exporting*) echo "An export that nobody reads never ends. To end one, end its process, which this shows: pgrep -af 'incus.* export '" ;; esac
+}
+
+# Incus was cut off while it made the pool, so nothing can be on it: it writes the source
+# down when the pool is there (#364).
+pool_unmade() {   # pool_unmade <pool>
+  local show; show="$(incus storage show "$1" 2>/dev/null </dev/null)" || return 1
+  grep -qx 'status: Unavailable' <<<"$show" && ! grep -qE '^  (source|volatile\.initial_source): .' <<<"$show"
+}
+
 # What Incus has on a btrfs pool, as paths in it: custom/default_data
 disk_known() {   # disk_known <pool>
   local known

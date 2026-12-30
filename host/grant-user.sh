@@ -430,6 +430,11 @@ fi
 [ -n "$(incus --project "$project" profile device get default root size 2>/dev/null </dev/null)" ] \
   || incus --project "$project" profile device set default root size=10GiB >/dev/null 2>&1 </dev/null || true
 if [ -n "$pool" ]; then
+  # A power cut while an earlier grant of theirs made it.
+  if pool_unmade "$pool" && [ "$(incus storage get "$pool" user.box.grant </dev/null 2>/dev/null)" = "$project" ]; then
+    err="$(incus storage delete "$pool" </dev/null 2>&1)" || { echo "box grant --pool: pool '$pool' was never finished, and could not be deleted to make it anew: $err" >&2; exit 1; }
+    echo "pool: $pool was never finished, and nothing was on it. It is made anew"
+  fi
   if incus storage show "$pool" >/dev/null 2>&1 </dev/null; then
     driver="$(incus storage show "$pool" </dev/null | awk '/^driver:/{print $2}')"
     owner="$(incus storage get "$pool" user.box.grant </dev/null 2>/dev/null || true)"

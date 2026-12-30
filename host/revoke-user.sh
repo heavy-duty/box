@@ -217,9 +217,11 @@ if [ -e "$share_dir/$user" ]; then
 fi
 dead_shares
 
+# Whose processes no text here says to end: those of an admin.
+own=0; if [ "$admin_member" -eq 1 ] || [ "$user" = "${SUDO_USER:-}" ]; then own=1; fi
 if [ "$purge" -eq 0 ] && pgrep -u "$user" >/dev/null 2>&1; then
-  echo "NOTE: $user has live processes. A 'box shell' or 'box exec' among them goes on until it ends. To end them now:"
-  echo "      sudo loginctl terminate-user $user"
+  echo "NOTE: $user has live processes. A 'box shell' or 'box exec' among them goes on until it ends.$([ "$own" -eq 1 ] || echo " To end them now:")"
+  [ "$own" -eq 1 ] || echo "      sudo pkill -u $user"   # loginctl knows only those of a login (#364)
 fi
 
 if [ "$purge" -eq 0 ]; then
@@ -261,6 +263,11 @@ if has_project; then
   if [ -n "$why" ]; then
     echo "box revoke: $why, so nothing of $project was deleted.$([ "$admin_member" -eq 1 ] || echo " $user is locked out already, and can begin nothing new.")" >&2
     echo "  When that has ended (see: incus operation list --project $project):  box revoke $user --purge$([ "$purge_pool" -eq 0 ] || echo " --purge-pool")$([ "$force" -eq 0 ] || echo " --force")" >&2
+    end="$(end_export "$does")"
+    if [ -n "$end" ]; then
+      [ "$own" -eq 1 ] || echo "  To end all that $user runs, their exports too:  sudo pkill -u $user" >&2
+      echo "  $end" >&2
+    fi
     [ "$admin_member" -eq 1 ] || echo "  Or to let them in again:  box grant $([ "$service" -eq 0 ] || echo "--service ")$user" >&2
     exit 1
   fi
@@ -295,6 +302,13 @@ fi
 
 if incus network delete "$bridge" >/dev/null 2>&1; then
   echo "purge: private bridge $bridge removed"
+fi
+# One that a power cut left half made in the grant: Incus forgets it, and leaves the bridge
+# up with its dnsmasq (#364).
+if [[ "$(incus network show "$bridge" 2>/dev/null </dev/null)" == *$'\nmanaged: false'* ]]; then
+  pkill -f "^dnsmasq .*--interface=$bridge " || true
+  ip link delete "$bridge" || stopped "could not delete the bridge $bridge"
+  echo "purge: the bridge $bridge was still up without Incus, and is removed"
 fi
 
 # The trust-store certificate incus-user minted for them. Named, not guessed:

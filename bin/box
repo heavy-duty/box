@@ -1291,7 +1291,7 @@ Take the restricted tier back from a user. Without --purge, this closes
 incus-user's socket to them: their project and boxes stay (still running!)
 and 'box grant' restores access untouched. It counts at once, also in sessions
 that they hold (#354). Only a 'box shell' or 'box exec' that is open goes on
-until it ends: revoke names the loginctl command. With --purge, their boxes,
+until it ends: revoke names the command that ends it. With --purge, their boxes,
 images, project, private bridge and trust-store certificate are removed too —
 irreversible, so it asks first; --yes or BOX_YES=1 skips the question. While
 Incus exports or copies one of their boxes it closes the socket and deletes
@@ -3031,7 +3031,7 @@ not_while() {   # not_while <read|deleted> <instance> <box> <what was not done>
   disk_remote="$remote"
   does="$(incus_does "$(client_project)" "$1")" || die "could not see whether Incus is at work on $3, so nothing was $4"
   does="$(B="${2#"$remote"}" awk '$NF == ENVIRON["B"] { sub(/ [^ ]*$/, ""); print; exit }' <<<"$does")"
-  [ -z "$does" ] || die "Incus is $does $3, so nothing was $4: both at once would lose snapshots. Try again when it has ended, which can be after the command that began it was cut off. To see it: incus operation list$([ -z "$remote" ] || echo " $remote")"
+  [ -z "$does" ] || die "Incus is $does $3, so nothing was $4: both at once would lose snapshots. Try again when it has ended, which can be after the command that began it was cut off. To see it: incus operation list$([ -z "$remote" ] || echo " $remote")$(end="$(end_export "$does")"; echo "${end:+. $end}")"
 }
 
 cmd_new() {

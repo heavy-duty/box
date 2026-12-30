@@ -529,6 +529,22 @@ pool_placed_at() {
 }
 
 has_pool=""; ! incus storage show default >/dev/null 2>&1 </dev/null || has_pool=1
+# A power cut in the first run, while Incus made the pool: it is made anew (#364).
+unmade=""
+if pool_unmade default; then
+  if ! grep -qx "incus-init pool" "$box_record" 2>/dev/null; then
+    echo "ERROR: Incus was cut off while it made the pool 'default', and it was not box that made it. Nothing is on it." >&2
+    echo "       Nothing was changed. Delete it, then run this again: sudo incus storage delete default" >&2
+    exit 1
+  fi
+  unmade="$(size_bytes "$(incus storage get default size </dev/null)")" || unmade=none
+  has_pool=""
+  # Not looked at above, as the pool's folder is there.
+  if [ -n "$BOX_STORAGE_SOURCE" ] && why="$(no_source "$BOX_STORAGE_SOURCE")"; then
+    echo "ERROR: BOX_STORAGE_SOURCE: ${why//$'\n'/$'\n'       }" >&2
+    echo "       Nothing was changed." >&2; exit 1
+  fi
+fi
 # An existing pool keeps its size (#340).
 if [ -n "$pool_size" ] && [ -n "$has_pool" ]; then
   have="$(incus storage get default size 2>/dev/null </dev/null || true)"; have="$(size_bytes "$have")" || have=""
@@ -645,10 +661,18 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [[ " $(id -nG "$SUDO_U
   first=" (first log out and in again: $SUDO_USER is in the group incus-admin only from the next login on)"
 fi
 
+if [ -n "$unmade" ]; then
+  incus storage delete default </dev/null >/dev/null || { echo "ERROR: the pool 'default' was never finished, and could not be deleted to make it anew (see above). First run: box teardown-host" >&2; exit 1; }
+  echo "storage: pool 'default' was never finished, and nothing was on it. It is made anew"
+fi
 if [ -z "$has_pool" ]; then
   if [ -z "$BOX_STORAGE_SOURCE" ]; then
     room="$(host_room)" || { echo "ERROR: could not read the free space of this host" >&2; exit 1; }
-    [ -n "$pool_size" ] || pool_size=$((room / 1048576 * 1048576))
+    if [ -z "$pool_size" ]; then
+      pool_size=$((room / 1048576 * 1048576))
+      # The size that the run before was asked for.
+      [[ ! "$unmade" =~ ^[0-9]+$ ]] || [ "$unmade" -ge "$pool_size" ] || pool_size=$unmade
+    fi
     if [ "$pool_size" -gt "$room" ] || [ "$pool_size" -lt $((5 * GiB)) ]; then
       read -r host_size _ host_free _ < <(host_df "${INCUS_DISKS%/disks}") || true
       no_room
@@ -709,8 +733,10 @@ PRESEED
   fi
 fi
 
-# On every run, for one that was cut short, and for a pool that was enlarged since.
-pool_reserve default || { echo "ERROR: the pool 'default' is not reserved in full (see above), so it could fill this host's disk." >&2; exit 1; }
+# On every run, for one that was cut short, and for a pool that was enlarged since. One
+# that is not there is for the end: box's firewall does not wait for it.
+away=""; [[ "$(incus storage show default 2>/dev/null </dev/null)" != *$'\nstatus: Unavailable'* ]] || away=1
+[ -n "$away" ] || pool_reserve default || { echo "ERROR: the pool 'default' is not reserved in full (see above), so it could fill this host's disk." >&2; exit 1; }
 
 # Incus loads its own rules, boxnet's NAT among them, when it starts and not again. So
 # after something removed every rule on the host, only a start of it brings them back:
@@ -861,4 +887,9 @@ if [ -n "${BOXNET_IPV4_DRIFT:-}" ]; then
   echo "         for why, and for the single command that converges it." >&2
 fi
 
+if [ -n "$away" ]; then
+  echo "ERROR: the pool 'default' is not available, so no box can be made or started. The rest of the host is set up." >&2
+  echo "       Incus does not find its file or its disk: $(pool_cfg source). Bring that back, and Incus takes it within a minute" >&2
+  exit 1
+fi
 echo "Host ready. Launch with: box new --name <box>$first"

@@ -661,6 +661,11 @@ else
     inf "fix:  sudo systemctl restart incus   (boxes keep running; open sessions of granted users end)"
     inf "      still missing after that:  box setup-host"
   fi
+  if [ "$(cat "${BOX_PROC_SYS:-/proc/sys}/net/ipv4/conf/boxnet/forwarding" 2>/dev/null)" = 0 ]; then
+    no_forward=1
+    no "this host does not forward IPv4 from boxnet, so boxes have no internet"
+    inf "fix:  sudo sysctl -w net.ipv4.ip_forward=1   (0 again after a boot: a file in /etc/sysctl.d or /etc/sysctl.conf says so)"
+  fi
 fi
 
 if [ "$FRESH" = 0 ]; then
@@ -669,7 +674,7 @@ if [ "$FRESH" = 0 ]; then
   if [ -e "$INCUS_HOLD" ]; then ok "Incus does not start without box's rules (#327)"
   else
     no "$INCUS_HOLD is missing, so Incus would start boxes also without box's rules (#327)"
-    inf "fix:  box setup-host"
+    inf "fix:  install box again ('box help updates' has the command)"
   fi
 fi
 
@@ -827,7 +832,19 @@ if [ -n "$POOL_SHOW" ]; then
         bad) no "$text"
           case "$text" in
             *"is promised") inf "new space is refused until that is less. Who holds it:  box disk" ;;
-            *"not available"*) inf "fix:  bring its file or its disk back. Incus looks for it once a minute" ;;
+            *"not available"*)
+              p="${text#pool }"; p="${p%% *}"
+              if ! pool_unmade "$p"; then inf "fix:  bring its file or its disk back. Incus looks for it once a minute"
+              else
+                inf "Incus was cut off while it made it, so nothing is on it"
+                gp="$(incus storage get "$p" user.box.grant 2>/dev/null </dev/null)"
+                g_user="$(getent passwd "${gp#user-}" 2>/dev/null | cut -d: -f1)"
+                if [ -n "$gp" ] && [ -n "$g_user" ]; then
+                  [ "$(incus project get "$gp" user.box.service 2>/dev/null </dev/null)" != true ] || g_user="--service $g_user"
+                  inf "fix:  box grant $g_user --pool $p --pool-size $(incus storage get "$p" size 2>/dev/null </dev/null)"
+                elif [ "$p" = default ]; then inf "fix:  box setup-host"
+                else inf "fix:  sudo incus storage delete $p"; fi
+              fi ;;
           esac ;;
         note) inf "warning: $text. See:  box disk" ;;
       esac
@@ -906,6 +923,8 @@ if [ -n "$POOL_SHOW" ]; then
         esac
         if [ -n "$g_user" ]; then
           [ "$(incus project get "$gp" user.box.service 2>/dev/null </dev/null)" != true ] || g_user="--service $g_user"
+          # A grant that was cut off before that asks for one (#364).
+          [ -n "$(incus project get "$gp" limits.disk 2>/dev/null </dev/null)$(incus project get "$gp" user.box.pool 2>/dev/null </dev/null)" ] || g_user="$g_user --disk <size>   (or --pool <name> --pool-size <size>)"
           inf "fix:  box grant $g_user"
         elif [ "$gp" = default ]; then inf "fix:  box setup-host"
         else inf "fix:  take pool $p out of its configuration:  incus project edit $gp"
@@ -1024,7 +1043,7 @@ if [ -n "$grants" ]; then
 fi
 
 # --- Whom incus-user's socket lets in: those of the list, each with a project (#354) ---
-if acl="$(getfacl -cnEp "$user_socket" 2>/dev/null)" || [ -s "$user_list" ]; then
+if acl="$(getfacl -cnEp "$user_socket" 2>/dev/null)" || [ -s "$user_list" ] || { [ "$FRESH" = 0 ] && [ ! -e "$user_list" ]; }; then
   in_acl="$(sed -n 's/^user:\([0-9][0-9]*\):.*w.*/\1/p' <<<"$acl")"
   in_list="$(sed -n 's/^u:\([0-9]*\):rw$/\1/p' "$user_list" 2>/dev/null)"
   hand=""
@@ -1033,12 +1052,23 @@ if acl="$(getfacl -cnEp "$user_socket" 2>/dev/null)" || [ -s "$user_list" ]; the
   done
   odd="$(grep -nvE '^(u:[0-9]{1,10}:rw|#.*|)$' "$user_list" 2>/dev/null)"
   [ -n "$odd" ] || [ ! -e "$user_list" ] || odd="$(setfacl --test -m g::- -M "$user_list" / 2>&1 >/dev/null)"
-  [ -z "$in_acl$in_list$hand$odd" ] && ! grep -qE '^(group|other):.*w' <<<"$acl" || head_ "Access to incus-user's socket"
+  gone=""; [ -e "$user_list" ] || gone=1
+  [ -z "$in_acl$in_list$hand$odd$gone" ] && ! grep -qE '^(group|other):.*w' <<<"$acl" || head_ "Access to incus-user's socket"
   anew="fix:  sudo systemctl restart incus-user.socket   (it ends open sessions of granted users)"
   if [ -n "$odd" ]; then
     no "$user_list has a line that is not box's. With one that setfacl does not take, the next start of incus-user.socket locks every granted user out:"
     while IFS= read -r u; do inf "  $u"; done <<<"$odd"
     inf "fix:  take it out of that file, then: sudo systemctl restart incus-user.socket"
+    anew="fix:  the list first, as above"
+  fi
+  if [ -n "$gone" ]; then
+    no "$user_list is missing, and incus-user.socket does not start without it, so no granted user gets in"
+    inf "fix:  sudo touch $user_list && sudo systemctl restart incus-user.socket"
+    [ -z "$grants" ] || inf "      then, for each of these who is to have access:  box grant <user>"
+    while IFS= read -r gp; do
+      g_user="$(getent passwd "${gp#user-}" | cut -d: -f1)"
+      [ -z "$gp" ] || inf "        ${g_user:-uid ${gp#user-}, with no account}$([ "$(incus project get "$gp" user.box.service 2>/dev/null </dev/null)" != true ] || echo "   (box grant --service)")"
+    done <<<"$grants"
     anew="fix:  the list first, as above"
   fi
   if [ -n "$in_list" ] && ! systemctl is-active --quiet incus-user.socket; then
@@ -1170,7 +1200,7 @@ if [ -n "$probe" ] && [ "$FIX" != 1 ]; then
     # #80's fingerprint — an impostor dnsmasq on a captured gateway address
     # keeps answering names (it forwards upstream via the default route)
     # while direct IP egress dies. The signature probe underneath answers it.
-    if [ "$routing" = 0 ] && ! blame_chains forward "what boxes send to the internet"; then
+    if [ "$routing" = 0 ] && [ -z "${no_forward:-}" ] && ! blame_chains forward "what boxes send to the internet"; then
       inf "…egress broken while DNS resolves is #80's fingerprint — see the signature probe below"
     fi
   else
