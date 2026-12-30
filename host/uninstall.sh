@@ -45,6 +45,8 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 . "$here/running.sh"
 # shellcheck source=SCRIPTDIR/disk.sh
 . "$here/disk.sh"
+# shellcheck source=SCRIPTDIR/user-socket.sh
+. "$here/user-socket.sh"
 run="${BOX_UNINSTALL_RUN:-/run/box-uninstall}"   # the log and how it ended; settable for the tests
 var="${BOX_VAR:-/var}"                           # likewise
 copy="$var/lib/box-uninstall"
@@ -52,6 +54,7 @@ unit=box-uninstall
 
 # --- what is gone, and how to go on ---
 gone=(); begun=""   # the steps that are done, and the one at work
+declare -A shut_out=()   # by uid, the granted users whose access is closed, and who are still there
 [ ! -e "$here/packages" ] || gone+=("some of the packages")
 step() { echo; echo "== $1"; begun="$1"; }
 finished() { [ -z "$begun" ] || gone+=("$begun"); begun=""; }
@@ -59,7 +62,12 @@ so_far() {
   local s=""
   [ "${#gone[@]}" -eq 0 ] || { printf -v s '%s; ' "${gone[@]}"; s="Gone already: ${s%; }."; }
   [ -z "$begun" ] || s+="${s:+ }Perhaps in part: $begun."
-  echo "${s:-Nothing was removed.}"
+  s="${s:-Nothing was removed.}"
+  if [ "${#shut_out[@]}" -gt 0 ]; then
+    s+=" Locked out already, so that they begin nothing new: ${shut_out[*]}. To let them in again, if this is not to go on:"
+    s+="$(printf ' box grant %s;' "${shut_out[@]}")"; s="${s%;}."
+  fi
+  echo "$s"
 }
 again() {
   local how="sudo box uninstall --everything"
@@ -630,6 +638,7 @@ revoke_users() {
     fi
     [ -z "$(incus project get "$p" user.box.pool)" ] || opts+=(--purge-pool)
     BOX_YES=1 BOX_EVERYTHING=1 bash "$here/revoke-user.sh" "$user" "${opts[@]}" || stuck "$user still has what 'box grant' made."
+    unset "shut_out[$uid]"
   done
   for p in ${loose[@]+"${loose[@]}"}; do drop network "$p" default || stuck "The bridge $p was not deleted, and Incus says why above."; done
   # A pool whose project went in a run that was cut short.
@@ -829,11 +838,44 @@ work_text() {
   echo "Incus is still at work, and what it works on cannot be deleted before that ends:"
   while IFS= read -r now; do echo "  $(plain "$now")"; done <<<"$1"
 }
-refuse_work() {
+refuse_work() {   # refuse_work [<the work>]
   local now
-  now="$(at_work)"
+  now="${1-$(at_work)}"
   [ -z "$now" ] || fail "$(work_text "$now")
        $(so_far) Wait for it, or end it (incus operation list; incus operation delete <ID>). Then: $(again)"
+}
+# A granted user can begin one export after another, and hold this up for ever (#363). So
+# their access is closed before the look that counts. A service is not locked out: it needs
+# Incus to end well, and an admin can stop it (#285).
+users=" "   # the projects of those that are locked out, with spaces around each
+find_users() {
+  local p is
+  users=" "
+  for p in $granted; do
+    is="$(incus project get "$p" user.box.service)" || no_answer
+    [ "$is" = true ] || users+="$p "
+  done
+}
+# Of that work, what no closed door ends: it is in no such user's project. What names no
+# project, a file that is open say, can be theirs.
+not_theirs() {   # not_theirs <the work>
+  local now p
+  if [ "$users" = " " ]; then echo "$1"; return; fi
+  while IFS= read -r now; do
+    [[ "$now" =~ ^[^\ ]+(\ \(project\ ([^\)]*)\))?:\  ]] || continue
+    p="${BASH_REMATCH[2]:-default}"
+    case "$users" in *" $p "*) ;; *) echo "$now" ;; esac
+  done <<<"$1"
+}
+lock_out() {
+  local p uid user
+  for p in $users; do
+    uid="${p#user-}"; user="$(id -nu "$uid" 2>/dev/null || true)"
+    # Not of one in incus-admin, who has another way in.
+    if [ -n "$user" ] && [[ " $(id -nG "$user") " != *" incus-admin "* ]]; then shut_out[$uid]="$user"; fi
+    set_connect "$uid" no || fail "the access of ${user:-$uid} could not be closed, see why above. $(so_far) Then: $(again)"
+    user_cert "$uid" '[]' || echo "WARNING: Incus did not take the certificate of ${user:-$uid} back. A connection of theirs that is open goes on until it ends" >&2
+  done
 }
 stuck() {   # Incus keeps something: because of what others made or run, or for the reason it gave
   items=(); others=(); read_incus
@@ -854,6 +896,11 @@ everything() {
   open_door
   read_incus
   if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
+  if [ -n "$has_incus" ] && [ -z "$broken" ]; then
+    find_users
+    refuse_work "$(not_theirs "$(at_work)")"   # for this nobody has to be locked out
+    lock_out
+  fi
   refuse_work
 
   stop_updates || fail "an update of Incus is still at work. $(so_far) Run this again when it is done."
@@ -937,10 +984,11 @@ if [ "${#others[@]}" -gt 0 ]; then echo; echo "Not made by box, and goes only wi
 if [ "${#keep[@]}" -gt 0 ]; then echo; echo "Stays:"; as_text keep; fi
 echo
 now="$(at_work)"
-[ -z "$now" ] || { work_text "$now"; echo; }
+[ -z "$now" ] || { find_users; work_text "$now"; echo; }
 if [ "$dry" -eq 1 ]; then echo "Nothing was changed (--dry-run)."; exit 0; fi
 if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
-[ -z "$now" ] || fail "$(so_far) Wait for that, or end it (incus operation list; incus operation delete <ID>). Then: $(again)"
+[ -z "$(not_theirs "$now")" ] || fail "$(so_far) Wait for that, or end it (incus operation list; incus operation delete <ID>). Then: $(again)"
+[ -z "$now" ] || echo "With a yes the granted users are locked out first, so that they begin nothing new. What is at work by then still has to end."
 if [ "$yes" -eq 0 ]; then
   [ -t 0 ] || fail "refusing to run without a terminal to confirm on. --yes (or BOX_YES=1) means yes." 2
   read -rp "Delete all that goes, for good? [y/N] " a || { echo "aborted"; exit 1; }

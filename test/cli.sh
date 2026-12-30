@@ -12129,7 +12129,7 @@ rm -rf "$TDW" "$INTSHIM"
 # revoke-user.sh and teardown-host.sh, have their own tests and are stubs here too.
 # ---------------------------------------------------------------------------
 UE="$(mktemp -d)"; mkdir "$UE/bin" "$UE/host"
-cp "$ROOT"/host/{uninstall,record,running,incus,as-root,gpu,disk}.sh "$UE/host/"
+cp "$ROOT"/host/{uninstall,record,running,incus,as-root,gpu,disk,user-socket}.sh "$UE/host/"; export BOX_USER_LIST="$UE/h/etc/box/users.acl"
 cat > "$UE/host/revoke-user.sh" <<'SHIM'
 echo "revoke $* BOX_YES=${BOX_YES:-}${BOX_EVERYTHING:+ as a part}" >> "$UE/log"
 [ -z "${UE_NOREVOKE:-}" ] && ! ls -d "$UE/h/var/lib/incus/storage-pools/default/custom/user-"* >/dev/null 2>&1 || exit 1
@@ -12194,6 +12194,8 @@ case "$*" in
   "network delete "*) gone "^$p,$3," networks "network $3" ;;
   "image delete "*) gone "^$p,$3," images "image $3" ;;
   "operation list local: --all-projects --format yaml") cat "$h/ops" 2>/dev/null || echo "[]" ;;
+  "config trust list "*) echo incus-user-1000,f00 ;;
+  "query -X PATCH /1.0/certificates/f00 "*) echo "closed" >> "$UE/log"; [ -z "${UE_ENDS:-}" ] || rm -f "$h/ops" ;;
   "config trust remove "*) echo "incus: cert $4" >> "$UE/log" ;;
   *) exit 1 ;;
 esac
@@ -12668,6 +12670,29 @@ check "uninstall --everything: a running import ends it before anything goes (#3
 check "uninstall --everything: ...by its name, and with what to do (#360)" 0 "  one: Restoring backup" cat "$UE/out"
 check "uninstall --everything: ...really (#360)" 0 "" ue_not '^(unit|revoke|teardown|purge|incus)'
 check "uninstall --everything: ...and --dry-run names it too (#360)" 0 "  one: Restoring backup" ue -- --dry-run
+# That of a granted user, who could begin one after another: they are locked out first (#363).
+ann_works() { ue_host; [ -n "${ADMIN:-}" ] || sed -i 's/:986:ann$/:986:/' "$UE/h/etc/group"; echo u:1000:rw > "$UE/h/etc/box/users.acl"; work "$@"; }
+ann_works "Backing up instance" "anns?project=user-1000"
+check "uninstall --everything: --dry-run locks nobody out (#363)" 0 "anns (project user-1000): Backing up instance" ue -- --dry-run
+check "uninstall --everything: ...nor does one without a yes (#363)" 2 "BOX_YES=1) means yes" ue --
+check "uninstall --everything: ...really (#363)" 0 "u:1000:rw" cat "$UE/h/etc/box/users.acl"
+check "uninstall --everything: ...on Incus's side too (#363)" 0 "" ue_not '^closed'
+ue -- --yes > "$UE/out"; rc=$?
+check "uninstall --everything: a granted user's export ends it, once they are locked out (#363)" 0 "" test "$rc" -eq 1 -a ! -s "$UE/h/etc/box/users.acl"
+check "uninstall --everything: ...with what they have open (#363)" 0 "" ue_log '^closed$'
+check "uninstall --everything: ...and says so, with the way back (#363)" 0 "Nothing was removed. Locked out already, so that they begin nothing new: ann. To let them in again, if this is not to go on: box grant ann." cat "$UE/out"
+check "uninstall --everything: ...and on (#363)" 0 "Then: sudo box uninstall --everything" cat "$UE/out"
+check "uninstall --everything: ...with nothing deleted (#363)" 0 "" ue_not '^(revoke|teardown|purge|incus)'
+rm "$UE/h/ops"; check "uninstall --everything: ...and the next run ends it (#363)" 0 "box is gone from this host" ue -- --yes
+ann_works "Backing up instance" "anns?project=user-1000"
+check "uninstall --everything: ...or this one, when theirs has ended by then (#363)" 0 "box is gone from this host" ue UE_ENDS=1 -- --yes
+for how in "an admin's:one" "a service's:anns?project=user-1000"; do
+  ann_works "Backing up instance" "${how#*:}"; [ "$how" = "${how#a s}" ] && v=A=1 || v=UE_SERVICE=true
+  check "uninstall --everything: for an export of ${how%%:*} nobody is locked out (#363)" 1 "Nothing was removed. Wait for" ue "$v" -- --yes
+  check "uninstall --everything: ...really: ${how%%:*} (#363)" 0 "u:1000:rw" cat "$UE/h/etc/box/users.acl"
+done
+ADMIN=1 ann_works "Backing up instance" "anns?project=user-1000"
+check "uninstall --everything: one in incus-admin is not called locked out (#363)" 1 "Nothing was removed. Wait for" ue -- --yes
 for what in "Executing command:one" "Updating images:" "Cleaning up expired backups:"; do
   ue_host; work "${what%:*}" "${what##*:}"
   check "uninstall --everything: ...but no session, and no upkeep of Incus: ${what%:*} (#360)" 0 "box is gone from this host" ue -- --yes
@@ -12759,6 +12784,7 @@ check "uninstall --everything: ...any other gets the commands (#363)" 1 "By hand
 check "uninstall --everything: an apt that is at work for long ends it (#363)" 1 "Nothing was removed. Another apt or dpkg is at work on this host" fresh UE_LOCKED=1 -- --yes
 check "uninstall --everything: ...before anything goes, and nothing is done under it (#363)" 0 "" ue_not '^(revoke|teardown|purge|dpkg)'
 rm -rf "$UE"
+unset BOX_USER_LIST
 
 # Same other-direction pin for the non-ufw writer the sweep now names: the
 # --purge leftover assert must match a captured trust store, so the sweep
