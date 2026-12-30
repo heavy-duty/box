@@ -766,10 +766,20 @@ if [ -n "$POOL_SHOW" ]; then
         elif strays="$(disk_strays "$SUDO" "$p")"; then
           if [ -n "$strays" ]; then
             no "pool $p holds what Incus does not know, with the data and the logins that are in it: $(plain "$(paste -sd' ' <<<"${strays//"${INCUS_DISKS%/disks}/storage-pools/$p/"/}")")"
-            inf "most often what was removed just before a power cut. Its name cannot be used again before it is deleted, for ever:"
+            inf "most often what was removed just before a power cut, or by plain incus while it was exported or copied. Its name cannot be used again before it is deleted, for ever:"
             # Not every btrfs has -R, which an attempt to use the name again makes necessary.
             recursive=""; case "$(btrfs subvolume delete --help 2>&1)" in *--recursive*) recursive="-R " ;; esac
-            while IFS= read -r line; do inf "fix:  sudo btrfs subvolume delete -c $recursive$(printf %q "$line")"; done <<<"$strays"
+            while IFS= read -r line; do
+              # Not always a subvolume: a snapshot that was deleted while Incus read it leaves
+              # an empty folder, and a try to use the name again puts one into it (#361).
+              case "$($SUDO stat -c %i -- "$line" 2>/dev/null)" in
+                ''|256) inf "fix:  sudo btrfs subvolume delete -c $recursive$(printf %q "$line")" ;;
+                *) $SUDO find "$line" -mindepth 1 -maxdepth 1 -inum 256 2>/dev/null </dev/null | while IFS= read -r in; do
+                     inf "fix:  sudo btrfs subvolume delete -c $recursive$(printf %q "$in")"
+                   done
+                   inf "fix:  sudo rmdir $(printf %q "$line")" ;;
+              esac
+            done <<<"$strays"
           fi
         else inf "$p: not looked for what Incus does not know, as Incus is at work on something or does not answer"
         fi

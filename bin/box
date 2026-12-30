@@ -3003,9 +3003,33 @@ name_taken() {   # name_taken <instance>
 in_the_way() {   # in_the_way <instance> <what Incus said>: says it, and why
   local there
   if [ "${#2}" -le 2000 ]; then printf '%s\n' "$2"; else printf '%s ...\n' "${2:0:600}"; fi >&2
-  case "$2" in *"File exists"*|*"already exists on target"*|*"disallowed entries: ["*/storage-pools/*) ;; *) pools_noted; return 0 ;; esac
+  case "$2" in *"File exists"*|*"already exists on target"*|*"Could not get subvolume flags"*|*"disallowed entries: ["*/storage-pools/*) ;; *) pools_noted; return 0 ;; esac
   there="$(exact_list "$1" n 2>/dev/null)" && [ -z "$there" ] || return 0
-  echo "box: a volume of that name is on the pool, and Incus does not know it: most often a box that was removed just before a power cut. It still has its data. For an admin of the host: box doctor names it, with the command that deletes it. Or take another name" >&2
+  echo "box: a volume of that name is on the pool, and Incus does not know it: most often a box that was removed just before a power cut, or by plain incus while it was exported or copied. It may still have its data. For an admin of the host: box doctor names it, with the command that deletes it. Or take another name" >&2
+}
+
+# Incus takes no lock on a box that it exports or copies. Measured with 7.0.2 (#361): a
+# delete or a rename in that time leaves empty snapshots in the file or the copy, and
+# folders on the pool that Incus knows nothing of. They hold the name, or keep the box from
+# being deleted. What else box does to a box spoils nothing. The work goes on for some
+# seconds after a client that was ended, and plain incus counts too, so this asks Incus.
+not_while() {   # not_while <read|deleted> <instance> <box> <what was not done>
+  local ops why
+  disk_remote="$remote"
+  ops="$(disk_get "/1.0/operations?recursion=1&project=$(in_url "$(client_project)")" op)" \
+    || die "could not see whether Incus is at work on $3, so nothing was $4"
+  # A copy names the new box first, and then what it is made of: a box or its snapshot.
+  why="$(awk -F'\t' -v how="$1" -v b="/1.0/instances/${2#"$remote"}" '
+    BEGIN {
+      if (how == "read") { is["Backing up instance"] = "exporting"; is["Creating instance"] = "copying" }
+      else { is["Deleting instance"] = "deleting"; is["Deleting snapshot"] = "deleting a snapshot of"; is["Renaming instance"] = "renaming" }
+    }
+    { split($2, a, "/"); k = a[1] "/" a[2]; v = $3; sub(/\?.*/, "", v); sub(/%2F.*/, "", v) }
+    a[1] != "running" && a[1] != "pending" { next }
+    a[3] == "description" { does[k] = v }
+    a[3] == "resources" && a[4] == "instances" && v == b { at[k] = a[5] }
+    END { for (k in at) if (does[k] in is && (does[k] != "Creating instance" || at[k] > 1)) { print is[does[k]]; exit } }' <<<"$ops")"
+  [ -z "$why" ] || die "Incus is $why $3, so nothing was $4: both at once would lose snapshots. Try again when it has ended, which can be after the command that began it was cut off. To see it: incus operation list$([ -z "$remote" ] || echo " $remote")"
 }
 
 cmd_new() {
@@ -4119,6 +4143,7 @@ snapshot_rm() {
   if [ "$label" = pristine ] && [ "$force" -ne 1 ]; then
     usage_error "refusing to delete $box's 'pristine' snapshot without --force: it cannot be taken again"
   fi
+  not_while read "$inst" "$box" deleted
   bounded 600 incus snapshot delete "$inst" "$label" </dev/null
   pools_noted
   echo "box: deleted snapshot $label of $box"
@@ -4173,9 +4198,12 @@ cmd_rm() {
     require_stopped "$inst" "${args[0]}" "it has a graphics card or PCI device, and 'rm' would pull the plug on it"
     how=()
   fi
+  not_while read "$inst" "${args[0]}" removed
   while ! err="$(incus delete ${how[@]+"${how[@]}"} "$inst" </dev/null 2>&1)"; do
     case "$err" in
       *"has delete protection enabled"*) end=0 ;;
+      *"volume that has snapshots"*) end=0   # what an export left that plain incus came between (#361)
+         why="there is a snapshot on the pool that Incus does not know. For an admin of the host: box doctor names it, with the command that deletes it" ;;
       *) # At once, not after the 30 seconds: the caller may have less patience.
          [ -n "$said" ] || echo "box: incus said \"${err##*$'\n'}\"; trying again for up to 30 seconds" >&2
          said=1 ;;
@@ -4202,7 +4230,7 @@ cmd_rm() {
     fi
     if [ -n "$last" ]; then
       printf '%s\n' "$err" >&2
-      die "could not remove ${args[0]}, incus said why above"
+      die "could not remove ${args[0]}, incus said why above${why:+: $why}"
     fi
   done
   pools_noted
@@ -4246,6 +4274,18 @@ card_in_export() {   # card_in_export <box>: why it cannot be exported, if a car
   [ "$instance_only" -ne 1 ] || return 0
   bad="$(snaps_with_hardware "$inst")" || exit 1
   [ -z "$bad" ] || echo "these snapshots of $box have a graphics card or PCI device, and 'box import' would refuse the file: ${bad//$'\n'/ }. Nothing was exported. Leave the snapshots out (--instance-only), or delete these: box snapshot rm $box <label>$at_remote"
+}
+
+# Which box this is, and its snapshots: a line each. An export compares them at its end, as
+# plain Incus deletes what is being read, and says nothing (#361).
+parts_of() {   # parts_of <instance>
+  local raw
+  disk_remote="$remote"
+  raw="$(disk_get "/1.0/instances/$(in_url "${1#"$remote"}")?recursion=1&project=$(in_url "$(client_project)")" -)" || return 1
+  awk -F'\t' -v only="$instance_only" '
+    $2 == "config/volatile.uuid" { print "box " $3 }
+    only != 1 && $2 ~ /^snapshots\/[0-9]+\/(name|created_at)$/ { split($2, a, "/"); v[a[2], a[3]] = $3; if (a[2] > n) n = a[2] + 0 }
+    END { for (i = 1; i <= n; i++) print "snapshot " v[i, "name"] " " v[i, "created_at"] }' <<<"$raw" | sort
 }
 
 cmd_export() {
@@ -4302,7 +4342,14 @@ cmd_export() {
   esac
   # Without its own --force, Incus 7 keeps a file that is there (#317).
   [ "$force" -ne 1 ] || extra+=(--force)
+  local before after
+  before="$(parts_of "$inst")" || die "could not read what $box is made of, so nothing was exported"
+  not_while deleted "$inst" "$box" exported
   incus export "$inst" "$to" "${extra[@]}"
+  # One that came since is not in the file, and no harm.
+  # shellcheck disable=SC2015  # both have to hold
+  after="$(parts_of "$inst")" && [ -z "$(comm -23 <(printf '%s\n' "$before") <(printf '%s\n' "$after"))" ] \
+    || die "$box or a snapshot of it was removed or renamed while Incus read it, or cannot be seen now, so the file may not be whole${final:+ and was deleted}. Export it again"
   if [ -n "$final" ]; then
     chmod 600 -- "$to" || exit 1   # it holds the box's logins (#358)
     # Whoever could not read the old one cannot read this one.
@@ -6271,6 +6318,7 @@ case "$cmd" in
   *) exec </dev/null ;;
 esac
 
+[ "$cmd" != rename ] || not_while read "$inst" "${args[0]}" renamed
 case "$action" in
   fn:*)
     "${action#fn:}"

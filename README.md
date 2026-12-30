@@ -628,6 +628,11 @@ says why. Import also
 refuses a name any existing instance already holds.
 `--instance-only` exports the live state without the snapshots.
 
+While Incus exports or copies a box, `box rm`, `box snapshot rm` and `box rename` refuse:
+both at once would lose snapshots. Incus goes on for some seconds after a `box export`
+that was cut off
+([#361](https://github.com/heavy-duty/box/issues/361)).
+
 `box export` ends when the file is on the disk, so `box rm` may follow at once. An import
 needs room for the size of the box and for what its snapshots hold, at least twice the
 size. Each snapshot comes back as a full copy, where before they shared most of their

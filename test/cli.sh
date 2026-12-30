@@ -4483,6 +4483,79 @@ for c in "list" "list --json" "info work" "info work --json" "start all" "down a
 done
 rm -rf "$EXDIR"
 
+# --- what is deleted while Incus reads it (#361) ------------------------------
+ODIR="$(mktemp -d)"; export ODIR
+cat > "$ODIR/incus" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$ODIR/log"
+case "$*" in
+  "config get --expanded work user.box") echo 1 ;;
+  "list "*volatile.uuid*) echo work,uuid-1 ;;
+  "list "*) echo STOPPED ;;
+  "snapshot list "*) echo s1 ;;
+  "query "*"/1.0/operations?recursion=1&project="*) [ -z "${FAKE_MUTE:-}" ] || { echo "Error: no daemon" >&2; exit 1; }; cat "$ODIR/ops" ;;
+  "query "*"/1.0/instances/work?recursion=1&project="*) cat "$ODIR/box" ;;
+  "delete "*) [ -z "${FAKE_LEFT:-}" ] || { echo "Error: Failed deleting instance work in project \"default\": Error deleting storage volume: Cannot remove a volume that has snapshots" >&2; exit 1; } ;;
+  "export "*) echo new > "$3"; [ ! -e "$ODIR/after" ] || mv "$ODIR/after" "$ODIR/box" ;;
+esac
+SHIM
+chmod +x "$ODIR/incus"
+op_of() {   # op_of <description> <state> <instance>...: what Incus answers, as 7.0.2 writes it
+  local i list=""; for i in "${@:3}"; do list+="${list:+,$'\n'}"$'\t\t\t\t\t"/1.0/instances/'"$i\""; done
+  printf '{\n\t"%s": [\n\t\t{\n\t\t\t"class": "task",\n\t\t\t"description": "%s",\n\t\t\t"id": "0ec4",\n\t\t\t"resources": {\n\t\t\t\t"instances": [\n%s\n\t\t\t\t]\n\t\t\t}\n\t\t}\n\t]\n}\n' "$2" "$1" "$list" > "$ODIR/ops"
+}
+box_of() {   # box_of <file> <uuid> <snapshot=created>...
+  local s list=""; for s in "${@:3}"; do list+="${list:+,$'\n'}"$'\t\t{\n\t\t\t"config": {\n\t\t\t\t"limits.cpu": "1",\n\t\t\t\t"limits.memory": "1GiB"\n\t\t\t},\n\t\t\t"created_at": "'"${s#*=}"$'",\n\t\t\t"name": "'"${s%%=*}"$'"\n\t\t}'; done
+  printf '{\n\t"config": {\n\t\t"user.box": "1",\n\t\t"volatile.uuid": "%s"\n\t},\n\t"snapshots": [\n%s\n\t]\n}\n' "$2" "$list" > "$ODIR/$1"
+}
+atwork() { : > "$ODIR/log"; env PATH="$ODIR:$PATH" "$BOX" "$@" </dev/null 2>&1; }
+untouched() { ! grep -E '^(delete|rename|export|snapshot delete) ' "$ODIR/log"; }
+box_of box uuid-1 s1=t1 s2=t2
+for c in "removed|rm work --force" "deleted|snapshot rm work s1 --force" "renamed|rename work w"; do
+  op_of "Backing up instance" running work
+  # shellcheck disable=SC2086  # words of a command line
+  check "box ${c#*|}: not while Incus exports the box, --force or not (#361)" 1 "Incus is exporting work, so nothing was ${c%%|*}" atwork ${c#*|}
+  check "box ${c#*|}: ...untouched (#361)" 0 "" untouched
+  op_of "Backing up instance" success work
+  # shellcheck disable=SC2086
+  check "box ${c#*|}: ...an export that has ended is no reason (#361)" 0 "work" atwork ${c#*|}
+done
+op_of "Backing up instance" running work2
+check "rm: ...nor is one of another box (#361)" 0 "removed work" atwork rm work --force
+op_of "Executing command" running work
+check "rm: ...nor is a shell in it (#361)" 0 "removed work" atwork rm work --force
+echo '{}' > "$ODIR/ops"
+FAKE_LEFT=1 check "rm: a snapshot that Incus lost holds the box, and box says who can help (#361)" 1 "box doctor names it" timeout 20 env ODIR="$ODIR" PATH="$ODIR:$PATH" "$BOX" rm work --force
+op_of "Creating instance" pending clone work
+check "rm: not while Incus copies the box (#361)" 1 "Incus is copying work" atwork rm work --force
+op_of "Creating instance" running clone work%2Fs1
+check "snapshot rm: ...nor one of its snapshots (#361)" 1 "Incus is copying work" atwork snapshot rm work s1
+op_of "Creating instance" running work other
+check "rm: ...the box that is being made is another matter (#361)" 0 "removed work" atwork rm work --force
+FAKE_MUTE=1 check "rm: an Incus that does not say what it does is no go-ahead (#361)" 1 "could not see whether Incus is at work on work" atwork rm work --force
+check "rm: ...untouched (#361)" 0 "" untouched
+atexport() { rm -f "$ODIR/f"; atwork export work "$ODIR/f" "$@"; }
+for c in "Deleting instance|deleting" "Deleting snapshot|deleting a snapshot of" "Renaming instance|renaming"; do
+  op_of "${c%%|*}" running work
+  check "export: not while Incus is ${c#*|} the box (#361)" 1 "Incus is ${c#*|} work, so nothing was exported" atexport
+  check "export: ...untouched (#361)" 0 "" untouched
+done
+op_of "Backing up instance" running work
+check "export: a second one at once is fine (#361)" 0 "exported work" atexport
+echo '{}' > "$ODIR/ops"
+for c in "a snapshot that went|uuid-1 s1=t1" "a snapshot made anew|uuid-1 s1=t1 s2=t3" "a box made anew|uuid-2 s1=t1 s2=t2"; do
+  box_of box uuid-1 s1=t1 s2=t2
+  # shellcheck disable=SC2086
+  box_of after ${c#*|}
+  check "export: ${c%%|*} meanwhile, and the file is not called whole (#361)" 1 "so the file may not be whole and was deleted" atexport
+  check "export: ...nor left (#361)" 1 "" test -e "$ODIR/f"
+done
+box_of box uuid-1 s1=t1; box_of after uuid-1 s1=t1 s2=t2
+check "export: a snapshot that came meanwhile is no harm (#361)" 0 "exported work" atexport
+box_of box uuid-1 s1=t1 s2=t2; box_of after uuid-1 s1=t1
+check "export --instance-only: ...nor one that went (#361)" 0 "exported work" atexport --instance-only
+rm -rf "$ODIR"
+
 # --- drill/parallel-new.sh: several at once, and all of them (#317) ---------
 PNDIR="$(mktemp -d)"
 # shellcheck disable=SC2016  # expands in the child shell
@@ -4944,6 +5017,7 @@ check "launch: ...with what Incus said (#360)" 0 "Error: $WAY" cat "$MWORK/late.
 check "launch: ...also when Incus names each file of it (#360)" 1 "Incus does not know it: most often a box that was removed" late_way "disallowed entries: [/var/lib/incus/storage-pools/default/containers/late/x$(printf ' /x%.0s' {1..3000})]" none
 late_short() { [ "$(wc -c < "$MWORK/late.log.out")" -lt 3000 ]; }
 check "launch: ...but not all of them (#360)" 0 "" late_short
+check "launch: ...and when it holds a folder in place of a snapshot (#361)" 1 "box doctor names it" late_way "btrfs property set -f -ts /x/containers-snapshots/late/s1 ro true: exit status 1 (ERROR: Could not get subvolume flags: Invalid argument)" none
 check "launch: ...and not when there is a box of that name (#360)" 1 "launch failed" late_way "$WAY" other
 late_other() { grep -c 'does not know it' "$MWORK/late.log.out"; }
 check "launch: ...as that is another reason (#360)" 1 "0" late_other
@@ -9128,7 +9202,7 @@ cat > "$DOCSHIM/sudo" <<'SHIM'
 # ufw absent from its own answer. The doctor must never touch this machine.
 [ "$*" != "bridge -d link show" ] || printf '%b' "${FAKE_DOC_PORTS:-}"
 [ "$*" != "ufw status verbose" ] || printf '%s\n' "${FAKE_DOC_UFW:-Status: inactive}"
-[ "$1" != stat ] || echo "${FAKE_POOL_FILE:-0 0}"
+case "$*" in "stat -c %i "*) echo "${FAKE_DOC_INODE:-256}" ;; stat*) echo "${FAKE_POOL_FILE:-0 0}" ;; "find "*"-inum 256") printf '%b' "${FAKE_DOC_INNER:-}" ;; esac
 [[ "$*" != "sh -c cd "* ]] || printf '%b' "${FAKE_DOC_STRAYS:-}"
 # The nft rules (#312). FAKE_DOC_CHAINS=none is a host where Incus's were flushed;
 # =unreadable is a reader without root.
@@ -9402,6 +9476,9 @@ strayed() { FAKE_DOC_STRAYS="containers/old\\n${1:-}" rundoctor "$DFW"; }
 check "doctor: a volume that Incus does not know is a finding (#360)" 1 "pool default holds what Incus does not know, with the data and the logins that are in it: containers/old" strayed
 check "doctor: ...with the command (#360)" 1 "subvolume delete -c " strayed
 check "doctor: ...for each, whatever its label is (#360)" 1 "/nonexistent/storage-pools/default/containers-snapshots/w/a\\ b\\;c" strayed "containers-snapshots/w/a b;c"
+strayed_folder() { FAKE_DOC_INODE=313 FAKE_DOC_INNER="$1" strayed | grep -A9 'pool default holds' | grep -o 'sudo .*' | paste -sd'|'; }
+check "doctor: ...an empty folder in place of a snapshot is no subvolume (#361)" 0 "sudo rmdir /nonexistent/storage-pools/default/containers/old" strayed_folder ""
+check "doctor: ...and what a new try put into it goes first (#361)" 0 "/x/s2/s2|sudo rmdir " strayed_folder "/x/s2/s2\\n"
 PF="BOX_INCUS_DISKS=/nonexistent/disks FAKE_POOL_SOURCE=/nonexistent/disks/default.img"
 check "doctor: disk space in order (#340)" 0 "OK    no pool has promised more than it has" docdisk A=1
 check "doctor: more promised than there is, with both numbers (#340)" 0 "DIRTY pool default has 40.0 GiB, and 44.0 GiB is promised" docdisk DISK_POOLS="default=40=4" DISK_BOXES="work=20 web=20"
