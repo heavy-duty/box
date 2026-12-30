@@ -492,8 +492,8 @@ A fleet is usually mixed, so a box already where you sent it is a success and
 not a failure: 'down all' says 'already stopped' for the ones that were, and
 'restart all' starts a stopped box rather than erroring on it. The exit status
 stays a real signal that way — non-zero means something went wrong, not that
-one box had nothing to do. 'box start <box>' on a box that runs already is a
-success too. But 'box restart <box>' is a straight Incus restart and
+one box had nothing to do. 'box start <box>' on a box that runs already, and
+'box down <box>' on one that is stopped, are a success too. But 'box restart <box>' is a straight Incus restart and
 still errors on a box that is stopped, so use 'box start' for that one. A box
 that is not finished (see 'box help list') is left out by 'start all' and
 'restart all', with a line about it, and does not count as failed.
@@ -1293,7 +1293,9 @@ and 'box grant' restores access untouched. It counts at once, also in sessions
 that they hold (#354). Only a 'box shell' or 'box exec' that is open goes on
 until it ends: revoke names the loginctl command. With --purge, their boxes,
 images, project, private bridge and trust-store certificate are removed too —
-irreversible, so it asks first; --yes or BOX_YES=1 skips the question.
+irreversible, so it asks first; --yes or BOX_YES=1 skips the question. While
+Incus exports or copies one of their boxes it closes the socket and deletes
+nothing: run it again when that has ended (#363).
 
 On an incus-admin member a bare revoke takes back what grant gave — reported
 as 'partial:', because it ends no access: incus-admin still opens every project
@@ -1927,9 +1929,8 @@ refuse_fleet_word() {   # $1 = the name being set
 # the ordinary path and Incus decides. This is not a state machine; it is a
 # refusal to make the two calls that are guaranteed to error.
 #
-# The snapshot is a TOCTOU by nature. If a box moves between the list and the
-# call, Incus errors and the failure path below reports it correctly, which is
-# the right answer — engineering around the race would buy nothing.
+# A box can move between the list and the call. Incus errors then, so after an error
+# there_already() looks once more (#363).
 fleet_op() {   # $1 = incus subcommand, $2 = the box's state. Echoes the sub to
                # run, or "" when the box is already where it was asked to be.
   case "$1:$2" in
@@ -1937,6 +1938,11 @@ fleet_op() {   # $1 = incus subcommand, $2 = the box's state. Echoes the sub to
     restart:STOPPED)            echo "start" ;;
     *)                          echo "$1" ;;
   esac
+}
+
+# Whether a box is where this verb sends it, which is no failure (#349, #363).
+there_already() {   # there_already <incus subcommand> <instance>
+  case "$1" in stop|start) [ -z "$(fleet_op "$1" "$(exact_state "$2")")" ] ;; *) false ;; esac
 }
 
 # Incus stops a VM by its power button, pressed once, and waits ten minutes for it.
@@ -2039,6 +2045,9 @@ run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
       else
         [ -z "$tmpl" ] || echo "box: $(fill "$tmpl" "$n")"
       fi
+    elif there_already "$op" "$(iname_of "$n")"; then
+      begun+=("$n")
+      echo "box: $n is already $([ "$op" = stop ] && echo stopped || echo running)."
     else
       failed=$((failed + 1)); rc=1
       # One box failing must not abort the rest (#179 D4) — a fleet left half
@@ -6331,9 +6340,8 @@ case "$action" in
       [ "$sub" != start ] || disk_warn ""
       exit "$rc"
     fi
-    # Asked for and so already: no failure, as with 'all' (#349).
-    if [ "$cmd" = start ] && [ "$(exact_state "$inst")" = RUNNING ]; then
-      echo "box: ${args[0]} is already running."
+    already="box: ${args[0]} is already $([ "$sub" = stop ] && echo stopped || echo running)."
+    if there_already "$sub" "$inst"; then echo "$already"
     else
       case "$cmd" in start|restart) gpu_ready "$inst" || exit 1 ;; restore) restore_ready
         # The question may have stood for long, and a disk gone to another box meanwhile (#357).
@@ -6347,7 +6355,9 @@ case "$action" in
       # and $force_flag is one word or the empty string (#236 D1)
       # shellcheck disable=SC2086
       case "$cmd" in
-        start|restart|restore) { said="$(incus $sub "$inst" "${args[@]:1}" 2>&1 >&3)" || rc=$?; } 3>&1; [ -z "$said" ] || printf '%s\n' "$said" >&2 ;;
+        start|down|restart|restore) { said="$(incus $sub $force_flag "$inst" "${args[@]:1}" 2>&1 >&3)" || rc=$?; } 3>&1
+          if [ "$rc" -ne 0 ] && there_already "$sub" "$inst"; then rc=0 said="" ok=""; echo "$already"; fi
+          [ -z "$said" ] || printf '%s\n' "$said" >&2 ;;
         *) incus $sub $force_flag "$inst" "${args[@]:1}" || rc=$? ;;
       esac
       [ "$rc" -eq 0 ] || {

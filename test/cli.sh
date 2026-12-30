@@ -2603,7 +2603,7 @@ case "$*" in
   "query /1.0/projects?recursion=1") printf "[\n\t{\n\t\t\"name\": \"default\"\n\t},\n\t{\n\t\t\"config\": {\n\t\t\t\"limits.disk.pool.gig\": \"0\"\n\t\t},\n\t\t\"name\": \"%s\"\n\t}\n]\n" "$(cat "$st/other" 2>/dev/null || echo user-1600)" ;;
   "query /1.0/storage-pools?recursion=1") printf "[\n\t{\n\t\t\"name\": \"big, slow\"\n\t}"
     [ -e "$st/pool-gone" ] || printf ",\n\t{\n\t\t\"config\": {\n\t\t\t\"user.box.grant\": \"%s\"\n\t\t},\n\t\t\"name\": \"gig\"\n\t}" "$(cat "$st/pool-owner" 2>/dev/null)"; printf "\n]\n" ;;
-  "query /1.0/operations?recursion=1&project=user-1500") cat "$st/ops" 2>/dev/null || echo "{}" ;;
+  "query /1.0/operations?recursion=1&project=user-1500") [ ! -e "$st/order" ] || echo looked >>"$RS/log"; cat "$st/ops" 2>/dev/null || echo "{}" ;;
   "project unset "*" limits.disk.pool.gig") log "$*" ;;
   "network list -f csv") echo "eth0,physical,NO,,,,0,"; [ ! -e "$st/bridge" ] || echo "incusbr-1500,bridge,YES,,,,0,CREATED" ;;
   "project get user-1500 user.box.service") cat "$st/service" 2>/dev/null; exit 0 ;;
@@ -2658,7 +2658,20 @@ check "revoke --purge: with another default remote, deletes on this host (#312)"
 # Incus would lose track of the snapshots of a box that it reads (#362).
 rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"
 check "revoke --purge: not while Incus exports a box (#362)" 1 "Incus is exporting r1, and would lose track of snapshots" rs_revoke svc --purge
-check "revoke --purge: ...with nothing changed (#362)" 1 "" test -s "$RS/log"
+check "revoke --purge: ...and nothing is deleted (#362)" 1 "" grep -i delete "$RS/log"
+# A user who still has access could begin one export after another (#363).
+rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"
+check "revoke --purge: ...but the access is closed by then (#363)" 1 "svc is locked out already, and can begin nothing new" rs_revoke svc --purge --purge-pool
+check "revoke --purge: ...really (#363)" 0 "closed" rs_log
+check "revoke --purge: ...on the list too (#363)" 0 "" only_15
+rs_looks() { rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"; : >"$RS/state/order"; rs_revoke svc --purge >/dev/null 2>&1; grep -xE 'closed|looked' "$RS/log" | paste -sd' '; }
+check "revoke --purge: ...before the first look at Incus's work (#363)" 0 "closed looked" rs_looks
+rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"
+check "revoke --purge: ...with the command for later (#363)" 1 "box revoke svc --purge --purge-pool" rs_revoke svc --purge --purge-pool
+check "revoke --purge: ...or to give it back (#363)" 1 "box grant --service svc" rs_revoke svc --purge
+rm "$RS/state/ops"; : >"$RS/log"
+check "revoke --purge: ...and that command gets to the end (#363)" 0 "everything the tier created is gone" rs_revoke svc --purge
+rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"
 check "revoke: ...without --purge it ends the access all the same (#362)" 0 "revoked: svc no longer has" rs_revoke svc
 rs_reset; : >"$RS/state/uninstalls"
 check "revoke: does not begin beside an uninstall (#359)" 1 "is at work on this host" rs_revoke svc --purge
@@ -12778,6 +12791,8 @@ cat > "$FSHIM/incus" <<'SHIM'
 #                stdout. Not the same thing as reporting no boxes.
 printf 'incus %s\n' "$*" >> "$FAKE_INCUS_LOG"
 state_of() {   # $1 = box name
+  # FAKE_RACED, as <box>=<state>: it gets there by itself just as Incus is asked (#363).
+  if [ "$1" = "${FAKE_RACED%%=*}" ] && grep -qE "^incus (stop|start)( --force)? $1\$" "$FAKE_INCUS_LOG"; then printf '%s' "${FAKE_RACED#*=}"; return; fi
   for kv in ${FAKE_STATES:-}; do
     if [ "${kv%%=*}" = "$1" ]; then printf '%s' "${kv#*=}"; return; fi
   done
@@ -13023,6 +13038,19 @@ check "mixed: 'start all' names the already-running box" 0 "one is already runni
 check "mixed: ...and starts only the stopped one" 0 "started two" \
   mixedbox "two=STOPPED" "one two" "" start all
 check "mixed: ...one call, not two" 0 "1" fleet_calls start
+
+# One box by its name is told the same (#363).
+check "down: a box that is stopped already is a success, as with 'all' (#363)" 0 "box: two is already stopped." mixedbox "two=STOPPED" "one two" "" down two
+check "down --force: ...too (#363)" 0 "box: two is already stopped." mixedbox "two=STOPPED" "one two" "" down two --force
+check "down: ...Incus is not asked (#363)" 1 "" grep '^incus stop' "$FLOG"
+raced() { FAKE_RACED="$1" fleetbox "one two" "" "${@:2}"; }
+check "down: a box that stops just before the call is no error (#363)" 0 "box: one is already stopped." raced one=STOPPED down one
+check "down: ...and Incus was asked (#363)" 0 "1" fleet_calls stop
+no_error() { ! raced one=STOPPED "$@" | grep -e Error -e FAILED -e '^box: stopped one'; }
+check "down: ...with no word of an error (#363)" 0 "" no_error down one
+check "down all: ...there too (#363)" 0 "" no_error down all
+check "down all: ...named as such (#363)" 0 "box: one is already stopped." raced one=STOPPED down all
+check "restart: a stopped box is an error still, and says why (#363)" 1 "already stopped" mixedbox "two=STOPPED" "one two" "" restart two
 
 # --- 'all' waits once every box is started (#336) ---------------------------
 FBOX="$FWORK/box"; sed 's/SECONDS + 300/SECONDS + 3/; s/ : 15))/ : 2))/; s/"${2:-300}" 1/"${2:-3}" 1/; s/rest=$((30 - /rest=$((1 - /; '"s|^\. .\$root/host/disk.sh.|. $ROOT/host/disk.sh|" "$BOX" > "$FBOX"; chmod +x "$FBOX"

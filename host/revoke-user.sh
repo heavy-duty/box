@@ -143,13 +143,6 @@ if [ "$purge" -eq 1 ] && [ -e "${BOX_GPU_ROOT:-}/etc/box/gpu.lock" ] && has_proj
     exit 1
   fi
 fi
-# Incus would lose track of snapshots, and then the project cannot be deleted (#362).
-not_read() {   # not_read <the end of the sentence>
-  local does
-  does="$(incus_does "$project" read)" || { echo "box revoke: Incus does not say whether it is at work on a box of $user. $1" >&2; exit 1; }
-  [ -z "$does" ] || { echo "box revoke: Incus is ${does//$'\n'/, }, and would lose track of snapshots. Run this again when that has ended (incus operation list --project $project). $1" >&2; exit 1; }
-}
-if [ "$purge" -eq 1 ] && has_project; then not_read "Nothing was purged."; fi
 if [ "$purge" -eq 1 ]; then
   # An extra disk outlives its box, so it is easily forgotten (#340).
   if has_project; then
@@ -191,7 +184,7 @@ case "$rc" in
   *) echo "box revoke: incus-user's socket did NOT close, so $user still has access. Nothing was changed (see: box doctor)" >&2; exit 1 ;;
 esac
 if [ "$had_access" -eq 1 ]; then echo "access: incus-user's socket is closed to $user, in every session"
-else echo "access: $user had none through a grant"; fi
+else echo "access: incus-user's socket was closed to $user before this"; fi
 # A connection that is open already loses its project.
 if [ -n "$answers" ]; then user_cert "$uid" '[]'; else false; fi ||
   echo "WARNING: Incus did not take $user's certificate back. A connection of theirs that is open goes on until it ends" >&2
@@ -258,9 +251,19 @@ fi
 # --purge: unmake what the tier made, in one call to Incus. Its user can put much there
 # that a delete one by one stops at: a box with delete protection, a bucket, a volume that
 # the project's default profile has.
+why=""
 if has_project; then
   list="$(incus --project "$project" list --format csv --columns n)" || stopped "Incus did not list the boxes of $project"
-  not_read "The purge is NOT complete."   # it may have begun since
+  # Incus would lose track of snapshots, and then the project cannot be deleted (#362). Only
+  # now, as a user who still has access can begin one export after another (#363).
+  does="$(incus_does "$project" read)" || why="Incus does not say whether it is at work on a box of $user"
+  [ -z "$does" ] || why="Incus is ${does//$'\n'/, }, and would lose track of snapshots"
+  if [ -n "$why" ]; then
+    echo "box revoke: $why, so nothing of $project was deleted.$([ "$admin_member" -eq 1 ] || echo " $user is locked out already, and can begin nothing new.")" >&2
+    echo "  When that has ended (see: incus operation list --project $project):  box revoke $user --purge$([ "$purge_pool" -eq 0 ] || echo " --purge-pool")$([ "$force" -eq 0 ] || echo " --force")" >&2
+    [ "$admin_member" -eq 1 ] || echo "  Or to let them in again:  box grant $([ "$service" -eq 0 ] || echo "--service ")$user" >&2
+    exit 1
+  fi
   echo "purge: deleting $project and all that is in it${list:+, with the boxes ${list//$'\n'/ }}"
   delete_project "$project" || stopped "could not delete $project"
   echo "purge: project $project removed"
