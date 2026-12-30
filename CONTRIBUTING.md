@@ -71,6 +71,8 @@ boundary on real hardware. The lighter Incus container rehearsal in CI proves
 the tier mechanics but cannot substitute for that boundary measurement. The
 record format and operating procedure live in [drills/README.md](drills/README.md),
 and what each phase proves in [drill/README.md](drill/README.md).
+A release PR puts the number of its new record into README's sentence
+"currently **N checks, N passing** in the last record", with the record's version.
 
 **`drill/drill.sh`'s header comment is its `--help` output**, printed by a line
 range (`sed -n '2,72p'`) rather than by a here-doc. So a line added above that

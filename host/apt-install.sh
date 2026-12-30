@@ -48,7 +48,7 @@ place_source() { place "$top/usr/share/box/host/box-backports.sources" "$source"
 [ ! -e "$pin" ] || place_pin
 [ ! -e "$source" ] || place_source
 
-repair_dpkg || { echo "box-install: what was cut off could not be finished, and the reason stands above. By hand: $by_hand_dpkg" >&2; exit 1; }
+repair_dpkg || { echo "box-install: $(not_repaired)" >&2; exit 1; }
 # The host as it is, for 'box uninstall --everything' (#321). Not when box is there: what
 # was before that, nobody knows any more.
 if ! record_holds && [ "$(dpkg-query -W -f '${db:Status-Status}' box 2>/dev/null)" != installed ]; then
@@ -58,7 +58,7 @@ fi
 
 # A source of somebody else's that cannot be read is no reason to stop: the install says
 # whether something is missing.
-update() { apt_get update || echo "NOTE: apt could not read every package source, see above. Going on." >&2; }
+update() { apt_get ${mend[@]+"${mend[@]}"} update || echo "NOTE: apt could not read every package source, see above. Going on." >&2; mend=(); }
 place_pin
 if mend_lists || [ -z "$(present incus)" ]; then update; fi   # it names a source only after its first update
 # shellcheck disable=SC2016  # apt fills it in

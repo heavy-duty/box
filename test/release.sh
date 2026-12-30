@@ -69,8 +69,9 @@ case "$me $*" in
     [ -z "${HALF:-}" ] || { echo "package is in a very bad inconsistent state" >&2; exit 1; }
     [ -n "${LISTS_BAD:-}" ] || : > "$WORK/mended" ;;
   "apt-get "*" install --fix-broken "*) ls "$WORK/var/lib/apt/lists" > "$WORK/lists-then" 2>/dev/null; exit "${FIX_RC:-0}" ;;
-  "apt-get "*" check") [ -e "$WORK/mended" ] || exit "${CHECK_RC:-0}" ;;
-  "apt-get "*" update") exit "${UPDATE_RC:-0}" ;;
+  "apt-get "*" check") [ -z "${LOCKED:-}" ] || { echo "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?" >&2; exit 100; }
+    [ -e "$WORK/mended" ] || exit "${CHECK_RC:-0}" ;;
+  "apt-get "*" update") for a; do case "$a" in APT::Update::Pre-Invoke::=*) sh -c "${a#*=}" ;; esac; done; exit "${UPDATE_RC:-0}" ;;
   "apt-get indextargets "*) printf '%s\n' trixie ${SUITES:-} ;;
   "apt-get -s autoremove") echo 'Remv dusty [1]' ;;
   "apt-get "*" -s install "*) [ -z "${ONLY_BOX:-}" ] || { echo 'Inst box (1 local)'; exit; }
@@ -188,7 +189,7 @@ for v in CHECK_RC=100 AUDIT=broken; do
 done
 check "install: ...also where a package stopped at a changed file under /etc (#332)" 0 "installed: box 9" inst AUDIT=broken CONFFILE=1
 check "install: ...one that was cut off while it was unpacked is installed again (#332)" 0 "installed: box 9" inst AUDIT=broken HALF=nftables
-check "install: ...with what else it then needs, after an update (#362)" 0 "wait,repair,update,fix,update,update,install" fixes
+check "install: ...with what else it then needs, after an update (#362)" 0 "wait,repair,wait,update,fix,update,update,install" fixes
 check "install: ...and nothing is removed for that (#362)" 0 "" grep -qE 'install --fix-broken --no-remove -y$' "$WORK/log"
 fresh; mkdir -p "$WORK/var/lib/apt/lists"; echo x > "$WORK/var/lib/apt/lists/deb_InRelease"; : > "$WORK/var/lib/apt/lists/lock"; again AUDIT=broken HALF=nftables >/dev/null 2>&1
 check "install: ...from lists that are fetched anew, as a power cut spoils them (#362)" 0 "lock" cat "$WORK/lists-then"
@@ -198,6 +199,10 @@ check "install: ...box too, which has no source: by the install itself (#332)" 0
 check "install: ...and a package that cannot be configured ends it (#332)" 1 "ERROR" inst AUDIT=broken CONFIGURE_RC=1 FIX_RC=100
 check "install: ...with what to do by hand (#362)" 1 "By hand: sudo dpkg --configure -a; sudo rm -f" inst AUDIT=broken CONFIGURE_RC=1 FIX_RC=100
 check "install: ...and what apt cannot mend ends it (#332)" 1 "ERROR" inst AUDIT=broken HALF=nftables FIX_RC=100
+fresh; mkdir -p "$WORK/var/lib/apt/lists"; echo x > "$WORK/var/lib/apt/lists/deb_InRelease"
+check "install: an apt that is at work all that time was not cut short (#363)" 1 "Another apt or dpkg is at work on this host" again LOCKED=1 AUDIT=broken HALF=nftables
+check "install: ...and nothing is done under it (#363)" 0 "wait" fixes
+check "install: ...nor are its lists deleted (#363)" 0 "deb_InRelease" ls "$WORK/var/lib/apt/lists"
 check "install: a package source that cannot be read does not stop it (#332)" 0 "installed: box 9" inst UPDATE_RC=100
 check "install: ...and is said (#332)" 0 "could not read every package source" inst UPDATE_RC=100
 fresh; mkdir -p "$WORK/etc/apt/preferences.d"; echo mine > "$WORK/etc/apt/preferences.d/box-incus.pref"; again >/dev/null 2>&1

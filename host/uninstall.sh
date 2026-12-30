@@ -322,7 +322,7 @@ installed() {
   { dpkg-query -W -f '${Package} ${db:Status-Status}\n' "$@" 2>/dev/null || true; } | awk '$2 != "not-installed" { print $1 }' | sort -u
 }
 # What an apt call would take off this host.
-simulate() { apt-get -s "$@" || fail "apt cannot say what a removal would do, and says why above. Mend that first: $by_hand_dpkg"; }
+simulate() { apt-get -s "$@" || fail "apt cannot say what a removal would do, and says why above. Mend that first. $(by_hand)"; }
 would_remove() { simulate "$@" | awk '$1 == "Remv" || $1 == "Purg" { sub(/:.*/, "", $2); print $2 }' | sort -u; }
 less() { grep -vxF -f <(printf '%s' "$1") || true; }   # stdin without the lines of $1
 packages=()   # the ones to purge
@@ -850,7 +850,7 @@ everything() {
     flock -n "$e" || { echo "An install or a host setup is at work. This waits for it."; flock "$e"; }
   done
   # After a run that was cut short.
-  repair_dpkg || fail "what was cut off could not be finished, and the reason stands above. $(so_far) By hand: $by_hand_dpkg. Then: $(again)"
+  repair_dpkg || fail "$(so_far) $(not_repaired). To go on: $(again)"
   open_door
   read_incus
   if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
@@ -871,7 +871,10 @@ everything() {
     if [ "${#others[@]}" -gt 0 ]; then step "what box did not make (--delete-others)"; drop_others || true; finished; fi
   fi
   step "boxes and their network"
-  BOX_EVERYTHING=1 bash "$here/teardown-host.sh" --yes || stuck "The host stack is not gone."
+  # The client can be from before box, and stay. It is not to be asked about an Incus that
+  # is purged, or that ends every run (#363).
+  if { [ -z "$has_incus" ] || [ -n "$broken" ]; } && [ -z "$(present incus-base)" ]; then e=gone; else e=1; fi
+  BOX_EVERYTHING="$e" bash "$here/teardown-host.sh" --yes || stuck "The host stack is not gone."
   finished
   if [ -n "$has_incus" ] && [ -z "$broken" ]; then
     look   # also as a box may have held one of these

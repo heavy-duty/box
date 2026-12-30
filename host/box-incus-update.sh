@@ -64,7 +64,8 @@ show() {
   half="$(unfinished | paste -sd' ')"
   if [ -n "$half" ] && ! grep -qE '^activ' <<<"$(unit ActiveState "$service"; unit ActiveState "$by_hand")"; then
     echo "problem: an install was cut off, by a power cut say, and left these halfway: $half"
-    echo "fix: box updates now   (it finishes them. Not while an apt is still at work)"
+    if half_box; then echo "fix: $get_box   (box itself is half unpacked, and only its installer mends that)"
+    else echo "fix: box updates now   (it finishes them. Not while an apt is still at work)"; fi
   fi
 
   [ "$enabled" != disabled ] || return 0
@@ -211,13 +212,14 @@ install() {
   if cut_short; then
     new="$(installed)"
     ! running >/dev/null || only_when_quiet
-    installing=1; repair_dpkg || die "what was cut off could not be finished, and the reason stands above. By hand: $by_hand_dpkg"
+    installing=1; repair_dpkg || die "$(not_repaired)"
+    ! half_box || die "$(by_hand)"
     installing=""; [ -z "$stopping" ] || { how="stopped before an install"; exit 143; }
   fi
   # A source that cannot be read is a failure, but the install goes on: it may be
   # somebody else's (#317).
   mend_lists || true
-  soon "${apt[@]}" -o APT::Update::Error-Mode=any update || source=$?
+  soon "${apt[@]}" ${mend[@]+"${mend[@]}"} -o APT::Update::Error-Mode=any update || source=$?
   plan="$("${apt_incus[@]}" -s "${upgrade[@]}")"
   if ! grep -qE '^(Inst|Conf|Remv) ' <<<"$plan"; then
     new="$(installed)"; how="nothing new"

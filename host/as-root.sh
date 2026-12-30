@@ -18,8 +18,9 @@ as_root() {
 }
 
 # A power cut soon after the first command of the Incus client leaves its settings empty, and
-# then it refuses every command. It writes them anew where there are none (#362).
+# then it refuses every command. It writes them anew where there are none (#362). One that
+# is empty this moment may be another client's that is about to write (#363).
 client_conf() {
   local conf="${INCUS_CONF:-${HOME:-/root}/.config/incus}/config.yml"
-  [ ! -f "$conf" ] || [ -s "$conf" ] || rm -f -- "$conf"
+  [ ! -f "$conf" ] || [ -s "$conf" ] || find "$conf" -empty ! -newermt '5 seconds ago' -delete
 }

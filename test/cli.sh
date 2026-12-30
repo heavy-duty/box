@@ -2007,8 +2007,8 @@ as_root_is() { env FAKE_UID=0 PATH="$SHIMDIR:$NOSUDO" bash -c 'umask 077; . "$1"
 check "as_root: goes on where it is root already (#331)" 0 ":/usr/local/sbin:/usr/sbin:/sbin:" as_root_is
 check "as_root: ...with a umask that others can read (#331)" 0 "0022" as_root_is
 # What a power cut leaves of the client's settings (#362).
-client_conf_of() {   # client_conf_of <what it holds> <who>: what is left after it
-  local d; d="$(mktemp -d)"; mkdir -p "$d/.config/incus"; printf %s "$1" >"$d/.config/incus/config.yml"
+client_conf_of() {   # client_conf_of <what it holds> <who> [<its time>]: what is left after it
+  local d; d="$(mktemp -d)"; mkdir -p "$d/.config/incus"; printf %s "$1" >"$d/.config/incus/config.yml"; touch -d "${3:-1 minute ago}" "$d/.config/incus/config.yml"
   INCUS_CONF="" HOME="$d" client_conf_by "$2" >/dev/null 2>&1 || true
   echo "left: $(cat "$d/.config/incus/config.yml" 2>/dev/null || echo none)"; rm -rf "$d"
 }
@@ -2022,6 +2022,7 @@ client_conf_by() {
 for c in box updates as_root; do
   check "$c: empty settings of the Incus client are deleted, and it writes new ones (#362)" 0 "left: none" client_conf_of "" "$c"
   check "$c: ...and others stay (#362)" 0 "left: remotes: {}" client_conf_of "remotes: {}" "$c"
+  check "$c: ...and one that another client is just writing (#363)" 1 "" grep none <(client_conf_of "" "$c" now)
 done
 # The restricted tier has nothing to do where a host is set up. Where it is not, saying
 # so would be a first run that does nothing and succeeds (#63).
@@ -8024,9 +8025,10 @@ HANGS='case "${HANG:+$*}" in ?*) case " $* " in *"$HANG"*) echo $$ > "$U/hung"; 
 # shellcheck disable=SC2016
 { printf '#!/bin/sh\necho "apt-get $*" >> "$U/log"\n%s\n' "$HANGS"; cat <<'SHIM'
 case "$*" in
-  *" check") [ ! -s "$U/half" ] ;;
+  *" check") [ -z "${LOCKED:-}" ] || { echo "E: Unable to lock the administration directory (/var/lib/dpkg/), is another process using it?" >&2; exit 100; }
+    [ ! -s "$U/half" ] ;;
   *" install --fix-broken "*) ls "$U/var/lib/apt/lists" > "$U/lists-then"; [ -z "${NOFIX:-}" ] || exit 100; rm -f "$U/half" ;;
-  *" update") exit "${UPDATE:-0}" ;;
+  *" update") for a; do case "$a" in APT::Update::Pre-Invoke::=*) sh -c "${a#*=}" ;; esac; done; exit "${UPDATE:-0}" ;;
   *" -s "*) [ -z "${NEW:-}" ] || printf 'Inst incus-base [7.0.2-1] (9 x [amd64])\nInst incus [7.0.2-1] (%s Debian:13 [amd64])\nConf incus (%s x)\n' "$NEW" "$NEW" ;;
   *" --download-only "*) exit "${DOWNLOAD:-0}" ;;
   *) [ -z "${SLOW:-}" ] || { kill -TERM "$PPID"; sleep 0.3; }
@@ -8036,7 +8038,7 @@ SHIM
 } > "$U/apt-get"
 # shellcheck disable=SC2016  # expands in the stubs
 {
-printf '#!/bin/sh\ncase "$*" in *Eflag*) cat "$U/half" 2>/dev/null || true ;; *) cat "$U/version" ;; esac\n' > "$U/dpkg-query"
+printf '#!/bin/sh\ncase "$*" in *Eflag*binary*) ! grep -q reinstreq "$U/half" 2>/dev/null || echo "reinstreq box" ;; *Eflag*) cat "$U/half" 2>/dev/null || true ;; *) cat "$U/version" ;; esac\n' > "$U/dpkg-query"
 printf '#!/bin/sh\ncase "$*" in --audit) cat "$U/half" 2>/dev/null; exit 0 ;; *"--configure -a") echo "dpkg $*" >> "$U/log"; [ -z "${NOMEND:-}" ] || exit 1; rm "$U/half" ;; *) exec /usr/bin/dpkg "$@" ;; esac\n' > "$U/dpkg"
 printf '#!/bin/sh\necho "sleep $*" >> "$U/log"\n[ -z "${SHORT:-}" ] || rm -f "$U/ops"\n[ -z "${MOVES:-}" ] || sed -i "s/\\*:2/*:22/" "$U/ss.out"\n' > "$U/sleep"
 printf '#!/bin/sh\n[ "$*" != "-o pid=,args= --ppid 6161" ] || cat "$U/ps.out" 2>/dev/null\n' > "$U/ps"
@@ -8138,6 +8140,13 @@ check "updates: ...with what to do by hand (#362)" 1 "By hand: sudo dpkg --confi
 half; mkdir -p "$U/var/lib/apt/lists"; : > "$U/var/lib/apt/lists/deb_Packages"; echo x > "$U/var/lib/apt/lists/deb_InRelease"
 check "updates: ...one that dpkg alone cannot finish is installed again, from lists that are fetched anew (#362)" 0 "newest build" upd NOMEND=1 now
 check "updates: ...really (#362)" 0 "" test ! -s "$U/lists-then"
+# box itself, which has no source (#363).
+half_box() { fresh323; echo "box half-installed reinstreq" > "$U/half"; }
+half_box; check "updates: box itself half unpacked is a problem that its installer mends (#363)" 0 "fix: curl -fsSL https://raw.githubusercontent.com/heavy-duty/box/main/install.sh | bash" upd
+check "updates: ...and 'now' says so (#363)" 1 "only its installer mends that: curl" upd NOMEND=1 now
+half; echo x > "$U/var/lib/apt/lists/deb_InRelease"; upd LOCKED=1 now >/dev/null
+check "updates: an apt that is at work for long was not cut short (#363)" 1 "" grep -E '^dpkg|--fix-broken' "$U/log"
+check "updates: ...and its lists stay (#363)" 0 "" test -s "$U/var/lib/apt/lists/deb_InRelease"
 # File copies, which Incus has no operation for (#355). As ps and ss print them of Incus 7.0.2.
 copying() {   # copying <pid of the box> | vm <local port> <pid of the owner> [<state>]
   if [ "$1" = vm ]; then printf 'v_str %s 0 0 *:%s 2458646663:8443 users:(("incusd",pid=%s,fd=7))\n' "${4:-ESTAB}" "$2" "$3" >> "$U/ss.out"
@@ -9492,11 +9501,15 @@ own_rules() {   # own_rules <table> <input's policy> <forward's> [<a rule more i
   printf 'table %s {\n\tchain in {\n\t\ttype filter hook input priority filter; policy %s;\n\t\tct state established,related accept\n%s\t}\n\n\tchain fw {\n\t\ttype filter hook forward priority filter; policy %s;\n%s\t}\n}\n' "$1" "$2" "${4:+$'\t\t'"$4"$'\n'}" "$3" "${4:+$'\t\t'"$4"$'\n'}"
 }
 docown() { docfw "$D_BOX" FAKE_DOC_CUT="$1" FAKE_DOC_RULES="$2" | sed -n '/^Can a box/,$p'; }
-IN="drops the DNS and DHCP of boxes: chain in of the nftables table 'inet filter'"
+IN="may drop the DNS and DHCP of boxes: chain in of the nftables table 'inet filter'"
 check "doctor: a chain of the admin's that drops the boxes' DNS is named (#362)" 0 "$IN" docown names "$(own_rules 'inet filter' drop accept)"
 check "doctor: ...with what lets them through (#362)" 0 "sudo nft insert rule inet filter in iifname boxnet accept" docown names "$(own_rules 'inet filter' drop accept)"
-no_pin() { ! docown "$@" | grep -e --pin-dns -e 'chain fw'; }
-check "doctor: ...and not the resolver, nor the chain that lets all through (#362)" 0 "" no_pin names "$(own_rules 'inet filter' drop accept)"
+no_fw() { ! docown "$@" | grep 'chain fw'; }
+check "doctor: ...and the resolver, as a rule need not name boxnet to let boxes in (#363)" 0 "if that is not it, the fault is the forwarder" docown names "$(own_rules 'inet filter' drop accept 'udp dport 53 accept')"
+check "doctor: ...with what tests that (#363)" 0 "--pin-dns" docown names "$(own_rules 'inet filter' drop accept 'udp dport 53 accept')"
+no_pin() { ! docown "$@" | grep -e --pin-dns; }
+check "doctor: ...but not where nothing gets out (#363)" 0 "" no_pin "names internet" "$(own_rules 'inet filter' drop drop)"
+check "doctor: ...and not the chain that lets all through (#362)" 0 "" no_fw names "$(own_rules 'inet filter' drop accept)"
 check "doctor: ...one on forward, with the way back (#362)" 0 "sudo nft insert rule inet filter fw oifname boxnet accept" docown internet "$(own_rules 'inet filter' accept drop)"
 check "doctor: ...both, after a boot (#362)" 0 "chain fw of the nftables table" docown "names internet" "$(own_rules 'inet filter' drop drop)"
 check "doctor: ...one that ends in a reject (#362)" 0 "$IN" docown names "$(own_rules 'inet filter' accept accept 'counter packets 3 bytes 180 reject with icmpx admin-prohibited')"
@@ -12196,7 +12209,8 @@ hook=""; sim=""; marks=""; rec=1; while [[ "$me" = apt-* && "${1:-}" = -* ]]; do
 case "$me" in
   apt-get)
     case "$sim $*" in
-      " check") [ -e "$h/mended" ] || exit "${UE_CHECK:-0}" ;;
+      " check") [ -z "${UE_LOCKED:-}" ] || { echo "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?" >&2; exit 100; }
+        [ -e "$h/mended" ] || exit "${UE_CHECK:-0}" ;;
       " update") ;;
       " install --fix-broken"*) exit 100 ;;
       "1 purge --auto-remove"*) [ -z "${UE_APTBROKEN:-}" ] || exit 100; shift 2; gone "$@" | sed 's/$/ [1]/; s/^/Purg /' ;;
@@ -12215,6 +12229,7 @@ case "$me" in
     else echo "apt-mark $*" >> "$UE/log"; fi ;;
   apt-cache) for p in incus incus-base; do printf '%s\nReverse Depends:\n' "$p"; awk -v p="$p" '$2 == p { print "  " $1 }' "$h/needs"; done ;;
   dpkg-query) rc=0; f="$3"; shift 3
+      case "$f" in *Eflag*binary*) [ -z "${UE_HALFBOX:-}" ] || echo "reinstreq box"; exit ;; esac
       case "$f" in *Conffiles*) for p; do echo "$p"; sed -n "s/^$p / /p" "$h/conffiles" 2>/dev/null; done; exit ;; esac
       case "$f" in *Provides*) while read -r p _; do printf 'installed\t%s\t\t%s\n' "$p" "$(awk -v p="$p" '$1 == p { printf "%s,", $2 }' "$h/needs")"; done < "$h/packages"; exit ;; esac
       for p; do s="$(sed -n "s/^$p //p" "$h/packages")"; [ -n "$s" ] || { rc=1; continue; }
@@ -12703,6 +12718,33 @@ for v in versions use; do check "box $v is gone, with the versions side by side 
 for k in --everything --dry-run --json --yes --delete-others --keep-incus; do
   check "help uninstall: names $k (#321)" 0 "$k" "$BOX" help uninstall
 done
+# The client that was here before stays, and answers for no Incus any more. With the real
+# teardown, as a stub does not ask it (#363).
+real_teardown() {   # real_teardown <command...>: with everything it touches in the test's own host
+  cp "$UE/host/teardown-host.sh" "$UE/teardown.stub"; cp "$ROOT/host/teardown-host.sh" "$UE/host/"
+  [ ! -d "$UE/h/var/lib/box-uninstall" ] || cp "$ROOT/host/teardown-host.sh" "$UE/h/var/lib/box-uninstall/"
+  rm "$UE/h/bin/ufw"; mkdir -p "$UE/h/none"
+  BOX_SUDOERS_D="$UE/h/none" BOX_SHARE_DIR="$UE/h/none/shares" BOX_DISK_LOCK="$UE/h/none/disk.lock" BOX_GPU_ROOT="$UE/h/none" "$@"
+  local rc=$?; mv "$UE/teardown.stub" "$UE/host/teardown-host.sh"; return "$rc"
+}
+client_was; check "uninstall --everything: an Incus that does not answer goes, and the client of before stays (#363)" 0 "box is gone from this host" real_teardown ue UE_DEAD=1 -- --yes --delete-others
+check "uninstall --everything: ...really (#363)" 0 "incus-client 10" cat "$UE/h/packages"
+check "uninstall --everything: ...touching nothing outside (#363)" 0 "" test ! -e "$UE/stray"
+only_client() {   # a run that was cut off right after the purge
+  client_was; ue UE_NOPURGE=1 -- --yes --delete-others >/dev/null
+  sed -i '/^\(theirs\|incus-client\) /!d' "$UE/h/packages"; : > "$UE/h/no-incus"; rm -r "$UE/h/etc/box" "$UE/h/bin/box" "$UE/h/var/lib/incus"; : > "$UE/log"; }
+only_client; check "uninstall --everything: ...and a run that was cut off after the purge goes on to its end (#363)" 0 "box is gone from this host" real_teardown ue_on --work
+check "uninstall --everything: ...with the accounts (#363)" 1 "" grep incus "$UE/h/etc/group"
+only_client; sed -i '/^incus-client /d' "$UE/h/packages"; rm "$UE/h/bin/incus"
+check "uninstall --everything: ...also with no client (#363)" 0 "box is gone from this host" real_teardown ue_on --work
+client_was; ue UE_NOPURGE=1 -- --yes --delete-others >/dev/null; sed -i '/^box /d; /^incus /d' "$UE/h/packages"
+# An incus-base that is still there may have boxes, so the teardown asks as ever.
+check "teardown-host: alone it goes on asking an Incus that does not answer (#363)" 1 "Nothing was removed" real_teardown env PATH="$UE/h/bin:$NOSUDO" UE="$UE" UE_DEAD=1 BOX_RUN="$UE" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" bash "$UE/host/teardown-host.sh" --yes
+# A power cut in the middle of box's own package.
+check "uninstall --everything: where apt can say nothing as box is half unpacked, its installer is named (#363)" 1 "only its installer mends that: curl" fresh UE_APTBROKEN=1 UE_HALFBOX=1 -- --yes
+check "uninstall --everything: ...any other gets the commands (#363)" 1 "By hand: sudo dpkg --configure -a" fresh UE_APTBROKEN=1 -- --yes
+check "uninstall --everything: an apt that is at work for long ends it (#363)" 1 "Nothing was removed. Another apt or dpkg is at work on this host" fresh UE_LOCKED=1 -- --yes
+check "uninstall --everything: ...before anything goes, and nothing is done under it (#363)" 0 "" ue_not '^(revoke|teardown|purge|dpkg)'
 rm -rf "$UE"
 
 # Same other-direction pin for the non-ufw writer the sweep now names: the

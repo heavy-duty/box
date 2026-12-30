@@ -158,7 +158,7 @@ blame_chains() {   # blame_chains input|forward <what does not get through>: fal
   while read -r fam tab chain; do
     [ -n "$fam" ] || continue
     found=1
-    no "a firewall that is not box's drops $2: chain $chain of the nftables table '$fam $tab'"
+    no "a firewall that is not box's may drop $2: chain $chain of the nftables table '$fam $tab'"
     # firewalld lets nobody else change its table.
     if [ "$tab" = firewalld ]; then
       inf "fix:  sudo firewall-cmd --permanent --zone=trusted --add-interface=boxnet && sudo firewall-cmd --reload"; continue
@@ -1179,7 +1179,11 @@ if [ -n "$probe" ] && [ "$FIX" != 1 ]; then
     # name resolution — i.e. the forwarder, i.e. issue #33.
     # First what can be seen in the rules (#362).
     if blame_chains input "the DNS and DHCP of boxes"; then
-      [ "$routing" = 1 ] || blame_chains forward "what boxes send to the internet" || true
+      # A rule that lets boxes in need not name boxnet, so it may be the forwarder all the same (#363).
+      if [ "$routing" = 1 ]; then
+        inf "if that is not it, the fault is the forwarder the box inherits from the host — issue #33."
+        inf "test that fix:  box doctor --pin-dns   then make a box"
+      else blame_chains forward "what boxes send to the internet" || true; fi
     elif [ "$routing" = 1 ]; then
       inf "…but it CAN reach 1.1.1.1 by address. So egress works and only NAME RESOLUTION is broken:"
       inf "the fault is the forwarder the box inherits from the host — issue #33."

@@ -52,6 +52,7 @@ if [ -z "${BOX_EVERYTHING:-}" ]; then
   flock -n "$setup_lock" || { echo "A host setup is at work. This waits for it."; flock "$setup_lock"; }
 fi
 has_incus=""; ! command -v incus >/dev/null || has_incus=1
+[ "${BOX_EVERYTHING:-}" != gone ] || has_incus=""   # the uninstall has purged it, and the client was here before (#363)
 # What Incus does not say is not a "no": boxes that a broken Incus still has come
 # back with it, so box's firewall stays until Incus says they are gone.
 # shellcheck source=SCRIPTDIR/incus.sh
