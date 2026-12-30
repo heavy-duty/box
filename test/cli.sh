@@ -6720,6 +6720,7 @@ case "$*" in
   "config device list "*)
     [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
     printf '%s\n' "${FAKE_DEVICES-}" ;;
+  "profile assign "*) [ -z "${FAKE_NOASSIGN:-}" ] || { echo "Error: Reached maximum aggregate value" >&2; exit 1; } ;;
   "project get-current") echo "${FAKE_PROJECT:-default}" ;;
   "exec "*systemd-machine-id-setup*) [ -n "${FAKE_RESET_CUT:-}" ] || echo ok ;;
   # What a restricted project does (#351).
@@ -7226,6 +7227,7 @@ check "import: an artifact on another profile is re-homed" 0 \
   "re-homed onto the box-profile profile" \
   importbox "$REHOME" "$MINTED_ART" other-profile "box-profile other-profile"
 check "import: ...really" 0 "" grep -qF 'profile assign work box-profile' "$REHOME"
+check "import: ...with the size that it has itself (#365)" 1 "" grep -F 'root size=' "$REHOME"
 # The other side of the same branch: an artifact already on the contract is
 # left alone, so 're-home' is a response to a mismatch and not something every
 # import does.
@@ -7243,6 +7245,20 @@ carries() {   # carries <python that changes the instance> [container|virtual-ma
 calls() { grep -cE "^incus ($1) " "$CLOG" || true; }
 check "import: a container with all that box and Incus write comes in" 0 "imported work" carries ""
 check "import: ...and a VM" 0 "imported work" carries "" virtual-machine
+# One of plain Incus, whose size is in its profile alone (#365).
+from_profile() {   # from_profile <python> <container|virtual-machine>: what it is told of its disk and its profile, in order
+  instance_json "$2" "$1; i['profiles'] = ['other-profile']" > "$IWORK/instance.json"
+  INDEX_TYPE="$2" FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" "" other-profile "box-profile other-profile" >/dev/null || return 1
+  sed -n 's/^incus config device \([a-z]*\) work root size=\([^ ]*\) *$/\1 \2/p; s/^incus profile assign work.*/assign/p' "$CLOG" | paste -sd' '
+}
+check "import: a size that only the profile has becomes the container's own, before it loses the profile (#365)" 0 "override 20GiB assign" from_profile "del devices['root']" container
+check "import: ...likewise a VM's (#365)" 0 "override 20GiB assign" from_profile "del devices['root']" virtual-machine
+check "import: ...and one that its own disk does not name (#365)" 0 "set 20GiB assign" from_profile "del devices['root']['size']" container
+no_size() { instance_json container "del devices['root']" > "$IWORK/instance.json"; FAKE_BIG_DISK=1 FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" ""; }
+check "import: ...where Incus does not take it, nothing half made stays (#365)" 1 "removed again" no_size
+no_profile() { FAKE_NOASSIGN=1 importbox "$CLOG" "" other-profile "box-profile other-profile"; }
+check "import: ...nor where it refuses box's profile (#365)" 1 "removed again" no_profile
+check "import: ...really (#365)" 0 "" grep -q '^incus delete work' "$CLOG"
 check "import: ...one without snapshots or devices of its own" 0 "imported work" carries "i['snapshots'] = None; i['devices'] = {}"
 check "import: ...one whose root disk has no size of its own" 0 "imported work" carries "del devices['root']['size']"
 again="config.update({'user.box.imported': 'x', 'user.box.imported.count': '1', 'user.box.imported.last.by': '0.11.0'})"
@@ -14522,6 +14538,11 @@ dk_no_hint() {
   echo "$rc $o"; [ "$rc" -eq 1 ] && [[ "$o" != *"may be full"* ]]
 }
 check "start: a container that is full does not start, and box says why (#340)" 1 "the disk of work may be full" dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL="$DK_FULL" -- start work --no-wait
+DK_POOL="Failed copying \"OVMF_VARS_4M.fd\": write /var/lib/incus/virtual-machines/work/.OVMF_VARS_4M.fd.mirror: no space left on device"
+check "start: ...nor does a VM on a full pool: its way out is room there (#365)" 1 "Make room there (what holds it: box disk), then: box start work" dk DISK_STATE=Stopped DISK_BOXES="work=20=5==VM" DK_START_FAIL="$DK_POOL" -- start work --no-wait
+dk_vm_other() { ! grep "Make room" <<<"$(dk DISK_STATE=Stopped DISK_BOXES="work=20=5==VM" "$@" -- start work --no-wait)"; }
+check "start: ...and no word of that where Incus has another reason (#365)" 0 "" dk_vm_other DK_START_FAIL="MAC address already defined"
+check "start: ...nor to a container that is not full (#365)" 0 "" dk_vm_other DISK_BOXES="work=20=5" DK_START_FAIL="$DK_POOL"
 dk_other() { local o; o="$(dk DISK_STATE=Stopped DISK_BOXES="work=20=20" DK_START_FAIL='Failed add validation for device "eth0": MAC address already defined' -- start work --no-wait)"; echo "$o"; [[ "$o" != *"may be full"* ]]; }
 check "start: ...and Incus's own reason stands alone where it has another (#358)" 0 "MAC address already defined" dk_other
 check "start: ...but not when it was Incus that went away (#349)" 0 "Error: Failed" dk_no_hint

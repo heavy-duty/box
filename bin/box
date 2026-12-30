@@ -4509,6 +4509,19 @@ remove_import() {   # remove_import <instance> <the id that this run gave it> <w
   die "refused, and '$t' was removed again. The file is untouched"
 }
 
+# An instance of plain Incus can have its size from a profile alone, which it is about to
+# lose. So it gets the size that was counted as its own, as 'box new' gives one (#365).
+keep_size() {   # keep_size <instance> <the id that this run gave it> <size>
+  local raw verb=set left="It is still here, stopped, and does not start with this host"
+  raw="$(disk_get "/1.0/instances/$(in_url "$1")?recursion=1&project=$(in_url "$(client_project)")" -)" \
+    || die "could not read how large the disk of '$1' may be, so it was not started. $left. Remove it: incus delete $1"
+  ! grep -q $'^-\tdevices/root/size\t' <<<"$raw" || return 0
+  grep -q $'^-\tdevices/root/path\t' <<<"$raw" || verb=override
+  ! bounded 60 incus config device "$verb" "$1" root size="$3" </dev/null >/dev/null || return 0
+  echo "box: the disk in this file could not get the size that the file says, $3, and Incus said why above." >&2
+  remove_import "$1" "$2" "$left"
+}
+
 # What Incus made, against what the file held and what was counted (#356): the sizes come
 # from Incus here, not from the index, which it may read in another way than box. The
 # limit of a VM is the size of its image, and that of a snapshot comes back with a restore.
@@ -4726,7 +4739,7 @@ cmd_import() {
   read_export "$file" "$art"
   [ "${held#*$'\n\n'}" = "$index" ] || die "$file changed while it was read, so nothing was imported"
   held="${held%%$'\n\n'*}"
-  local counted; disk_for_import "$index" "$held"
+  local counted size_text; disk_for_import "$index" "$held"
   disk_unlock
   echo "box: importing $file as $target..."
   # A grant confined to its own pool (#282) must land there: the artifact's
@@ -4854,8 +4867,10 @@ cmd_import() {
   # cell back into one comparable token instead of trusting the first line.
   local profs
   profs="$(exact_list "$target" P 2>/dev/null | tr -d '" ' | paste -sd, -)" || profs=""
+  keep_size "$target" "$bid" "$size_text"
   if [ "$profs" != box-profile ]; then
-    bounded 60 incus profile assign "$target" box-profile || exit 1
+    bounded 60 incus profile assign "$target" box-profile \
+      || { echo "box: Incus did not take the box-profile profile for it, and said why above." >&2; remove_import "$target" "$bid" "It is still here, stopped, and does not start with this host"; }
     echo "box: re-homed onto the box-profile profile (the artifact said '${profs:-none}')"
   fi
   hold_to_size "$target" "$bid" "$kind" "$counted" "$held"
@@ -5562,7 +5577,7 @@ disk_for_clone() {   # disk_for_clone <box> <snapshot or ''>
 
 # Incus unpacks each snapshot anew, so they share nothing after an import, and nothing
 # writes to one later: each counts with what the file holds of it (#360).
-disk_for_import() {   # disk_for_import <the file's index.yaml> <what EXPORT_READ says>: sets counted
+disk_for_import() {   # disk_for_import <the file's index.yaml> <what EXPORT_READ says>: sets counted, and size_text as the file has it
   local size n want p say large snaps need
   # The first 'root:' that has a size: the box's own device, or its profile's.
   size="$(awk '$1 == "root:" { r = 1; next } r && /^ *[a-z.]+: / { if ($1 == "size:") { gsub(/"/, "", $2); print $2; exit } next } { r = 0 }' <<<"$1")"
@@ -5570,7 +5585,7 @@ disk_for_import() {   # disk_for_import <the file's index.yaml> <what EXPORT_REA
   want="$(size_bytes "$size")" || die "this file asks for a disk of '$size', which is no size"
   large="$(awk -F'\t' '$1 == "img" && $2 + 0 > m { m = $2 + 0 } END { printf "%.0f", m }' <<<"$2")"
   [ "$large" -le $((want + IMG_ROUND)) ] || die "the disk in this file is not of the size that the file says, $size: it holds one of $(disk_human "$large"). Nothing was imported"
-  counted="$want"
+  counted="$want" size_text="$size"
   ! grep -qE '^type: "?virtual-machine' <<<"$1" || want=$((want + VM_STATE))
   n="$(awk '/^snapshots:/ { on = 1; next } on && /^ *- / { n++; next } on && /^[^ ]/ { on = 0 } END { print n + 0 }' <<<"$1")"
   p="$(grep -c '^snap' <<<"$2" || true)"; [ "$n" -ge "$p" ] || n="$p"
@@ -5617,9 +5632,14 @@ disk_warn() {   # disk_warn <instance, or '' for all of them>
 # Incus writes into a container's own disk before a start, so one that is full does not
 # start again, and Incus does not say why: mostly it "failed to create credentials
 # directory" (measured with 7.0.2). Any other reason of Incus's is the reason (#358).
-disk_full_hint() {   # disk_full_hint <box> <what Incus said>
+disk_full_hint() {   # disk_full_hint <box> <what Incus said> [start]
   case "$2" in *"credentials directory"*|*[Nn]"o space left"*|*"quota exceeded"*) ;; *) return 0 ;; esac
   disk_read 2>/dev/null || return 0
+  # A VM's own files are on the pool, and its size does not hold them: only room there helps (#365).
+  if awk -F'\t' -v g="$disk_project" -v b="$1" '$1 == "disk" && $3 == g && $4 == b && $9 == "root" && $5 == "VM" { vm = 1 } END { exit !vm }' <<<"$disk_facts"; then
+    [ -z "${3:-}" ] || echo "box: the disk that $1 is on may be full, and Incus starts no VM like that. Make room there (what holds it: box disk$at_remote), then: box start $1$at_remote" >&2
+    return 0
+  fi
   # Incus says only what the box has to itself. With all that is shared on the pool, that
   # is the most it can have.
   awk -F'\t' -v g="$disk_project" -v b="$1" '
@@ -6363,7 +6383,7 @@ case "$action" in
         *) incus $sub $force_flag "$inst" "${args[@]:1}" || rc=$? ;;
       esac
       [ "$rc" -eq 0 ] || {
-        case "$cmd" in start|restart) ! incus_stayed "$run" || disk_full_hint "${args[0]}" "$said" ;; esac
+        case "$cmd" in start|restart) ! incus_stayed "$run" || disk_full_hint "${args[0]}" "$said" start ;; esac
         case "$cmd" in down|start|restart) say_error "${args[0]}" ;; restore) restore_failed ;; esac
         address_hint "${args[0]}${args[1]:+/${args[1]}}" "$said"
         exit "$rc"
