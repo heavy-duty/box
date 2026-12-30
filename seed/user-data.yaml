@@ -29,6 +29,12 @@ write_files:
     permissions: "0644"
     content: |
       makestep 1.0 -1
+  # A container has the host's clock and may not set it, so chrony fails there (#343).
+  - path: /etc/systemd/system/chrony.service.d/box.conf
+    permissions: "0644"
+    content: |
+      [Unit]
+      ConditionVirtualization=!container
   # /tmp is RAM. systemd's stock tmp.mount sizes it at 50% of it, so a medium
   # box's 8GiB buys ~3.9GB of scratch competing with the tenant's own working
   # set — and raising the box's memory raises the ceiling with it, which is
@@ -86,9 +92,6 @@ packages:
   - ca-certificates
   - chrony
 runcmd:
-  - systemctl enable chrony
-  # Containers share the host clock; VM guests must start chrony (#174).
-  - systemd-detect-virt --quiet --container || systemctl start chrony
   # The tmp.mount drop-in above is read at the NEXT boot; these two lines make
   # it true on this one. 'remount' resizes a live tmpfs in place, where
   # restarting tmp.mount would unmount /tmp out from under cloud-init, which

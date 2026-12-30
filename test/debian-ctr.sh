@@ -20,7 +20,7 @@ up() {
   for n in $(seq 0 31); do [ -e "/dev/loop$n" ] || sudo mknod "/dev/loop$n" b 7 "$n"; done
   docker build -t debian13 - <<'EOF'
 FROM debian:13
-RUN apt-get update && apt-get install -y systemd-sysv dbus sudo iproute2 kmod procps e2fsprogs curl ca-certificates \
+RUN apt-get update && apt-get install -y systemd-sysv dbus sudo iproute2 kmod procps e2fsprogs curl ca-certificates python3 \
   && rm /usr/sbin/policy-rc.d
 EOF
   docker run -d --name debian13 --hostname debian13 --privileged --cgroupns=private \

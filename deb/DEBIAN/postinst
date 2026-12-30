@@ -1,0 +1,24 @@
+#!/bin/sh
+# The same for an install, an upgrade, a downgrade, and a removal that prerm refused.
+set -e
+units="box-firewall.service box-incus-update.timer"
+# Not box-gpu.service among those that are restarted: a card may be in use.
+for u in $units box-gpu.service; do
+  # A unit that somebody disabled stays so ('box updates off').
+  if deb-systemd-helper --quiet was-enabled "$u"; then
+    deb-systemd-helper enable "$u" >/dev/null || true
+  else
+    deb-systemd-helper update-state "$u" >/dev/null || true
+  fi
+done
+[ -d /run/systemd/system ] || exit 0
+systemctl daemon-reload || true
+# The socket of granted users is there already. Not a restart, which would end sessions (#354).
+mkdir -p /etc/box; : >> /etc/box/users.acl
+[ ! -e /var/lib/incus/unix.socket.user ] ||
+  setfacl -b -m g::- -M /etc/box/users.acl /var/lib/incus/unix.socket.user || true
+# Loads this version's rules, in one step; boxes and sessions go on. On a new install
+# Incus has waited for them, and starts now (#327). Rules that do not load are no reason
+# to leave the package half installed: the old ones stay, and setup-host and doctor say so.
+# shellcheck disable=SC2086
+deb-systemd-invoke restart $units >/dev/null || true

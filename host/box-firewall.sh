@@ -1,283 +1,137 @@
 #!/usr/bin/env bash
-# Apply the box host-firewall rules. Idempotent; runs as root.
-# Invoked by setup-host.sh at install time and twice at every boot: by
-# box-firewall-early.service before Incus starts, and by box-firewall.service
-# after it, when the bridge has its address (#312). (UFW rules persist on their
-# own; the nft tables and Docker's DOCKER-USER rules are runtime-only and need
-# re-applying.)
-# NOT -e: a part that fails must not keep the parts after it out (#312). Every
-# failed command sets the exit status instead, so the unit still says it.
+# box's host firewall (#330): the rules that keep boxes off this host, off private
+# networks and off each other. Nothing else on the host does that, so without them
+# Incus does not start (#327, its drop-in incus.service.d/box.conf).
+#
+# box-firewall.service runs this before Incus starts, and again for every restart
+# of nftables. No rule needs the bridge or its address, so once is enough (#312).
+# The rules go into one file, which nft takes as a whole or not at all: it replaces
+# box's two tables in one step, and leaves the connections of the boxes alone.
+# Incus loads that same file itself before each of its starts.
 set -uo pipefail
-failed=0
-trap 'failed=1' ERR
+RUN="${BOX_FIREWALL_RUN:-/run/box}"                    # settable for the tests
+DROPIN_DIR="${BOX_FIREWALL_D:-/etc/box/firewall.d}"    # likewise
 
-NET=boxnet
-# Every private range. setup-host.sh reads them from here for the ACL.
-PRIVATE=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10)
-
-# --- Drop-ins: /etc/box/firewall.d/*.conf (#279) ------------------------------
-# The one extension point a tool has into this firewall: a file per tool, each
-# non-comment line `tcp PORT` or `udp PORT`, and every listed port is accepted
-# from boxnet to the GATEWAY address only, before the final drop. Re-read on
-# every run (boot, setup-host, `systemctl restart box-firewall`), so editing a
-# file and restarting the service is the whole procedure. A malformed line
-# fails its FILE closed — that file contributes nothing, the others still
-# apply — and is reported as file:line. Never fails open. BOX_FIREWALL_D moves
-# the directory for tests only.
-DROPIN_DIR="${BOX_FIREWALL_D:-/etc/box/firewall.d}"
-DROPINS=()   # "proto port", de-duplicated, in file order
-read_dropins() {
-  local f n line bad entries e
-  DROPINS=()
-  [ -d "$DROPIN_DIR" ] || return 0
+# /etc/box/firewall.d/*.conf (#279): a file per tool, each line 'tcp PORT' or 'udp
+# PORT'. Prints those ports, each once. A file with any other line opens nothing and
+# is named, and the others count: it never keeps the rules from loading.
+dropins() {
+  local f n line bad lines entries
+  shopt -s nullglob
   for f in "$DROPIN_DIR"/*.conf; do
-    [ -f "$f" ] || continue
-    n=0; bad=0; entries=()
-    while IFS= read -r line || [ -n "$line" ]; do
+    if ! [ -f "$f" ] || ! mapfile -t lines <"$f"; then
+      echo "box-firewall: $f: cannot be read, so its ports stay closed" >&2
+      continue
+    fi
+    n=0; bad=""; entries=()
+    for line in ${lines[@]+"${lines[@]}"}; do
       n=$((n + 1))
       line="${line%%#*}"
-      line="$(printf '%s' "$line" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+      read -r line <<<"${line//[[:space:]]/ }"
       [ -n "$line" ] || continue
-      if [[ "$line" =~ ^(tcp|udp)\ ([1-9][0-9]{0,4})$ ]] && [ "${BASH_REMATCH[2]}" -le 65535 ]; then
+      if [[ "$line" =~ ^(tcp|udp)\ +([1-9][0-9]{0,4})$ ]] && [ "${BASH_REMATCH[2]}" -le 65535 ]; then
         entries+=("${BASH_REMATCH[1]} ${BASH_REMATCH[2]}")
       else
         echo "box-firewall: $f:$n: not 'tcp PORT' or 'udp PORT' (1-65535): '$line' — this file's rules are skipped" >&2
         bad=1
       fi
-    done <"$f"
-    [ "$bad" -eq 0 ] || continue
-    for e in "${entries[@]+"${entries[@]}"}"; do
-      case " ${DROPINS[*]+"${DROPINS[*]/ /:}"} " in *" ${e/ /:} "*) continue ;; esac
-      DROPINS+=("$e")
     done
+    [ -n "$bad" ] || [ "${#entries[@]}" -eq 0 ] || printf '%s\n' "${entries[@]}"
+  done | awk '!seen[$0]++'
+}
+
+rules() {
+  # Two boxes on one bridge are on one L2 segment: their frames are switched, not
+  # routed, and only the bridge family sees them (#16). What a box sends to the
+  # gateway or beyond it is not forwarded from port to port, so this drops nothing
+  # else.
+  #
+  # input: at the bridge's own address, which the kernel looks up for each packet,
+  # DNS, DHCP and the listed ports. No reply is accepted: the host opens no
+  # connection to a box, and one that a box opened while these rules were gone must
+  # not outlive their return (#312). The private ranges in forward stand before the
+  # replies for the same reason.
+  #
+  # output: from this host into a box go replies and DHCP only.
+  #
+  # IPv6 is off on the bridge. Should somebody turn it on, it opens nothing.
+  cat <<'EOF_RULES'
+table bridge box
+delete table bridge box
+table bridge box {
+  chain forward {
+    type filter hook forward priority -200; policy accept;
+    meta ibrname "boxnet" meta obrname "boxnet" drop
+  }
+}
+table inet box
+delete table inet box
+table inet box {
+  chain input {
+    type filter hook input priority -5; policy accept;
+    iifname != "boxnet" accept
+    meta nfproto ipv6 drop
+    fib daddr . iif type broadcast udp dport 67 accept
+    fib daddr . iif type != local drop
+    udp dport { 53, 67 } accept
+    tcp dport 53 accept
+EOF_RULES
+  dropins | sed 's/\(.*\) \(.*\)/    \1 dport \2 accept/'
+  cat <<'EOF_RULES'
+    drop
+  }
+  chain forward {
+    type filter hook forward priority -5; policy accept;
+    iifname "boxnet" meta nfproto ipv6 drop
+    iifname "boxnet" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } drop
+    oifname "boxnet" ct state established,related ct direction reply accept
+    oifname "boxnet" drop
+  }
+  chain output {
+    type filter hook output priority -5; policy accept;
+    oifname != "boxnet" accept
+    ct state established,related ct direction reply accept
+    udp sport 67 udp dport 68 accept
+    drop
+  }
+}
+EOF_RULES
+}
+
+# Docker drops what it does not know in FORWARD. DOCKER-USER is where it lets others
+# in, and it keeps what stands there. docker.service.d/box.conf runs this at each of its starts.
+docker_rules() {
+  local dir
+  iptables -w -n -L DOCKER-USER >/dev/null 2>&1 || return 0
+  for dir in -i -o; do
+    iptables -w -C DOCKER-USER "$dir" boxnet -j ACCEPT 2>/dev/null ||
+      iptables -w -I DOCKER-USER "$dir" boxnet -j ACCEPT || return 1
   done
 }
 
-# The stable detection signal tools key on (heavy-duty/gig asked for one on
-# #279), and read-only listings for 'box doctor' and setup-host. None touches a
-# rule.
-case "${1:-}" in
-  --supports)
-    [ "${2:-}" = dropins ] && { echo dropins; exit 0; }
-    exit 1 ;;
-  --list-dropins)
-    read_dropins
-    for e in "${DROPINS[@]+"${DROPINS[@]}"}"; do echo "$e"; done
-    exit 0 ;;
-  --list-private) printf '%s\n' "${PRIVATE[@]}"; exit 0 ;;
-  "") ;;
-  *) echo "usage: box-firewall [--supports dropins | --list-dropins | --list-private]" >&2; exit 2 ;;
+load() {
+  local new="$RUN/firewall.nft.$$"
+  mkdir -p "$RUN" || return 1
+  if rules >"$new" && nft -c -f "$new" && mv "$new" "$RUN/firewall.nft" && nft -f "$RUN/firewall.nft"; then
+    return 0
+  fi
+  rm -f "$new"
+  # A flush may be why this runs: boxes that are up need the last good rules.
+  if [ -e "$RUN/firewall.nft" ] && nft -f "$RUN/firewall.nft"; then
+    echo "box-firewall: the new rules did not load. The last good ones are in place" >&2
+  else
+    echo "box-firewall: box's rules did not load, so Incus starts no box until they do" >&2
+  fi
+  return 1
+}
+
+# --supports is what tools ask for before they write a drop-in (#279).
+case "$*" in
+  "") load ;;
+  "--supports dropins") echo dropins ;;
+  "--supports "*|--supports) exit 1 ;;
+  --list-dropins) dropins ;;
+  --print) rules ;;
+  --docker) docker_rules ;;
+  *) echo "usage: box-firewall [--supports dropins | --list-dropins | --print | --docker]" >&2; exit 2 ;;
 esac
-
-# One run at a time (#312): with two units and 'systemctl restart', two can
-# overlap, and the UFW half reads rule numbers and then deletes by them. In /run
-# itself, where only root can make a file. BOX_FIREWALL_LOCK moves it for tests
-# only. Root's alone (0600, from its creation), as nobody else has a use for it.
-# A run that cannot get its turn changes nothing and fails.
-mask="$(umask)"; umask 077
-exec 9>"${BOX_FIREWALL_LOCK:-/run/box-firewall.lock}" || exit 1
-umask "$mask"
-flock -w 60 9 || { echo "box-firewall: another run has held the lock for 60 seconds — nothing was changed" >&2; exit 1; }
-# --- Sibling isolation: a box must not reach another box --------------------
-#
-# This is the ONE rule that makes "isolated even from each other" true, and it
-# is not the one anyone expected. The Incus ACL drops egress to 10.0.0.0/8, and
-# boxnet's 10.88.0.0/24 sits inside it — so on paper box→box was already
-# blocked twice over (the ingress default is drop as well). It was not: a live
-# probe found box A's SYN arriving at box B and B answering with a RST.
-#
-# Why: two boxes on one bridge are on the same L2 segment. Their frames are
-# SWITCHED between bridge ports, never routed — so they never traverse the
-# netfilter path where an L3 ACL lives. The ACL is not wrong, it simply never
-# sees this traffic.
-#
-# The bridge family DOES see it. Its forward hook fires exactly when a frame is
-# passed from one bridge port to another — which, on boxnet, means box→box
-# and nothing else: frames addressed to the gateway are delivered locally (the
-# INPUT hook), and so is anything being routed out to the internet. So dropping
-# every forwarded frame on this bridge isolates the boxes from one another and
-# costs them nothing else. DHCP and ARP still work: they are broadcast, and the
-# local delivery to dnsmasq happens on INPUT, not FORWARD.
-#
-# First of all the parts, so that no other one can keep it out, and replaced in
-# one transaction on every run rather than skipped when the table exists (#312).
-nft -f - <<NFT
-add table bridge box
-add chain bridge box forward { type filter hook forward priority -200 ; policy accept ; }
-flush chain bridge box forward
-add rule bridge box forward meta ibrname $NET meta obrname $NET drop
-NFT
-
-read_dropins
-# The gateway is read off the live bridge, not hardcoded: the subnet is an
-# input now (BOX_SUBNET, setup-host.sh — #80), and a bridge moved off a
-# colliding subnet must keep its firewall. setup-host runs us after the
-# bridge exists, so the live read is the truth at install time. At boot the
-# bridge may not be addressed yet — then GW is EMPTY and the UFW carve-out
-# below is left alone rather than built for a guessed gateway: the old
-# GW=10.88.0.1 fallback was wrong on every BOX_SUBNET host that hit the
-# no-bridge window, a latent DNS drop (#86 review). Failing closed costs
-# nothing: UFW rules persist across boots on their own, and of the rest only
-# the drop-in ports need the gateway.
-# ('|| true': under pipefail an absent bridge would kill the script here.)
-GW="$(ip -4 -o addr show dev "$NET" 2>/dev/null | awk '{ split($4, a, "/"); print a[1]; exit }' || true)"
-
-# --- What a box may reach on the host itself ---------------------------------
-#
-# DNS, DHCP and the drop-in ports, with or without UFW: UFW can be turned off, or
-# not take a rule (#312). With UFW active a packet has to pass both.
-#
-# Replies are accepted for 'box expose' (#55): a door's traffic reaches the box
-# masqueraded as the gateway, so the box's answer is input here, and without this
-# the door times out. By 'ct direction reply', because a connection that a box
-# opened while these rules were gone is established too, and must not outlive
-# their return (#312).
-#
-# Then, only what is sent to an address of the bridge itself, or broadcast, as
-# DHCP is. route_localnet (below) lets a box reach 127.0.0.0/8, and a resolver
-# that listens there, or on another address of the host, is not for boxes (#312).
-# After the replies: a door's carry 127.0.0.1. The kernel looks the address up
-# for each packet, so the rule holds before the bridge has one.
-#
-# One transaction, on every run: 'nft -f' applies all of it or none, so a rule
-# changed by a release lands, and a load that fails leaves the old ones (#312).
-rules="add table inet box
-add chain inet box input { type filter hook input priority -5 ; }
-flush chain inet box input
-add rule inet box input iifname $NET ct state established,related ct direction reply accept
-add rule inet box input iifname $NET fib daddr . iif type != { local, broadcast } drop
-add rule inet box input iifname $NET udp dport { 53, 67 } accept
-add rule inet box input iifname $NET tcp dport 53 accept"
-# Drop-in ports (#279): to the gateway address only, so the host's other
-# addresses on the same port stay dropped. With no gateway yet (the boot
-# window above) they are left out — closed, not guessed — and the next run
-# once the bridge is addressed adds them.
-if [ "${#DROPINS[@]}" -gt 0 ]; then
-  if [ -n "$GW" ]; then
-    for e in "${DROPINS[@]}"; do
-      rules+="
-add rule inet box input iifname $NET ip daddr $GW ${e% *} dport ${e#* } accept"
-    done
-  else
-    echo "box-firewall: $NET has no address yet — drop-in ports left closed until the next run" >&2
-  fi
-fi
-rules+="
-add rule inet box input iifname $NET drop"
-
-# --- What a box may reach through the host -----------------------------------
-#
-# The box-isolate ACL's rules once more (#312): Incus loads its own only when it
-# starts, so until then a flush of the host's rules opened every network that the
-# host routes, as docker's. Both must let a packet pass. A door is opened from
-# the host itself and does not come through here; its replies are input. IPv6
-# needs no rule: Incus turns it off on the bridge, and the kernel drops it there.
-# The private ranges come first, so that no old connection passes them.
-private="$(IFS=,; echo "${PRIVATE[*]}")"
-rules+="
-add chain inet box forward { type filter hook forward priority -5 ; }
-flush chain inet box forward
-add rule inet box forward iifname $NET ip daddr { $private } drop
-add rule inet box forward oifname $NET ct state established,related ct direction reply accept
-add rule inet box forward oifname $NET drop"
-nft -f - <<<"$rules"
-
-# --- UFW: the holes it needs -------------------------------------------------
-#
-# Read `ufw status` ONCE, into a variable, instead of piping it at a matcher
-# (#102). `ufw status | grep -q "Status: active"` exits at the first line and
-# closes the pipe while ufw still writes; ufw dies of SIGPIPE, and under
-# `pipefail` a host with UFW plainly active reads as one without it, about one
-# run in fifty under test/cli.sh's shims. The loop below reads the same text, so
-# the branch and the stale-rule scan cannot disagree.
-# ('|| true': a ufw that cannot read its config is not usable here, and that is
-# no failure of this run.)
-UFW_STATUS=""
-if command -v ufw >/dev/null; then
-  UFW_STATUS="$(ufw status 2>/dev/null || true)"
-fi
-
-if [[ "$UFW_STATUS" == *"Status: active"* ]]; then
-  if [ -z "$GW" ]; then
-    echo "box-firewall: $NET has no address yet — UFW DNS carve-out left as-is (no rule beats a wrong one; the persisted rules survive boots, and setup-host or a service restart converges them once the bridge is addressed)" >&2
-  else
-    # Allows only. What is not allowed is dropped by the chain above, and by
-    # UFW's own default behind it. A deny here as well needs the allows above
-    # it, and one failed 'ufw' call put it on top of them for good (#312).
-    #
-    # A bridge moved off a colliding subnet (#80) must not keep its DNS allows for
-    # the old gateway: those go first. ufw skips a rule that already exists.
-    for stale in $(printf '%s\n' "$UFW_STATUS" | awk -v net="$NET" -v gw="$GW" '
-        $2 ~ /^53\// && $3 == "on" && $4 == net && $1 != gw { print $1 }' | sort -u); do
-      ufw delete allow in on "$NET" to "$stale" port 53 proto tcp || true
-      ufw delete allow in on "$NET" to "$stale" port 53 proto udp || true
-    done
-    # Drop-in ports (#279), tagged with a comment so a later run can tell its
-    # own rules from an operator's: any tagged rule no longer listed — or aimed
-    # at an old gateway — is deleted, highest number first so the numbering
-    # holds, and the live set is added.
-    # Captured first, never piped: the same SIGPIPE race the status read above
-    # documents (#102) applies to any multi-line writer feeding a reader.
-    ufw_numbered="$(ufw status numbered 2>/dev/null || true)"
-    stale_nums="$(printf '%s\n' "$ufw_numbered" | awk -v net="$NET" -v gw="$GW" -v want=" ${DROPINS[*]+"${DROPINS[*]/ /:}"} " '
-        /# box-firewall\.d/ {
-          n = $0; sub(/^\[ */, "", n); sub(/\].*/, "", n)
-          split($0, f, /\] */); split(f[2], w, /[ \t]+/)
-          to = w[1]; split(w[2], pp, "/")
-          key = pp[2] ":" pp[1]
-          if (to != gw || index(want, " " key " ") == 0) print n
-        }' | sort -rn)"
-    for num in $stale_nums; do ufw --force delete "$num" || true; done
-    # 'prepend', to be above an operator's own denies; not 'insert 1', which UFW
-    # refuses while it has no rule yet.
-    for e in "${DROPINS[@]+"${DROPINS[@]}"}"; do
-      ufw prepend allow in on "$NET" to "$GW" port "${e#* }" proto "${e% *}" comment 'box-firewall.d'
-    done
-    ufw prepend allow in on "$NET" to "$GW" port 53 proto tcp
-    ufw prepend allow in on "$NET" to "$GW" port 53 proto udp
-    ufw prepend allow in on "$NET" to any port 67 proto udp
-    ufw route allow in on "$NET"
-  fi
-fi
-
-# --- The loopback door's missing half (box expose, #55) ----------------------
-#
-# 'box expose' publishes a box port on the host's 127.0.0.1 via an Incus
-# NAT-mode proxy device. Incus installs the DNAT (prerouting + output hooks)
-# and NOTHING else — its only SNAT is a hairpin rule for the box reaching its
-# own exposure. A host-local `curl 127.0.0.1:<hport>` is therefore DNAT'd
-# toward the box and then dies twice:
-#   · the kernel refuses to route a loopback-SOURCED packet out a
-#     non-loopback interface (a martian) unless route_localnet is set on the
-#     egress bridge;
-#   · even then, the box would reply to 127.0.0.1 — its OWN loopback —
-#     unless the source is rewritten to something it can answer.
-# This is exactly the plumbing Docker installs on docker0 to make
-# `-p 127.0.0.1:x:y` work: route_localnet=1 on the bridge, plus a masquerade
-# of loopback-sourced traffic leaving it (the box then sees the gateway and
-# replies through it). Scoped to boxnet only, never 'all'.
-#
-# route_localnet's known risk — it makes 127/8 a routable DESTINATION on the
-# interface, so a box could aim frames at the host's loopback services — is
-# covered by the inet-box input chain above: it drops what boxnet sends to an
-# address that is not the bridge's own, DNS too.
-if [ -e "/proc/sys/net/ipv4/conf/$NET/route_localnet" ]; then
-  sysctl -qw "net.ipv4.conf.$NET.route_localnet=1"
-else
-  echo "box-firewall: $NET does not exist yet — route_localnet not set; expose's loopback door stays dead until this script runs again" >&2
-fi
-nft -f - <<NFT
-add table inet box
-add chain inet box expose-snat { type nat hook postrouting priority 110 ; }
-flush chain inet box expose-snat
-add rule inet box expose-snat oifname $NET ip saddr 127.0.0.0/8 masquerade
-NFT
-
-# Docker rewrites FORWARD policy to DROP; DOCKER-USER is its escape hatch.
-if command -v docker >/dev/null && iptables -w -L DOCKER-USER -n >/dev/null 2>&1; then
-  iptables -w -C DOCKER-USER -i "$NET" -j ACCEPT 2>/dev/null || iptables -w -I DOCKER-USER -i "$NET" -j ACCEPT
-  iptables -w -C DOCKER-USER -o "$NET" -j ACCEPT 2>/dev/null || iptables -w -I DOCKER-USER -o "$NET" -j ACCEPT
-fi
-
-[ "$failed" -eq 0 ] || echo "box-firewall: a part of the rules could not be applied (see above); the other parts were" >&2
-exit "$failed"

@@ -152,7 +152,7 @@ What the isolation probes measured, uninterpreted.
 - A1/A5 egress + public DNS: PASS
 - A2 box→host: dropped
 - A3 sibling: BLOCKED — tcp dropped + no icmp reply (security.port_isolation)
-- A4 dns enumeration: blocked (dns.mode=none)
+- A4 dns enumeration: blocked — the gateway was asked for name and address
 - A6 ipv6: none, as contract requires
 - A7 inbound host→box: dropped
 - B2 copy preserves user.*: YES — #17's metadata-stamp design holds

@@ -4,6 +4,7 @@
 #
 #   test/debian-vm.sh up             # boot it, and copy this checkout into ~/box
 #   test/debian-vm.sh run <script>   # run a script in it, from ~/box
+#   test/debian-vm.sh reboot         # and wait until it is up again
 #
 # ci.yml gives its steps 'run' as their shell. Plain QEMU on Debian's own cloud
 # image: no second Incus on the runner, and no firewall between the two. For CI
@@ -28,7 +29,7 @@ up() {
   mkdir -p "$dir"; cd "$dir"
   curl -fsSL --retry 3 -O "$url/$img" -O "$url/SHA512SUMS"
   grep " $img\$" SHA512SUMS | sha512sum -c -
-  qemu-img resize "$img" 40G
+  qemu-img resize "$img" 120G   # not used before something writes: the pool is reserved in it (#340)
   ssh-keygen -q -t ed25519 -N '' -f key
   printf '%s\n' '#cloud-config' 'users:' '  - name: ci' '    shell: /bin/bash' \
     '    sudo: ALL=(ALL) NOPASSWD:ALL' "    ssh_authorized_keys: ['$(cat key.pub)']" > user-data
@@ -53,7 +54,17 @@ up() {
 case "${1:-}" in
   up) up ;;
   # -e as GitHub's own shell has it, and no input, so that no command eats the script.
-  run) vm 'cat > step.sh' < "$2"
-       vm 'cd box && GITHUB_WORKSPACE="$PWD" bash -e ../step.sh' </dev/null ;;
-  *) echo "usage: debian-vm.sh up | run <script>" >&2; exit 2 ;;
+  run) vm 'cat > /tmp/step.sh' < "$2"
+       vm 'cd box && GITHUB_WORKSPACE="$PWD" bash -e /tmp/step.sh' </dev/null ;;
+  reboot)
+    was="$(vm cat /proc/sys/kernel/random/boot_id)"
+    vm sudo systemctl reboot || true
+    for try in $(seq 1 60); do
+      now="$(vm cat /proc/sys/kernel/random/boot_id 2>/dev/null)" || now=""
+      if [ -n "$now" ] && [ "$now" != "$was" ]; then break; fi
+      if [ "$try" -eq 60 ]; then echo "the VM is not back after its reboot" >&2; exit 1; fi
+      sleep 5
+    done
+    vm systemctl is-system-running --wait || true ;;
+  *) echo "usage: debian-vm.sh up | run <script> | reboot" >&2; exit 2 ;;
 esac

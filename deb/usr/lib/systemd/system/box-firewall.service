@@ -1,0 +1,47 @@
+[Unit]
+Description=box's host firewall, loaded before Incus starts
+# After nftables and ufw, because each replaces rules when it starts. Before the
+# daemon and not its sockets: only the daemon starts boxes, and a drop-in that orders
+# this after Incus would then hold up the whole boot, sshd too (#330).
+After=nftables.service ufw.service
+Before=incus.service incus-startup.service
+# However often it is asked for: by default systemd refuses the sixth start in ten
+# seconds.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# Active means that the rules are applied.
+RemainAfterExit=yes
+RuntimeDirectory=box
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/sbin/box-firewall
+# Brings back what #327 held: the daemon, the boxes that should run, and the socket of
+# granted users. Refused starts count towards Incus's own limit, which would outlast a
+# repair. Not Wants=: that starts incus.socket before the reset, which then fails it
+# again, and granted users stay locked out.
+ExecStartPost=-/usr/bin/systemctl reset-failed incus.service incus.socket incus-startup.service incus-user.service incus-user.socket
+ExecStartPost=-/usr/bin/systemctl --no-block start incus.service incus-startup.service incus-user.socket
+# DAC_READ_SEARCH: a file in firewall.d may be readable to its owner alone.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

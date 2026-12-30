@@ -1,0 +1,15 @@
+#!/bin/sh
+# Nothing on an upgrade: the rules stay loaded, and boxes and sessions go on.
+set -e
+[ "$1" = remove ] || exit 0
+if [ -e /var/lib/box/stack ]; then   # from setup-host, until teardown-host
+  cat >&2 <<'T'
+box: not removed. This host is set up for boxes, and without the package nothing
+box: would keep them off this host and its networks. Nothing was changed. First do one of:
+box:   sudo box uninstall --everything   deletes the boxes, Incus and box
+box:   sudo box teardown-host            deletes the boxes and their network, not Incus
+T
+  exit 1
+fi
+[ ! -d /run/systemd/system ] ||
+  deb-systemd-invoke stop box-incus-update.timer box-firewall.service >/dev/null || true

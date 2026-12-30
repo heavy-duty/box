@@ -19,7 +19,7 @@ evidence.
 | A2 box → host | dropped |
 | A2 box → RFC1918 | dropped |
 | **A3 sibling isolation** | run 10: 🔴 **FAIL — tcp REFUSED, i.e. the packet ARRIVED.** #12's central claim was wrong; #16 became a fix, not a formalization. **Fixed** (`security.port_isolation` + nft bridge drop, #37/#38); runs 11–13: **BLOCKED — tcp dropped + no icmp reply** |
-| A4 DNS enumeration | run 10: LEAKS. **Fixed** (`dns.mode=none` shipped); runs 11–13: **blocked** — and the resolver is pinned so tailnet/split-DNS names don't resolve either (#33/#45) |
+| A4 DNS enumeration | run 10: LEAKS. `dns.mode=none` shipped; runs 11–13 said **blocked**, but had asked the box's own resolver: the gateway still told, until `dhcp-ignore-names` (#347) — and the resolver is pinned so tailnet/split-DNS names don't resolve either (#33/#45) |
 | A6 IPv6 off | `none` ✓ |
 | A7 inbound host → box | dropped |
 | B1 `@internal` on a bridge ACL | REJECTED — `Unsupported nftables subject` ⇒ #16 derives the subnet |

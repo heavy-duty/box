@@ -1,5 +1,5 @@
 name: Build box release artifact
-description: Build the offline box installer and checksum for the release door
+description: Build box's Debian package and its checksum for the release door
 inputs:
   version:
     description: Release version
@@ -11,10 +11,18 @@ runs:
     # trigger another workflow for that ref. Keep this a thin hook over the
     # same script CI executes; moving the build into release.yml silently
     # recreates crew's two releases without installer assets (#251).
+    #
+    # From git archive: a release checkout may hold ceremony's own checkout and other
+    # state of the job. install.sh asks for the package by the release's name, so the
+    # two have to agree.
     - shell: bash
       env:
         VERSION: ${{ inputs.version }}
-      run: >-
-        "$GITHUB_WORKSPACE/dist/release-artifact.sh"
-        --version "$VERSION"
-        --root "$GITHUB_WORKSPACE"
+      run: |
+        set -euo pipefail
+        tree="$(mktemp -d)"
+        git -C "$GITHUB_WORKSPACE" archive HEAD | tar -x -C "$tree"
+        SOURCE_DATE_EPOCH="$(git -C "$GITHUB_WORKSPACE" log -1 --format=%ct)"; export SOURCE_DATE_EPOCH
+        mkdir -p "$RELEASE_ASSETS_DIR"
+        bash "$tree/dist/build-deb.sh" "$RELEASE_ASSETS_DIR" "$GITHUB_REPOSITORY@$VERSION"
+        test -s "$RELEASE_ASSETS_DIR/box_${VERSION}_all.deb"

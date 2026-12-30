@@ -1,5 +1,8 @@
 # Versioned installs, and a real uninstall (0.7.0 core)
 
+> **Superseded in 0.12.0** by box's Debian package (#332): one version, for the whole
+> host. `box versions`, `box use`, `BOX_HOME`, `BOX_BIN` and `BOX_REINSTALL` are gone.
+
 **Status: implemented and tested.** 154/154 in `test/cli.sh` (which now
 *drives* real installer runs, not greps of them), shellcheck clean, and CI's
 rehearsal job installs via `install.sh` itself and ends with a zero-residue
@@ -106,8 +109,7 @@ truth); `uninstall` joins the host-verb flag passthrough so `--all` /
     clean path); confirm (`--force` / `BOX_YES=1` — installer-family consent,
     deliberately *not* the lifecycle `confirm()`, which must never
     auto-accept from the environment); gather the removal set (root, every
-    PATH symlink pointing into it, claudebox crumbs of both name
-    generations); remove; then **the absence assert**: every path re-checked
+    PATH symlink pointing into it); remove; then **the absence assert**: every path re-checked
     for file/dir/symlink existence, any survivor → exit 1
     `uninstall INCOMPLETE` naming the leftovers. `rm`'s exit code is not the
     verdict — the re-check is (a half-removed tree is INCOMPLETE, not a

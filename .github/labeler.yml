@@ -6,7 +6,7 @@
       - any-glob-to-any-file: ["bin/**", "test/cli.sh"]
 "scope:installer":
   - changed-files:
-      - any-glob-to-any-file: ["install.sh"]
+      - any-glob-to-any-file: ["install.sh", "host/apt-install.sh", "deb/**", "dist/**", "test/artifact.sh", "test/release.sh"]
 "scope:host":
   - changed-files:
       - any-glob-to-any-file: ["host/**"]

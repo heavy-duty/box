@@ -1,62 +1,53 @@
 #!/usr/bin/env bash
-# One-time host setup: install Incus, create the isolated network + ACL and
-# the box-profile profile. Idempotent. Debian 13 only.
+# One-time host setup: the pool, the isolated network and the box-profile profile.
+# Idempotent. box's package has brought Incus, the firewall and the units (#332).
 set -euo pipefail
 
-# -P: run through the 'current' symlink, this still is the tree in versions/ (#313).
 self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
 here="$(dirname "$(dirname "$self")")"
 # shellcheck source=SCRIPTDIR/network-set.sh
 . "$here/host/network-set.sh"
-# shellcheck source=SCRIPTDIR/doors.sh
-. "$here/host/doors.sh"
 # shellcheck source=SCRIPTDIR/profile-update.sh
 . "$here/host/profile-update.sh"
+# shellcheck source=SCRIPTDIR/record.sh
+. "$here/host/record.sh"
+# shellcheck source=SCRIPTDIR/disk.sh
+. "$here/host/disk.sh"
+# shellcheck source=SCRIPTDIR/user-socket.sh
+. "$here/host/user-socket.sh"
 
-# Byte-identical copy of bin/box's box_tier() — this script must know the
-# tier before any install tree exists, and test/cli.sh diffs the two copies
-# so they cannot drift.
-box_tier() {
-  [ "$(id -u)" -eq 0 ] && { printf 'admin\n'; return; }
-  local groups; groups="$(id -nG 2>/dev/null)"
-  case " $groups " in
-    *" incus-admin "*) printf 'admin\n' ;;
-    *" incus "*)       printf 'restricted\n' ;;
-    *)                 printf 'none\n' ;;
-  esac
-}
-
-# A restricted (incus-group) user cannot build daemon-global state, and
-# telling them to escalate would be wrong twice: the stack is the admin's to
-# own, and if 'box new' works for them it already exists. Say so and succeed —
-# this must sit BEFORE the sudo resolution below, which would otherwise bury
-# the honest answer under a privilege error. Gated on the tier, not on
-# 'command -v sudo': having the sudo binary is not the same as holding a grant.
-if [ "$(id -u)" -ne 0 ] && [ "$(box_tier)" = restricted ]; then
-  echo "You are in the 'incus' group (restricted tier): you manage your own boxes," >&2
-  echo "but the host's daemon-global stack is built by an admin. It is already set" >&2
-  echo "up if 'box new' works. Nothing for you to do here." >&2
+# The restricted tier has nothing to do on a host that an admin has set up. On one
+# that nobody has, sudo says whether this user may.
+groups=" $(id -nG) "
+if [ "$(id -u)" -ne 0 ] && [ -w "$user_socket" ] && [[ "$groups" != *" incus-admin "* ]] \
+   && ip link show boxnet >/dev/null 2>&1; then
+  echo "You have a grant (restricted tier): you manage your own boxes," >&2
+  echo "and an admin has set this host up already. Nothing for you to do here." >&2
   exit 0
 fi
 
-# How we reach root, decided once. 'sudo' cannot be hardcoded: at UID 0 it is
-# unnecessary, and on a minimal root image it is not installed at all — this
-# script died on 'sudo: command not found' before doing anything, which made
-# install.sh's deliberate root path unusable on exactly the hosts it was for.
-if [ "$(id -u)" -eq 0 ]; then
-  SUDO=""
-elif command -v sudo >/dev/null 2>&1; then
-  SUDO="sudo"
-else
-  echo "ERROR: host setup needs root and 'sudo' was not found." >&2
-  echo "       re-run this as root: $self" >&2
-  exit 1
-fi
-PATH="$PATH:/usr/sbin:/sbin"   # nft and usermod, for a root who came by a plain 'su'
-# shellcheck source=SCRIPTDIR/interrupt.sh
-. "$(dirname "$0")/interrupt.sh"
+# shellcheck source=SCRIPTDIR/as-root.sh
+. "$(dirname "$0")/as-root.sh"
+as_root "$self" "$@"
+no_uninstall
+# Two at once: the second waits.
+[ -n "${BOX_LOCKED:-}" ] || BOX_LOCKED=1 exec flock -o "${BOX_RUN:-/run}/box-setup.lock" bash "$self" "$@"
 # This host's Incus, in its default project, whatever the client has saved (#312).
 export INCUS_PROJECT=default INCUS_REMOTE=local
+# Never for ever: the next setup, grant and uninstall wait for this one's lock (#359). No
+# answer is not a "no" either, so it ends the run, or the $(…) it stands in.
+exec {say}>&2
+incus() {
+  local rc=0 limit=120
+  [ "$1" != admin ] || limit=900   # it may format a disk
+  timeout --foreground -k 5 "$limit" incus "$@" || rc=$?
+  case "$rc" in 124|137)
+    echo "ERROR: Incus did not answer 'incus $1 ${2:-}' in $limit seconds." >&"$say"
+    echo "       If this ends here, see: sudo journalctl -u incus -n 50 ; then: box setup-host" >&"$say"
+    exit 1 ;;
+  esac
+  return "$rc"
+}
 
 # --- The subnet: never build on one something already owns ------------------
 # (#80.) The stack's subnet was hardcoded, and running setup-host INSIDE a box
@@ -71,9 +62,8 @@ export INCUS_PROJECT=default INCUS_REMOTE=local
 # free /24 itself — a drill inside a box now just works, zero flags.
 
 # BOX_SUBNET must be a /24 with a zero host octet — a.b.c.0/24. Everything
-# the stack derives (the bridge address, the gateway carve-out, the firewall)
-# assumes that shape, and a garbage value must die HERE, never inside an
-# incus create or an nft rule.
+# the stack derives from it assumes that shape, and a garbage value must die HERE,
+# never inside Incus.
 valid_subnet() {
   local o a="" b="" c="" rest=""
   case "$1" in *.0/24) ;; *) return 1 ;; esac
@@ -83,6 +73,16 @@ valid_subnet() {
     case "$o" in ''|*[!0-9]*) return 1 ;; esac
     [ "${#o}" -le 3 ] && [ "$o" -le 255 ] || return 1
   done
+}
+
+# One address as dnsmasq takes it for a server: IPv4 or IPv6, and '#<port>' if need be.
+valid_dns() {
+  local o="(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" a="$1"
+  [[ "$a" != *"#"* ]] || { [[ "$a" =~ ^([^#]+)#[0-9]{1,5}$ ]] && a="${BASH_REMATCH[1]}"; } || return 1
+  [[ ! "$a" =~ ^$o\.$o\.$o\.$o$ ]] || return 0
+  # Eight groups, or fewer with one '::' for the others.
+  [[ "$a" =~ ^([0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}$ && "$a" != *:::* && "$a" != *::*::* ]] || return 1
+  [[ "$a" == *::* || "$a" =~ ^([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}$ ]] && [[ ! "$a" =~ ^:[^:]|[^:]:$ ]]
 }
 
 # Who, other than box's own bridge, already owns an address inside $1?
@@ -126,9 +126,8 @@ subnet_claimant() {
 #      EVERY candidate is claimed. The scan only ever runs bridge-less —
 #      an existing bridge is case 2, which precedes it.
 # Prints the chosen subnet on stdout, explains itself on stderr, fails when
-# it refuses. Everything downstream (BOX_GW, the bridge, the ACL carve-out,
-# the firewall, the doctor's expectations) derives from the choice, which is
-# why it happens here, before any of them. Pure over `ip` (via
+# it refuses. BOX_GW and the bridge derive from the choice, which is why it
+# happens here, before them. Pure over `ip` (via
 # subnet_claimant and the bridge read), so test/cli.sh drives every case
 # against canned tables with a shim ip.
 choose_subnet() {
@@ -208,18 +207,16 @@ choose_subnet() {
   return 1
 }
 
+read -rd '' -a dns <<<"${BOX_DNS:-}" || true
+for i in ${dns[@]+"${dns[@]}"}; do
+  valid_dns "$i" || { echo "ERROR: BOX_DNS takes addresses of DNS servers, with a space between, and '$i' is none. Nothing was changed." >&2; exit 1; }
+done
 BOX_SUBNET="$(choose_subnet "${BOX_SUBNET:-}")" || exit 1
 BOX_GW="${BOX_SUBNET%.0/24}.1"
 
 # Where the pool goes, decided here beside the subnet and for the same reason:
-# both gates say "Nothing was changed", and that is only true above the apt
-# calls. This one used to sit down by the pool, where a FRESH host had already
-# been sent through 'apt-get update' and the install of Incus before the
-# gate ever ran — harmless (the install is what setup-host came to do) but the
-# sentence overstated, and the check guarding it could not see the difference
-# because the suite's shim pre-installs incus. It is pure shell with no
-# dependencies, so it moves up unchanged and the claim becomes true on every
-# host. test/cli.sh holds the order the way it holds the subnet gate's.
+# both gates say "Nothing was changed", and that is only true up here. test/cli.sh
+# holds the order the way it holds the subnet gate's.
 BOX_STORAGE_SOURCE="${BOX_STORAGE_SOURCE:-}"
 # btrfs and dir — the only two drivers this script creates — read 'source:' as
 # a filesystem path or a block device. A relative one would be resolved by the
@@ -255,77 +252,68 @@ case "$BOX_STORAGE_SOURCE" in
      exit 1 ;;
 esac
 
-# A sudo that refuses is found out here. Every run needs it further down, where a
-# failure would read as something else, as firewall rules that are gone (#312).
-$SUDO true || { echo "ERROR: host setup needs root, and sudo refused. Nothing was changed." >&2; exit 1; }
-
-# The host: Debian 13 with Incus 7.0 LTS, or none yet (#317). Decided here with
-# the other gates, before anything is written. BOX_OS_RELEASE is for the tests.
-# shellcheck disable=SC1090
-os="$(. "${BOX_OS_RELEASE:-/etc/os-release}" 2>/dev/null && printf '%s' "${ID:-} ${VERSION_ID:-}")" || os=""
-if [ "$os" != "debian 13" ]; then
-  echo "ERROR: box runs on Debian 13 hosts only, and this one says '${os:-nothing}'." >&2
-  echo "       Nothing was changed." >&2
-  exit 1
+# The size of a pool in a file (#340).
+no_room() {
+  echo "ERROR: no room for the pool 'default', so it was not made: $(disk_human "$host_free") are free on this host, which" >&2
+  echo "       keeps $(disk_human "$(host_reserve "$host_size")") for itself. ${BOX_STORAGE_SIZE:+You asked for $BOX_STORAGE_SIZE. }A pool has 5 GiB or more." >&2
+  echo "       Make room, or give the boxes a disk of their own: BOX_STORAGE_SOURCE=/dev/sdb box setup-host" >&2
+}
+# What Incus refuses for a new pool, before anything is changed (#362): it formats a disk only
+# if that is empty, and makes a subvolume of anything else.
+no_source() {   # no_source <source>: why it cannot be one, or false
+  local kind has rc=0 at="$1"
+  kind="$(LC_ALL=C stat -L -c %F -- "$at" 2>/dev/null)" || kind=""
+  if [ "$kind" = "block special file" ]; then
+    has="$(blkid -p -s TYPE -s PTTYPE -o value -- "$at" 2>/dev/null)" || rc=$?
+    # It found nothing. That is a 0 for a partition, as it knows its number (#365).
+    [ "$rc" -ne 2 ] && [ "$rc$has" != 0 ] || return 1
+    echo "there is something on $at already (${has//$'\n'/, }), and Incus formats an empty disk only."
+    echo "If nobody needs what is on it: sudo wipefs -a $(printf %q "$at"), which cannot be undone"
+  elif [[ "$at" = /dev/* ]]; then echo "there is no disk $at on this host. Those it has: lsblk"
+  else
+    if [ -z "$kind" ]; then at="$(dirname "$at")"; kind="$(LC_ALL=C stat -L -c %F -- "$at" 2>/dev/null)" || kind=""; fi
+    if [ "$kind" != directory ]; then echo "there is no directory $at"
+    elif [ "$(stat -f -c %T -- "$at")" != btrfs ]; then echo "$at is not on a btrfs file system, and the pool would have to be"
+    elif [ "$at" = "$1" ] && [ "$(stat -c %i -- "$at")" != 256 ]; then echo "$at is there already, and is no subvolume. Give a name that is free, and Incus makes it"
+    else return 1
+    fi
+  fi
+}
+BOX_STORAGE_SIZE="${BOX_STORAGE_SIZE:-}"; pool_size=""
+if [ -n "$BOX_STORAGE_SIZE" ]; then
+  if [ -n "$BOX_STORAGE_SOURCE" ]; then echo "ERROR: BOX_STORAGE_SIZE is for a pool in a file of this host. BOX_STORAGE_SOURCE gives it another place, so take one. Nothing was changed." >&2; exit 1; fi
+  pool_size="$(size_bytes "$BOX_STORAGE_SIZE")" || { echo "ERROR: BOX_STORAGE_SIZE must be a size such as 200GiB, not '$BOX_STORAGE_SIZE'. Nothing was changed." >&2; exit 1; }
+  [ "$pool_size" -ge $((5 * GiB)) ] || { echo "ERROR: BOX_STORAGE_SIZE is $BOX_STORAGE_SIZE, and a pool has 5 GiB or more. Nothing was changed." >&2; exit 1; }
+fi
+# Here for the message before anything is changed, and again when the pool is made.
+if [ -d "${INCUS_DISKS%/disks}/storage-pools/default" ]; then :
+elif [ -n "$BOX_STORAGE_SOURCE" ]; then
+  if why="$(no_source "$BOX_STORAGE_SOURCE")"; then
+    echo "ERROR: BOX_STORAGE_SOURCE: ${why//$'\n'/$'\n'       }" >&2
+    echo "       Nothing was changed." >&2; exit 1
+  fi
+elif read -r host_size _ host_free _ < <(host_df "$(dirname "${INCUS_DISKS%/disks}")"); then
+  room=$((host_free - $(host_reserve "$host_size")))
+  if [ "$room" -lt "${pool_size:-$((5 * GiB))}" ]; then no_room; echo "       Nothing was changed." >&2; exit 1; fi
 fi
 
 # The version of this host's Incus server, or nothing if none answers.
 server_version() {
-  $SUDO incus info local: </dev/null 2>/dev/null \
+  incus info local: </dev/null 2>/dev/null \
     | awk '$1 == "server_version:" { gsub(/"/, "", $2); v = $2 } END { print v }' || true
 }
-if command -v incus >/dev/null; then
-  have="$(server_version)"
-  case "$have" in
-    7.0|7.0.*) ;;
-    "") echo "ERROR: Incus is installed, but its server does not say which version it is." >&2
-        echo "       box needs 7.0. See: sudo incus info ; sudo journalctl -u incus -n 50" >&2
-        echo "       Nothing was changed." >&2
-        exit 1 ;;
-    *)  echo "ERROR: this host runs Incus $have, and box needs Incus 7.0." >&2
-        echo "       box does not migrate a host. Keep what you need ('box export', with" >&2
-        echo "       the box version you have), then recreate the host as a fresh Debian 13." >&2
-        echo "       Nothing was changed." >&2
-        exit 1 ;;
-  esac
-  # Debian's package only: the stop command and the pin below fit no other one, and
-  # somebody else's 7.0 would shut down without stopping its instances (#317).
-  pkg="$(dpkg-query -W -f '${Version}' incus 2>/dev/null)" || pkg=""
-  case "$pkg" in
-    7.0.*) ;;
-    *)  echo "ERROR: this host's Incus is not Debian's 'incus' package (found: ${pkg:-none})." >&2
-        echo "       box installs that one itself: recreate the host as a fresh Debian 13." >&2
-        echo "       Nothing was changed." >&2
-        exit 1 ;;
-  esac
+# The package has loaded the rules already. Again, because rules that do not load are no
+# error to dpkg, and without them Incus starts no box (#327).
+if ! { systemctl enable --quiet box-firewall.service && systemctl restart box-firewall.service; }; then
+  echo "ERROR: the host firewall could not be applied, and without it Incus starts no" >&2
+  echo "       box (#327). See why, then run this again: systemctl status box-firewall" >&2
+  exit 1
 fi
-
-# apt, unattended-safe. install.sh now runs us without a human watching, and
-# a fresh cloud image has apt-daily/unattended-upgrades holding the dpkg lock
-# for the first minutes of its life — plain 'apt-get install' then waits on it
-# in complete silence, indefinitely. Bound the wait and never prompt.
-# 'env', not a bare VAR=val prefix: bash recognises assignments at PARSE time,
-# so with $SUDO empty (we are root) 'DEBIAN_FRONTEND=x apt-get' would have
-# already been parsed as a plain word and bash would try to EXECUTE it —
-# 'DEBIAN_FRONTEND=noninteractive: command not found'. env is immune.
-apt_get() {
-  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@"
-}
-
-# Incus 7.0 LTS comes from Debian's backports, and the pin takes nothing else
-# from there (#317). The source is written only where the host has none: Debian's
-# cloud images bring it. apt names a source only after its first update.
-command -v incus >/dev/null || apt_get update
-# shellcheck disable=SC2016  # apt fills it in
-suites="$(apt-get indextargets --format '$(RELEASE)' 'Created-By: Packages' 2>/dev/null || true)"
-if ! grep -qx trixie-backports <<<"$suites"; then
-  $SUDO install -m 644 "$here/host/box-backports.sources" /etc/apt/sources.list.d/box-backports.sources
-  apt_get update
-fi
-$SUDO install -m 644 "$here/host/box-incus.pref" /etc/apt/preferences.d/box-incus.pref
-# With the version, so that apt stops here when backports has no 7.0 any more.
-command -v incus >/dev/null || apt_get install -y 'incus=7.0.*'
 have="$(server_version)"
+if [ -z "$have" ]; then   # Debian's package leaves a socket that was there before it deaf
+  systemctl restart incus.socket incus.service || true
+  have="$(server_version)"
+fi
 case "$have" in
   7.0|7.0.*) echo "incus: server $have" ;;
   *) echo "ERROR: box needs an Incus 7.0 server, and this one says '${have:-nothing}'." >&2
@@ -333,81 +321,30 @@ case "$have" in
      exit 1 ;;
 esac
 
-# dnsmasq-base serves boxnet's DHCP and DNS (#280). The incus package only
-# Recommends it, and Debian cloud images skip Recommends — so a fresh host
-# built a bridge with no dnsmasq, and 'box doctor' flagged what nothing had
-# installed. Before the bridge exists, and a no-op once it is there.
-[ -x /usr/sbin/dnsmasq ] || apt_get install -y dnsmasq-base
-
-if [ "$(id -u)" -eq 0 ]; then
-  # Root needs no group: UID 0 opens /var/lib/incus/unix.socket regardless of
-  # who owns it, and there is nothing to re-exec into. The HUMAN needs it — and
-  # under 'sudo install.sh' that is SUDO_USER, not the root we are running as.
-  # Adding root to incus-admin would be a no-op that also left the actual user
-  # locked out of their own boxes.
-  # NOTE: 'id -nG "$name"' here is deliberate and NOT the bug fixed below. That
-  # bug was asking the DATABASE about our own process; this asks the database
-  # about someone else's account, which is the only thing it can be asked.
-  login_user="${SUDO_USER:-}"
-  if [ -n "$login_user" ] && [ "$login_user" != root ]; then
-    if [[ " $(id -nG "$login_user") " != *" incus-admin "* ]]; then
-      usermod -aG incus-admin "$login_user"
-      echo "added $login_user to incus-admin — log out and back in for your shell to pick it up"
-    fi
-  fi
-# Group membership is a property of THIS PROCESS's credentials, not of the group
-# database — and the two disagree for exactly as long as it matters here.
-# 'id -nG "$USER"' names a user, so it reads /etc/group and reports incus-admin
-# the instant usermod returns; the running shell's own credentials still lack
-# it, because supplementary groups are fixed at login. So the old check passed
-# on a same-session re-run, sailed into the incus calls below, and died on a
-# permission error that named neither the group nor the re-login. Argless
-# 'id -nG' asks the process what it actually holds, which is what incus checks
-# when it opens /var/lib/incus/unix.socket.
-elif [[ " $(id -nG) " != *" incus-admin "* ]]; then
-  $SUDO usermod -aG incus-admin "$(id -nu)"
-  # Then finish the job rather than adjourning it. Exiting 0 here was a
-  # success-shaped no-op: no boxnet, no ACL, no box-profile profile, no firewall —
-  # and the burden of knowing that on the reader of a NOTE (#63). 'sg' runs us
-  # again with the new group in our credentials, no re-login, one invocation.
-  # The guard makes that at most one hop: if sg somehow lands without the
-  # group, we fail loudly instead of forking forever.
-  if [ -z "${BOX_SETUP_HOST_REEXEC:-}" ]; then
-    echo "added $(id -nu) to incus-admin — re-running under the new group (no re-login needed)"
-    export BOX_SETUP_HOST_REEXEC=1
-    exec sg incus-admin -c "$(printf '%q ' bash "$self" "$@")"
-  fi
-  echo "ERROR: still not in incus-admin after usermod + sg." >&2
-  echo "       log out and back in, then re-run: box setup-host" >&2
-  exit 1
-fi
-
 # Storage pool + base config (safe to re-run: skipped once the pool exists).
-# NOT 'incus admin init --minimal': minimal picks the 'dir' backend, which has
-# no copy-on-write — every snapshot and clone is a FULL copy of the box's root,
-# several GB and minutes apiece once a box is provisioned, against a workflow
-# whose whole point is "log in once, snapshot, clone forever" (#29). btrfs on
-# a loop device gives CoW (near-instant, near-free clones) with no
-# partitioning. The preseed mirrors exactly what --minimal creates (pool,
-# incusbr0, default profile) with only the driver deliberate; dir remains the
-# fallback so a host that cannot do btrfs still works — just slowly, and it
-# says so.
+# btrfs, and not the 'dir' that 'incus admin init --minimal' picks: there every snapshot
+# and clone is a full copy (#29), and a box can write past its size (#351). So when
+# btrfs cannot be made, setup stops. The rest of the preseed is what --minimal makes.
 #
 # WHERE that pool lives is a second decision, independent of the driver (#180).
 # With no 'source:' key Incus creates the pool inside its own state directory,
 # /var/lib/incus/storage-pools/default — on the root filesystem. Every box's
 # root device then sits in that loop-backed image, so the disk a template asks
-# for (BOX_DISK, 60GiB by default) is charged against '/', and a whole fleet
+# for (20GiB by default) is charged against '/', and a whole fleet
 # competes with the operating system for one partition. BOX_STORAGE_SOURCE is
 # that placement and it is passed through to 'source:' VERBATIM: Incus reads a
 # block device (/dev/sdb — formatted and owned outright, the recommended form)
 # and a path on an already-mounted filesystem (/data/bulk/incus — shared with
 # whatever else is there) through the same key, and this script telling the two
 # apart would only be guessing at what Incus already knows. Unset emits no
-# 'source:' line at all, so an upgraded host keeps byte-for-byte the pool it
-# has. Placement is HOST state, decided once with the pool, which is why it is
-# a setup-host variable and not a 'box new' flag — box new owns no resize verb
+# 'source:' line at all. Placement is HOST state, decided once with the pool, which is
+# why it is a setup-host variable and not a 'box new' flag — box new owns no resize verb
 # for the same reason (docs/box-design.md).
+
+# Without BOX_STORAGE_SOURCE the pool is a file, as large as the host can give (#340):
+# all that is free, minus a tenth of the file system and at least 20 GiB, which stay
+# the host's. BOX_STORAGE_SIZE makes it smaller. The file is reserved in full at once,
+# so that a full pool is the boxes' trouble and never the host's.
 
 # The preseed's storage_pools block, composed in one place so test/cli.sh can
 # drive every driver/source combination against it — and so the unset case is
@@ -429,12 +366,12 @@ fi
 # thing standing between the operator and a placement Incus accepts, which is
 # the guessing the pass-through exists to avoid.
 #
-# Unset still emits no 'source:' line at all, so an upgraded host's preseed is
-# byte-for-byte the one it has always had.
+# A pool in a file has a size, and 'nodiscard' keeps what is reserved for it (#340).
 pool_block() {
   local src="$2"
   printf 'storage_pools:\n- name: default\n  driver: %s\n' "$1"
   [ -z "$src" ] || printf "  config:\n    source: '%s'\n" "${src//\'/\'\'}"
+  [ -z "${3:-}" ] || printf '  config:\n    size: "%s"\n    btrfs.mount_options: %s\n' "$3" "$POOL_MOUNT"
 }
 
 # One YAML scalar, off a 'key: value' line, with none of it lost. Reading such
@@ -530,10 +467,8 @@ pool_cfg() {
 # with neither tool — all of which are "cannot be established", which the
 # matcher below treats as a refusal and never as a pass.
 #
-# 'lsblk' first, deliberately: it answers out of udev/sysfs and needs no
-# privilege, so a non-root run is not silently identity-blind. 'blkid' reads
-# the superblock itself and therefore needs the device open, i.e. root — but it
-# is the read INCUS ITSELF does to fill 'source' after formatting (fsUUID(),
+# 'lsblk' first: it answers out of udev/sysfs. 'blkid' reads the superblock
+# itself, which is the read INCUS ITSELF does to fill 'source' after formatting (fsUUID(),
 # driver_btrfs.go, lxc/incus@90429bf), so the two answers are the same string
 # by construction and the fallback cannot disagree with the primary.
 dev_fs_uuid() {
@@ -542,7 +477,7 @@ dev_fs_uuid() {
     uuid="$(lsblk --nodeps -rno UUID -- "$dev" 2>/dev/null | head -1 || true)"
   fi
   if [ -z "$uuid" ] && command -v blkid >/dev/null 2>&1; then
-    uuid="$($SUDO blkid -s UUID -o value -- "$dev" 2>/dev/null | head -1 || true)"
+    uuid="$(blkid -s UUID -o value -- "$dev" 2>/dev/null | head -1 || true)"
   fi
   printf '%s' "$uuid"
 }
@@ -594,7 +529,56 @@ pool_placed_at() {
   return 1
 }
 
-if incus storage show default >/dev/null 2>&1; then
+has_pool=""; ! incus storage show default >/dev/null 2>&1 </dev/null || has_pool=1
+# A power cut in the first run, while Incus made the pool: it is made anew (#364).
+unmade=""
+if pool_pending default; then
+  was="$(pool_cfg source)"; at="${INCUS_DISKS%/disks}/storage-pools/default"
+  { echo "ERROR: Incus was cut off while it made the pool 'default'${was:+ on $was}, and did not finish it. Nothing was changed."
+    echo "       Look whether that is the disk that you mean, with nothing in the folders on it: lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID; sudo ls -R $(printf %q "$at")"
+    echo "       If it is, delete the pool, and then run this again:"
+    echo "         sudo incus storage delete default; sudo umount $(printf %q "$at"); sudo rmdir $(printf %q "$at")"
+    if [ -b "$was" ]; then echo "         sudo wipefs -a $(printf %q "$was")   (it cannot be undone)"; fi; } >&2
+  exit 1
+fi
+if pool_unmade default; then
+  if ! grep -qx "incus-init pool" "$box_record" 2>/dev/null; then
+    echo "ERROR: Incus was cut off while it made the pool 'default', and it was not box that made it. Nothing is on it." >&2
+    echo "       Nothing was changed. Delete it, then run this again: sudo incus storage delete default" >&2
+    exit 1
+  fi
+  was="$(pool_cfg source)"
+  # A disk can have another name after a boot, and Incus formats it: so it has to be said again (#365).
+  if [ -n "$was" ] && [ -z "$BOX_STORAGE_SOURCE" ]; then
+    echo "ERROR: Incus was cut off while it made the pool 'default' on $was, so nothing is in that pool. Nothing was changed." >&2
+    echo "       Look whether that is still the disk that you mean (lsblk), and name it again: BOX_STORAGE_SOURCE=$(printf %q "$was") box setup-host" >&2
+    echo "       For a pool in a file of this host: sudo incus storage delete default; box setup-host" >&2
+    exit 1
+  fi
+  unmade="$(size_bytes "$(incus storage get default size </dev/null)")" || unmade=none
+  has_pool=""
+  # Not looked at above, as the pool's folder is there.
+  if [ -n "$BOX_STORAGE_SOURCE" ] && why="$(no_source "$BOX_STORAGE_SOURCE")"; then
+    echo "ERROR: BOX_STORAGE_SOURCE: ${why//$'\n'/$'\n'       }" >&2
+    echo "       Incus was cut off while it made the pool 'default'${was:+ on $was}. A btrfs with the label 'default' can be from that, and is empty then. Look first: lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID" >&2
+    echo "       Nothing was changed." >&2; exit 1
+  fi
+fi
+# An existing pool keeps its size (#340).
+if [ -n "$pool_size" ] && [ -n "$has_pool" ]; then
+  have="$(incus storage get default size 2>/dev/null </dev/null || true)"; have="$(size_bytes "$have")" || have=""
+  if [ "$have" != "$pool_size" ]; then
+    if [ "$pool_size" -lt "${have:-0}" ]; then
+      echo "ERROR: the pool 'default' is there already, with $(disk_human "$have"), and a pool cannot be made smaller. Nothing was changed. Run this again without BOX_STORAGE_SIZE" >&2
+      exit 1
+    fi
+    echo "ERROR: the pool 'default' is there already, with $([ -n "$have" ] && disk_human "$have" || echo "no size of its own"). It was not changed. To enlarge it:" >&2
+    echo "       incus storage set default size=$BOX_STORAGE_SIZE, and then run this again without BOX_STORAGE_SIZE" >&2
+    exit 1
+  fi
+fi
+
+if [ -n "$has_pool" ]; then
   # The pool exists, so the preseed below is skipped — and with it any chance
   # of honoring a placement. That skip used to be SILENT: setting
   # BOX_STORAGE_SOURCE on a host that already has a pool did nothing and said
@@ -676,14 +660,50 @@ if incus storage show default >/dev/null 2>&1; then
       echo "storage: pool 'default' source = $live (already placed there; nothing to do)"
     fi
   fi
-else
-  driver=btrfs
-  if ! command -v mkfs.btrfs >/dev/null 2>&1 && ! apt_get install -y btrfs-progs; then
-    echo "storage: btrfs-progs was not installed — falling back to dir, for good (every clone is a full disk copy)" >&2
-    driver=dir
+fi
+
+# --- From here on it changes the host (#362) ----------------------------------
+stack="${BOX_VAR:-/var}/lib/box/stack"   # settable for the tests
+if [ ! -e "$box_record" ] && [ ! -e "$stack" ]; then
+  echo "NOTE: box's installer did not install this, so there is no record of the host as it was," >&2
+  echo "      and 'box uninstall --everything' does not work here (#321)." >&2
+fi
+# While this is here the package does not let itself be removed (prerm).
+install -D -m 644 /dev/null "$stack"
+
+first=""   # for the last line
+# Root needs no group. Whoever ran this does, for box's other commands.
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [[ " $(id -nG "$SUDO_USER") " != *" incus-admin "* ]]; then
+  echo "group $SUDO_USER incus-admin" | record
+  usermod -aG incus-admin "$SUDO_USER"
+  echo "added $SUDO_USER to incus-admin"
+  first=" (first log out and in again: $SUDO_USER is in the group incus-admin only from the next login on)"
+fi
+
+if [ -n "$unmade" ]; then
+  incus storage delete default </dev/null >/dev/null || { echo "ERROR: the pool 'default' was never finished, and could not be deleted to make it anew (see above). First run: box teardown-host" >&2; exit 1; }
+  echo "storage: pool 'default' was never finished, and nothing was on it. It is made anew"
+fi
+if [ -z "$has_pool" ]; then
+  if [ -z "$BOX_STORAGE_SOURCE" ]; then
+    room="$(host_room)" || { echo "ERROR: could not read the free space of this host" >&2; exit 1; }
+    if [ -z "$pool_size" ]; then
+      pool_size=$((room / 1048576 * 1048576))
+      # The size that the run before was asked for.
+      [[ ! "$unmade" =~ ^[0-9]+$ ]] || [ "$unmade" -ge "$pool_size" ] || pool_size=$unmade
+    fi
+    if [ "$pool_size" -gt "$room" ] || [ "$pool_size" -lt $((5 * GiB)) ]; then
+      read -r host_size _ host_free _ < <(host_df "${INCUS_DISKS%/disks}") || true
+      no_room
+      exit 1
+    fi
   fi
+  [ ! -b "$BOX_STORAGE_SOURCE" ] || echo "disk $BOX_STORAGE_SOURCE" | record
+  { echo "incus-init pool"
+    incus profile device list default 2>/dev/null | grep -qx root || echo "incus-init profile"
+    incus network show incusbr0 >/dev/null 2>&1 || echo "incus-init network"; } | record
   if ! incus admin init --preseed <<PRESEED
-$(pool_block "$driver" "$BOX_STORAGE_SOURCE")
+$(pool_block btrfs "$BOX_STORAGE_SOURCE" "$pool_size")
 networks:
 - name: incusbr0
   type: bridge
@@ -693,6 +713,7 @@ profiles:
     root:
       path: /
       pool: default
+      size: 10GiB
       type: disk
     eth0:
       name: eth0
@@ -700,26 +721,12 @@ profiles:
       type: nic
 PRESEED
   then
-    # --minimal cannot carry a source: it creates the pool under /var/lib/incus,
-    # on the root filesystem — the exact placement the operator asked to avoid.
-    # Falling back to it here would be the same silence as the skip above, one
-    # step further along, so a requested placement makes the preseed failure
-    # fatal instead. With nothing requested, the fallback is what it always was.
-    if [ -n "$BOX_STORAGE_SOURCE" ]; then
-      echo "ERROR: the storage preseed failed, and BOX_STORAGE_SOURCE=$BOX_STORAGE_SOURCE" >&2
-      echo "       cannot be honored by the '--minimal' fallback: minimal places the pool" >&2
-      echo "       under /var/lib/incus, on the root filesystem. Refusing rather than" >&2
-      echo "       building a host whose boxes live somewhere you did not name." >&2
-      echo "       incus said why above. Fix that, or re-run without BOX_STORAGE_SOURCE" >&2
-      echo "       to accept the root-filesystem pool." >&2
-      exit 1
-    fi
-    echo "storage: $driver preseed failed — falling back to --minimal (dir: every clone is a full disk copy)" >&2
-    incus admin init --minimal
+    echo "ERROR: Incus could not make its storage pool and network, and says why above. Mend" >&2
+    echo "       that, then run: box setup-host" >&2
+    exit 1
   fi
   # Report both halves: the driver decides whether a clone is near-free, the
-  # source decides which disk fills up (#180). Read back rather than echoed
-  # from the inputs — the fallback above can have changed both.
+  # source decides which disk fills up (#180).
   #
   # The driver comes off 'show' because it is not a config key and 'incus
   # storage get' would not answer for it; the source goes through pool_cfg,
@@ -745,373 +752,150 @@ PRESEED
   fi
 fi
 
-# Isolated NAT network. IPv6 off: one less egress path to reason about.
-# The default is 10.88 — not 10.87: a pre-rename host may still carry
-# claudenet on 10.87 with legacy boxes attached — two bridges must not claim
-# one subnet. BOX_SUBNET holds whatever choose_subnet decided above (an
-# explicit pin, the existing bridge, the default, or an auto-picked free
-# /24); the gateway and every rule below derive from it.
-#
-# Create if missing, then CONVERGE — the same shape as the ACL below and the
-# box-profile profile at the end of this file, and for the same reason. The create
-# arguments used to be the ONLY place these keys were written, so they ran on a
-# fresh host and never again: a bridge that drifted, or that predates a key,
-# was detected by every tool in this repo and repaired by none. Measured on a
-# real host 2026-08-27 while preparing the 0.10.0 drill — ipv4.address EMPTY,
-# ipv6.address SET, a combination no current create produces — where probe C6
-# reads ipv6.address and would have written "ipv6: ENABLED and uncovered" into
-# the release record as a finding against the release (#227).
-if ! incus network show boxnet >/dev/null 2>&1; then
-  incus network create boxnet \
-    ipv4.address="$BOX_GW/24" ipv4.nat=true ipv6.address=none
-else
-  # ipv4.address is the ONE key converged conditionally, and this is why: it
-  # RENUMBERS the bridge. Every attached box holds a lease on the old subnet
-  # and the gateway moves out from under it — the shape of #80's blackouts,
-  # bought this time by the tool that repairs them. So converge it only where
-  # nothing is attached; where something is, name the drift and leave it. A
-  # tool that silently renumbers a running fleet is worse than one that will
-  # not. choose_subnet stays the authority: $BOX_GW is the address it already
-  # decided (the bridge's own, on a bare re-run), never a second decision.
-  #
-  # It goes FIRST so the unconditional keys below are never set against a
-  # bridge that is about to be re-addressed in the same run.
-  have_addr="$(incus network get boxnet ipv4.address 2>/dev/null || true)"
-  if [ "$have_addr" != "$BOX_GW/24" ]; then
-    BOXNET_IPV4_DRIFT="${have_addr:-<unset>}"
-    # An 'incus network show' that answers nothing is not an empty used_by
-    # list. The bridge described itself one line ago, so a silent answer here
-    # is the daemon, not the fleet — and the safe reply to "may I renumber?"
-    # under ignorance is no.
-    boxnet_show="$(incus network show boxnet 2>/dev/null || true)"
-    attached="$(used_by_instances "$boxnet_show")"
-    if [ -z "$boxnet_show" ]; then
-      echo "WARNING: boxnet's ipv4.address is $BOXNET_IPV4_DRIFT, and the contract for" >&2
-      echo "         this subnet is $BOX_GW/24 — but 'incus network show boxnet' answered" >&2
-      echo "         nothing, so what is attached to the bridge is unknown. Converging" >&2
-      echo "         RENUMBERS it, so nothing was changed. Check the daemon and re-run." >&2
-    elif [ -z "$attached" ]; then
-      network_set boxnet ipv4.address="$BOX_GW/24"
-      echo "boxnet: ipv4.address converged $BOXNET_IPV4_DRIFT -> $BOX_GW/24 (nothing attached)"
-      unset BOXNET_IPV4_DRIFT
-    else
-      echo "WARNING: boxnet's ipv4.address is $BOXNET_IPV4_DRIFT, and the contract for" >&2
-      echo "         this subnet is $BOX_GW/24. Converging it RENUMBERS the bridge, and" >&2
-      echo "         these instances are attached to it:" >&2
-      printf '%s\n' "$attached" | sed 's/^/           /' >&2
-      echo "         Nothing was changed. Stop them, then converge it — either by" >&2
-      echo "         re-running 'box setup-host' with nothing attached, or by hand:" >&2
-      echo "           incus network set boxnet ipv4.address=$BOX_GW/24" >&2
-    fi
-  fi
+# On every run, for one that was cut short, and for a pool that was enlarged since. One
+# that is not there is for the end: box's firewall does not wait for it.
+away=""; [[ "$(incus storage show default 2>/dev/null </dev/null)" != *$'\nstatus: Unavailable'* ]] || away=1
+[ -n "$away" ] || pool_reserve default || { echo "ERROR: the pool 'default' is not reserved in full (see above), so it could fill this host's disk." >&2; exit 1; }
 
-  # The isolation contract's own keys, converged unconditionally. Neither
-  # depends on the operator's subnet choice, and both are safe to set with
-  # instances attached — which is the whole difference from the key above.
-  network_set boxnet ipv6.address=none ipv4.nat=true
-fi
-
-# ACL: default egress allow (internet), explicit drops for private space.
-# Gateway carve-out first so instance DNS (dnsmasq on the gateway) survives.
-# 'edit' the full shipped ruleset, not create-once: the carve-out derives
-# from BOX_SUBNET now, and a bridge moved off a colliding subnet (#80's
-# escape hatch) left the OLD /32 behind — box DNS to the new gateway then
-# died inside the 10.0.0.0/8 drop, looking like a dead resolver, not a stale
-# ACL. A conditional 'rule add' cannot converge that (the stale carve-out
-# would survive beside the new one); replacing the ruleset does, idempotently.
-# Incus renders EVERY drop ahead of every allow, whatever order the ACL lists
-# them in (#298, measured: 'acl.boxnet' puts the 10/8 drop above the gateway
-# accept). So the gateway cannot be carved out by an allow: the private block
-# holding it is written as two ranges AROUND it instead. Host-bound traffic to
-# the gateway then reaches box-firewall's nft table, which drops all but DNS,
-# DHCP and the drop-ins (#279) — the layering this ACL always assumed. The
-# /32 allow stays: it is harmless, and box doctor reads it as the carve-out.
-ip2int() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(( (a << 24) | (b << 16) | (c << 8) | d )); }
-int2ip() { echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"; }
-acl_drop_dest() {   # acl_drop_dest <cidr> <gw> → the cidr, or two ranges around gw
-  local net="${1%/*}" len="${1#*/}" lo hi g
-  lo="$(ip2int "$net")"; hi=$(( lo + (1 << (32 - len)) - 1 )); g="$(ip2int "$2")"
-  if [ "$g" -lt "$lo" ] || [ "$g" -gt "$hi" ]; then echo "$1"; return; fi
-  local parts=()
-  [ "$g" -gt "$lo" ] && parts+=("$(int2ip "$lo")-$(int2ip $((g - 1)))")
-  [ "$g" -lt "$hi" ] && parts+=("$(int2ip $((g + 1)))-$(int2ip "$hi")")
-  local IFS=,; echo "${parts[*]}"
-}
-incus network acl show box-isolate >/dev/null 2>&1 || incus network acl create box-isolate
-# With boxnet on the ACL already, the edit below makes Incus flush the ACL's nft
-# chain, and that fails where something removed every rule on the host, as a
-# restart of nftables does (#312). Only a start of Incus builds them again: it
-# skips a 'network set' that changes nothing. A first run has no ACL on boxnet.
-acl_loaded() { $SUDO nft list chain inet incus acl.boxnet >/dev/null 2>&1; }
-if [[ "$(incus network get boxnet security.acls)" == *box-isolate* ]] && ! acl_loaded; then
-  echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; open sessions of granted users end; a door of 'box expose' needs: box restart <box>)"
-  # box's own rules first: they went with Incus's, and this run can end just below.
-  $SUDO bash "$here/host/box-firewall.sh" || true
-  $SUDO systemctl restart incus
+# Incus loads its own rules, boxnet's NAT among them, when it starts and not again. So
+# after something removed every rule on the host, only a start of it brings them back:
+# it skips a change of the network that changes nothing (#312).
+if ip link show boxnet >/dev/null 2>&1 && ! nft list chain inet incus pstrt.boxnet >/dev/null 2>&1; then
+  echo "incus: its firewall rules are gone; restarting it to load them again (boxes keep running; open sessions of granted users end)"
+  systemctl restart incus
   # boxnet can lose a race for its address at that start (#314).
-  if ! acl_loaded; then
+  if ! nft list chain inet incus pstrt.boxnet >/dev/null 2>&1; then
     echo "ERROR: Incus did not bring boxnet up at this restart. It tries again by itself" >&2
     echo "       within about a minute. Wait for that, then run: box setup-host" >&2
     echo "       When it stays so, this says why: sudo journalctl -u incus -n 50" >&2
     exit 1
   fi
 fi
-private="$(bash "$here/host/box-firewall.sh" --list-private)"
-# The edit replaces the ingress rules too, so the one that 'box expose' adds for
-# each door is written again; without it the door times out (#312). Two boxes can
-# hold one address, and Incus refuses a rule that is there twice.
-if ! doors="$(doors)"; then
-  echo "ERROR: could not read which doors of 'box expose' are open, and writing the ACL" >&2
-  echo "       without them would shut them. Run this again: box setup-host" >&2
-  exit 1
+
+# --- boxnet: the isolated NAT network -----------------------------------------
+# One preseed with every key, on every run: it creates the network, or sets what has
+# drifted, and does nothing to one that is right (#227). BOX_SUBNET holds what
+# choose_subnet decided above.
+#
+# The address is the one key with a condition, because a new one RENUMBERS the bridge:
+# every attached box holds a lease on the old subnet, and the gateway moves out from
+# under it, the shape of #80's blackouts. So with something attached it is left out,
+# which leaves it as it is, and the drift is named. An answer that Incus does not give
+# counts as something attached.
+address="ipv4.address: $BOX_GW/24"
+if incus network show boxnet >/dev/null 2>&1; then
+  have_addr="$(incus network get boxnet ipv4.address 2>/dev/null || true)"
+  if [ "$have_addr" != "$BOX_GW/24" ]; then
+    boxnet_show="$(incus network show boxnet 2>/dev/null || true)"
+    attached="$(used_by_instances "$boxnet_show")"
+    if [ -n "$boxnet_show" ] && [ -z "$attached" ]; then
+      echo "boxnet: ipv4.address converges ${have_addr:-<unset>} -> $BOX_GW/24 (nothing attached)"
+    else
+      address=""
+      BOXNET_IPV4_DRIFT="${have_addr:-<unset>}"
+      echo "WARNING: boxnet's ipv4.address is $BOXNET_IPV4_DRIFT, and the contract for" >&2
+      if [ -z "$boxnet_show" ]; then
+        echo "         this subnet is $BOX_GW/24 — but 'incus network show boxnet' answered" >&2
+        echo "         nothing, so what is attached to the bridge is unknown. Converging" >&2
+        echo "         RENUMBERS it, so the address was not changed. Check the daemon and re-run." >&2
+      else
+        echo "         this subnet is $BOX_GW/24. Converging it RENUMBERS the bridge, and" >&2
+        echo "         these instances are attached to it:" >&2
+        printf '%s\n' "$attached" | sed 's/^/           /' >&2
+        echo "         The address was not changed. Stop them, then converge it — either by" >&2
+        echo "         re-running 'box setup-host' with nothing attached, or by hand:" >&2
+        echo "           incus network set boxnet ipv4.address=$BOX_GW/24" >&2
+      fi
+    fi
+  fi
 fi
-ingress="$(awk -v net="${BOX_GW%.*}." 'index($1, net) == 1 && !seen[$1, $2]++ {
-  printf "- action: allow\n  destination: %s/32\n  destination_port: \"%s\"\n  protocol: tcp\n  state: enabled\n", $1, $2 }' <<<"$doors")"
-while read -r ip port name; do
-  case "$ip" in ""|"${BOX_GW%.*}".*) continue ;; esac
-  echo "WARNING: the door of $name on its port $port does not answer: $name has no fixed address" >&2
-  echo "         in boxnet's subnet ($BOX_GW/24). Give it a free one, run this again, then restart it:" >&2
-  echo "           incus config device set $name eth0 ipv4.address=${BOX_GW%.*}.<n>; box setup-host; box restart $name" >&2
-done <<<"$doors"
-{
-  printf 'description: ""\negress:\n- action: allow\n  destination: %s/32\n  state: enabled\n' "$BOX_GW"
-  for blk in $private; do
-    printf -- '- action: drop\n  destination: %s\n  state: enabled\n' "$(acl_drop_dest "$blk" "$BOX_GW")"
-  done
-  if [ -n "$ingress" ]; then printf 'ingress:\n%s\n' "$ingress"; else printf 'ingress: []\n'; fi
-} | incus network acl edit box-isolate
-network_set boxnet security.acls=box-isolate \
-  security.acls.default.egress.action=allow \
-  security.acls.default.ingress.action=drop
 
-# A box must not be able to ENUMERATE its siblings, either. dnsmasq on the
-# gateway serves DNS (that carve-out is what makes egress resolution work) and
-# it holds a record for every instance on the network — so 'getent hosts <box>'
-# from inside one box resolved another's name and address. Connection blocked,
-# reconnaissance wide open. dns.mode=none stops it registering instance records;
-# forwarding for public names is unaffected (verified live).
-network_set boxnet dns.mode=none
-
-# A box's resolver must not be a function of the host's VPN posture (#33).
+# ipv6.address=none: IPv6 is a path less to reason about. That is a contract, not a
+# default.
+#
+# A box must not be able to ENUMERATE its siblings, either, and that takes two settings:
+# dns.mode=none keeps Incus from making a DNS name for each instance, and
+# dhcp-ignore-names keeps dnsmasq from making one of the name that each box sends with
+# its DHCP request (#347). Public names are unaffected. no-hosts: nothing of the host's
+# /etc/hosts, where names of its networks stand. no-ident: no answers about dnsmasq
+# itself, whose counters tell what the other boxes do.
+#
+# raw.dnsmasq: a box's resolver must not be a function of the host's VPN posture (#33).
 # The bridge's dnsmasq forwards to whatever sits in the HOST's /etc/resolv.conf
 # at that moment. On a Tailscale/VPN host that is MagicDNS: box DNS flaps with
 # the tailnet (this is what killed cold mints), and tailnet peer names and
-# split-DNS zones RESOLVE from inside a box — name-level reconnaissance of a
-# private network, the same shape as the sibling enumeration closed above.
-# no-resolv detaches dnsmasq from the host's resolver entirely; server= pins a
-# stable public upstream (override: BOX_DNS="ip ip…"). raw.dnsmasq is the
-# lever — the bridge has no first-class upstream key. Verified live on the
-# drill host: pin applied, box resolves, cold mint survives.
-BOX_DNS="${BOX_DNS:-1.1.1.1 8.8.8.8}"
-network_set boxnet \
-  "raw.dnsmasq=$(printf 'no-resolv\n'; for s in $BOX_DNS; do printf 'server=%s\n' "$s"; done)"
-
-# Sibling isolation itself is NOT an ACL rule — an L3 ACL never sees frames
-# switched between two ports of one bridge. It lives in box-firewall.sh
-# as an nftables bridge-family rule. See the comment there; it is the reason
-# boxes cannot reach each other.
-
-# IPv6 stays off (ipv6.address=none, above). Every rule in the ACL and every
-# rule in the firewall is IPv4-only, so IPv6 would be an uncovered path, not a
-# feature. That is a contract, not a default.
-
-# --- Firewall coexistence ---------------------------------------------------
-# Hosts running UFW (INPUT drop) and/or Docker (FORWARD drop) silently eat
-# boxnet traffic: box-firewall.sh opens what a box needs there. It also loads
-# box's own rules, which keep boxes off the host's own (public) IPs too; the
-# RFC1918-only ACL cannot express those. Two units run it at every boot, before
-# Incus starts and after.
-$SUDO install -m 755 "$here/host/box-firewall.sh" /usr/local/sbin/box-firewall
-# The drop-in directory tools write their ports into (#279). Made here so it
-# is discoverable; never removed by teardown — the files are the tools'.
-$SUDO install -d -m 0755 /etc/box/firewall.d
-$SUDO install -m 644 "$here/host/box-firewall.service" \
-  "$here/host/box-firewall-early.service" /etc/systemd/system/
-# nftables is on every host by now, on or off; this makes it call the two (#312).
-$SUDO install -D -m 644 "$here/host/nftables-box.conf" /etc/systemd/system/nftables.service.d/box.conf
-# Incus updates itself, within 7.0 and nothing but Incus, and boxes keep running
-# through it (#317).
-$SUDO install -m 644 "$here/host/box-incus-update.service" \
-  "$here/host/box-incus-update.timer" /etc/systemd/system/
-$SUDO install -D -m 644 "$here/host/incus-startup-box.conf" /etc/systemd/system/incus-startup.service.d/box.conf
-$SUDO systemctl daemon-reload
-$SUDO systemctl enable --now box-incus-update.timer
-$SUDO systemctl enable box-firewall.service box-firewall-early.service
-# RESTART, not 'enable --now'. The unit is RemainAfterExit, so once it has run
-# it stays "active" forever — and 'enable --now' does nothing to an active unit.
-# Re-running setup-host after upgrading the tool therefore installed the new
-# rules to /usr/local/sbin and never applied them: the host kept the old
-# firewall, silently, and the box→box hole stayed open through a release that
-# claimed to close it. Restart re-runs the script, which is idempotent by design.
-# The early unit too (#312), though it does its work at boot: one that cannot
-# run is then found now, and not at the next boot.
-# A host without these rules is not ready, though everything on it would seem to
-# work (#313).
-if ! $SUDO systemctl restart box-firewall-early.service box-firewall.service; then
-  echo "ERROR: the host firewall could not be applied: boxes may reach each other and" >&2
-  echo "       this host. See why, then run this again:" >&2
-  echo "         systemctl status box-firewall-early box-firewall" >&2
-  exit 1
+# split-DNS zones RESOLVE from inside a box. no-resolv detaches dnsmasq from the
+# host's resolver entirely; server= pins a stable public upstream. The bridge has no key
+# of its own for that. BOX_DNS="ip ip…" names others, and a later run without it keeps
+# what is there, as with the subnet and the pool (#355).
+if [ "${#dns[@]}" -eq 0 ] && incus network show boxnet >/dev/null 2>&1; then
+  have="$(incus network get boxnet raw.dnsmasq | dns_servers)"
+  mapfile -t dns < <(printf '%s' "$have")
+  have="${dns[*]}"
+  case "$have" in ""|"1.1.1.1 8.8.8.8") ;; *) echo "boxnet: keeps its DNS servers: $have (the defaults: BOX_DNS=\"1.1.1.1 8.8.8.8\" box setup-host)" ;; esac
 fi
+network_input="networks:
+- name: boxnet
+  type: bridge
+  config:
+    ${address:-# ipv4.address: left as it is}
+    ipv4.nat: \"true\"
+    ipv6.address: none
+    dns.mode: none
+    raw.dnsmasq: |-
+      no-resolv
+      dhcp-ignore-names
+      no-hosts
+      no-ident
+$([ "${#dns[@]}" -gt 0 ] || dns=(1.1.1.1 8.8.8.8); printf '      server=%s\n' "${dns[@]}")"
+network_try boxnet incus admin init --preseed
+
+# --- Beside other firewalls ---------------------------------------------------
+# UFW and Docker drop what they do not know, and with it all that boxes send. UFW gets
+# two rules, which it keeps itself, also while it is off: they apply once it is turned
+# on. They let everything through that box's own rules let through, and a packet has to
+# pass both. 'prepend', to stand above an operator's own denies, of port 53 for one.
+if command -v ufw >/dev/null; then
+  ufw_ok=1
+  ufw prepend allow in on boxnet comment box || ufw_ok=""
+  ufw route allow in on boxnet comment box || ufw_ok=""
+  if [ -z "$ufw_ok" ]; then
+    # Read into a variable, and not through a pipe (#102).
+    ufw_status="$(ufw status 2>/dev/null || true)"
+    echo "ERROR: UFW did not take box's two rules (see above). While it is active, boxes" >&2
+    echo "       have no DNS and no internet. Once it works, run this again." >&2
+    [[ "$ufw_status" != *"Status: active"* ]] || exit 1
+  fi
+fi
+# Docker's come back with each start of it. One that runs already is not restarted.
+box-firewall --docker ||
+  { echo "ERROR: Docker's firewall did not take box's two rules (see above)." >&2; exit 1; }
 
 # incus-user is what serves the restricted tier (box grant). The incus package
 # ships it; enabling it here makes the host tier-ready, and costs a host that
 # never grants anyone nothing. Failure is a NOTE, not an error: the admin tier
 # does not depend on it.
-$SUDO systemctl enable --now incus-user.socket 2>/dev/null \
+systemctl is-enabled --quiet incus-user.socket 2>/dev/null || echo "enabled incus-user.socket" | record
+systemctl enable --now incus-user.socket 2>/dev/null \
   || echo "NOTE: could not enable incus-user.socket — 'box grant' (the restricted tier) needs it; this Incus may not ship incus-user (#74)." >&2
 
 # Profile — box-profile, the placement contract: the isolated NIC and the root
-# disk, nothing a template controls (resources are stamped per-instance from
-# the template at mint time). A legacy claude-dev profile is left alone:
-# Incus refuses to delete an in-use profile, and pre-rename boxes reference
-# it until their last one is gone — teardown-host removes it then.
-#
-# Converge the #229 rename first. Up to 0.9.x this profile was 'box-net', one
-# hyphen from the 'boxnet' bridge its NIC attaches to, which read as a typo to
-# anyone holding raw 'incus' output and no context. Converging a host's own
-# stack is what this script already does for the bridge, the ACL, dns.mode and
-# the resolver; the rename joins that list rather than becoming migration
-# tooling, which box is leaving (#226).
-#
-# Projects this run could not converge, collected rather than thrown: one
-# project that cannot converge must not stop the ones after it from trying,
-# and it must not be forgotten by the time the run reports (#229, round 1).
-PROFILE_UNCONVERGED=""
-# Three ways this convergence can end short, and they are held apart because
-# they leave the host in three different states and each is cleared by a
-# different act. Collapsing them would put the run's most detailed report —
-# "boxes are placed on each, move the stragglers" — on top of two states where
-# it is simply untrue (#229, round 2).
-PROFILE_HALFDONE=""
-PROJECTS_UNREAD=""
-
-converge_profile_name() {
-  local project="$1" label="$2"
-
-  incus --project "$project" profile show box-net >/dev/null 2>&1 || return 0
-
-  # Both names present, which is where an interrupted upgrade lands. The new
-  # name wins and the old is removed — and this case is decided BEFORE any
-  # rename is attempted, never as a fallback from one failing. Incus refuses a
-  # rename onto an existing name outright ("Profile %q already exists",
-  # cmd/incusd/profiles.go), so ordering it the other way would turn the
-  # resume-an-interrupted-upgrade path into a hard error under 'set -e'.
-  if incus --project "$project" profile show box-profile >/dev/null 2>&1; then
-    if incus --project "$project" profile delete box-net >/dev/null 2>&1; then
-      echo "profile: removed the stale box-net in $label (box-profile is already there)"
-      return 0
-    fi
-
-    # The delete was refused, which says one thing: something is still placed
-    # on the old name. That is not a state to warn about and walk away from —
-    # 'box grant' produces it on every upgraded host, installing a fresh
-    # box-profile beside the in-use box-net it does not converge, and a run
-    # that leaves both names behind has not converged the rename whatever it
-    # printed afterwards.
-    #
-    # So converge it the other way round. The box-profile beside it is the
-    # copy grant just wrote: same body, and by construction nothing is placed
-    # on it yet, so it is the one that can go. Then the ordinary rename
-    # carries the in-use profile onto the new name, and by D6 every attached
-    # box keeps its placement across it — the association is by profiles.id
-    # and the rename writes the name column alone. One name afterwards, no
-    # instance reassignment, no restart, and nothing here that is migration
-    # tooling: it is the same two calls in the other order.
-    #
-    # The two calls are written apart rather than as one '&&' compound because
-    # they fail differently and a single report for both would be false in one
-    # of the cases: once the delete has succeeded the target name is FREE, so
-    # a rename failing after it does not mean "boxes are placed on each" — it
-    # means this project now carries box-net alone, with no box-profile for
-    # 'box new' to place on, and the operator needs to be told that and not
-    # the other thing (#229, round 2).
-    if incus --project "$project" profile delete box-profile >/dev/null 2>&1; then
-      if incus --project "$project" profile rename box-net box-profile >/dev/null 2>&1; then
-        echo "profile: box-net was in use in $label — renamed it onto box-profile (#229)"
-        return 0
-      fi
-
-      # Not a state Incus's own refusals can produce — it has just accepted the
-      # delete, and neither of the rename's two refusals (target exists, source
-      # missing) applies. A transient daemon error, then, and the report says
-      # what the run actually left rather than what it set out to do.
-      echo "WARNING: $label had box-net in use, so the unused box-profile was removed to" >&2
-      echo "         make room — and the rename onto it then failed. The old name is" >&2
-      echo "         still there and this project is NOT converged. In a user-<uid>" >&2
-      echo "         project box-net is now the ONLY profile, and 'box new' there will" >&2
-      echo "         not find one until this is cleared ('default' gets its copy back" >&2
-      echo "         from this run's own create-if-missing, a few lines below)." >&2
-      echo "         Converge it by hand, or re-run this script:" >&2
-      echo "           incus --project $project profile rename box-net box-profile" >&2
-      PROFILE_HALFDONE="$PROFILE_HALFDONE${PROFILE_HALFDONE:+ }$project"
-      return 0
-    fi
-
-    # Both names are in use: some boxes are placed on each, and no ordering of
-    # delete and rename converges that. Moving instances between profiles is
-    # the reassignment pass D4 rules out, so this run reports the residue
-    # rather than claiming a convergence it did not perform. Not fatal HERE —
-    # the rest of the stack still converges — but the run does not end green:
-    # PROFILE_UNCONVERGED is what suppresses 'Host ready' at the bottom.
-    echo "WARNING: $label carries BOTH box-profile and box-net, and neither can be" >&2
-    echo "         removed — boxes are placed on each. Name them with:" >&2
-    echo "           incus --project $project profile show box-net" >&2
-    echo "           incus --project $project list --format csv --columns nP" >&2
-    PROFILE_UNCONVERGED="$PROFILE_UNCONVERGED${PROFILE_UNCONVERGED:+ }$project"
-    return 0
-  fi
-
-  # The ordinary upgrade: one rename, and every attached box keeps its
-  # placement across it. That is measured, not assumed (#229 D6): Incus stores
-  # the instance-profile association by profile id in instances_profiles, and
-  # the rename is an UPDATE of the name column alone. So unlike the bridge's
-  # ipv4.address above, this convergence cannot move anything out from under a
-  # running fleet, and needs no reassignment pass.
-  incus --project "$project" profile rename box-net box-profile
-  echo "profile: renamed box-net -> box-profile in $label (#229)"
-}
-
-# Every project, not just 'default'. 'box grant' installs a COPY of this
-# profile into each user-<uid> project and refreshes it on every re-run, so new
-# and re-run grants land on the new name by themselves — but an existing grant
-# nobody re-runs would keep a stale box-net forever, which is precisely the
-# claude-dev residue #226 is deleting. Converging only 'default' would repeat
-# it exactly.
-#
-# The trap in the listing: Incus marks the session's own project by appending
-# " (current)" to the name in the CSV, so the column is stripped before it is
-# used as a project name — unstripped, 'default (current)' names no project
-# and every convergence below it silently does nothing.
-#
-# The listing is READ FIRST and checked, not piped straight into the loop. A
-# 'project list' that fails and a host with no grants both hand the loop an
-# empty stream, and the '|| true' that keeps grep's no-match clear of 'set -e'
-# closes over the difference — so piped, a daemon that cannot answer converges
-# zero user-<uid> projects and the run goes on to print 'Host ready' having
-# checked none of them. That is the same rule the bridge's 'network show'
-# above already holds (#227): an unreadable read is not an empty result. An
-# empty answer counts as unreadable too — a daemon that can list projects at
-# all lists 'default', so nothing is the shape of a broken read, not of a
-# host without grants (#229, round 2).
-converge_profile_name default "the default project"
-if PROJECT_CSV="$(incus project list --format csv 2>/dev/null)" && [ -n "$PROJECT_CSV" ]; then
-  while IFS= read -r project; do
-    [ -n "$project" ] || continue
-    converge_profile_name "$project" "project $project"
-  done < <(printf '%s\n' "$PROJECT_CSV" | cut -d, -f1 | sed 's/ (current)$//' | grep '^user-' || true)
-else
-  echo "WARNING: 'incus project list' answered nothing, so the granted user-<uid>" >&2
-  echo "         projects could not be enumerated and NONE of them was converged." >&2
-  echo "         The default project was. Check the daemon and run this again:" >&2
-  echo "           incus project list" >&2
-  PROJECTS_UNREAD=1
-fi
-
+# disk. Resources are stamped per-instance at mint time.
 if ! incus --project default profile show box-profile >/dev/null 2>&1; then
-  incus --project default profile create box-profile
+  incus --project default profile create box-profile </dev/null   # it reads one that is open
 fi
 profile_update default "$(cat "$here/profiles/box-profile.yaml")"
+
+# The limits of the default project (#340). The lock is for all who are in incus-admin.
+# A new file would not be the one that a box command holds just now.
+[ -e "$DISK_LOCK" ] || install -D -m 660 -g incus-admin /dev/null "$DISK_LOCK"
+disk_lock
+if disk_load "" && disk_facts="$(disk_sums "")" && err="$(disk_wall 2>&1)"; then echo "disk: Incus refuses what does not fit on the pools"
+else
+  echo "WARNING: Incus did not take limits for the disks, so what is made with plain incus is not checked:" >&2
+  echo "         ${err:-it did not say how much there is}" >&2
+fi
+disk_unlock
 
 # The one contract key this run deliberately left drifted, restated where it
 # will still be on screen: the detection happens ~100 lines of install output
@@ -1122,61 +906,9 @@ if [ -n "${BOXNET_IPV4_DRIFT:-}" ]; then
   echo "         for why, and for the single command that converges it." >&2
 fi
 
-# The rename is the one convergence this run can fail to perform while every
-# other piece of the stack lands, so it is the one that decides whether the run
-# gets to say it converged. 'Host ready' is that claim; a host still carrying
-# both names is not entitled to it, however well the rest went (#229 round 1).
-# Each of the three ways it can end short reports separately and in full — a
-# run that hit two of them owes the operator both remedies — and the exit is
-# taken once, below them (#229 round 2).
-if [ -n "$PROFILE_UNCONVERGED" ]; then
-  echo "" >&2
-  echo "NOT converged: the placement contract still has two names in: $PROFILE_UNCONVERGED" >&2
-  echo "         Boxes are placed on box-profile AND on box-net there, so neither can be" >&2
-  echo "         removed and no rename converges them. Move the stragglers onto" >&2
-  echo "         box-profile — for each box the second command names:" >&2
-  echo "           incus --project <project> list --format csv --columns nP" >&2
-  echo "           incus --project <project> profile assign <box> box-profile" >&2
-  echo "         then run this script again. Everything else on this host is set up;" >&2
-  echo "         this run does not report ready because the rename did not converge." >&2
-fi
-
-# The half-done one: the old name's copy went, the rename after it did not, and
-# the project is left carrying box-net alone. The next run converges it by the
-# ordinary path — box-net present, box-profile gone, one rename — so the
-# remedy is genuinely just to run this again once the daemon is well.
-if [ -n "$PROFILE_HALFDONE" ]; then
-  echo "" >&2
-  echo "NOT converged: box-profile was removed to make room for the rename, and the" >&2
-  echo "         rename then failed, in: $PROFILE_HALFDONE" >&2
-  echo "         Those projects carry box-net alone and have no profile for 'box new'" >&2
-  echo "         to place a box on. Running this script again converges them by the" >&2
-  echo "         ordinary rename; the WARNING further up names the single command if" >&2
-  echo "         you would rather do it by hand." >&2
-fi
-
-# ...and the quietest: the run never learned which projects it owed a
-# convergence to. 'Host ready' would be a claim about every granted user, made
-# by a run that looked at none of them, so it is not made here either.
-if [ -n "$PROJECTS_UNREAD" ]; then
-  echo "" >&2
-  echo "NOT converged: the granted user-<uid> projects could not be listed, so this run" >&2
-  echo "         does not know whether any of them still carries box-net. It converged" >&2
-  echo "         the default project and nothing else. Everything else on this host is" >&2
-  echo "         set up; this run does not report ready because it cannot say the" >&2
-  echo "         placement contract has one name on it. Check the daemon:" >&2
-  echo "           incus project list" >&2
-  echo "         then run this script again." >&2
-fi
-
-if [ -n "$PROFILE_UNCONVERGED$PROFILE_HALFDONE$PROJECTS_UNREAD" ]; then
+if [ -n "$away" ]; then
+  echo "ERROR: the pool 'default' is not available, so no box can be made or started. The rest of the host is set up." >&2
+  echo "       Incus does not find its file or its disk: $(pool_cfg source). Bring that back, and Incus takes it within a minute" >&2
   exit 1
 fi
-
-# The installer's note that its host setup never finished (#313). It has now, by
-# whichever door, so the next install has nothing to offer again.
-case "$here" in
-  */versions/*) $SUDO rm -f "$(dirname "$(dirname "$here")")/host-setup-incomplete" || true ;;
-esac
-
-echo "Host ready. Launch with: box new --name <box>"
+echo "Host ready. Launch with: box new --name <box>$first"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # multiuser.sh — the restricted-tier rehearsal (#74): does 'box grant' give a
-# plain incus-group user their own boxes, on the hardened boxnet, with no view
+# plain user their own boxes, on the hardened boxnet, with no view
 # of anyone else's — measured live, from both sides of the socket?
 #
 #   sudo BOX_MULTIUSER_REHEARSAL=1 bash drill/multiuser.sh --yes
@@ -8,29 +8,31 @@
 # It creates two throwaway system users, grants them the tier through the real
 # 'box grant', mints real boxes as them, probes the isolation contract from
 # INSIDE those boxes, revokes one user, and deletes everything it made. Root
-# only, and opt-in twice (the env gate and the prompt): it edits the group
+# only, and opt-in twice (the env gate and the prompt): it edits the user
 # database and the daemon's project list, which is nothing to do casually.
 #
 # Criteria (a)-(f) are issue #74's acceptance gate, kept under their letters;
 # (g)-(l) are what the Task-0 findings added: the network CONTRACT is the
 # tier's whole point, so it is measured, never assumed.
 #
-#   a. an incus-group user is auto-confined to their own project
+#   a. a granted user is auto-confined to their own project
 #   b. they can box new / list / exec / snapshot / restore / clone their own box
 #   c. they cannot see another user's boxes
 #   d. the same box name in two projects does not collide
-#   e. box expose refuses for them (daemon-global state)
+#   e. they can open a door to their own box with box expose, and nobody else
+#      can use it (#324)
 #   f. box setup-host / box doctor answer with the honest restricted note
 #   g. their boxes ride boxnet and carry the full isolation contract
 #   h. the private incusbr-<uid> escape hatch is closed (boxnet is the ONLY network)
 #   i. (folded into b: snapshot / restore / clone)
 #   k. the grant survives an incus-user restart
-#   l. box revoke --purge removes the user's world and touches nobody else's
+#   l. box revoke counts at once, whatever the user kept (#354); --purge removes the
+#      user's world and touches nobody else's
 #   m. a RAW attach to boxnet (no box-profile profile) keeps every network- and
 #      host-owned control — the scoped guarantee, measured (#75 review)
-#   n. a grant that fails is fail-closed: fresh user backed out (verified),
-#      pre-existing member warned loudly, re-run converges (#75 review)
-#   o. an incus-admin-ONLY member is provisioned for real: the group step
+#   n. a grant that fails is fail-closed: a fresh user gets no access,
+#      one with an earlier grant is warned loudly, re-run converges (#75 review)
+#   o. an incus-admin-ONLY member is provisioned for real: the grant
 #      opens incus-user's socket, the lazy project appears, and dropping
 #      incus-admin lands them in it with no re-grant (#99, #101 review)
 #   p. the fleet word 'all' stops at the tier boundary, in BOTH directions: a
@@ -49,6 +51,7 @@
 set -u
 
 YES=0; KEEP=0; MODE=()
+DISK=(--disk 5GiB); SHARE=(--disk 20GiB)   # a box, and a grant: both count in full (#340)
 for a in "$@"; do
   case "$a" in
     --yes) YES=1 ;;
@@ -59,15 +62,19 @@ for a in "$@"; do
 done
 
 [ "${BOX_MULTIUSER_REHEARSAL:-}" = 1 ] || {
-  echo "multiuser.sh: this rehearsal creates system users and edits the group database." >&2
+  echo "multiuser.sh: this rehearsal creates system users and edits the user database." >&2
   echo "opt in explicitly:  sudo BOX_MULTIUSER_REHEARSAL=1 bash drill/multiuser.sh --yes" >&2
   exit 2
 }
 # This host's Incus, whatever root's client has saved (#312). The rehearsal users'
 # own project is Incus's choice, so they do not get the variable.
 export INCUS_PROJECT=default INCUS_REMOTE=local
-# shellcheck source=SCRIPTDIR/../host/interrupt.sh
-. "$(dirname "$0")/../host/interrupt.sh"
+# shellcheck source=SCRIPTDIR/interrupt.sh
+. "$(dirname "$0")/interrupt.sh"
+# shellcheck source=SCRIPTDIR/ask-dns.sh
+. "$(dirname "$0")/ask-dns.sh"
+# shellcheck source=SCRIPTDIR/private-net.sh
+. "$(dirname "$0")/private-net.sh"
 runuser() { env -u INCUS_PROJECT runuser "$@"; }
 
 [ "$(id -u)" -eq 0 ] || { echo "multiuser.sh: root only (it creates users and grants tiers)." >&2; exit 1; }
@@ -116,6 +123,19 @@ blind_to() {   # blind_to <user> <project> <an instance in it>
   incus info "$3" --project "$2" >/dev/null 2>&1 </dev/null || return 1
   ! as_u "$1" incus list --project "$2" --format csv --columns n 2>/dev/null | grep -q . \
     && ! as_u "$1" incus info "$3" --project "$2" >/dev/null 2>&1
+}
+
+# A criterion measured by drill/door.sh, which prints nine verdicts (#324).
+doors() {   # doors <criterion> <box> <user> [<tenant>]
+  local c="$1" line n=0; shift
+  while IFS= read -r line; do
+    case "$line" in
+      "ok "*) n=$((n + 1)); ok "($c) ${line#ok }" ;;
+      "no "*) n=$((n + 1)); no "($c) ${line#no }" ;;
+      *) inf "$line" ;;
+    esac
+  done < <(timeout -k 30 900 bash "$(dirname "$0")/door.sh" "$@" 2>&1 </dev/null)
+  [ "$n" -eq 9 ] || no "($c) drill/door.sh gave $n verdicts of 9"
 }
 
 # Feed one command to an interactive box entry path without granting it a
@@ -198,6 +218,8 @@ fi
 
 cleanup() {
   no_interrupt
+  rm -rf "$FILES"
+  private_net_off
   [ "$KEEP" = 1 ] && { echo "(--keep: users and boxes left for inspection)"; return; }
   echo
   echo "── cleanup"
@@ -217,6 +239,7 @@ cleanup() {
     # nobody — and doctor's leftover check keys on the USER existing. Keep
     # the user when the purge fails, and name what survived.
     if BOX_YES=1 box revoke "$u" --purge >/dev/null 2>&1; then
+      pkill -KILL -u "$u"; timeout 10 pidwait -u "$u"   # userdel refuses while they run
       userdel -r "$u" >/dev/null 2>&1
       id "$u" >/dev/null 2>&1 && echo "  WARNING: user $u still exists" || echo "  removed $u (tier, boxes, account)"
     else
@@ -226,6 +249,7 @@ cleanup() {
   # (r)'s grant pool, if the drill died before (r) purged it.
   incus storage delete boxdrillpool >/dev/null 2>&1 && echo "  removed the grant pool boxdrillpool (criterion r)"
 }
+FILES="$(mktemp -d)"; chmod 1777 "$FILES"   # the files of (x): from two users
 trap cleanup EXIT
 
 phase "G. the grant — box grant is the convergence, and it converges"
@@ -238,8 +262,8 @@ as_u "$U1" incus list >/dev/null 2>&1 \
   && no "(a) $U1 reached the daemon BEFORE any grant — the socket is not confining" \
   || ok "(a) before the grant, $U1 cannot reach the daemon at all"
 
-box grant "$U1" >/dev/null 2>&1 && ok "box grant $U1 exits 0" || no "box grant $U1 failed"
-box grant "$U2" >/dev/null 2>&1 && ok "box grant $U2 exits 0" || no "box grant $U2 failed"
+box grant "$U1" "${SHARE[@]}" >/dev/null 2>&1 && ok "box grant $U1 exits 0" || no "box grant $U1 failed"
+box grant "$U2" "${SHARE[@]}" >/dev/null 2>&1 && ok "box grant $U2 exits 0" || no "box grant $U2 failed"
 box grant "$U1" >/dev/null 2>&1 && ok "box grant is idempotent (re-run exits 0)" || no "box grant re-run failed"
 
 uid1="$(id -u "$U1")"; uid2="$(id -u "$U2")"
@@ -261,6 +285,11 @@ snaps="$(incus project get "$p1" restricted.snapshots 2>/dev/null)"
 bkups="$(incus project get "$p1" restricted.backups 2>/dev/null)"
 [ "$bkups" = allow ] && ok "backups allowed in $p1 (box export works at this tier)" \
                      || no "restricted.backups = '$bkups' — box export will refuse"
+
+# incus-user opens the host's graphics cards to every user (#346).
+gpus="$(incus project get "$p1" restricted.devices.gpu 2>/dev/null)"
+[ "$gpus" = block ] && ok "(h) no graphics card of the host may be attached in $p1" \
+                    || no "(h) restricted.devices.gpu = '$gpus' — $U1 can attach the host's graphics cards"
 
 incus --project "$p1" profile device get default eth0 type >/dev/null 2>&1 \
   && no "(h) $p1's default profile still carries the private-bridge eth0" \
@@ -286,7 +315,7 @@ mintlog="$(mktemp)"
 # 1GiB / 2 cpus: a blank Debian needs no more, and the rehearsal runs TWO
 # boxes at once — on a small (or nested) rehearsal host, 2GiB apiece is the
 # difference between measuring isolation and measuring swap.
-if as_u "$U1" box new --name mine --cpu 2 --memory 1GiB "${MODE[@]}" >"$mintlog" 2>&1; then
+if as_u "$U1" box new --name mine --cpu 2 --memory 1GiB "${MODE[@]}" "${DISK[@]}" >"$mintlog" 2>&1; then
   ok "(b) box new mine — minted"
 else
   no "(b) box new failed for $U1 (rc≠0) — its last words:"
@@ -296,7 +325,7 @@ rm -f "$mintlog"
 as_u "$U1" box list 2>/dev/null | grep -q '^mine ' && ok "(b) box list shows mine" || no "(b) box list does not show mine"
 as_u "$U1" box exec mine -- true >/dev/null 2>&1 && ok "(b) box exec mine -- true" || no "(b) box exec failed"
 
-# box creates no users since 0.11.0 (#291): a fresh box holds root alone, so
+# box creates no users (#291): a fresh box holds root alone, so
 # the default entry is root. Make a tenant the way convergence would — as root,
 # inside the box, with no sudo — then measure both entry contracts through the
 # restricted user's CLI and certificate.
@@ -378,7 +407,7 @@ as_u "$U1" box new --name c1 --from mine/s1 >/dev/null 2>&1 && ok "(b) box new -
 aud "b. full lifecycle exercised as $U1 through the real CLI"
 
 phase "d. same name, two users — projects mean no collision"
-as_u "$U2" box new --name mine --cpu 2 --memory 1GiB "${MODE[@]}" >/dev/null 2>&1 \
+as_u "$U2" box new --name mine --cpu 2 --memory 1GiB "${MODE[@]}" "${DISK[@]}" >/dev/null 2>&1 \
   && ok "(d) $U2 minted their own 'mine' beside $U1's" \
   || no "(d) $U2 could not mint 'mine' — names collide across users"
 
@@ -442,7 +471,7 @@ as_u "$U2" box new --name all >/dev/null 2>&1 \
 # deleted. It is the ABSENCE of an action, not a scoped one, and the claim this
 # criterion makes is that the action was scoped. So mint one in 'default' and
 # require it to be the box that stopped.
-if box new --name "$ADMINBOX" --cpu 2 --memory 1GiB "${MODE[@]}" >/dev/null 2>&1; then
+if box new --name "$ADMINBOX" --cpu 2 --memory 1GiB "${MODE[@]}" "${DISK[@]}" >/dev/null 2>&1; then
   ok "(p) the admin owns a box in 'default' — the admin direction has something to act ON"
 else
   no "(p) the admin's own box could not be minted — the admin direction would measure nothing"
@@ -485,6 +514,12 @@ a2="$(incus --project "$p2" list mine --format csv --columns s 2>/dev/null | hea
 { [ "$a1" = RUNNING ] && [ "$ac1" = RUNNING ] && [ "$a2" = RUNNING ]; } \
   && ok "(p) ...and reached no restricted project" \
   || no "(p) the admin's 'all' crossed into a user project: $U1 mine=$a1 c1=$ac1, $U2 mine=$a2"
+# Two files for (x) while it is there: the box as it is, and with a folder of this host. That one
+# plain Incus makes, as box export refuses it (#358).
+box export "$ADMINBOX" "$FILES/admin" --instance-only >/dev/null 2>&1
+incus config device add "$ADMINBOX" hostdir disk source=/etc path=/host >/dev/null 2>&1
+incus export "$ADMINBOX" "$FILES/hostdir" --instance-only >/dev/null 2>&1
+chmod a+r "$FILES"/* 2>/dev/null
 # Removed here rather than left to cleanup: later phases measure a host whose
 # 'default' project is empty, and this box is (p)'s scaffolding, not a fixture.
 # The trap keeps a copy of this removal for an early exit.
@@ -524,7 +559,8 @@ as_u "$U1" timeout -k 5 20 incus exec mine -- getent hosts deb.debian.org >/dev/
 
 r="$(probe_from "$U1" mine "http://$(boxnet_gw):22")"
 [ "$r" = dropped ] && ok "(g) box → host is dropped (gateway :22: $r)" || no "(g) box can reach the HOST: $r"
-r="$(probe_from "$U1" mine "http://192.168.0.1")"
+private_net_on && r="$(probe_from "$U1" mine "http://$PRIVATE")" || r="unmeasured, the listener does not answer this host"
+private_net_off
 [ "$r" = dropped ] && ok "(g) box → RFC1918 is dropped ($r)" || no "(g) box reaches private space: $r"
 
 if [ -n "$ip2" ]; then
@@ -539,14 +575,48 @@ fi
 # Enumeration is probed with a SIBLING's name, never the box's own — a box
 # always resolves itself from /etc/hosts (cloud-init writes it), and reading
 # that as a gateway leak was this rehearsal's first false FAIL. c1 (U1's
-# clone, still alive) is the distinctly-named instance; U2's box asks.
-as_u "$U2" timeout -k 5 20 incus exec mine -- getent hosts c1 >/dev/null 2>&1 \
-  && no "(g) a box can resolve a sibling's name through the gateway (dns.mode leak)" \
-  || ok "(g) a sibling's name does not resolve (dns.mode=none holds for the tier)"
+# clone, still alive) is the distinctly-named instance; U2's box asks, and asks the
+# gateway itself: its own resolver hid the leak (#347).
+ip_c1="$(incus --project "$p1" list c1 --format csv --columns 4 2>/dev/null | tr -d '"' | sed 's/ (.*//' | head -n1)"
+said="$(dns_tells c1 "$ip_c1" "$(boxnet_gw)" as_u "$U2" timeout -k 5 40 incus exec mine --)"
+case $? in
+  0) ok "(g) the gateway tells $U2's box neither the address nor the name of $U1's c1" ;;
+  1) no "(g) the gateway TELLS a box the names and addresses of its siblings: $said" ;;
+  *) no "(g) the gateway was not asked for a sibling's name, or answers nothing — UNMEASURED" ;;
+esac
 as_u "$U1" box rm c1 --force >/dev/null 2>&1 && ok "(b) box rm c1" || no "(b) rm failed"
 v6="$(as_u "$U1" timeout -k 5 20 incus exec mine -- sh -c 'ip -6 addr show dev eth0 scope global 2>/dev/null' 2>/dev/null)"
 [ -z "$v6" ] && ok "(g) no global IPv6 inside the box (the IPv4-only contract)" \
              || no "(g) the box holds a global IPv6 address — an uncovered egress path"
+
+phase "x. a box out to a file and in again, as a granted user (#351)"
+# Every file has volatile.* keys, which a restricted project forbids. That Incus takes
+# them out by itself, and does not refuse the file, is what box relies on.
+as_u "$U1" box down mine >/dev/null 2>&1
+as_u "$U1" box export mine "$FILES/own" --instance-only >/dev/null 2>&1
+as_u "$U1" box start mine >/dev/null 2>&1
+uuid_in() { tar -xOf "$FILES/$1" backup/index.yaml 2>/dev/null | awk '$1 == "volatile.uuid:" { print $2; exit }'; }
+for f in own admin; do
+  was=""; now=""
+  if out="$(as_u "$U1" incus import "$FILES/$f" back 2>&1)" && was="$(uuid_in "$f")" && [ -n "$was" ] \
+     && now="$(incus --project "$p1" config get back volatile.uuid)" && [ "$now" != "$was" ]; then
+    ok "(x) Incus takes the file ($f), and not its volatile.uuid"
+  else
+    no "(x) Incus and the file ($f), uuid in it '${was:-none}', then '${now:-none}': $(tail -n 1 <<<"$out")"
+  fi
+  as_u "$U1" incus delete back >/dev/null 2>&1
+  if out="$(as_u "$U1" box import "$FILES/$f" --name back ${MODE[@]+"${MODE[@]}"} 2>&1)" && as_u "$U1" box exec back -- true >/dev/null 2>&1; then
+    ok "(x) box import brings it in ($f), and it runs"
+  else
+    no "(x) box import ($f): $(tail -n 2 <<<"$out" | tr '\n' ' ')"
+  fi
+  as_u "$U1" box rm back --force >/dev/null 2>&1
+done
+out="$(as_u "$U1" box import "$FILES/hostdir" --name back ${MODE[@]+"${MODE[@]}"} 2>&1)"; rc=$?
+[ "$rc" -ne 0 ] && grep -q hostdir <<<"$out" && [ -z "$(incus --project "$p1" list '^back$' --format csv --columns n)" ] \
+  && ok "(x) a file with a folder of this host is refused, and nothing is left" \
+  || no "(x) a file with a folder of this host: rc=$rc, $(tail -n 2 <<<"$out" | tr '\n' ' ')"
+aud "x. import as a restricted user: their own file, an admin's, and one with a host folder, which is refused"
 
 phase "h. the escape hatches, tried and refused"
 # Each probe asserts more than a nonzero exit — an image hiccup or a name
@@ -571,6 +641,14 @@ if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qi 'restricted'; then
 else
   no "(h) project-widen attempt: rc=$rc, said: $(printf '%s' "$out" | head -1)"
 fi
+# Incus asks the project before it looks for a card, so a host without one will do.
+out="$(as_u "$U1" incus config device add mine card gpu 2>&1)"; rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qi 'forbidden'; then
+  ok "(h) a graphics card is refused by plain incus (#346)"
+else
+  no "(h) graphics card attempt: rc=$rc, said: $(printf '%s' "$out" | head -1)"
+  as_u "$U1" incus config device remove mine card >/dev/null 2>&1
+fi
 out="$(as_u "$U1" incus network set boxnet dns.mode=managed 2>&1)"; rc=$?
 if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qiE 'permission|restricted'; then
   ok "(h) boxnet's config refuses a restricted certificate"
@@ -584,7 +662,7 @@ phase "m. a raw attach to boxnet — the scoped guarantee, measured"
 # work at all, and Incus has no allow-via-profile-only lever. What the raw
 # NIC loses is per-NIC security.port_isolation — the deliberately redundant
 # L2 twin of the host-owned nft bridge drop. Everything else binds to the
-# NETWORK (ACL, dns.mode=none, resolver pin) or the HOST (nft drop), so the
+# NETWORK (its DNS settings, resolver pin) or the HOST (box's nft tables), so the
 # contract's claim for raw attachments is "every control except the
 # redundant per-NIC layer" — and a claim is a measurement here, not prose.
 # Same image the blank template mints (the /cloud variant): the plain image
@@ -599,8 +677,8 @@ phase "m. a raw attach to boxnet — the scoped guarantee, measured"
 rawextra=(-c security.nesting=true)
 rawout="$(as_u "$U1" incus launch images:debian/13/cloud esc2 --network boxnet "${rawextra[@]}" 2>&1)"; rawrc=$?
 if [ "$rawrc" -ne 0 ]; then
-  # Incus 6.0.4 permits a restricted cert a raw --network reference to an
-  # allowed network, and by its source 7.0.2 does too. A refusal is not a
+  # Incus 7.0.2 permits a restricted cert a raw --network reference to an
+  # allowed network. A refusal is not a
   # broken probe — it is the STRONGEST of the three resolutions (prevention):
   # on such a daemon the bypass this criterion measures cannot be expressed at
   # all. Anything else (an image error, a name collision) is a broken probe and
@@ -608,7 +686,7 @@ if [ "$rawrc" -ne 0 ]; then
   if printf '%s' "$rawout" | grep -qiE 'permission|not allowed|restricted'; then
     ok "(m) raw attach to boxnet is REFUSED outright by this incus — prevention, the strongest resolution"
     inf "refusal: $(printf '%s\n' "$rawout" | grep -m1 -i 'error' || printf '%s\n' "$rawout" | tail -1)"
-    aud "m. this incus version refuses raw --network for restricted certs; where permitted (6.0.4, MU-5) the raw NIC keeps every network- and host-owned control — both worlds measured"
+    aud "m. this incus version refuses raw --network for restricted certs; where permitted (7.0.2) the raw NIC keeps every network- and host-owned control — both worlds measured"
   else
     no "(m) raw attach failed for a reason that is neither refusal nor success — unmeasured:"
     printf '%s\n' "$rawout" | tail -3 | sed 's/^/        /'
@@ -638,9 +716,10 @@ else
   else
     r="$(probe_up "$U1" esc2 https://1.1.1.1)"
     [ "$r" = reachable ] && ok "(m) raw NIC: public egress works ($r)" || no "(m) raw NIC: egress broken: $r"
-    r="$(probe_from "$U1" esc2 "http://192.168.0.1")"
-    [ "$r" = dropped ] && ok "(m) raw NIC: RFC1918 still dropped (the ACL binds to the network, not the profile)" \
-                       || no "(m) raw NIC: reaches private space ($r) — the ACL did not cover a raw attach"
+    private_net_on && r="$(probe_from "$U1" esc2 "http://$PRIVATE")" || r="unmeasured, the listener does not answer this host"
+    private_net_off
+    [ "$r" = dropped ] && ok "(m) raw NIC: RFC1918 still dropped (the host firewall binds to boxnet, not the profile)" \
+                       || no "(m) raw NIC: reaches private space ($r) — the host firewall did not cover a raw attach"
     if [ -n "$ip2" ]; then
       r="$(probe_from "$U1" esc2 "http://$ip2:9")"
       [ "$r" = dropped ] && ok "(m) raw → another user's box is DROPPED (the nft drop is host-owned)" \
@@ -649,19 +728,22 @@ else
     r="$(probe_from "$U2" mine "http://$ip_raw:9")"
     [ "$r" = dropped ] && ok "(m) another user's box → raw is DROPPED (both directions hold)" \
                        || no "(m) a sibling reached the raw instance ($r)"
-    as_u "$U1" timeout -k 5 20 incus exec esc2 -- getent hosts mine >/dev/null 2>&1 \
-      && no "(m) raw NIC can enumerate instance names (dns.mode leak)" \
-      || ok "(m) raw NIC: name enumeration still blocked (dns.mode=none is the network's)"
+    said="$(dns_tells mine "${ip2:-$ip1}" "$(boxnet_gw)" as_u "$U1" timeout -k 5 40 incus exec esc2 --)"
+    case $? in
+      0) ok "(m) raw NIC: name enumeration still blocked (boxnet's DNS settings are the network's)" ;;
+      1) no "(m) raw NIC can enumerate instance names: $said" ;;
+      *) no "(m) raw NIC: the gateway was not asked for a name, or answers nothing — UNMEASURED" ;;
+    esac
   fi
   as_u "$U1" incus delete -f esc2 >/dev/null 2>&1
-  aud "m. raw boxnet attach keeps ACL + nft drop + dns.mode (measured); loses only per-NIC port_isolation — the scoped guarantee in box-design.md"
+  aud "m. raw boxnet attach keeps box's nft tables + boxnet's DNS settings (measured); loses only per-NIC port_isolation — the scoped guarantee in box-design.md"
 fi
 
-phase "e/f. the honest refusals — expose, setup-host, doctor"
-out="$(as_u "$U1" box expose mine 3000 2>&1)"; rc=$?
-[ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qi restricted \
-  && ok "(e) box expose refuses with the restricted message (rc=$rc)" \
-  || no "(e) box expose: rc=$rc, said: $(printf '%s' "$out" | head -1)"
+phase "e. a door to their own box, with no admin (#324)"
+doors e mine "$U1"
+aud "e. box expose as a restricted user: measured by drill/door.sh"
+
+phase "f. the honest refusals — setup-host, doctor"
 out="$(as_u "$U1" box setup-host 2>&1)"; rc=$?
 [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "restricted tier" \
   && ok "(f) box setup-host: the honest note, exit 0" \
@@ -670,7 +752,7 @@ out="$(as_u "$U1" box doctor 2>&1)"; rc=$?
 printf '%s' "$out" | grep -q "Access tier — restricted" \
   && ok "(f) box doctor answers at the restricted tier (rc=$rc)" \
   || no "(f) box doctor did not honor the tier (rc=$rc)"
-aud "e/f. expose refused; setup-host and doctor answer honestly at the tier"
+aud "f. setup-host and doctor answer honestly at the tier"
 
 phase "k. the grant survives an incus-user restart (the re-sync question, #74)"
 systemctl restart incus-user.socket 2>/dev/null
@@ -684,19 +766,36 @@ acc="$(incus project get "$p1" restricted.networks.access 2>/dev/null)"
 aud "k. incus-user re-sync: convergence intact (matches its source: setup runs only at project creation)"
 
 phase "l. revoke — one user out, the other untouched"
-# Revocation's hard case is a user who is LOGGED IN: groups are read at
-# login, so a held session keeps the socket — and after a purge it could
-# touch incus-user and recreate the project with stock, unhardened defaults.
-# Hold a session open across the purge and demand it dies with the tier.
+# Revocation's hard case is what a user keeps (#354): a session, and a copy of the client
+# with the setgid bit, from a time when they were in the group 'incus'. Any user can run it.
+sock=/var/lib/incus/unix.socket.user
+usermod -aG incus "$U2"
+# shellcheck disable=SC2016  # expands in the child shell
+as_u "$U2" sh -c 'cp "$(command -v incus)" ~/keep && chgrp incus ~/keep && chmod 2755 ~/keep && chmod 755 ~'
+gpasswd -d "$U2" incus >/dev/null
+keep="$(getent passwd "$U2" | cut -d: -f6)/keep"
+[ "$(stat -c '%a %G' "$keep")" = "2755 incus" ] || no "(l) the copy with the setgid bit is not staged, so what follows proves nothing"
 runuser -u "$U2" -- sleep 300 </dev/null >/dev/null 2>&1 &
-sleep 1
+useradd -m boxdrillm 2>/dev/null
+locked_out() {   # locked_out <when>
+  local u
+  for u in "$U2" boxdrillm; do
+    as_u "$u" env INCUS_SOCKET="$sock" "$keep" project list >/dev/null 2>&1 \
+      && no "(l) $1: $u gets in with the copy" || ok "(l) $1: $u is refused with the copy"
+  done
+  as_u "$U2" incus list >/dev/null 2>&1 && no "(l) $1: $U2 still reaches the daemon" || ok "(l) $1: $U2 is locked out"
+}
+box revoke "$U2" >/dev/null 2>&1 && ok "(l) box revoke $U2 exits 0" || no "(l) revoke failed"
+locked_out "revoked"
+systemctl restart incus-user.socket; locked_out "...and the socket made anew"
+box grant "$U2" >/dev/null 2>&1; as_u "$U2" incus list >/dev/null 2>&1 \
+  && ok "(l) box grant lets $U2 in again, at once" || no "(l) $U2 is still out after a new grant"
+cert2() { local c; c="$(incus config trust list --format csv --columns n)" && grep -qx "incus-user-$uid2" <<<"$c"; }
+cert2 || no "(l) $U2 has no certificate before the purge, so what follows proves nothing"
 BOX_YES=1 box revoke "$U2" --purge >/dev/null 2>&1 && ok "(l) box revoke $U2 --purge exits 0" || no "(l) revoke failed"
-pgrep -u "$U2" >/dev/null 2>&1 \
-  && no "(l) $U2 still has live processes after the purge — a stale session could recreate their project, unhardened" \
-  || ok "(l) the purge terminated $U2's held session (no stale-group path back in)"
-as_u "$U2" incus list >/dev/null 2>&1 \
-  && no "(l) $U2 still reaches the daemon after revoke" \
-  || ok "(l) $U2 is locked out"
+cert2 && no "(l) Incus still trusts $U2's certificate after the purge" || ok "(l) $U2's certificate is gone"
+locked_out "purged"
+userdel -r boxdrillm >/dev/null 2>&1
 incus project show "$p2" >/dev/null 2>&1 \
   && no "(l) $U2's project survived the purge" \
   || ok "(l) $U2's project, boxes and bridge are gone"
@@ -710,115 +809,90 @@ U3=boxdrill3; U4=boxdrill4
 BOXROOT="$(dirname "$(dirname "$(readlink -f "$(command -v box)")")")"
 
 # Flavor 1: a FRESH user, fault injected at the LAST mutation (the profile
-# edit) — so the backout runs after every earlier mutation has landed. The
-# contract: nonzero exit, the group's absence VERIFIED, and a clean re-run
+# edit), after every earlier one has landed. The contract: nonzero exit, no
+# access, which comes last (#350), and a clean re-run
 # converges the partial state (which is what makes re-run-to-repair real).
 useradd -m -s /bin/bash "$U3" 2>/dev/null
 badroot="$(mktemp -d)"
 cp -r "$BOXROOT/." "$badroot/"
 echo 'devices: {' > "$badroot/profiles/box-profile.yaml"   # yaml that cannot load
-out="$(bash "$badroot/host/grant-user.sh" "$U3" 2>&1)"; rc=$?
+out="$(bash "$badroot/host/grant-user.sh" "$U3" "${SHARE[@]}" 2>&1)"; rc=$?
 rm -rf "$badroot"
-if [ "$rc" -ne 0 ] && ! id -nG "$U3" | tr ' ' '\n' | grep -qx incus; then
-  ok "(n) fresh-user grant failed at the last mutation → backed out, group absence verified (rc=$rc)"
+if [ "$rc" -ne 0 ] && ! as_u "$U3" test -w "$sock"; then
+  ok "(n) fresh-user grant failed at the last mutation → the socket is closed to them (rc=$rc)"
 else
-  no "(n) injected failure: rc=$rc, in-group=$(id -nG "$U3" | tr ' ' '\n' | grep -cx incus) — not fail-closed:"
+  no "(n) injected failure: rc=$rc — not fail-closed, or no failure:"
   printf '%s\n' "$out" | tail -3 | sed 's/^/        /'
 fi
-printf '%s' "$out" | grep -q "verified against the group database" \
-  && ok "(n) the backout message claims only what it verified" \
-  || no "(n) the backout message is not the verified one"
-box grant "$U3" >/dev/null 2>&1 \
+printf '%s' "$out" | grep -q "gave $U3 no access" \
+  && ok "(n) ...and is told that this gave no access" \
+  || no "(n) the message does not say that this gave no access"
+box grant "$U3" "${SHARE[@]}" >/dev/null 2>&1 \
   && ok "(n) a clean re-run converges the partial state left by the failure" \
   || no "(n) re-run after injected failure did NOT converge"
 
-# Flavor 2: a PRE-EXISTING member (hand-added before box, the review's named
-# scenario) with an instance parked on the private bridge by an
-# instance-local NIC — narrowing must fail, the grant must fail LOUDLY
-# saying they retain socket access, and must NOT strip the membership this
-# run did not add. Unblock, re-run, converge.
+# Flavor 2: a user with an EARLIER grant, and an instance on the private bridge from a
+# time when their project was open to it: narrowing must fail, and the grant must say
+# LOUDLY that they still have access, and leave it. Unblock, re-run, converge.
 useradd -m -s /bin/bash "$U4" 2>/dev/null
-usermod -aG incus "$U4"
-as_u "$U4" incus project list >/dev/null 2>&1   # materialize their project
-# Stage the blocker with an INSTANCE-LOCAL NIC, the shape that actually
-# blocks narrowing (a profile-inherited NIC is detached by grant's own
-# eth0 removal — no conflict). An Incus may refuse a raw --network flag to a
-# restricted cert (see criterion m); 'device override' lifts their own stock
-# profile NIC into the instance — their instance, their config, always permitted —
-# same resulting state.
-stage="$(as_u "$U4" incus launch images:debian/13 blocker 2>&1)"; stagerc=$?
-[ "$stagerc" -eq 0 ] && { stage="$(as_u "$U4" incus config device override blocker eth0 2>&1)"; stagerc=$?; }
+box grant "$U4" --disk 11GiB >/dev/null 2>&1
+p4="user-$(id -u "$U4")"; br4="incusbr-$(id -u "$U4")"
+stage="$(incus project set "$p4" restricted.networks.access="boxnet,$br4" 2>&1 \
+  && as_u "$U4" incus launch images:debian/13 blocker --network "$br4" -d root,size=5GiB 2>&1)"; stagerc=$?
 if [ "$stagerc" -eq 0 ]; then
-  out="$(box grant "$U4" 2>&1)"; rc=$?
-  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "still holding socket access"; then
+  out="$(box grant "$U4" --disk 11GiB 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "still holding the access of an earlier grant"; then
     ok "(n) blocked narrowing fails LOUDLY, naming the retained access (rc=$rc)"
   else
     no "(n) blocked narrowing: rc=$rc — the loud contract is missing:"
     printf '%s\n' "$out" | tail -3 | sed 's/^/        /'
   fi
-  id -nG "$U4" | tr ' ' '\n' | grep -qx incus \
-    && ok "(n) the pre-existing membership was NOT stripped by the failed re-grant" \
-    || no "(n) the failed grant stripped a membership it did not add"
+  as_u "$U4" test -w "$sock" \
+    && ok "(n) the access from before was NOT stripped by the failed re-grant" \
+    || no "(n) the failed grant stripped an access it did not give"
   as_u "$U4" incus delete -f blocker >/dev/null 2>&1
-  box grant "$U4" >/dev/null 2>&1 \
+  box grant "$U4" --disk 11GiB >/dev/null 2>&1 \
     && ok "(n) unblocked re-run converges" \
     || no "(n) re-run after unblocking failed"
 else
   no "(n) could not stage the private-bridge blocker — the blocked-narrowing contract went unmeasured:"
   printf '%s\n' "$stage" | tail -3 | sed 's/^/        /'
 fi
-aud "n. fail-closed injections: fresh-user backout verified; pre-existing member warned, not stripped; re-runs converge"
+aud "n. fail-closed injections: a fresh user gets no access; one with an earlier grant warned, not stripped; re-runs converge"
 
 phase "o. an incus-admin-ONLY member — #99's canonical user, on real Incus"
-# The case the shim suite structurally cannot reach: the fake 'incus' in
-# test/cli.sh ignores INCUS_SOCKET and file permissions, so a grant that could
-# never connect() still logged a clean run there. This is the same path over
-# the real daemon, where the socket is a real file with a real owning group.
-#
-# The blocker it exists to catch (#101 review): incus-user's socket is
-# /var/lib/incus/unix.socket.user, group 'incus', mode 0660. incus-admin opens
-# the ADMIN socket and not that one, so an incus-admin-only member without an
-# 'incus' membership takes EACCES on grant's pinned touch — swallowed by its
-# '|| true' — no project is created, and the grant dies blaming a perfectly
-# healthy incus-user. Every assertion below is dead under that implementation.
+# incus-admin opens the ADMIN socket and not incus-user's, so grant has to reach that one
+# for them, or no project is ever made (#101). The stubs of test/cli.sh cannot show it.
 U5=boxdrill5
 useradd -m -s /bin/bash "$U5" 2>/dev/null
 usermod -aG incus-admin "$U5"
-gpasswd -d "$U5" incus >/dev/null 2>&1 || true   # stage the ONLY, exactly
 uid5="$(id -u "$U5")"; p5="user-$uid5"
-id -nG "$U5" | tr ' ' '\n' | grep -qx incus \
-  && no "(o) $U5 is already in 'incus' — the admin-ONLY precondition is not staged, so this phase proves nothing" \
-  || ok "(o) $U5 staged in 'incus-admin' only (the precondition the blocker needed)"
+as_u "$U5" test -w "$sock" \
+  && no "(o) $U5 may open incus-user's socket already, so this phase proves nothing" \
+  || ok "(o) $U5 staged in 'incus-admin' only"
 
-out="$(box grant "$U5" 2>&1)"; rc=$?
+out="$(box grant "$U5" --disk 5GiB 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ]; then
   ok "(o) box grant converges an incus-admin-only member (rc=0)"
 else
   no "(o) box grant FAILED for the admin-only member (rc=$rc) — #99 is still closed:"
   printf '%s\n' "$out" | tail -4 | sed 's/^/        /'
 fi
-id -nG "$U5" | tr ' ' '\n' | grep -qx incus \
-  && ok "(o) the grant put them in 'incus' — the group that owns unix.socket.user" \
-  || no "(o) still not in 'incus': the pinned touch cannot connect() to incus-user's socket"
 incus project show "$p5" >/dev/null 2>&1 \
   && ok "(o) $p5 exists — the lazy touch really reached incus-user AS them" \
   || no "(o) $p5 was never created — the touch never reached incus-user (the EACCES this phase is for)"
 
 # The socket, directly: the connect() that used to fail, measured as them.
-# Resolved by incus's own directory rule, not hardcoded.
-sockdir=/var/lib/incus; [ -e /run/incus/unix.socket ] && sockdir=/run/incus
-as_u "$U5" env INCUS_SOCKET="$sockdir/unix.socket.user" incus --project "$p5" profile show box-profile >/dev/null 2>&1 \
+as_u "$U5" env INCUS_SOCKET="$sock" incus --project "$p5" profile show box-profile >/dev/null 2>&1 \
   && ok "(o) they can open unix.socket.user and read $p5's box-profile profile" \
-  || no "(o) EACCES/unreachable on $sockdir/unix.socket.user — the #101 blocker is back"
+  || no "(o) EACCES/unreachable on $sock — the #101 blocker is back"
 acc5="$(incus project get "$p5" restricted.networks.access 2>/dev/null)"
 [ "$acc5" = boxnet ] \
   && ok "(o) $p5 is narrowed to boxnet like any other granted project" \
   || no "(o) $p5 restricted.networks.access = '$acc5' — the admin-only grant converged half a project"
 
 # Grant's own closing promise, measured: "gpasswd -d <user> incus-admin (no
-# re-grant needed; the project is ready)". True only because they were left in
-# 'incus' — under the old no-op this drop left them in NEITHER group, box_tier
-# 'none', and a ready project they could not open. So drop it and look.
+# re-grant needed; the project is ready)". So drop it and look.
 gpasswd -d "$U5" incus-admin >/dev/null 2>&1
 projects5="$(as_u "$U5" incus project list --format csv 2>/dev/null | cut -d, -f1)"
 if [ "$(printf '%s\n' "$projects5" | grep -c .)" = 1 ] && printf '%s' "$projects5" | grep -q "$p5"; then
@@ -826,7 +900,7 @@ if [ "$(printf '%s\n' "$projects5" | grep -c .)" = 1 ] && printf '%s' "$projects
 else
   no "(o) after dropping incus-admin they see: '$(printf '%s' "$projects5" | tr '\n' ' ')' — grant's no-re-grant promise is false"
 fi
-aud "o. incus-admin-only grant: in-'incus'=$(id -nG "$U5" 2>/dev/null | tr ' ' '\n' | grep -cx incus), project '$p5' access='$acc5', post-drop projects='$(printf '%s' "$projects5" | tr '\n' ' ')'"
+aud "o. incus-admin-only grant: project '$p5' access='$acc5', post-drop projects='$(printf '%s' "$projects5" | tr '\n' ' ')'"
 
 phase "q. a service grant — no home, managed disks, fenced like a person (#281)"
 # A real service account: --system, no home, no login shell. A person's grant
@@ -839,16 +913,13 @@ uids="$(id -u "$US")"; ps_="user-$uids"
 [ ! -d "$(getent passwd "$US" | cut -d: -f6)" ] \
   && ok "(q) $US has no home directory (the precondition this phase is for)" \
   || note "(q) $US has a home after all — the no-home path is not exercised"
-out="$(box grant --service "$US" 2>&1)"; rc=$?
+out="$(box grant --service "$US" --disk 10GiB 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ]; then
   ok "(q) box grant --service converges a homeless --system user (rc=0)"
 else
   no "(q) box grant --service FAILED (rc=$rc):"
   printf '%s\n' "$out" | tail -4 | sed 's/^/        /'
 fi
-printf '%s' "$out" | grep -q "NOW start (or restart) the service" \
-  && ok "(q) the grant states the grant-then-start contract" \
-  || no "(q) the grant never told the operator to start the service after it"
 [ "$(incus project get "$ps_" user.box.service 2>/dev/null)" = true ] \
   && ok "(q) $ps_ is marked user.box.service=true" \
   || no "(q) $ps_ carries no service marker"
@@ -882,7 +953,7 @@ fi
 rmdir "$svchome" 2>/dev/null
 # Minting through box itself, as the service: the same 'box new' a person
 # runs, honoring this drill's container mode.
-if as_svc box new --name drill-svc "${MODE[@]}" >/dev/null 2>&1; then
+if as_svc box new --name drill-svc "${MODE[@]}" "${DISK[@]}" >/dev/null 2>&1; then
   ok "(q) the service mints a box on boxnet through its grant (box new)"
   as_svc box rm drill-svc --force >/dev/null 2>&1
 else
@@ -906,12 +977,16 @@ if [ "$rc" -eq 0 ]; then
 else
   no "(r) box grant --pool/caps FAILED (rc=$rc):"; printf '%s\n' "$out" | tail -4 | sed 's/^/        /'
 fi
-[ "$(incus storage get "$POOL" user.box.grant 2>/dev/null)" = "$US" ] \
+[ "$(incus storage get "$POOL" user.box.grant 2>/dev/null)" = "user-$(id -u "$US")" ] \
   && ok "(r) $POOL exists and is marked $US's grant pool" \
-  || no "(r) $POOL carries no user.box.grant=$US"
-[ "$(incus project get "$ps_" limits.disk.pool.default 2>/dev/null)" = 0 ] \
-  && ok "(r) $ps_ cannot place anything on 'default' (limits.disk.pool.default=0)" \
-  || no "(r) $ps_ limits.disk.pool.default = '$(incus project get "$ps_" limits.disk.pool.default 2>/dev/null)'"
+  || no "(r) $POOL carries no user.box.grant=user-$(id -u "$US")"
+acc="$(incus project get "$ps_" restricted.storage-pools.access 2>/dev/null)"
+[ "$acc" = "$POOL" ] && ok "(r) $ps_ may use $POOL and no other pool" || no "(r) $ps_ restricted.storage-pools.access = '$acc', wanted $POOL"
+# $U1 was granted before this pool was there (#348).
+as_u "$U1" incus storage volume create "$POOL" drill-steal size=8MiB >/dev/null 2>&1 \
+  && no "(r) $U1 made a volume on $POOL, which is not theirs" \
+  || ok "(r) $U1, granted before $POOL was made, cannot use it"
+as_u "$U1" box disk 2>/dev/null | grep -qw "$POOL" && no "(r) box disk offers $POOL to $U1" || ok "(r) box disk does not offer $POOL to $U1"
 for kv in "memory 3GiB" "cpu 2" "instances 3"; do
   [ "$(incus project get "$ps_" "limits.${kv% *}" 2>/dev/null)" = "${kv#* }" ] \
     && ok "(r) $ps_ limits.${kv% *} = ${kv#* }" \
@@ -962,6 +1037,8 @@ else
 fi
 incus project show "$ps_" >/dev/null 2>&1 && no "(r) $ps_ survived the purge" || ok "(r) $ps_ is gone"
 incus storage show "$POOL" >/dev/null 2>&1 && no "(r) $POOL survived --purge-pool" || ok "(r) $POOL is gone"
+incus project list -f csv -c n | sed 's/ (current)$//' | while IFS= read -r pr; do incus project show "$pr" </dev/null; done | grep -w "$POOL" \
+  && no "(r) a project still names $POOL" || ok "(r) no project names $POOL any more"
 rm -rf "$svch"
 aud "r. pool+caps: pool=$POOL, revoke under a unit rc refused, purge-pool leaves nothing"
 
@@ -969,7 +1046,7 @@ phase "s. can a granted user reach a SECOND project? (#253 member 2, measured)"
 # The whole price of a shared-project design turned on this, and it was read
 # from documentation. Measured here on the real daemon: a hand-made project
 # with a profile in it, read by a granted user over incus-user's socket.
-if out="$(box grant --service "$US" 2>&1)"; then
+if out="$(box grant --service "$US" --disk 10GiB 2>&1)"; then
   ok "(s) the service is re-granted after its purge (the precondition for this measurement)"
 else
   no "(s) re-granting the service after its purge FAILED — the measurement below would be vacuous:"
@@ -1000,8 +1077,8 @@ incus project delete boxdrill-shared >/dev/null 2>&1 || { incus --project boxdri
 aud "s. second project to a granted user: $second_project (rc=$src) — docs/plans/multi-owner-boxes.md cites this"
 
 phase "t. a shared tenant — a group acts as a service through box --as (#287)"
-if [ ! -x /usr/local/bin/box ]; then
-  note "(t) box is not installed globally (/usr/local/bin/box) — sharing needs it; phase skipped"
+if [ ! -x /usr/bin/box ]; then
+  note "(t) box is not installed globally (/usr/bin/box) — sharing needs it; phase skipped"
 else
   groupadd boxdrillgrp 2>/dev/null
   useradd -m boxdrillm 2>/dev/null; useradd -m boxdrillo 2>/dev/null
@@ -1019,7 +1096,7 @@ else
   else
     no "(t) a group member could not 'box --as $US list':"; printf '%s\n' "$out" | tail -5 | sed 's/^/        /'
   fi
-  if out="$(runuser -u boxdrillm -- box --as "$US" new --name drill-shared "${MODE[@]}" --cpu 1 --memory 1GiB --disk 2GiB 2>&1)"; then
+  if out="$(runuser -u boxdrillm -- box --as "$US" new --name drill-shared "${MODE[@]}" --cpu 1 --memory 1GiB "${DISK[@]}" 2>&1)"; then
     incus --project "$ps_" list --format csv -c n 2>/dev/null | grep -qx drill-shared \
       && ok "(t) a member's box lands in the tenant's project $ps_" \
       || no "(t) the member's box is not in $ps_"
@@ -1036,6 +1113,12 @@ else
        && [ "$(cat "$mh/back/sub/f" 2>/dev/null)" = member-bytes ] && [ "$(stat -c %U "$mh/back/sub/f" 2>/dev/null)" = boxdrillm ]; then
       ok "(t) a member pulls it back, owned by the member, not the tenant (#278)"
     else no "(t) a member's pull did not land member-owned in their home"; fi
+    # A door as a member (#324): the socket is the member's, never the group's.
+    doors t drill-shared boxdrillm "$US"
+    out="$(runuser -u boxdrillo -- box --as "$US" expose drill-shared 3000 2>&1)"; rc=$?
+    [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q "boxdrillgrp" \
+      && ok "(t) an outsider opens no door to the tenant's box (#324)" \
+      || no "(t) an outsider's box expose: rc=$rc, said: $(printf '%s' "$out" | head -1)"
     runuser -u boxdrillm -- box --as "$US" rm drill-shared --force >/dev/null 2>&1
   else
     no "(t) a group member could not mint as the tenant:"; printf '%s\n' "$out" | tail -5 | sed 's/^/        /'
@@ -1052,7 +1135,7 @@ else
   userdel -r boxdrillm >/dev/null 2>&1; userdel -r boxdrillo >/dev/null 2>&1; groupdel boxdrillgrp >/dev/null 2>&1
 fi
 rm -rf "$svch"
-aud "t. shared tenant via box --as: $([ -x /usr/local/bin/box ] && echo measured || echo skipped-no-global-install)"
+aud "t. shared tenant via box --as: $([ -x /usr/bin/box ] && echo measured || echo skipped-no-global-install)"
 
 echo
 echo "════════════════════════════════════════════"

@@ -15,14 +15,16 @@ devices:
     # it: the kernel bridge's port-isolation flag, which stops two isolated
     # ports exchanging frames at L2.
     #
-    # It is not an ACL rule, and it cannot be. Incus ACLs are L3/L4, and two
-    # boxes on one bridge are on the same L2 segment — their frames are switched
-    # between ports and never traverse the netfilter path an ACL lives on. That
-    # is why the ACL's drop on 10.0.0.0/8 (which contains boxnet) and its
-    # default ingress drop BOTH looked airtight while box→box was wide open: a
-    # live probe found box A's SYN arriving at box B and B answering with a RST.
+    # No L3 rule can: two boxes on one bridge are on the same L2 segment — their
+    # frames are switched between ports and never traverse the netfilter path such
+    # a rule lives on. That is why a drop on 10.0.0.0/8 (which contains boxnet)
+    # looked airtight while box→box was wide open: a live probe found box A's SYN
+    # arriving at box B and B answering with a RST.
     security.port_isolation: "true"
   root:
     type: disk
     pool: default
     path: /
+    # For what is made with plain Incus: box gives every box a size of its own. A disk
+    # without one cannot be counted, and Incus would refuse it (#340).
+    size: 20GiB
