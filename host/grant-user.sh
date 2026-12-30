@@ -195,8 +195,10 @@ elif [ -z "$pool$had_pool$had_limit" ]; then
   echo "box grant: say how much disk $user's boxes may take together: --disk 200GiB, of the pool 'default'," >&2
   echo "  or a pool of its own: --pool NAME --pool-size SIZE. What is left: box disk. Nothing was changed." >&2
   exit 2
-elif [ -n "$pool" ] && ! incus storage show "$pool" >/dev/null 2>&1 </dev/null; then
+elif [ -n "$pool" ] && { ! incus storage show "$pool" >/dev/null 2>&1 </dev/null || pool_unmade "$pool"; }; then
   room="$(host_room)" || { echo "box grant: could not read the free space of this host. Nothing was changed." >&2; exit 1; }
+  # What an unfinished one would still have taken: its file goes first (#365).
+  if read -r size blocks < <(stat -c '%s %b' "$INCUS_DISKS/$pool.img" 2>/dev/null); then room=$((room + size - blocks * 512)); fi
   if [ "$(size_bytes "$pool_size")" -gt "$room" ]; then
     echo "box grant --pool: $pool_size does not fit on this host: it can give $(disk_human $((room > 0 ? room : 0))) and keep its reserve. Nothing was changed." >&2
     echo "  A share of the pool 'default' needs none of that: --disk SIZE" >&2

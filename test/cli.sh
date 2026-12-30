@@ -2220,6 +2220,11 @@ gs_unmade user-1500 /var/lib/incus/disks/gig.img >/dev/null 2>&1
 check "grant --pool: ...never one that was finished, whose file is away (#364)" 1 "" grep 'storage delete' "$GS/log"
 check "grant --pool: ...nor one of somebody else (#364)" 1 "is not svc's grant pool" gs_unmade user-1600
 check "grant --pool: ...really not (#364)" 1 "" grep 'storage delete' "$GS/log"
+gs_room() { FAKE_HOST="$1" BOX_INCUS_DISKS="$GS/disks" gs_unmade user-1500; }
+mkdir "$GS/disks"; truncate -s 200G "$GS/disks/gig.img"
+check "grant --pool: ...not where the host has no room for it (#365)" 1 "does not fit on this host" gs_room "200 100"
+check "grant --pool: ...with the old one as it was (#365)" 1 "" grep 'storage delete' "$GS/log"
+check "grant --pool: ...whose own file is no reason (#365)" 0 "granted:" gs_room "400 300"
 gs_reset; rm "$GS/state/proj.limits.disk"
 check "grant: a host that is not set up is told that, before any sum (#362)" 0 "build it first: box setup-host" gs_bare --disk 5GiB
 gs_sums() { ! gs_bare --disk 5GiB 2>&1 | grep left; }
@@ -7597,7 +7602,7 @@ case "$*" in
   "info local:")                  [ "${FAKE_INCUS_VERSION:-7.0.2}" != none ] && [ ! -e "${FAKE_HELD:-/nonexistent}" ] && [ ! -e "${FAKE_DEAF:-/nonexistent}" ] || exit 1
                                   printf 'environment:\n  server: incus\n  server_version: %s\n' "${FAKE_INCUS_VERSION:-7.0.2}" ;;
   "storage show default")         [ -n "${FAKE_HAVE_STORAGE:-}" ] && [ ! -e "${FAKE_DELETED:-/nonexistent}" ] || exit 1
-                                  [ -z "${FAKE_POOL_AWAY:-}" ] || printf 'config:\n  size: "1"\n%bname: default\nstatus: Unavailable\n' "${FAKE_POOL_SOURCE:+  source: $FAKE_POOL_SOURCE\n}" ;;
+                                  [ -z "${FAKE_POOL_AWAY:-}" ] || printf 'config:\n  size: "1"\n%bname: default\nused_by: %s\nstatus: %s\n' "${FAKE_POOL_SOURCE:+  source: $FAKE_POOL_SOURCE\n}${FAKE_POOL_INITIAL_SOURCE:+  volatile.initial_source: $FAKE_POOL_INITIAL_SOURCE\n}" "${FAKE_POOL_USERS:-[]}" "${FAKE_POOL_STATUS:-Unavailable}" ;;
   "storage delete default")       [ -z "${FAKE_POOL_USED:-}" ] || { echo "Error: The storage pool is currently in use" >&2; exit 1; }; : > "$FAKE_DELETED" ;;
   # The live pool's placement (#180): FAKE_POOL_SOURCE unset answers the way a
   # pool whose source was never recorded does — an empty line, not a refusal.
@@ -7641,6 +7646,7 @@ case "$*" in
   "nft list chain inet incus pstrt.boxnet") echo "$PATH:" > "${FAKE_PATH_LOG:-/dev/null}"; [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || exit 1 ;;
   "systemctl restart box-firewall.service") /usr/bin/rm -f "${FAKE_HELD:-/nonexistent}" ;;
   # The place of a new pool (#362): FAKE_ON_DISK is what is on the disk already.
+  "blkid "*/dev/sdb1) echo ;;   # an empty partition
   "blkid "*) [ -n "${FAKE_ON_DISK:-}" ] || exit 2; echo "$FAKE_ON_DISK" ;;
   "stat -L -c %F -- "*/nope) exit 1 ;;
   "stat -L -c %F -- /dev/"*) echo "block special file" ;;
@@ -7672,7 +7678,7 @@ printf '%s\n' "$FAKE_DEV_UUID"
 SHIM
 cp "$DISK_DF" "$SETUPSHIM/df"
 chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/root" "$SETUPSHIM/lsblk"
-SETUPCMDS=(install rm usermod nft systemctl apt-get apt-mark box-firewall stat fallocate btrfs blkid); root_cmds "$SETUPSHIM" "${SETUPCMDS[@]}"
+SETUPCMDS=(install rm usermod nft systemctl apt-get apt-mark box-firewall stat fallocate btrfs blkid ufw); root_cmds "$SETUPSHIM" "${SETUPCMDS[@]}"
 echo accounts-done > "$SETUPSHIM/record"   # a host that has its record
 export BOX_VAR="$SETUPSHIM/var" BOX_RUN="$SETUPSHIM"
 
@@ -8786,6 +8792,7 @@ unmade() {   # unmade <VAR=val...>: why, or false when it changed something
 check "setup-host: a pool of less than 5 GiB is told that (#362)" 0 "is 4GiB, and a pool has 5 GiB or more. Nothing was changed" unmade BOX_STORAGE_SIZE=4GiB
 check "setup-host: a disk that is not there (#362)" 0 "there is no disk /dev/nope on this host" unmade BOX_STORAGE_SOURCE=/dev/nope
 check "setup-host: ...or that something is on (#362)" 0 "there is something on /dev/sdb already (ext4)" unmade BOX_STORAGE_SOURCE=/dev/sdb FAKE_ON_DISK=ext4
+check "setup-host: ...but an empty partition is good (#365)" 0 "Host ready" sized BOX_STORAGE_SOURCE=/dev/sdb1
 check "setup-host: ...a path in a directory that is not there (#362)" 0 "there is no directory /data/nope" unmade BOX_STORAGE_SOURCE=/data/nope/nope
 check "setup-host: ...a file (#362)" 0 "there is no directory /data/file" unmade BOX_STORAGE_SOURCE=/data/file
 check "setup-host: ...one that is not on btrfs (#362)" 0 "is not on a btrfs file system" unmade BOX_STORAGE_SOURCE=/data/p FAKE_SOURCE_FS=ext2/ext3
@@ -8812,9 +8819,23 @@ check "setup-host: ...with the pool as it was (#364)" 1 "" test -e "$W180/delete
 check "setup-host: ...one that Incus does not delete has the way out (#364)" 1 "First run: box teardown-host" halfpool FAKE_POOL_USED=1
 HALF_BY=none check "setup-host: ...one that box did not make is left to the admin (#364)" 1 "Delete it, then run this again: sudo incus storage delete default" halfpool
 check "setup-host: ...really (#364)" 1 "" test -e "$W180/deleted"
-check "setup-host: a pool whose disk is away is not 'ready' (#364)" 1 "the pool 'default' is not available" halfpool FAKE_POOL_SOURCE=/data/pool
+check "setup-host: a pool whose disk is away is not 'ready' (#364)" 1 "the pool 'default' is not available" halfpool FAKE_POOL_SOURCE=/data/pool FAKE_POOL_INITIAL_SOURCE=/data/pool
 check "setup-host: ...nor made anew (#364)" 1 "" test -e "$W180/deleted"
 check "setup-host: ...and the rest of the host is set up (#364)" 0 "" grep 'profile edit box-profile' "$W180/sized.log"
+check "setup-host: ...the file of a pool too (#365)" 1 "the pool 'default' is not available" halfpool FAKE_POOL_SOURCE=/var/lib/incus/disks/default.img
+check "setup-host: ...nor made anew (#365)" 1 "" test -e "$W180/deleted"
+# On a disk (#365) the pool has a source from the start, before Incus formats it.
+SDB="FAKE_POOL_SOURCE=/dev/sdb"
+check "setup-host: one that was to be on a disk is made anew when that is named again (#365)" 0 "Host ready" halfpool $SDB BOX_STORAGE_SOURCE=/dev/sdb
+check "setup-host: ...really (#365)" 0 "storage delete default admin init" pool_calls
+check "setup-host: ...not unasked, as the name can be another disk's by now (#365)" 1 "name it again: BOX_STORAGE_SOURCE=/dev/sdb box setup-host" halfpool $SDB
+check "setup-host: ...with the pool as it was (#365)" 1 "" test -e "$W180/deleted"
+check "setup-host: ...nor with something on that disk (#365)" 1 "there is something on /dev/sdb already (btrfs)" halfpool $SDB BOX_STORAGE_SOURCE=/dev/sdb FAKE_ON_DISK=btrfs BOX_INCUS_DISKS="$W180/half/disks"
+check "setup-host: ...the pool as it was then too (#365)" 1 "" test -e "$W180/deleted"
+# Cut off just after the disk was formatted, Incus goes on with it, by a name only.
+check "setup-host: a pool that Incus did not finish is not 'ready' (#365)" 1 "sudo incus storage delete default; sudo umount" halfpool $SDB FAKE_POOL_STATUS=Pending BOX_STORAGE_SOURCE=/dev/sdb
+check "setup-host: ...and nothing is deleted (#365)" 1 "" test -e "$W180/deleted"
+check "setup-host: ...one with boxes on it goes on (#365)" 0 "Host ready" halfpool $SDB FAKE_POOL_STATUS=Pending FAKE_POOL_USERS=$'\n  - /1.0/instances/web'
 # The value dies at the gate, before anything is touched: a relative path would
 # be resolved by the DAEMON, somewhere nobody named.
 check "setup-host: a relative BOX_STORAGE_SOURCE is refused by name" 1 "must be an absolute path" \
@@ -9331,7 +9352,7 @@ case "$*" in
   "profile show box-profile") [ -z "${FAKE_DOC_NO_PROFILE:-}" ] || exit 1 ;;
   "profile device get box-profile eth0 security.port_isolation") printf 'true\n' ;;
   "profile device get box-profile root pool")                    printf 'default\n' ;;
-  "storage show default") printf 'config: {}\ndriver: dir\nname: default\n%s\n' "${FAKE_DOC_UNMADE:+status: Unavailable}" ;;
+  "storage show default") printf 'config: {}\ndriver: dir\nname: default\n%s\n' "${FAKE_DOC_UNMADE:+status: Unavailable}${FAKE_DOC_PENDING:+$'used_by: []\nstatus: Pending'}" ;;
   "storage show gig") printf 'config:\n  size: "5"\nstatus: Unavailable\n' ;;
   "storage get gig user.box.grant") echo "${FAKE_DOC_GIG:-}" ;;
   "storage get gig size") echo 5GiB ;;
@@ -9741,6 +9762,8 @@ check "doctor: ...with what brings it back (#350)" 0 "fix:  bring its file or it
 check "doctor: ...and no OK beside it (#350)" 1 "" grep "OK    no pool" <(docdisk DISK_AWAY=default)
 # Incus was cut off while it made the pool, so no file and no disk brings it back (#364).
 check "doctor: ...or what makes one anew that was never finished (#364)" 0 "fix:  box setup-host" docdisk DISK_AWAY=default FAKE_DOC_UNMADE=1
+check "doctor: ...on the disk that was named for it (#365)" 0 "fix:  BOX_STORAGE_SOURCE=/dev/sdb box setup-host" docdisk DISK_AWAY=default FAKE_DOC_UNMADE=1 FAKE_POOL_SOURCE=/dev/sdb
+check "doctor: ...and one that Incus uses, but did not finish (#365)" 0 "DIRTY Incus was cut off while it made the pool 'default'" docdisk FAKE_DOC_PENDING=1
 check "doctor: ...one of a grant (#364)" 0 "fix:  box grant ann --pool gig --pool-size 5GiB" docdisk DISK_POOLS="default=100=5 gig=5" DISK_AWAY=gig FAKE_DOC_GIG=user-1001 PATH="$DFW/acl:$PATH"
 check "doctor: ...one that box did not make (#364)" 0 "fix:  sudo incus storage delete gig" docdisk DISK_POOLS="default=100=5 gig=5" DISK_AWAY=gig
 check "doctor: no lock file (#340)" 0 "DIRTY /nonexistent/lock is missing" docdisk BOX_DISK_LOCK=/nonexistent/lock

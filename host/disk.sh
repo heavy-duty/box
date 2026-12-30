@@ -130,11 +130,20 @@ incus_does() {   # incus_does <project> read|deleted
     END { for (k in box) if (does[k] in is && (does[k] != "Creating instance" || nth[k] > 1)) print is[does[k]], box[k] }' <<<"$ops" | sort -u
 }
 
-# Incus was cut off while it made the pool, so nothing can be on it: it writes the source
-# down when the pool is there (#364).
+# Incus was cut off while it made the pool, so nothing can be on it (#364). When a pool is
+# there, Incus writes down its file, or for a disk or a path what it was made of. A disk is in
+# 'source' from the start, before Incus formats it (measured with 7.0.2, #365).
 pool_unmade() {   # pool_unmade <pool>
   local show; show="$(incus storage show "$1" 2>/dev/null </dev/null)" || return 1
-  grep -qx 'status: Unavailable' <<<"$show" && ! grep -qE '^  (source|volatile\.initial_source): .' <<<"$show"
+  grep -qx 'status: Unavailable' <<<"$show" && ! grep -qE '^  (source: "?/.*/disks/[^/]*\.img"?$|volatile\.initial_source:)' <<<"$show"
+}
+
+# Cut off a moment later, with the disk formatted: Incus uses that pool, but knows its disk
+# by a name only, which another disk can have after a boot. What it has mounted there may be
+# somebody's then (#365). Not one that has boxes by now.
+pool_pending() {   # pool_pending <pool>
+  local show; show="$(incus storage show "$1" 2>/dev/null </dev/null)" || return 1
+  grep -qx 'status: Pending' <<<"$show" && grep -qx 'used_by: \[\]' <<<"$show" && ! grep -q '^  volatile\.initial_source:' <<<"$show"
 }
 
 # What Incus has on a btrfs pool, as paths in it: custom/default_data

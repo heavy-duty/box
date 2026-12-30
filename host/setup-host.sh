@@ -265,7 +265,8 @@ no_source() {   # no_source <source>: why it cannot be one, or false
   kind="$(LC_ALL=C stat -L -c %F -- "$at" 2>/dev/null)" || kind=""
   if [ "$kind" = "block special file" ]; then
     has="$(blkid -p -s TYPE -s PTTYPE -o value -- "$at" 2>/dev/null)" || rc=$?
-    [ "$rc" -ne 2 ] || return 1   # it found nothing
+    # It found nothing. That is a 0 for a partition, as it knows its number (#365).
+    [ "$rc" -ne 2 ] && [ "$rc$has" != 0 ] || return 1
     echo "there is something on $at already (${has//$'\n'/, }), and Incus formats an empty disk only."
     echo "If nobody needs what is on it: sudo wipefs -a $(printf %q "$at"), which cannot be undone"
   elif [[ "$at" = /dev/* ]]; then echo "there is no disk $at on this host. Those it has: lsblk"
@@ -531,10 +532,27 @@ pool_placed_at() {
 has_pool=""; ! incus storage show default >/dev/null 2>&1 </dev/null || has_pool=1
 # A power cut in the first run, while Incus made the pool: it is made anew (#364).
 unmade=""
+if pool_pending default; then
+  was="$(pool_cfg source)"; at="${INCUS_DISKS%/disks}/storage-pools/default"
+  { echo "ERROR: Incus was cut off while it made the pool 'default'${was:+ on $was}, and did not finish it. Nothing was changed."
+    echo "       Look whether that is the disk that you mean, with nothing in the folders on it: lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID; sudo ls -R $(printf %q "$at")"
+    echo "       If it is, delete the pool, and then run this again:"
+    echo "         sudo incus storage delete default; sudo umount $(printf %q "$at"); sudo rmdir $(printf %q "$at")"
+    if [ -b "$was" ]; then echo "         sudo wipefs -a $(printf %q "$was")   (it cannot be undone)"; fi; } >&2
+  exit 1
+fi
 if pool_unmade default; then
   if ! grep -qx "incus-init pool" "$box_record" 2>/dev/null; then
     echo "ERROR: Incus was cut off while it made the pool 'default', and it was not box that made it. Nothing is on it." >&2
     echo "       Nothing was changed. Delete it, then run this again: sudo incus storage delete default" >&2
+    exit 1
+  fi
+  was="$(pool_cfg source)"
+  # A disk can have another name after a boot, and Incus formats it: so it has to be said again (#365).
+  if [ -n "$was" ] && [ -z "$BOX_STORAGE_SOURCE" ]; then
+    echo "ERROR: Incus was cut off while it made the pool 'default' on $was, so nothing is in that pool. Nothing was changed." >&2
+    echo "       Look whether that is still the disk that you mean (lsblk), and name it again: BOX_STORAGE_SOURCE=$(printf %q "$was") box setup-host" >&2
+    echo "       For a pool in a file of this host: sudo incus storage delete default; box setup-host" >&2
     exit 1
   fi
   unmade="$(size_bytes "$(incus storage get default size </dev/null)")" || unmade=none
@@ -542,6 +560,7 @@ if pool_unmade default; then
   # Not looked at above, as the pool's folder is there.
   if [ -n "$BOX_STORAGE_SOURCE" ] && why="$(no_source "$BOX_STORAGE_SOURCE")"; then
     echo "ERROR: BOX_STORAGE_SOURCE: ${why//$'\n'/$'\n'       }" >&2
+    echo "       Incus was cut off while it made the pool 'default'${was:+ on $was}. A btrfs with the label 'default' can be from that, and is empty then. Look first: lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID" >&2
     echo "       Nothing was changed." >&2; exit 1
   fi
 fi

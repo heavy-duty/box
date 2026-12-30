@@ -842,13 +842,19 @@ if [ -n "$POOL_SHOW" ]; then
                 if [ -n "$gp" ] && [ -n "$g_user" ]; then
                   [ "$(incus project get "$gp" user.box.service 2>/dev/null </dev/null)" != true ] || g_user="--service $g_user"
                   inf "fix:  box grant $g_user --pool $p --pool-size $(incus storage get "$p" size 2>/dev/null </dev/null)"
-                elif [ "$p" = default ]; then inf "fix:  box setup-host"
+                elif [ "$p" = default ]; then
+                  src="$(incus storage get default source 2>/dev/null </dev/null)"
+                  inf "fix:  ${src:+BOX_STORAGE_SOURCE=$(printf %q "$src") }box setup-host${src:+   (a disk can have another name after a boot: lsblk)}"
                 else inf "fix:  sudo incus storage delete $p"; fi
               fi ;;
           esac ;;
         note) inf "warning: $text. See:  box disk" ;;
       esac
     done <<<"$(disk_verdict)"
+    if pool_pending default; then
+      no "Incus was cut off while it made the pool 'default', and did not finish it: after a boot it can take another disk for it"
+      inf "fix:  box setup-host   (it says what to look at, and the commands)"
+    fi
     if [ "$disk_admin" -eq 1 ]; then
       while IFS= read -r p; do
         # A limit that is missing: Incus then takes whatever plain incus asks for.
