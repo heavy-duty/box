@@ -166,6 +166,15 @@ grant_disk() {   # grant_disk <pool> <bytes>: false, with the reason, when the p
     echo "box grant: $user's boxes and disks may take $(disk_human "$used") already, more than $(disk_human "$2") (see: box disk)" >&2; return 1
   fi
 }
+# The stack the tier converges ONTO must exist first. Checked via the daemon,
+# not config files: setup-host is the only thing that builds boxnet. Before the disk, of
+# which there is none either on a host that is not set up (#362).
+need_stack() {
+  local err
+  err="$(incus network show boxnet 2>&1 >/dev/null </dev/null)" && return 0
+  echo "box grant: Incus does not show boxnet: ${err:-no reason given}" >&2
+  echo "           If this host has no box stack yet, build it first: box setup-host" >&2; exit 1
+}
 had_pool=""; had_limit=""
 if shown="$(incus project show "user-$uid" 2>/dev/null </dev/null)"; then
   owner="$(made_for <<<"$shown")"
@@ -177,6 +186,7 @@ if shown="$(incus project show "user-$uid" 2>/dev/null </dev/null)"; then
   fi
   { had_pool="$(incus project get "user-$uid" user.box.pool </dev/null)" && had_limit="$(incus project get "user-$uid" limits.disk </dev/null)"; } ||
     { echo "box grant: Incus does not say what $user has already. Nothing was changed." >&2; exit 1; }
+else need_stack
 fi
 if [ -n "$disk" ]; then
   [ -z "$had_pool" ] || { echo "box grant: $user has a pool of its own, '$had_pool', so --disk does not go with it" >&2; exit 1; }
@@ -219,11 +229,7 @@ if [ "$service" -eq 1 ] && [ "$admin_member" -eq 1 ]; then
   exit 1
 fi
 
-# The stack the tier converges ONTO must exist first. Checked via the daemon,
-# not config files: setup-host is the only thing that builds boxnet.
-err="$(incus network show boxnet 2>&1 >/dev/null </dev/null)" \
-  || { echo "box grant: Incus does not show boxnet: ${err:-no reason given}" >&2
-       echo "           If this host has no box stack yet, build it first: box setup-host" >&2; exit 1; }
+need_stack
 
 # incus-user is the mechanism under the whole tier. Debian's
 # incus package ships it; a host without it cannot hold this tier at all.

@@ -521,6 +521,8 @@ rm -rf "$IR"
 SHIMDIR="$(mktemp -d)"
 # incus-user's socket, for those who may open it (#354). By default nobody may.
 export BOX_USER_SOCKET=/nonexistent/socket; OPEN="$SHIMDIR/open"; : > "$OPEN"
+# A host that is set up, whatever this one is (#362).
+SET_UP="$SHIMDIR/var"; mkdir -p "$SET_UP/lib/box"; : > "$SET_UP/lib/box/stack"; export BOX_VAR="$SET_UP"
 cat > "$SHIMDIR/id" <<'SHIM'
 #!/usr/bin/env bash
 # Fake `id`: -u prints $FAKE_UID, -nG prints $FAKE_GROUPS.
@@ -2129,13 +2131,13 @@ p=""; if [ "$1" = --project ]; then p="$2"; shift 2; fi
 # Incus looks at every profile of the project whenever one changes (#317).
 may() { local a; a="$(cat "$st/proj.restricted.storage-pools.access" 2>/dev/null)"; [ -z "$a" ] || case ",$a," in *",$1,"*) ;; *) echo "Error: Storage pool \"$1\" is not accessible from this project" >&2; exit 1 ;; esac; }
 case "$*" in
-  "network show boxnet") exit 0 ;;
+  "network show boxnet") [ -z "${GS_BARE:-}" ] || { echo "Error: Network not found" >&2; exit 1; } ;;
   "project list") exit 0 ;;
   "config trust list --format csv --columns nf") echo "other,ff00"; echo "incus-user-1500,ab12" ;;
   "query -X PATCH "*) log "$*" ;;
   "project show default") printf "config:\n  limits.disk.pool.gone: \"5\"\nname: default\n" ;;
   "project edit default") [ -z "${GS_NOWALL:-}" ] || { echo "Error: work has no size" >&2; exit 1; }; cat >"$GS/default" ;;
-  "project show user-1500") echo "config:"; for f in "$st"/proj.*; do [ ! -e "$f" ] || echo "  ${f##*/proj.}: \"$(cat "$f")\""; done; echo "description: ${GS_MADE:-User restricted project for \"svc\" (1500)}"; echo "name: user-1500" ;;
+  "project show user-1500") [ -z "${GS_BARE:-}" ] || exit 1; echo "config:"; for f in "$st"/proj.*; do [ ! -e "$f" ] || echo "  ${f##*/proj.}: \"$(cat "$f")\""; done; echo "description: ${GS_MADE:-User restricted project for \"svc\" (1500)}"; echo "name: user-1500" ;;
   "project edit user-1500") rm -f "$st"/proj.*; sed -n "s/^  \([^:]*\): \"\(.*\)\"$/\1 \2/p" | while read -r k v; do echo "$v" >"$st/proj.$k"; done; log "$*" ;;
   "profile device get default eth0 type") exit 1 ;;
   "profile device get default root pool") cat "$st/root" 2>/dev/null || echo default ;;
@@ -2186,6 +2188,11 @@ chmod +x "$GS/int/incus"
 gs_cut() { rm -f "$GS/calls"; env --default-signal=INT setsid -w env PATH="$GS/int:$GS/bin:$PATH" GS="$GS" GS_SIG="$1" GS_CUT="$2" bash "$ROOT/host/grant-user.sh" --service --pool gig --pool-size 200GiB svc; }
 gs_reset
 check "grant: ^C half way says that it gave no access (#312, #350)" 130 "this gave svc no access" gs_cut INT 12
+gs_bare() { GS_BARE=1 GS_POOLS="default=1" gs_grant "$@" svc; cat "$GS/log"; }
+gs_reset; rm "$GS/state/proj.limits.disk"
+check "grant: a host that is not set up is told that, before any sum (#362)" 0 "build it first: box setup-host" gs_bare --disk 5GiB
+gs_sums() { ! gs_bare --disk 5GiB 2>&1 | grep left; }
+check "grant: ...and nothing of what is left (#362)" 0 "" gs_sums
 gs_reset; gs_cut INT 0 >/dev/null 2>&1; gs_calls="$(cat "$GS/calls")"
 gs_killed() {   # the socket is closed to the user, and the same command finishes it
   local n; [ "$gs_calls" -gt 30 ] || return 1
@@ -2578,6 +2585,7 @@ case "$*" in
   "query /1.0/projects?recursion=1") printf "[\n\t{\n\t\t\"name\": \"default\"\n\t},\n\t{\n\t\t\"config\": {\n\t\t\t\"limits.disk.pool.gig\": \"0\"\n\t\t},\n\t\t\"name\": \"%s\"\n\t}\n]\n" "$(cat "$st/other" 2>/dev/null || echo user-1600)" ;;
   "query /1.0/storage-pools?recursion=1") printf "[\n\t{\n\t\t\"name\": \"big, slow\"\n\t}"
     [ -e "$st/pool-gone" ] || printf ",\n\t{\n\t\t\"config\": {\n\t\t\t\"user.box.grant\": \"%s\"\n\t\t},\n\t\t\"name\": \"gig\"\n\t}" "$(cat "$st/pool-owner" 2>/dev/null)"; printf "\n]\n" ;;
+  "query /1.0/operations?recursion=1&project=user-1500") cat "$st/ops" 2>/dev/null || echo "{}" ;;
   "project unset "*" limits.disk.pool.gig") log "$*" ;;
   "network list -f csv") echo "eth0,physical,NO,,,,0,"; [ ! -e "$st/bridge" ] || echo "incusbr-1500,bridge,YES,,,,0,CREATED" ;;
   "project get user-1500 user.box.service") cat "$st/service" 2>/dev/null; exit 0 ;;
@@ -2623,11 +2631,17 @@ int_at() {   # int_at <the call> <dir of the next incus> <command...>: how it en
   wait "$p" || rc=$?
   echo "exit $rc, calls: $(wc -l < "$INT_LOG")"
 }
+BACKS_UP=$'{\n\t"running": [\n\t\t{\n\t\t\t"description": "Backing up instance",\n\t\t\t"resources": {\n\t\t\t\t"instances": [\n\t\t\t\t\t"/1.0/instances/r1?project=user-1500"\n\t\t\t\t]\n\t\t\t}\n\t\t}\n\t]\n}\n'
 rs_reset
 check "revoke --purge: ^C ends it at the first delete (#312)" 0 "exit 130, calls: 1" \
   int_at "-X DELETE" "$RS/bin" env PATH="$INTSHIM:$RS/bin:$PATH" RS="$RS" BOX_YES=1 bash "$ROOT/host/revoke-user.sh" svc --purge
 rs_reset
 check "revoke --purge: with another default remote, deletes on this host (#312)" 0 "" here_only rs_revoke svc --purge
+# Incus would lose track of the snapshots of a box that it reads (#362).
+rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"
+check "revoke --purge: not while Incus exports a box (#362)" 1 "Incus is exporting r1, and would lose track of snapshots" rs_revoke svc --purge
+check "revoke --purge: ...with nothing changed (#362)" 1 "" test -s "$RS/log"
+check "revoke: ...without --purge it ends the access all the same (#362)" 0 "revoked: svc no longer has" rs_revoke svc
 rs_reset; : >"$RS/state/uninstalls"
 check "revoke: does not begin beside an uninstall (#359)" 1 "is at work on this host" rs_revoke svc --purge
 check "revoke: ...and does nothing (#359)" 1 "" test -s "$RS/log"
@@ -3574,11 +3588,20 @@ esac
 v() { printf '\t{\n\t\t"content_type": "%s",\n\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"snapshots": [\n' "$4" "$2" "$3"
   for s in "${@:5}"; do printf '\t\t\t{\n\t\t\t\t"name": "%s"\n\t\t\t},\n' "$s"; done; printf '\t\t],\n\t\t"type": "%s"\n\t},\n' "$1"; }
 echo '['; v container w1 default filesystem s1 'a \u0026 b'; v container w1 user-1000 filesystem; v virtual-machine v1 default block s1
-v custom d1 default filesystem; v custom i1 default iso; echo ']'
+v custom d1 default filesystem; v custom i1 default iso; eval "${KEEP_MORE:-}"; : > "$KEEP/asked"; echo ']'
 SHIM
-chmod +x "$KEEP/real/incus"
+# No btrfs here: every folder is a subvolume, but for 'plain'.
+cat > "$KEEP/real/stat" <<'SHIM'
+#!/bin/sh
+for p in "$@"; do :; done
+[ -e "$p" ] || exit 1
+case "$p" in *plain|"${KEEP_PLAIN:-none}") echo 270 ;; *) echo 256 ;; esac
+SHIM
+printf '#!/bin/sh\n/usr/bin/find "$@" | sed "s/^[0-9]* /256 /; /plain$/s/^256/270/"\n' > "$KEEP/real/find"
+chmod +x "$KEEP/real/incus" "$KEEP/real/stat" "$KEEP/real/find"
 # shellcheck disable=SC2016  # expands in the bash it starts
-strays() { env BOX_INCUS_DISKS="$KEEP/disks" PATH="$KEEP/real:$PATH" bash -c '. "$1"; disk_strays "" a' _ "$ROOT/host/disk.sh" | sed "s|$KEEP/storage-pools/a/||" | sort | paste -sd,; return "${PIPESTATUS[0]}"; }
+odd() { rm -f "$KEEP/asked"; env BOX_INCUS_DISKS="$KEEP/disks" PATH="$KEEP/real:$PATH" bash -c '. "$1"; disk_odd "" a' _ "$ROOT/host/disk.sh" | sort | paste -sd,; return "${PIPESTATUS[0]}"; }
+strays() { odd | sed 's/stray //g'; return "${PIPESTATUS[0]}"; }
 strays_are() { local got; got="$(strays)" || return 9; [ "$got" = "$1" ] || { echo "$got"; return 1; }; }
 check "strays: what Incus has no record of, and nothing else (#360)" 0 "" strays_are "containers-snapshots/w1/s2,containers/gone,custom/default_d2"
 strays_busy() { KEEP_BUSY="TASK,Running" strays; }
@@ -3589,6 +3612,16 @@ strays_dead() { KEEP_DEAD=1 strays; }
 check "strays: ...nor when Incus does not answer (#360)" 1 "" strays_dead
 strays_end() { KEEP_ENDS=1 strays_are "containers-snapshots/w1/s2,custom/default_d2"; }
 check "strays: one that is deleted meanwhile is none (#360)" 0 "" strays_end
+# ...and what Incus knows and the pool has not (#362): a new volume and a power cut.
+mkdir -p "$KEEP/storage-pools/a"/{containers/gone,custom/{default_plain,default_big}}
+lost_are() { local got; got="$(KEEP_MORE="$2" odd | tr , '\n' | sed -n 's/^lost //p' | paste -sd,)"; [ "$got" = "$1" ] || { echo "$got"; return 1; }; }
+check "lost: a volume that is gone, and one with an empty folder in its place (#362)" 0 "" lost_are "custom/default_fresh,custom/default_plain" 'v custom fresh default filesystem; v custom plain default filesystem; v custom big default block'
+check "lost: a snapshot, a box of a project and an image (#362)" 0 "" lost_are "containers-snapshots/user-1000_g/s 1,containers/user-1000_g,images/abc" 'v container g user-1000 filesystem "s 1"; v image abc default filesystem; v image x default filesystem'
+# shellcheck disable=SC2016  # expands in the stub
+check "lost: one that is deleted meanwhile is none (#362)" 0 "" lost_are "" '[ -e "$KEEP/asked" ] || v custom fresh default filesystem'
+not_mounted() { KEEP_PLAIN=. odd; }
+check "lost: nothing is said of a pool that is not mounted (#362)" 1 "" not_mounted
+rm -r "$KEEP/storage-pools/a"/{containers/gone,custom/{default_plain,default_big}}
 
 # --- rm while Incus is still starting the box (#307) ------------------------
 # The stub refuses the first FAKE_REFUSE deletes the way Incus does, and lists
@@ -3678,6 +3711,7 @@ for c in "rm work/authed --force" "snapshot rm work/authed x" "wait-ready work/a
   check "a snapshot's name is refused, and the two ways out are named: box $c (#307)" 2 "name the box alone, or to delete the snapshot: box snapshot rm <box> <label>" "$BOX" $c
 done
 mkdir "$RDIR/down"; printf '#!/bin/sh\necho "Error: no daemon" >&2\nexit 1\n' > "$RDIR/down/incus"; chmod +x "$RDIR/down/incus"
+printf '#!/bin/sh\nexit 1\n' > "$RDIR/down/ip"; chmod +x "$RDIR/down/ip"   # no boxnet
 # shellcheck disable=SC2016  # expands in the stub
 mkdir "$RDIR/down/lab"; printf '#!/bin/sh\n[ "$*" = "list lab: --format csv --columns n" ]\n' > "$RDIR/down/lab/incus"; chmod +x "$RDIR/down/lab/incus"
 for c in "rm work --force" "info work" "snapshot rm work authed --force" "down work" "export work" "restore work authed --force"; do
@@ -3688,6 +3722,7 @@ done
 BOX_USER_SOCKET="$OPEN" check "list: ...also to a granted user (#354)" 1 "the incus daemon is not answering" env FAKE_GROUPS=users PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" list
 : > "$SHIMDIR/shut"; chmod 000 "$SHIMDIR/shut"
 BOX_USER_SOCKET="$SHIMDIR/shut" check "list: a user without a grant is told so (#354)" 1 "you have no access to boxes on this host. An admin gives it: box grant" env FAKE_GROUPS=users PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" list
+check "...on a host that is not set up, that comes first (#362)" 1 "this host is not set up for boxes yet. An admin does that: box setup-host" env BOX_VAR=/nonexistent FAKE_GROUPS=users BOX_USER_SOCKET="$SHIMDIR/shut" PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" new --name w
 # In the group since this login began, as right after the install (#358).
 stale() { env FAKE_GROUPS=users FAKE_DB_GROUPS="incus-admin " PATH="$RDIR/down:$SHIMDIR:$PATH" "$BOX" "$@"; }
 for c in "list" "info work" "new --name w" "disk"; do
@@ -7537,6 +7572,14 @@ case "$*" in
   # Incus is down", which a restart of box's firewall mends (#327).
   "nft list chain inet incus pstrt.boxnet") echo "$PATH:" > "${FAKE_PATH_LOG:-/dev/null}"; [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || exit 1 ;;
   "systemctl restart box-firewall.service") /usr/bin/rm -f "${FAKE_HELD:-/nonexistent}" ;;
+  # The place of a new pool (#362): FAKE_ON_DISK is what is on the disk already.
+  "blkid "*) [ -n "${FAKE_ON_DISK:-}" ] || exit 2; echo "$FAKE_ON_DISK" ;;
+  "stat -L -c %F -- "*/nope) exit 1 ;;
+  "stat -L -c %F -- /dev/"*) echo "block special file" ;;
+  "stat -L -c %F -- "*/file) echo "regular file" ;;
+  "stat -L -c %F -- "*) echo directory ;;
+  "stat -f -c %T -- "*) echo "${FAKE_SOURCE_FS:-btrfs}" ;;
+  "stat -c %i -- "*) echo "${FAKE_SOURCE_INODE:-256}" ;;
   "ufw status") [ -z "${FAKE_UFW_ON:-}" ] || echo "Status: active" ;;
   "stat -L -c %s %b "*) echo "${FAKE_POOL_FILE:-0 0}" ;;
   "stat -L -c %s "*) echo "${FAKE_POOL_FILE:-0 0}" | cut -d' ' -f1 ;;
@@ -7561,7 +7604,7 @@ printf '%s\n' "$FAKE_DEV_UUID"
 SHIM
 cp "$DISK_DF" "$SETUPSHIM/df"
 chmod +x "$SETUPSHIM/incus" "$SETUPSHIM/root" "$SETUPSHIM/lsblk"
-SETUPCMDS=(install rm usermod nft systemctl apt-get apt-mark box-firewall stat fallocate btrfs); root_cmds "$SETUPSHIM" "${SETUPCMDS[@]}"
+SETUPCMDS=(install rm usermod nft systemctl apt-get apt-mark box-firewall stat fallocate btrfs blkid); root_cmds "$SETUPSHIM" "${SETUPCMDS[@]}"
 echo accounts-done > "$SETUPSHIM/record"   # a host that has its record
 export BOX_VAR="$SETUPSHIM/var" BOX_RUN="$SETUPSHIM"
 
@@ -7848,7 +7891,7 @@ check "setup-host: ...and the run still completes" 0 "Host ready" "${RUNBLIND[@]
 W313="$(mktemp -d)"
 check "setup-host: completes (#313)" 0 "Host ready" runsetup "${READY[@]}" FAKE_ROOT_LOG="$W313/done" FAKE_INCUS_LOG="$W313/done.incus"
 check "setup-host: loads the firewall again, as the package tells nobody when it did not load (#332)" 0 "" grep -qxF "systemctl restart box-firewall.service" "$W313/done"
-check "setup-host: brings no package and no unit (#332)" 1 "" grep -E '^apt|^systemctl (enable|daemon).*box-|/etc/(systemd|apt)' "$W313/done"
+check "setup-host: brings no package and no unit (#332)" 1 "" grep -E '^apt|^systemctl daemon|/etc/(systemd|apt)' "$W313/done"
 # While this is there the package refuses to go.
 check "setup-host: leaves the mark that box's package looks at (#332)" 0 "" grep -qxF "install -D -m 644 /dev/null $BOX_VAR/lib/box/stack" "$W313/done"
 in_order() {   # in_order <log> <line...>: they stand there in this order, the first of each
@@ -8652,8 +8695,24 @@ check "setup-host: ...also with Incus there and no pool in it yet (#332)" 1 "Not
 check "setup-host: BOX_STORAGE_SIZE with BOX_STORAGE_SOURCE (#340)" 1 "so take one. Nothing was changed" sized BOX_STORAGE_SIZE=60GiB BOX_STORAGE_SOURCE=/dev/sdb
 check "setup-host: a BOX_STORAGE_SIZE that is no size (#340)" 1 "must be a size such as 200GiB" sized BOX_STORAGE_SIZE=lots
 check "setup-host: ...or for a pool that is there with another (#340)" 1 "is there already" sized BOX_STORAGE_SIZE=60GiB FAKE_HAVE_STORAGE=1
-check "setup-host: a smaller one is not called larger (#360)" 1 "with 90GiB, and a pool cannot be made smaller" sized BOX_STORAGE_SIZE=60GiB FAKE_HAVE_STORAGE=1 FAKE_POOL_SIZE=90GiB
+check "setup-host: a smaller one is not called larger (#360)" 1 "with 90.0 GiB, and a pool cannot be made smaller" sized BOX_STORAGE_SIZE=60GiB FAKE_HAVE_STORAGE=1 FAKE_POOL_SIZE=90GiB
 check "setup-host: ...and a larger one has its command (#360)" 1 "To enlarge it:" sized BOX_STORAGE_SIZE=60GiB FAKE_HAVE_STORAGE=1 FAKE_POOL_SIZE=50GiB
+# What Incus would refuse is refused before the host is changed (#362).
+unmade() {   # unmade <VAR=val...>: why, or false when it changed something
+  local rc=0; rm -f "$W180/sized.log" "$W180/root.log"; sized SUDO_USER=ann FAKE_GROUPS=users FAKE_ROOT_LOG="$W180/root.log" "$@" 2>&1 || rc=$?
+  ! grep -E '^(usermod|install|systemctl (enable|restart))' "$W180/root.log" && [ ! -e "$W180/sized.log" ] && [ "$rc" = 1 ]
+}
+check "setup-host: a pool of less than 5 GiB is told that (#362)" 0 "is 4GiB, and a pool has 5 GiB or more. Nothing was changed" unmade BOX_STORAGE_SIZE=4GiB
+check "setup-host: a disk that is not there (#362)" 0 "there is no disk /dev/nope on this host" unmade BOX_STORAGE_SOURCE=/dev/nope
+check "setup-host: ...or that something is on (#362)" 0 "there is something on /dev/sdb already (ext4)" unmade BOX_STORAGE_SOURCE=/dev/sdb FAKE_ON_DISK=ext4
+check "setup-host: ...a path in a directory that is not there (#362)" 0 "there is no directory /data/nope" unmade BOX_STORAGE_SOURCE=/data/nope/nope
+check "setup-host: ...a file (#362)" 0 "there is no directory /data/file" unmade BOX_STORAGE_SOURCE=/data/file
+check "setup-host: ...one that is not on btrfs (#362)" 0 "is not on a btrfs file system" unmade BOX_STORAGE_SOURCE=/data/p FAKE_SOURCE_FS=ext2/ext3
+check "setup-host: ...or a plain directory on one (#362)" 0 "is there already, and is no subvolume" unmade BOX_STORAGE_SOURCE=/data/p FAKE_SOURCE_INODE=300
+in_groups() { ! unmade SUDO_USER=ann FAKE_HAVE_STORAGE=1 BOX_STORAGE_SIZE=60GiB FAKE_POOL_SIZE=50GiB >/dev/null; ! grep usermod "$W180/root.log"; }
+check "setup-host: ...another size than the pool has changes no group either (#362)" 0 "" in_groups
+runsetup "${READY[@]}" FAKE_ROOT_LOG="$W180/unit.log" >/dev/null 2>&1
+check "setup-host: turns its firewall's unit on again (#362)" 0 "" grep -qx 'systemctl enable --quiet box-firewall.service' "$W180/unit.log"
 # The value dies at the gate, before anything is touched: a relative path would
 # be resolved by the DAEMON, somewhere nobody named.
 check "setup-host: a relative BOX_STORAGE_SOURCE is refused by name" 1 "must be an absolute path" \
@@ -8692,14 +8751,14 @@ rm -f "$POOLFN" "$PLACEDFN"
 rm -rf "$W180"
 
 # ---------------------------------------------------------------------------
-rm -rf "$W80" "$SETUPSHIM"; unset BOX_OS_RELEASE
+rm -rf "$W80" "$SETUPSHIM"; unset BOX_OS_RELEASE; BOX_VAR="$SET_UP"
 
 # The decision must be the FIRST effective act — before the firewall is
 # loaded, the usermod, every call of Incus. Line order, fail-closed on either grep missing.
 # shellcheck disable=SC2016  # the $-strings are literals in the target file
 check "setup-host: the subnet decision precedes the first mutation" 0 "" bash -c '
   guard="$(grep -n "^BOX_SUBNET=\"\$(choose_subnet " "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^if ! systemctl restart box-firewall" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^if ! { systemctl enable --quiet box-firewall" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # The placement gate says "Nothing was changed" too, and that is only true
 # above the first change. Held by line order, like the one
@@ -8707,7 +8766,7 @@ check "setup-host: the subnet decision precedes the first mutation" 0 "" bash -c
 # shellcheck disable=SC2016  # the $-string is a literal in the target file
 check "setup-host: the placement gate precedes the first mutation too (#180)" 0 "" bash -c '
   guard="$(grep -n "^case \"\$BOX_STORAGE_SOURCE\" in" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
-  mut="$(grep -n "^if ! systemctl restart box-firewall" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
+  mut="$(grep -n "^if ! { systemctl enable --quiet box-firewall" "'"$ROOT"'/host/setup-host.sh" | head -1 | cut -d: -f1)"
   [ -n "$guard" ] && [ -n "$mut" ] && [ "$guard" -lt "$mut" ]'
 # The drill's probes derive the prefix from the network — a
 # BOX_SUBNET host must not fail its own rehearsals.
@@ -9181,6 +9240,9 @@ case "$*" in
   "list user.box=1 --all-projects --format csv --columns en,user.box.unfinished") printf '%s\n' "${FAKE_DOC_HALF:-}" ;;
   "list user.box=1 --format csv --columns nsN") [ -z "${FAKE_DOC_BOX:-}" ] || echo "${FAKE_DOC_BOX%%,*},RUNNING,20" ;;
   "exec "*" -- unshare -m "*) exec "$(dirname "$0")/dns" ;;
+  # FAKE_DOC_CUT is what the box does not reach: "names", "internet" or both.
+  "exec "*getent*) [[ " ${FAKE_DOC_CUT:-} " != *" names "* ]]; exit ;;
+  "exec "*1.1.1.1*) [[ " ${FAKE_DOC_CUT:-} " != *" internet "* ]]; exit ;;
   "list"|"list "*)        ;;          # daemon answers; no instances to probe
 esac
 exit 0
@@ -9209,6 +9271,7 @@ case "$*" in "stat -c %i "*) echo "${FAKE_DOC_INODE:-256}" ;; stat*) echo "${FAK
 if [ "$*" = "nft list ruleset" ]; then
   [ "${FAKE_DOC_CHAINS:-}" != unreadable ] || { echo "Operation not permitted (you must be root)" >&2; exit 1; }
   [ "${FAKE_DOC_CHAINS:-}" = none ] || printf 'table inet incus {\n\tchain pstrt.boxnet {\n\t}\n}\n'
+  printf '%b' "${FAKE_DOC_RULES:-}"
 fi
 # box's own tables: what box would load, and, in a namespace, what it is handed. The
 # live ones are the same, but for what FAKE_DOC_LIVE does to them: a sed script, or "gone".
@@ -9400,6 +9463,36 @@ check "doctor: a firewall that failed is a problem (#312)" 1 "DIRTY box-firewall
 check "doctor: ...one that is not active too (#312)" 1 "DIRTY box-firewall.service is inactive" docfw "FAKE_DOC_UNIT=is-active box-firewall.service inactive"
 check "doctor: ...and one that is not enabled (#312)" 1 "DIRTY box-firewall.service is disabled" docfw "FAKE_DOC_UNIT=is-enabled box-firewall.service disabled"
 check "doctor: ...one problem each (#312)" 1 "1 problem(s)" docfw "FAKE_DOC_UNIT=is-active box-firewall.service failed"
+check "doctor: ...with what enables it (#362)" 1 "fix:  sudo systemctl enable --now box-firewall" docfw "FAKE_DOC_UNIT=is-enabled box-firewall.service disabled"
+check "doctor: ...a masked one too (#362)" 1 "fix:  sudo systemctl unmask box-firewall; sudo systemctl enable --now box-firewall" docfw "FAKE_DOC_UNIT=is-enabled box-firewall.service masked"
+# A firewall of the admin's own (#362), as 'nft list ruleset' prints it.
+own_rules() {   # own_rules <table> <input's policy> <forward's> [<a rule more in each>]
+  printf 'table %s {\n\tchain in {\n\t\ttype filter hook input priority filter; policy %s;\n\t\tct state established,related accept\n%s\t}\n\n\tchain fw {\n\t\ttype filter hook forward priority filter; policy %s;\n%s\t}\n}\n' "$1" "$2" "${4:+$'\t\t'"$4"$'\n'}" "$3" "${4:+$'\t\t'"$4"$'\n'}"
+}
+docown() { docfw "$D_BOX" FAKE_DOC_CUT="$1" FAKE_DOC_RULES="$2" | sed -n '/^Can a box/,$p'; }
+IN="drops the DNS and DHCP of boxes: chain in of the nftables table 'inet filter'"
+check "doctor: a chain of the admin's that drops the boxes' DNS is named (#362)" 0 "$IN" docown names "$(own_rules 'inet filter' drop accept)"
+check "doctor: ...with what lets them through (#362)" 0 "sudo nft insert rule inet filter in iifname boxnet accept" docown names "$(own_rules 'inet filter' drop accept)"
+no_pin() { ! docown "$@" | grep -e --pin-dns -e 'chain fw'; }
+check "doctor: ...and not the resolver, nor the chain that lets all through (#362)" 0 "" no_pin names "$(own_rules 'inet filter' drop accept)"
+check "doctor: ...one on forward, with the way back (#362)" 0 "sudo nft insert rule inet filter fw oifname boxnet accept" docown internet "$(own_rules 'inet filter' accept drop)"
+check "doctor: ...both, after a boot (#362)" 0 "chain fw of the nftables table" docown "names internet" "$(own_rules 'inet filter' drop drop)"
+check "doctor: ...one that ends in a reject (#362)" 0 "$IN" docown names "$(own_rules 'inet filter' accept accept 'counter packets 3 bytes 180 reject with icmpx admin-prohibited')"
+check "doctor: ...firewalld has its own command (#362)" 0 "firewall-cmd --permanent --zone=trusted --add-interface=boxnet" docown names "$(own_rules 'inet firewalld' drop accept)"
+not_blamed() { ! docown "$@" | grep "firewall that is not box's"; }
+check "doctor: ...none is named while boxes get through (#362)" 0 "" not_blamed "" "$(own_rules 'inet filter' drop drop)"
+check "doctor: ...nor one with the lines for boxnet (#362)" 0 "" not_blamed names "$(own_rules 'inet filter' drop accept 'iifname "boxnet" accept')"
+check "doctor: ...nor those of UFW and Docker, which have their own check (#362)" 0 "" not_blamed "names internet" "$(own_rules 'ip filter' drop drop 'counter packets 0 bytes 0 jump ufw-before-input'; own_rules 'ip filter' drop drop 'jump DOCKER-USER')"
+check "doctor: ...then the resolver is (#362)" 0 "--pin-dns" docown names "$(own_rules 'inet filter' drop accept 'iifname "boxnet" accept')"
+# The record that an uninstall needs (#362).
+docrecord() { docfw BOX_HOST_RECORD="$DOCSTATE/record" | sed -n '/^The record of/,/^$/p'; }
+rm -f "$DOCSTATE/record"; check "doctor: a record that is not there is said (#362)" 0 "is not there: box's installer did not set this host up" docrecord
+for k in "" "format 1" $'form\napt-began'; do
+  printf '%s' "$k" > "$DOCSTATE/record"
+  check "doctor: ...one that is empty or damaged: '${k//$'\n'/ }' (#362)" 0 "is empty or damaged. So 'box uninstall --everything' will refuse" docrecord
+done
+printf 'format 1\napt-began\n' > "$DOCSTATE/record"; good_record() { ! docrecord | grep .; }
+check "doctor: ...and nothing of a good one (#362)" 0 "" good_record
 check "doctor: Incus's rules gone from under boxnet are a problem (#312)" 1 "DIRTY Incus's rules for boxnet are MISSING" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart incus" docfw FAKE_DOC_CHAINS=none
 check "doctor: nft rules that cannot be read are said to be so (#312)" 1 "DIRTY cannot read the nft rules" docfw FAKE_DOC_CHAINS=unreadable
@@ -9407,7 +9500,7 @@ check "doctor: ...once, as one problem (#312)" 1 "1 problem(s)" docfw FAKE_DOC_C
 # root on a host without sudo (#312): nft and ufw answer it as they do sudo.
 docroot() { ( D="$DFW/nosudo"; mkdir -p "$D"; cp "$DOCSHIM"/* "$D"; mv "$D/sudo" "$D/answer"
   # shellcheck disable=SC2016  # expands in the stub
-  for c in nft ufw bridge sh unshare; do printf '#!/bin/sh\nexec "${0%%/*}/answer" %s "$@"\n' "$c" > "$D/$c"; chmod +x "$D/$c"; done
+  for c in nft ufw bridge sh unshare stat; do printf '#!/bin/sh\nexec "${0%%/*}/answer" %s "$@"\n' "$c" > "$D/$c"; chmod +x "$D/$c"; done
   export FAKE_NET_STATE="$DFW" FAKE_BOXNET_SHOW="$UB_PROFILES" FAKE_IP4_ROUTES="$D_LAN" FAKE_IP4_ADDRS="$A_HOSTSTACK" FAKE_IP4_BOXNET="$DOC_LIVE88"
   env NO_COLOR=1 FAKE_UID=0 PATH="$D:$SHIMDIR:$NOSUDO" BOX_FIREWALL_BIN="$ROOT/host/box-firewall.sh" BOX_INCUS_HOLD="$D/incus" BOX_FIREWALL_D=/nonexistent BOX_FIREWALL_RUN="$DOCSHIM/run" "$@" bash "$ROOT/drill/doctor.sh" ); }
 DOC_LIVE88="5: boxnet    inet 10.88.0.1/24 scope global boxnet"
@@ -9472,13 +9565,21 @@ check "doctor: ...so 'incus network get boxnet ipv6.address' answers C6 correctl
 
 # Disk space (#340).
 docdisk() { env "$@" bash -c "$(declare -f rundoctor); $(declare -p ROOT DOCSHIM SHIMDIR D_LAN A_HOSTSTACK); rundoctor '$DFW'" | sed -n '/^Disk space/,/^$/p'; }
-strayed() { FAKE_DOC_STRAYS="containers/old\\n${1:-}" rundoctor "$DFW"; }
+strayed() { FAKE_DOC_STRAYS="256 containers/old\\n${1:-}" rundoctor "$DFW"; }
 check "doctor: a volume that Incus does not know is a finding (#360)" 1 "pool default holds what Incus does not know, with the data and the logins that are in it: containers/old" strayed
 check "doctor: ...with the command (#360)" 1 "subvolume delete -c " strayed
-check "doctor: ...for each, whatever its label is (#360)" 1 "/nonexistent/storage-pools/default/containers-snapshots/w/a\\ b\\;c" strayed "containers-snapshots/w/a b;c"
+check "doctor: ...for each, whatever its label is (#360)" 1 "/nonexistent/storage-pools/default/containers-snapshots/w/a\\ b\\;c" strayed "256 containers-snapshots/w/a b;c"
 strayed_folder() { FAKE_DOC_INODE=313 FAKE_DOC_INNER="$1" strayed | grep -A9 'pool default holds' | grep -o 'sudo .*' | paste -sd'|'; }
 check "doctor: ...an empty folder in place of a snapshot is no subvolume (#361)" 0 "sudo rmdir /nonexistent/storage-pools/default/containers/old" strayed_folder ""
 check "doctor: ...and what a new try put into it goes first (#361)" 0 "/x/s2/s2|sudo rmdir " strayed_folder "/x/s2/s2\\n"
+# What Incus has on record and the pool has not (#362).
+gone() { env FAKE_DOC_INODE=270 "$@" bash -c "$(declare -f rundoctor); $(declare -p ROOT DOCSHIM SHIMDIR D_LAN A_HOSTSTACK); rundoctor '$DFW'" | sed -n '/on record:/,/^  OK/p'; }
+check "doctor: a volume that the pool does not have is a finding (#362)" 0 "DIRTY pool default does not have what Incus has on record: custom/default_data" gone DISK_BOXES= DISK_VOLS="default/data=7"
+check "doctor: ...and what deletes the record, an empty folder in its place too (#362)" 0 "fix:  sudo rmdir /nonexistent/storage-pools/default/custom/default_data && incus storage volume delete default data" gone DISK_BOXES= DISK_VOLS="default/data=7"
+check "doctor: ...which a box may have (#362)" 0 "fix:  box disk take data   (web has it)" gone DISK_BOXES="web=20" DISK_VOLS="default/data=7=web"
+check "doctor: ...a box, and its snapshot (#362)" 0 "containers-snapshots/web/s1 && incus snapshot delete web s1" gone DISK_BOXES="web=20==1"
+none_gone() { ! gone FAKE_DOC_INODE=256 DISK_VOLS="default/data=7" | grep .; }
+check "doctor: ...no finding while all is there (#362)" 0 "" none_gone
 PF="BOX_INCUS_DISKS=/nonexistent/disks FAKE_POOL_SOURCE=/nonexistent/disks/default.img"
 check "doctor: disk space in order (#340)" 0 "OK    no pool has promised more than it has" docdisk A=1
 check "doctor: more promised than there is, with both numbers (#340)" 0 "DIRTY pool default has 40.0 GiB, and 44.0 GiB is promised" docdisk DISK_POOLS="default=40=4" DISK_BOXES="work=20 web=20"
@@ -11753,6 +11854,7 @@ case "$*" in
     grep -q '^incus.* delete -f mine' "$TD_LOG" || printf '  - /1.0/instances/mine\n'
     [ -z "${TD_ON_PROFILE:-}" ] || printf '  - /1.0/%s\n' "$TD_ON_PROFILE" ;;
   "profile list -f csv") echo 'default,,0'; [ -z "${TD_PROFILE:-}" ] || [ "$p" != "${TD_PROFILE_IN:-default}" ] || echo 'box-profile,,1' ;;
+  "query /1.0/operations?recursion=1&project=default") printf '%s\n' "${TD_OPS:-"{}"}" ;;
   "query /1.0/profiles?recursion=1") printf '[\n\t{\n\t\t"description": "two\\nboxnet,lines",\n\t\t"name": "%s"\n\t}\n]\n' "$([ "${TD_PROFILE_IN:-default}" != default ] || echo "${TD_PROFILE:+box-profile}")" ;;
   "query /1.0/networks?recursion=1") printf '[\n\t{\n\t\t"name": "%s"\n\t}\n]\n' "$(! there || echo boxnet)" ;;
   "project show default") printf 'config:\n  features.images: "true"\n  limits.disk: "9"\n  limits.disk.pool.default: "5"\n' ;;
@@ -11817,6 +11919,8 @@ for k in TD_DEAD=1 TD_HANG=1 TD_NOLIST=1 TD_PROJECT=user-1000; do
   check "teardown-host: an Incus that does not answer, or not to this user, ends it (#312): $k" 1 "Nothing was removed" teardown $k
   check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -vE '^incus .*(list|show)( |$)' "$TDW/log"
 done
+check "teardown-host: not while Incus exports a box, whose snapshots it would lose (#362)" 1 "Incus is exporting r1. Run this again when that has ended" teardown TD_OPS="$BACKS_UP"
+check "teardown-host: ...before anything is removed (#362)" 1 "" grep -vE '^incus (.*(list|show)|query [^ ]*)( |$)' "$TDW/log"
 check "teardown-host: an Incus that stops answering keeps the firewall (#312)" 1 "firewall was left in place" teardown TD_DIES=1
 check "teardown-host: ...all of it (#312)" 1 "" grep -v '^incus ' "$TDW/log"
 check "teardown-host: a profile that stays is named (#312)" 1 "Incus still has: box-profile" teardown TD_PROFILE=1
@@ -13833,6 +13937,7 @@ case "$*" in
   "config "*" get "*|"config get "*|"list "*|"info "*|"storage show "*|"storage list"*|"profile show "*|"network show "*|"snapshot list"*|"exec "*) exit 0 ;;
 esac
 echo "$*" >> "$DK/log"
+[ -z "${DK_LOST:-}" ] || { echo 'Error: Failed deleting subvolume "/x/data": exit status 1 (ERROR: Not a Btrfs subvolume: Invalid argument)' >&2; exit 1; }
 SHIM
 cat > "$DK/bin/id" <<'SHIM'
 #!/usr/bin/env bash
@@ -14146,6 +14251,8 @@ dk_refuses "disk rm: one that is not there" 1 "there is no disk 'data'" -- disk 
 check "disk rm: with nobody (#340)" 0 "deleted the disk data" dk DISK_VOLS="default/data=7" -- disk rm data --force
 check "disk rm: ...written down before box says so (#360)" 0 "KEPT box: deleted the disk data" noted_first dk DISK_VOLS="default/data=7" -- disk rm data --force
 check "disk rm: ...is one call (#340)" 0 "storage volume delete default data" dk_did
+check "disk rm: one that is on record only is told so (#362)" 1 "data is not on its pool any more, only on record" dk DK_LOST=1 DISK_VOLS="default/data=7" -- disk rm data --force
+check "disk rm: ...with Incus's own words before (#362)" 1 "Not a Btrfs subvolume" dk DK_LOST=1 DISK_VOLS="default/data=7" -- disk rm data --force
 if command -v script >/dev/null 2>&1 && script --version 2>/dev/null | grep -q util-linux; then
   echo y > "$DK/yes"
   # shellcheck disable=SC2016  # expands in the stub

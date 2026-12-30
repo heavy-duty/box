@@ -182,10 +182,26 @@ Docker starts, and UFW gets its two rules once, from `setup-host`.
 | nftables started, stopped, restarted or reloaded | Incus's NAT: boxes have no internet | `sudo systemctl restart incus` |
 | Every rule removed by hand (`nft flush ruleset`, `nft -f /etc/nftables.conf`) | box's rules too: **boxes can reach the host and its networks, and those can reach them** | `sudo systemctl restart incus` |
 | UFW installed or reset after `setup-host` | the boxes' DNS and internet | `box setup-host` |
+| nftables rules of your own that drop what they do not know | the boxes' DNS and internet, and at the next boot their addresses | the lines below |
+| firewalld | the same | `sudo firewall-cmd --permanent --zone=trusted --add-interface=boxnet && sudo firewall-cmd --reload` |
 
-`box doctor` reports all three. A restart of Incus leaves the boxes running, but ends
+`box doctor` reports all five. A restart of Incus leaves the boxes running, but ends
 the open sessions in them, granted users' too. Keep nftables rules of your own in a
 file that you load by itself.
+
+A packet has to pass every firewall of the host. So a chain of yours on `input` or
+`forward` with `policy drop` needs these lines, above what drops
+([#362](https://github.com/heavy-duty/box/issues/362)). They open nothing more than box's
+own rules do. Granted users' boxes are on `boxnet` too, so there is nothing to add for them:
+
+```
+# in the chain on input
+iifname "boxnet" accept
+# in the chain on forward
+iifname "boxnet" accept
+oifname "boxnet" accept
+```
+
 `setup-host` installs `dnsmasq-base` too, which boxnet's DHCP and DNS need and
 Debian cloud images skip as a Recommends (#280).
 

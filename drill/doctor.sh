@@ -127,13 +127,64 @@ ufw_findings() {
   fi
 }
 
+# --- A firewall of the admin's own (#362) --------------------------------------
+# A packet has to pass every chain of its hook, so box's rules cannot open what another
+# chain drops. These are the chains that drop what they do not know, and do not name boxnet:
+# '<family> <table> <chain>' a line, from 'nft list ruleset' on stdin. Not those of UFW and
+# Docker, which get box's rules from box. Whether one is why something fails, a caller has to
+# see first: a rule may let boxes through without naming their bridge.
+closed_chains() {   # closed_chains input|forward
+  awk -v hook="$1" '
+    /^table /    { fam = $2; tab = $3 }
+    /^\tchain /  { chain = $2; drops = here = known = in_ = out = est = 0; last = "" }
+    /^\t\t/ {
+      if ($0 ~ "type filter hook " hook " ") { here = 1; if (/policy drop;/) drops = 1; next }
+      last = $0
+      if (/(ufw|DOCKER)-/) known = 1
+      if (/iif(name)? .*"boxnet"/) in_ = 1
+      if (/oif(name)? .*"boxnet"/) out = 1
+      if (/established/) est = 1
+    }
+    /^\t}/ {
+      gsub(/counter packets [0-9]+ bytes [0-9]+ |log (prefix "[^"]*" )?/, "", last)
+      if (last ~ /^\t\t(drop|reject( with .*)?)$/) drops = 1
+      if (here && drops && !known && (fam == "ip" || fam == "inet") && tab != "box" && tab != "incus" && !(in_ && (hook == "input" || out || est)))
+        print fam, tab, chain
+      here = 0
+    }'
+}
+blame_chains() {   # blame_chains input|forward <what does not get through>: false when there is none
+  local fam tab chain found="" way
+  while read -r fam tab chain; do
+    [ -n "$fam" ] || continue
+    found=1
+    no "a firewall that is not box's drops $2: chain $chain of the nftables table '$fam $tab'"
+    # firewalld lets nobody else change its table.
+    if [ "$tab" = firewalld ]; then
+      inf "fix:  sudo firewall-cmd --permanent --zone=trusted --add-interface=boxnet && sudo firewall-cmd --reload"; continue
+    fi
+    for way in iifname oifname; do
+      [ "$1$way" = inputoifname ] || inf "fix, until the next boot:  sudo nft insert rule $fam $tab $chain $way boxnet accept"
+    done
+    inf "for good, in the file that makes this chain (/etc/nftables.conf?), above what drops:"
+    for way in iifname oifname; do
+      [ "$1$way" = inputoifname ] || inf "        $way \"boxnet\" accept"
+    done
+  done < <(closed_chains "$1" <<<"${rules:-}")
+  [ -n "$found" ] || return 1
+  inf "that lets boxes do no more than box's own rules do. They get their address back within a minute or two"
+}
+
 # --- box-firewall.service, which everything else waits for (#327, #330) ------
 # Asked of systemd alone, so it works while Incus is down, on either tier. exit 1:
 # the unit has not done its work, or systemd cannot order it.
 firewall_unit() {
   local is f rc=0
   is="$(systemctl is-enabled box-firewall.service 2>/dev/null)" || true
-  [ "$is" = enabled ] || { rc=1; no "box-firewall.service is ${is:-not enabled}, so box's firewall is not loaded at a boot, and Incus does not start then"; }
+  if [ "$is" != enabled ]; then
+    rc=1; no "box-firewall.service is ${is:-not enabled}, so box's firewall is not loaded at a boot, and Incus does not start then"
+    inf "fix:  $(case "$is" in masked*) echo "sudo systemctl unmask box-firewall; " ;; esac)sudo systemctl enable --now box-firewall"
+  fi
   is="$(systemctl is-active box-firewall.service 2>/dev/null)" || true
   [ "$is" = active ] || { rc=1; no "box-firewall.service is ${is:-not active}: box's firewall did not load"; }
   # It runs before Incus. A drop-in that puts it after Incus makes a cycle, and at a
@@ -622,6 +673,18 @@ if [ "$FRESH" = 0 ]; then
   fi
 fi
 
+# Of no matter until box leaves this host, and then nobody can make it any more (#362).
+if [ "$FRESH" = 0 ]; then
+  record="${BOX_HOST_RECORD:-/etc/box/host-record}"; why=""
+  if [ ! -e "$record" ]; then why="is not there: box's installer did not set this host up, or it was deleted"
+  elif ! grep -qx 'format 1' "$record" 2>/dev/null || ! grep -qx apt-began "$record"; then why="is empty or damaged"; fi
+  if [ -n "$why" ]; then
+    head_ "The record of what box changed on this host"
+    inf "$record $why. So 'box uninstall --everything' will refuse"
+    inf "A copy from a backup of this host helps. Else, once the boxes are gone (box teardown-host), box alone goes with:  sudo apt purge box"
+  fi
+fi
+
 if [ "$FRESH" = 0 ]; then
   head_ "Incus — its nightly update within 7.0 (#317, #323)"
   # What 'box updates' says, so that the two cannot disagree. Off is a choice there.
@@ -732,6 +795,28 @@ else
   inf "cannot read the storage pool '$POOL' from here"
 fi
 
+# Incus deletes a volume that is gone, but not while an empty folder is in its place, which
+# it makes itself, at a start of the box say (#362).
+lost_fix() {   # lost_fix <pool> <path in it>
+  local kind="${2%%/*}" name="${2#*/}" project=default label="" path="$at/$2" who way
+  case "$kind" in *-snapshots) label="${name#*/}"; name="${name%%/*}"; kind="${kind%-snapshots}" ;; esac
+  # The project stands in front, and has no '_' in its name.
+  if [ "$kind" != images ] && [[ "$name" = *_* ]]; then project="${name%%_*}"; name="${name#*_}"; fi
+  case "$kind" in
+    custom) name="${name%.iso}"; way="incus storage volume ${label:+snapshot }delete $1 $(printf %q "$name")" ;;
+    images) way="incus storage volume delete $1 image/$name" ;;   # the image stays, and is unpacked again
+    *) way="incus ${label:+snapshot }delete $name" ;;
+  esac
+  [ -z "$label" ] || way="$way $(printf %q "$label")"
+  [ "$project" = default ] || way="${way/#incus /incus --project $project }"
+  ! $SUDO test -e "$path" </dev/null 2>/dev/null || way="sudo rmdir $(printf %q "$path") && $way"
+  if [ "$kind$label" = custom ]; then
+    who="$(awk -F'\t' -v p="$1" -v g="$project" -v d="$name" '$1 == "disk" && $2 == p && $3 == g && $8 == d && $9 != "root" { print $4; exit }' <<<"$disk_facts")"
+    [ -z "$who" ] || inf "fix:  $([ "$project" = default ] || echo "INCUS_PROJECT=$project ")box disk take $name   ($who has it), and then:"
+  fi
+  inf "fix:  $way"
+}
+
 # --- Disk space (#340): the same sums and the same words as 'box disk' --------
 if [ -n "$POOL_SHOW" ]; then
   head_ "Disk space — what is promised, and what there is (box disk)"
@@ -763,13 +848,16 @@ if [ -n "$POOL_SHOW" ]; then
         if [ -n "$SUDO" ] && ! $SUDO -n true 2>/dev/null; then inf "$p: is its file reserved on the host? Only root can see that"; continue; fi
         # A box that was removed just before a power cut comes back like this (#360).
         if [ "$(disk_of pool "$p" 3)" != btrfs ]; then :
-        elif strays="$(disk_strays "$SUDO" "$p")"; then
+        elif odd="$(disk_odd "$SUDO" "$p")"; then
+          at="${INCUS_DISKS%/disks}/storage-pools/$p"
+          strays="$(sed -n 's/^stray //p' <<<"$odd")"; lost="$(sed -n 's/^lost //p' <<<"$odd")"
           if [ -n "$strays" ]; then
-            no "pool $p holds what Incus does not know, with the data and the logins that are in it: $(plain "$(paste -sd' ' <<<"${strays//"${INCUS_DISKS%/disks}/storage-pools/$p/"/}")")"
+            no "pool $p holds what Incus does not know, with the data and the logins that are in it: $(plain "$(paste -sd' ' <<<"$strays")")"
             inf "most often what was removed just before a power cut, or by plain incus while it was exported or copied. Its name cannot be used again before it is deleted, for ever:"
             # Not every btrfs has -R, which an attempt to use the name again makes necessary.
             recursive=""; case "$(btrfs subvolume delete --help 2>&1)" in *--recursive*) recursive="-R " ;; esac
             while IFS= read -r line; do
+              line="$at/$line"
               # Not always a subvolume: a snapshot that was deleted while Incus read it leaves
               # an empty folder, and a try to use the name again puts one into it (#361).
               case "$($SUDO stat -c %i -- "$line" 2>/dev/null)" in
@@ -780,6 +868,11 @@ if [ -n "$POOL_SHOW" ]; then
                    inf "fix:  sudo rmdir $(printf %q "$line")" ;;
               esac
             done <<<"$strays"
+          fi
+          if [ -n "$lost" ]; then
+            no "pool $p does not have what Incus has on record: $(plain "$(paste -sd' ' <<<"$lost")")"
+            inf "most often a disk that was made just before a power cut. What was in it is gone. This deletes what is left of it, so that it can be made again:"
+            while IFS= read -r line; do lost_fix "$p" "$line"; done <<<"$lost"
           fi
         else inf "$p: not looked for what Incus does not know, as Incus is at work on something or does not answer"
         fi
@@ -1077,16 +1170,21 @@ if [ -n "$probe" ] && [ "$FIX" != 1 ]; then
     # #80's fingerprint — an impostor dnsmasq on a captured gateway address
     # keeps answering names (it forwards upstream via the default route)
     # while direct IP egress dies. The signature probe underneath answers it.
-    [ "$routing" = 0 ] && inf "…egress broken while DNS resolves is #80's fingerprint — see the signature probe below"
+    if [ "$routing" = 0 ] && ! blame_chains forward "what boxes send to the internet"; then
+      inf "…egress broken while DNS resolves is #80's fingerprint — see the signature probe below"
+    fi
   else
     no "CANNOT resolve deb.debian.org — this is exactly what kills cloud-init on every cold mint"
     # Egress by address was probed above. If it worked, the fault is purely
     # name resolution — i.e. the forwarder, i.e. issue #33.
-    if [ "$routing" = 1 ]; then
+    # First what can be seen in the rules (#362).
+    if blame_chains input "the DNS and DHCP of boxes"; then
+      [ "$routing" = 1 ] || blame_chains forward "what boxes send to the internet" || true
+    elif [ "$routing" = 1 ]; then
       inf "…but it CAN reach 1.1.1.1 by address. So egress works and only NAME RESOLUTION is broken:"
       inf "the fault is the forwarder the box inherits from the host — issue #33."
       inf "test the fix:  box doctor --pin-dns   then make a box"
-    else
+    elif ! blame_chains forward "what boxes send to the internet"; then
       inf "…and it cannot reach 1.1.1.1 by address either — so egress itself is broken, not just DNS."
     fi
   fi

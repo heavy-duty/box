@@ -1722,6 +1722,10 @@ fi
 # Why this host's Incus is closed to this user, or false: to them it is not down (#354).
 no_access() {
   [ "$(box_tier)" = none ] || return 1
+  # Before a grant, or a new login, can be of any use (#362).
+  if [ ! -e "${BOX_VAR:-/var}/lib/box/stack" ] && ! ip link show boxnet >/dev/null 2>&1; then
+    echo "this host is not set up for boxes yet. An admin does that: box setup-host"; return 0
+  fi
   # The group is in the database at once, and in a login only from its start (#358).
   if [[ " $(id -nG "$(id -un)" 2>/dev/null) " == *" incus-admin "* ]]; then
     echo "you are in the group incus-admin, and this login began before that. Log out and in again, or for this terminal alone: newgrp incus-admin"
@@ -3008,28 +3012,13 @@ in_the_way() {   # in_the_way <instance> <what Incus said>: says it, and why
   echo "box: a volume of that name is on the pool, and Incus does not know it: most often a box that was removed just before a power cut, or by plain incus while it was exported or copied. It may still have its data. For an admin of the host: box doctor names it, with the command that deletes it. Or take another name" >&2
 }
 
-# Incus takes no lock on a box that it exports or copies. Measured with 7.0.2 (#361): a
-# delete or a rename in that time leaves empty snapshots in the file or the copy, and
-# folders on the pool that Incus knows nothing of. They hold the name, or keep the box from
-# being deleted. What else box does to a box spoils nothing. The work goes on for some
-# seconds after a client that was ended, and plain incus counts too, so this asks Incus.
+# Both at once loses snapshots: see incus_does in host/disk.sh.
 not_while() {   # not_while <read|deleted> <instance> <box> <what was not done>
-  local ops why
+  local does
   disk_remote="$remote"
-  ops="$(disk_get "/1.0/operations?recursion=1&project=$(in_url "$(client_project)")" op)" \
-    || die "could not see whether Incus is at work on $3, so nothing was $4"
-  # A copy names the new box first, and then what it is made of: a box or its snapshot.
-  why="$(awk -F'\t' -v how="$1" -v b="/1.0/instances/${2#"$remote"}" '
-    BEGIN {
-      if (how == "read") { is["Backing up instance"] = "exporting"; is["Creating instance"] = "copying" }
-      else { is["Deleting instance"] = "deleting"; is["Deleting snapshot"] = "deleting a snapshot of"; is["Renaming instance"] = "renaming" }
-    }
-    { split($2, a, "/"); k = a[1] "/" a[2]; v = $3; sub(/\?.*/, "", v); sub(/%2F.*/, "", v) }
-    a[1] != "running" && a[1] != "pending" { next }
-    a[3] == "description" { does[k] = v }
-    a[3] == "resources" && a[4] == "instances" && v == b { at[k] = a[5] }
-    END { for (k in at) if (does[k] in is && (does[k] != "Creating instance" || at[k] > 1)) { print is[does[k]]; exit } }' <<<"$ops")"
-  [ -z "$why" ] || die "Incus is $why $3, so nothing was $4: both at once would lose snapshots. Try again when it has ended, which can be after the command that began it was cut off. To see it: incus operation list$([ -z "$remote" ] || echo " $remote")"
+  does="$(incus_does "$(client_project)" "$1")" || die "could not see whether Incus is at work on $3, so nothing was $4"
+  does="$(B="${2#"$remote"}" awk '$NF == ENVIRON["B"] { sub(/ [^ ]*$/, ""); print; exit }' <<<"$does")"
+  [ -z "$does" ] || die "Incus is $does $3, so nothing was $4: both at once would lose snapshots. Try again when it has ended, which can be after the command that began it was cut off. To see it: incus operation list$([ -z "$remote" ] || echo " $remote")"
 }
 
 cmd_new() {
@@ -5889,14 +5878,19 @@ disk_born() {   # disk_born <disk>: when it was made, which tells two of one nam
   sed -n 's/^created_at: //p' <<<"$show"
 }
 disk_rm() {
-  local d="${args[1]}" born
+  local d="${args[1]}" born said
   disk_read || no_answer
   disk_find "$d" || die "there is no disk '$d'$(awk -F'\t' '$1 == "away" { printf ", but pool %s %s", $2, $3 }' <<<"$disk_facts") (see: box disk$at_remote)"
   [ -z "$d_box" ] || die "$d_box has $d. Nothing was deleted. First: box disk take $d$at_remote"
   [ "$force" -eq 1 ] || born="$(disk_born "$d")" || die "could not read the disk $d, incus said why above. Nothing was deleted"
   confirm "delete the disk $d ($(disk_human "$d_max") on pool $d_pool) and all its data"
   [ "$force" -eq 1 ] || [ "$(disk_born "$d")" = "$born" ] || die "the name $d belongs to another disk now, or to none, so nothing was deleted (see: box disk$at_remote)"
-  bounded 600 incus storage volume delete "$remote$d_pool" "$d" </dev/null >/dev/null || die "Incus did not delete $d, and said why above"
+  if ! said="$(bounded 600 incus storage volume delete "$remote$d_pool" "$d" </dev/null 2>&1 >/dev/null)"; then
+    printf '%s\n' "$said" >&2
+    # The empty folder that Incus put in its place only root can delete (#362).
+    [[ "$said" != *"Not a Btrfs subvolume"* ]] || die "$d is not on its pool any more, only on record: most often it was made just before a power cut. For an admin of the host: box doctor has the commands that delete the record"
+    die "Incus did not delete $d, and said why above"
+  fi
   pools_noted
   echo "box: deleted the disk $d"
 }

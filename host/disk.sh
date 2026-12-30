@@ -108,29 +108,66 @@ pools_kept() {
     for (@ARGV) { my $t = pack "Q", 0; open my $d, "<", $_ or exit 1; ioctl $d, 0x80089418, $t or exit 1; ioctl $d, 0x40089416, $t or exit 1 }' "${mounts[@]}" || sync
 }
 
-# What is in a pool of this host and Incus does not know, a path a line. For root: $1 is
-# 'sudo' or ''. False when that is not sure: Incus notes an import only when it is unpacked.
-disk_strays() {   # disk_strays <sudo or ''> <pool>
-  local at="${INCUS_DISKS%/disks}/storage-pools/$2" there busy known l
-  # shellcheck disable=SC2016  # expands in the child shell
-  there="$($1 sh -c 'cd "$1" && find containers virtual-machines custom -mindepth 1 -maxdepth 1 -type d && find containers-snapshots virtual-machines-snapshots custom-snapshots -mindepth 2 -maxdepth 2 -type d' _ "$at" 2>/dev/null)" || return 1
-  [ -n "$there" ] || return 0
-  # In this order: what begins after the list is not in it, and what has ended is known.
-  busy="$(timeout --foreground -k 5 60 incus operation list --all-projects --format csv --columns ts </dev/null)" || return 1
-  ! grep -qi '^task,\(running\|pending\)' <<<"$busy" || return 1
-  known="$(disk_get "/1.0/storage-pools/$(in_url "$2")/volumes?recursion=2&all-projects=true" x)" || return 1
-  known="$(awk -F'\t' '
+# Incus takes no lock on a box that it exports or copies. Measured with 7.0.2 (#361): a
+# delete or a rename in that time leaves empty snapshots in the file or the copy, and
+# folders on the pool that Incus knows nothing of. They hold the name, or keep the box or
+# its project from being deleted. What else box does to a box spoils nothing. The work goes
+# on for some seconds after a client that was ended, and plain incus counts too, so this
+# asks Incus: '<what it does> <box>' a line, "exporting work" say.
+incus_does() {   # incus_does <project> read|deleted
+  local ops
+  ops="$(disk_get "/1.0/operations?recursion=1&project=$(in_url "$1")" op)" || return 1
+  # A copy names the new box first, and then what it is made of: a box or its snapshot.
+  awk -F'\t' -v how="$2" '
+    BEGIN {
+      if (how == "read") { is["Backing up instance"] = "exporting"; is["Creating instance"] = "copying" }
+      else { is["Deleting instance"] = "deleting"; is["Deleting snapshot"] = "deleting a snapshot of"; is["Renaming instance"] = "renaming" }
+    }
+    { split($2, a, "/"); k = a[1] "/" a[2]; v = $3 }
+    a[1] != "running" && a[1] != "pending" { next }
+    a[3] == "description" { does[k] = v }
+    a[3] == "resources" && a[4] == "instances" && sub(/^\/1\.0\/instances\//, "", v) { sub(/\?.*/, "", v); sub(/%2F.*/, "", v); box[k] = v; nth[k] = a[5] }
+    END { for (k in box) if (does[k] in is && (does[k] != "Creating instance" || nth[k] > 1)) print is[does[k]], box[k] }' <<<"$ops" | sort -u
+}
+
+# What Incus has on a btrfs pool, as paths in it: custom/default_data
+disk_known() {   # disk_known <pool>
+  local known
+  known="$(disk_get "/1.0/storage-pools/$(in_url "$1")/volumes?recursion=2&all-projects=true" x)" || return 1
+  awk -F'\t' '
     { split($2, a, "/"); i = a[1]; v = $3
       gsub(/\\\\/, "\001", v); gsub(/\\"/, "\"", v); gsub(/\\u0026/, "\\&", v); gsub(/\\u003c/, "<", v); gsub(/\\u003e/, ">", v); gsub(/\001/, "\\", v)
       if (a[2] == "name") n[i] = v; if (a[2] == "project") p[i] = v; if (a[2] == "type") t[i] = v; if (a[2] == "content_type") c[i] = v
       if (a[2] == "snapshots" && a[4] == "name") s[i, ++m[i]] = v }
-    END { for (i in n) { d = t[i] == "container" ? "containers" : t[i] == "custom" ? "custom" : "virtual-machines"
-        x = (t[i] != "custom" && p[i] == "default" ? "" : p[i] "_") n[i] (c[i] == "iso" ? ".iso" : ""); print d "/" x
-        for (j = 1; j <= m[i]; j++) print d "-snapshots/" x "/" s[i, j] } }' <<<"$known")"
+    END { for (i in n) { d = t[i] == "container" ? "containers" : t[i] == "custom" ? "custom" : t[i] == "image" ? "images" : "virtual-machines"
+        x = (t[i] == "image" || t[i] != "custom" && p[i] == "default" ? "" : p[i] "_") n[i] (c[i] == "iso" ? ".iso" : ""); print d "/" x
+        for (j = 1; j <= m[i]; j++) print d "-snapshots/" x "/" s[i, j] } }' <<<"$known"
+}
+
+# Where a pool of this host and Incus do not agree, a path in the pool a line:
+#   stray <path>   it is there, and Incus does not know it
+#   lost <path>    Incus knows it, and it is gone: a new volume and a power cut (#362)
+# For root: $1 is 'sudo' or ''. False when that is not sure: Incus notes an import only when
+# it is unpacked.
+disk_odd() {   # disk_odd <sudo or ''> <pool>
+  local at="${INCUS_DISKS%/disks}/storage-pools/$2" there busy known now l
+  # A subvolume has the inode 256, also the one that a pool is. Anything else is not mounted.
+  # shellcheck disable=SC2016  # expands in the child shell
+  there="$($1 sh -c 'cd "$1" && [ "$(stat -c %i .)" = 256 ] && find containers virtual-machines custom images -mindepth 1 -maxdepth 1 -type d -printf "%i %p\n" && find containers-snapshots virtual-machines-snapshots custom-snapshots -mindepth 2 -maxdepth 2 -type d -printf "%i %p\n"' _ "$at" 2>/dev/null)" || return 1
+  # In this order: what begins after the list is not in it, and what has ended is known.
+  busy="$(timeout --foreground -k 5 60 incus operation list --all-projects --format csv --columns ts </dev/null)" || return 1
+  ! grep -qi '^task,\(running\|pending\)' <<<"$busy" || return 1
+  known="$(disk_known "$2")" || return 1
   while IFS= read -r l; do
-    # Deleted meanwhile, with its record.
-    [ -z "$l" ] || ! $1 test -e "$at/$l" || printf '%s\n' "$at/$l"
-  done < <(grep -vxF -f <(printf '%s\n' "$known") <<<"$there")
+    # Deleted meanwhile, with its record. An image is none that somebody made.
+    case "$l" in ""|images/*) ;; *) ! $1 test -e "$at/$l" || printf 'stray %s\n' "$l" ;; esac
+  done < <(grep -vxF -f <(printf '%s\n' "$known") <<<"$(cut -d' ' -f2- <<<"$there")")
+  l="$(grep -vxF -f <(sed -n 's/^256 //p' <<<"$there") <<<"$known")" || return 0
+  # Made since the list, or deleted since.
+  now="$(disk_known "$2")" || return 1
+  while IFS= read -r l; do
+    [ -z "$l" ] || [ "$($1 stat -c %i -- "$at/$l" 2>/dev/null)" = 256 ] || printf 'lost %s\n' "$l"
+  done < <(grep -xF -f <(printf '%s\n' "$now") <<<"$l")
 }
 
 # Everything the sums need, in disk_raw. 'all' reads every snapshot; without it only

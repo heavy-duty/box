@@ -258,13 +258,40 @@ no_room() {
   echo "       keeps $(disk_human "$(host_reserve "$host_size")") for itself. ${BOX_STORAGE_SIZE:+You asked for $BOX_STORAGE_SIZE. }A pool has 5 GiB or more." >&2
   echo "       Make room, or give the boxes a disk of their own: BOX_STORAGE_SOURCE=/dev/sdb box setup-host" >&2
 }
+# What Incus refuses for a new pool, before anything is changed (#362): it formats a disk only
+# if that is empty, and makes a subvolume of anything else.
+no_source() {   # no_source <source>: why it cannot be one, or false
+  local kind has rc=0 at="$1"
+  kind="$(LC_ALL=C stat -L -c %F -- "$at" 2>/dev/null)" || kind=""
+  if [ "$kind" = "block special file" ]; then
+    has="$(blkid -p -s TYPE -s PTTYPE -o value -- "$at" 2>/dev/null)" || rc=$?
+    [ "$rc" -ne 2 ] || return 1   # it found nothing
+    echo "there is something on $at already (${has//$'\n'/, }), and Incus formats an empty disk only."
+    echo "If nobody needs what is on it: sudo wipefs -a $(printf %q "$at"), which cannot be undone"
+  elif [[ "$at" = /dev/* ]]; then echo "there is no disk $at on this host. Those it has: lsblk"
+  else
+    if [ -z "$kind" ]; then at="$(dirname "$at")"; kind="$(LC_ALL=C stat -L -c %F -- "$at" 2>/dev/null)" || kind=""; fi
+    if [ "$kind" != directory ]; then echo "there is no directory $at"
+    elif [ "$(stat -f -c %T -- "$at")" != btrfs ]; then echo "$at is not on a btrfs file system, and the pool would have to be"
+    elif [ "$at" = "$1" ] && [ "$(stat -c %i -- "$at")" != 256 ]; then echo "$at is there already, and is no subvolume. Give a name that is free, and Incus makes it"
+    else return 1
+    fi
+  fi
+}
 BOX_STORAGE_SIZE="${BOX_STORAGE_SIZE:-}"; pool_size=""
 if [ -n "$BOX_STORAGE_SIZE" ]; then
   if [ -n "$BOX_STORAGE_SOURCE" ]; then echo "ERROR: BOX_STORAGE_SIZE is for a pool in a file of this host. BOX_STORAGE_SOURCE gives it another place, so take one. Nothing was changed." >&2; exit 1; fi
   pool_size="$(size_bytes "$BOX_STORAGE_SIZE")" || { echo "ERROR: BOX_STORAGE_SIZE must be a size such as 200GiB, not '$BOX_STORAGE_SIZE'. Nothing was changed." >&2; exit 1; }
+  [ "$pool_size" -ge $((5 * GiB)) ] || { echo "ERROR: BOX_STORAGE_SIZE is $BOX_STORAGE_SIZE, and a pool has 5 GiB or more. Nothing was changed." >&2; exit 1; }
 fi
 # Here for the message before anything is changed, and again when the pool is made.
-if [ -z "$BOX_STORAGE_SOURCE" ] && [ ! -d "${INCUS_DISKS%/disks}/storage-pools/default" ] && read -r host_size _ host_free _ < <(host_df "$(dirname "${INCUS_DISKS%/disks}")"); then
+if [ -d "${INCUS_DISKS%/disks}/storage-pools/default" ]; then :
+elif [ -n "$BOX_STORAGE_SOURCE" ]; then
+  if why="$(no_source "$BOX_STORAGE_SOURCE")"; then
+    echo "ERROR: BOX_STORAGE_SOURCE: ${why//$'\n'/$'\n'       }" >&2
+    echo "       Nothing was changed." >&2; exit 1
+  fi
+elif read -r host_size _ host_free _ < <(host_df "$(dirname "${INCUS_DISKS%/disks}")"); then
   room=$((host_free - $(host_reserve "$host_size")))
   if [ "$room" -lt "${pool_size:-$((5 * GiB))}" ]; then no_room; echo "       Nothing was changed." >&2; exit 1; fi
 fi
@@ -276,7 +303,7 @@ server_version() {
 }
 # The package has loaded the rules already. Again, because rules that do not load are no
 # error to dpkg, and without them Incus starts no box (#327).
-if ! systemctl restart box-firewall.service; then
+if ! { systemctl enable --quiet box-firewall.service && systemctl restart box-firewall.service; }; then
   echo "ERROR: the host firewall could not be applied, and without it Incus starts no" >&2
   echo "       box (#327). See why, then run this again: systemctl status box-firewall" >&2
   exit 1
@@ -292,22 +319,6 @@ case "$have" in
      echo "       See: sudo incus info ; sudo journalctl -u incus -n 50" >&2
      exit 1 ;;
 esac
-stack="${BOX_VAR:-/var}/lib/box/stack"   # settable for the tests
-if [ ! -e "$box_record" ] && [ ! -e "$stack" ]; then
-  echo "NOTE: box's installer did not install this, so there is no record of the host as it was," >&2
-  echo "      and 'box uninstall --everything' does not work here (#321)." >&2
-fi
-# While this is here the package does not let itself be removed (prerm).
-install -D -m 644 /dev/null "$stack"
-
-first=""   # for the last line
-# Root needs no group. Whoever ran this does, for box's other commands.
-if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [[ " $(id -nG "$SUDO_USER") " != *" incus-admin "* ]]; then
-  echo "group $SUDO_USER incus-admin" | record
-  usermod -aG incus-admin "$SUDO_USER"
-  echo "added $SUDO_USER to incus-admin"
-  first=" (first log out and in again: $SUDO_USER is in the group incus-admin only from the next login on)"
-fi
 
 # Storage pool + base config (safe to re-run: skipped once the pool exists).
 # btrfs, and not the 'dir' that 'incus admin init --minimal' picks: there every snapshot
@@ -517,21 +528,22 @@ pool_placed_at() {
   return 1
 }
 
+has_pool=""; ! incus storage show default >/dev/null 2>&1 </dev/null || has_pool=1
 # An existing pool keeps its size (#340).
-if [ -n "$pool_size" ]; then
-  have="$(incus storage get default size 2>/dev/null </dev/null || true)"
-  if incus storage show default >/dev/null 2>&1 </dev/null && [ "$(size_bytes "$have")" != "$pool_size" ]; then
-    if [ "$pool_size" -lt "$(size_bytes "$have" || echo 0)" ]; then
-      echo "ERROR: the pool 'default' is there already, with $have, and a pool cannot be made smaller. Nothing was changed. Run this again without BOX_STORAGE_SIZE" >&2
+if [ -n "$pool_size" ] && [ -n "$has_pool" ]; then
+  have="$(incus storage get default size 2>/dev/null </dev/null || true)"; have="$(size_bytes "$have")" || have=""
+  if [ "$have" != "$pool_size" ]; then
+    if [ "$pool_size" -lt "${have:-0}" ]; then
+      echo "ERROR: the pool 'default' is there already, with $(disk_human "$have"), and a pool cannot be made smaller. Nothing was changed. Run this again without BOX_STORAGE_SIZE" >&2
       exit 1
     fi
-    echo "ERROR: the pool 'default' is there already, with ${have:-no size of its own}. It was not changed. To enlarge it:" >&2
+    echo "ERROR: the pool 'default' is there already, with $([ -n "$have" ] && disk_human "$have" || echo "no size of its own"). It was not changed. To enlarge it:" >&2
     echo "       incus storage set default size=$BOX_STORAGE_SIZE, and then run this again without BOX_STORAGE_SIZE" >&2
     exit 1
   fi
 fi
 
-if incus storage show default >/dev/null 2>&1; then
+if [ -n "$has_pool" ]; then
   # The pool exists, so the preseed below is skipped — and with it any chance
   # of honoring a placement. That skip used to be SILENT: setting
   # BOX_STORAGE_SOURCE on a host that already has a pool did nothing and said
@@ -613,7 +625,27 @@ if incus storage show default >/dev/null 2>&1; then
       echo "storage: pool 'default' source = $live (already placed there; nothing to do)"
     fi
   fi
-else
+fi
+
+# --- From here on it changes the host (#362) ----------------------------------
+stack="${BOX_VAR:-/var}/lib/box/stack"   # settable for the tests
+if [ ! -e "$box_record" ] && [ ! -e "$stack" ]; then
+  echo "NOTE: box's installer did not install this, so there is no record of the host as it was," >&2
+  echo "      and 'box uninstall --everything' does not work here (#321)." >&2
+fi
+# While this is here the package does not let itself be removed (prerm).
+install -D -m 644 /dev/null "$stack"
+
+first=""   # for the last line
+# Root needs no group. Whoever ran this does, for box's other commands.
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [[ " $(id -nG "$SUDO_USER") " != *" incus-admin "* ]]; then
+  echo "group $SUDO_USER incus-admin" | record
+  usermod -aG incus-admin "$SUDO_USER"
+  echo "added $SUDO_USER to incus-admin"
+  first=" (first log out and in again: $SUDO_USER is in the group incus-admin only from the next login on)"
+fi
+
+if [ -z "$has_pool" ]; then
   if [ -z "$BOX_STORAGE_SOURCE" ]; then
     room="$(host_room)" || { echo "ERROR: could not read the free space of this host" >&2; exit 1; }
     [ -n "$pool_size" ] || pool_size=$((room / 1048576 * 1048576))

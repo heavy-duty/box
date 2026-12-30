@@ -143,6 +143,13 @@ if [ "$purge" -eq 1 ] && [ -e "${BOX_GPU_ROOT:-}/etc/box/gpu.lock" ] && has_proj
     exit 1
   fi
 fi
+# Incus would lose track of snapshots, and then the project cannot be deleted (#362).
+not_read() {   # not_read <the end of the sentence>
+  local does
+  does="$(incus_does "$project" read)" || { echo "box revoke: Incus does not say whether it is at work on a box of $user. $1" >&2; exit 1; }
+  [ -z "$does" ] || { echo "box revoke: Incus is ${does//$'\n'/, }, and would lose track of snapshots. Run this again when that has ended (incus operation list --project $project). $1" >&2; exit 1; }
+}
+if [ "$purge" -eq 1 ] && has_project; then not_read "Nothing was purged."; fi
 if [ "$purge" -eq 1 ]; then
   # An extra disk outlives its box, so it is easily forgotten (#340).
   if has_project; then
@@ -253,6 +260,7 @@ fi
 # the project's default profile has.
 if has_project; then
   list="$(incus --project "$project" list --format csv --columns n)" || stopped "Incus did not list the boxes of $project"
+  not_read "The purge is NOT complete."   # it may have begun since
   echo "purge: deleting $project and all that is in it${list:+, with the boxes ${list//$'\n'/ }}"
   delete_project "$project" || stopped "could not delete $project"
   echo "purge: project $project removed"
