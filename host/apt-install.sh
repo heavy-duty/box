@@ -39,7 +39,16 @@ if [ -z "${BOX_LOCKED:-}" ]; then
 fi
 apt_get() { apt-get -o DPkg::Lock::Timeout=300 "$@"; }
 
-repair_dpkg
+# What a power cut has emptied is written again, before apt is asked for anything (#362).
+# dpkg keeps a pin that was edited, and so does this.
+pin="$box_etc/apt/preferences.d/box-incus.pref"; source="$box_etc/apt/sources.list.d/box-backports.sources"
+place() { [ -s "$2" ] || { install -d -m 755 "$(dirname "$2")"; settle "$2" < "$1"; }; }
+place_pin() { place "$top/etc/apt/preferences.d/box-incus.pref" "$pin"; }
+place_source() { place "$top/usr/share/box/host/box-backports.sources" "$source"; }
+[ ! -e "$pin" ] || place_pin
+[ ! -e "$source" ] || place_source
+
+repair_dpkg || { echo "box-install: what was cut off could not be finished, and the reason stands above. By hand: $by_hand_dpkg" >&2; exit 1; }
 # The host as it is, for 'box uninstall --everything' (#321). Not when box is there: what
 # was before that, nobody knows any more.
 if ! record_holds && [ "$(dpkg-query -W -f '${db:Status-Status}' box 2>/dev/null)" != installed ]; then
@@ -50,13 +59,12 @@ fi
 # A source of somebody else's that cannot be read is no reason to stop: the install says
 # whether something is missing.
 update() { apt_get update || echo "NOTE: apt could not read every package source, see above. Going on." >&2; }
-pin="$box_etc/apt/preferences.d/box-incus.pref"   # dpkg keeps one that was edited, and so does this
-[ -e "$pin" ] || install -D -m 644 "$top/etc/apt/preferences.d/box-incus.pref" "$pin"
-[ -n "$(present incus)" ] || update   # it names a source only after its first update
+place_pin
+if mend_lists || [ -z "$(present incus)" ]; then update; fi   # it names a source only after its first update
 # shellcheck disable=SC2016  # apt fills it in
 suites="$(apt-get indextargets --format '$(RELEASE)' 'Created-By: Packages')"
 if ! grep -qx trixie-backports <<<"$suites"; then   # Debian's cloud images have it
-  install -m 644 "$top/usr/share/box/host/box-backports.sources" "$box_etc/apt/sources.list.d/"
+  place_source
   update
 fi
 # apt marks what comes as a dependency, all in one go before dpkg runs. Where not one of

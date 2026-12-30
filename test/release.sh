@@ -62,13 +62,14 @@ case "$me $*" in
     setsid "$@" >> "$out" 2>&1 ;;
   "apt-mark showauto") [ ! -e "$WORK/auto" ] || cat "$WORK/auto" ;;
   "getent passwd") echo root:x:0:0::/root:/bin/sh ;;
-  "dpkg --audit") printf '%s' "${AUDIT:-}" ;;
+  "dpkg --audit") [ -e "$WORK/mended" ] || printf '%s' "${AUDIT:-}" ;;
   # As the real one, where a package stopped at a changed file and nobody can answer.
   "dpkg "*"--configure -a") [ -z "${CONFFILE:-}" ] || [[ " $* " = *" --force-confdef --force-confold "* ]] || { echo "end of file on stdin at conffile prompt" >&2; exit 1; }
     [ -z "${CONFIGURE_RC:-}" ] || exit 1
-    [ -z "${HALF:-}" ] || { echo "package is in a very bad inconsistent state" >&2; exit 1; } ;;
-  "apt-get "*" install --fix-broken "*) exit "${FIX_RC:-0}" ;;
-  "apt-get "*" check") exit "${CHECK_RC:-0}" ;;
+    [ -z "${HALF:-}" ] || { echo "package is in a very bad inconsistent state" >&2; exit 1; }
+    [ -n "${LISTS_BAD:-}" ] || : > "$WORK/mended" ;;
+  "apt-get "*" install --fix-broken "*) ls "$WORK/var/lib/apt/lists" > "$WORK/lists-then" 2>/dev/null; exit "${FIX_RC:-0}" ;;
+  "apt-get "*" check") [ -e "$WORK/mended" ] || exit "${CHECK_RC:-0}" ;;
   "apt-get "*" update") exit "${UPDATE_RC:-0}" ;;
   "apt-get indextargets "*) printf '%s\n' trixie ${SUITES:-} ;;
   "apt-get -s autoremove") echo 'Remv dusty [1]' ;;
@@ -102,7 +103,7 @@ echo 9.9.11-dev > "$SRC/VERSION"; mkdir -p "$WEB/archive"; tar -C "$WORK" --tran
 mkdir "$WORK/older"; cp "$ROOT/README.md" "$WORK/older/"; tar -C "$WORK" -czf "$WEB/archive/0.11.0.tar.gz" older
 
 # inst [VAR=val ...]: install.sh on a fresh host, as a user with sudo.
-fresh() { rm -rf "${WORK:?}"/{etc,sys,log,urls,at-install,installed.deb,record,var,auto}; mkdir -p "$WORK/etc/apt/sources.list.d" "$WORK/sys/net/ipv4"
+fresh() { rm -rf "${WORK:?}"/{etc,sys,log,urls,at-install,installed.deb,record,var,auto,mended}; mkdir -p "$WORK/etc/apt/sources.list.d" "$WORK/sys/net/ipv4"
   echo 0 > "$WORK/sys/net/ipv4/ip_forward"; echo root:x:0: > "$WORK/etc/group"; echo root:x:0:0:: > "$WORK/etc/passwd"
   mkdir -p "$WORK/var/lib/dpkg/info"; echo 'systemd-sysusers incus.conf' > "$WORK/var/lib/dpkg/info/incus-base.postinst"
   echo 'libold installed 1.0' > "$WORK/dpkg"; : > "$WORK/etc/subuid"; : > "$WORK/etc/subgid"; }
@@ -127,6 +128,9 @@ check "install: ...really" 1 "" grep latest "$WORK/urls"
 check "install: BOX_REF=main is built here from its source" 0 "building it from the source" inst BOX_REF=main
 check "install: ...and says so" 0 "heavy-duty/box@main" from
 check "install: BOX_REPO is a fork" 1 "someone/box" inst BOX_REPO=someone/box BOX_REF=x
+head -c 3000 "$WEB/releases/download/9.9.9/box_9.9.9_all.deb" > "$WORK/cut.deb"
+check "install: a package that was cut short is said in words, and is exit 1 (#362)" 1 "that is no whole package of box" inst BOX_INSTALL_SOURCE="$WORK/cut.deb"
+check "install: ...nothing was changed (#362)" 0 "" nothing
 check "install: BOX_INSTALL_SOURCE takes a package, offline" 0 "installed" inst BOX_INSTALL_SOURCE="$WEB/releases/download/9.9.9/box_9.9.9_all.deb"
 check "install: ...with no request at all" 1 "" test -e "$WORK/urls"
 check "install: BOX_INSTALL_SOURCE takes a checkout" 0 "installed" inst BOX_INSTALL_SOURCE="$SRC"
@@ -176,21 +180,36 @@ check "install: ...really" 1 "" grep '^sudo' "$WORK/log"
 
 # --- what it does ---
 inst >/dev/null 2>&1
+fixes() { sed 's/ install --fix-broken .*/ install -y fix/' "$WORK/log" | sed -nE 's/^apt-get .* check$/wait/p; s/^dpkg .*--configure -a$/repair/p; s/^apt-get .* update$/update/p; s/^apt-get .* install -y fix$/fix/p; s/^apt-get .* install -y .*box.deb$/install/p' | paste -sd, ; }
 steps() { sed -nE 's/^apt-get -o DPkg::Lock::Timeout=300 check$/wait/p; s/^dpkg .*--configure -a$/repair/p; s/^apt-get .* update$/update/p; s/^apt-get .* install -y .*/install/p; s/^(box setup-host)$/\1/p' "$WORK/log" | paste -sd, ; }
 check "install: waits for another apt, reads the sources with backports, installs, sets up" 0 "wait,update,update,install,box setup-host" steps
 for v in CHECK_RC=100 AUDIT=broken; do
-  inst $v >/dev/null 2>&1; check "install: finishes first what was cut short, seen by ${v%=*} (#332)" 0 "wait,repair,update,update,install" steps
+  inst $v >/dev/null 2>&1; check "install: finishes first what was cut short, seen by ${v%=*} (#332)" 0 "wait,repair,wait,update,update,install" steps
 done
 check "install: ...also where a package stopped at a changed file under /etc (#332)" 0 "installed: box 9" inst AUDIT=broken CONFFILE=1
 check "install: ...one that was cut off while it was unpacked is installed again (#332)" 0 "installed: box 9" inst AUDIT=broken HALF=nftables
-check "install: ...that one, by its name (#332)" 0 "" grep -qE 'install --fix-broken --reinstall --no-remove -y nftables$' "$WORK/log"
+check "install: ...with what else it then needs, after an update (#362)" 0 "wait,repair,update,fix,update,update,install" fixes
+check "install: ...and nothing is removed for that (#362)" 0 "" grep -qE 'install --fix-broken --no-remove -y$' "$WORK/log"
+fresh; mkdir -p "$WORK/var/lib/apt/lists"; echo x > "$WORK/var/lib/apt/lists/deb_InRelease"; : > "$WORK/var/lib/apt/lists/lock"; again AUDIT=broken HALF=nftables >/dev/null 2>&1
+check "install: ...from lists that are fetched anew, as a power cut spoils them (#362)" 0 "lock" cat "$WORK/lists-then"
+check "install: ...likewise where the lists themselves are what is broken (#362)" 0 "installed: box 9" inst CHECK_RC=100 LISTS_BAD=1
+check "install: ...really (#362)" 0 "wait,repair,wait,update,fix" fixes
 check "install: ...box too, which has no source: by the install itself (#332)" 0 "installed: box 9" inst AUDIT=broken HALF=box FIX_RC=100
-check "install: ...and a package that cannot be configured ends it (#332)" 1 "ERROR" inst AUDIT=broken CONFIGURE_RC=1
+check "install: ...and a package that cannot be configured ends it (#332)" 1 "ERROR" inst AUDIT=broken CONFIGURE_RC=1 FIX_RC=100
+check "install: ...with what to do by hand (#362)" 1 "By hand: sudo dpkg --configure -a; sudo rm -f" inst AUDIT=broken CONFIGURE_RC=1 FIX_RC=100
 check "install: ...and what apt cannot mend ends it (#332)" 1 "ERROR" inst AUDIT=broken HALF=nftables FIX_RC=100
 check "install: a package source that cannot be read does not stop it (#332)" 0 "installed: box 9" inst UPDATE_RC=100
 check "install: ...and is said (#332)" 0 "could not read every package source" inst UPDATE_RC=100
 fresh; mkdir -p "$WORK/etc/apt/preferences.d"; echo mine > "$WORK/etc/apt/preferences.d/box-incus.pref"; again >/dev/null 2>&1
 check "install: a pin that was edited stays (#332)" 0 "mine" cat "$WORK/etc/apt/preferences.d/box-incus.pref"
+# In its first half minute a power cut leaves files that were just written empty (#362).
+fresh; mkdir -p "$WORK/etc/apt/preferences.d" "$WORK/var/lib/apt/lists"; : > "$WORK/etc/apt/preferences.d/box-incus.pref"; : > "$WORK/etc/apt/sources.list.d/box-backports.sources"
+for f in lock deb_InRelease; do : > "$WORK/var/lib/apt/lists/$f"; done; echo x > "$WORK/var/lib/apt/lists/deb_Packages"; again SUITES=trixie-backports >/dev/null 2>&1
+check "install: an empty pin is written again (#362)" 0 "" cmp "$ROOT/deb/etc/apt/preferences.d/box-incus.pref" "$WORK/etc/apt/preferences.d/box-incus.pref"
+check "install: ...so is the source (#362)" 0 "" cmp "$ROOT/host/box-backports.sources" "$WORK/etc/apt/sources.list.d/box-backports.sources"
+check "install: ...and empty lists go, with the rest, or apt takes them for good (#362)" 0 "lock" ls "$WORK/var/lib/apt/lists"
+check "install: ...really (#362)" 1 "" grep deb_ <(ls "$WORK/var/lib/apt/lists")
+fresh; mkdir -p "$WORK/etc/apt/preferences.d"; echo mine > "$WORK/etc/apt/preferences.d/box-incus.pref"; again >/dev/null 2>&1
 check "install: ...as dpkg is told too, for want of a terminal (#332)" 0 "" grep -q 'install -y .*--force-confdef .*--force-confold' "$WORK/log"
 inst >/dev/null 2>&1
 check "install: removes nothing, repairs what is there, and can go back" 0 "" grep -qE 'install -y --no-remove --reinstall --allow-downgrades .*/box\.deb$' "$WORK/log"

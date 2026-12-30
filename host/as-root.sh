@@ -12,6 +12,14 @@ as_root() {
   fi
   export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"   # for a root who came by a plain 'su'
   umask 022   # sudo keeps a stricter one
+  client_conf
   # Also where the command that a ^C hits only fails, and the script would go on (#312).
   trap 'exit 130' INT
+}
+
+# A power cut soon after the first command of the Incus client leaves its settings empty, and
+# then it refuses every command. It writes them anew where there are none (#362).
+client_conf() {
+  local conf="${INCUS_CONF:-${HOME:-/root}/.config/incus}/config.yml"
+  [ ! -f "$conf" ] || [ -s "$conf" ] || rm -f -- "$conf"
 }

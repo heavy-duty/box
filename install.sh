@@ -65,12 +65,12 @@ get_package() {
     log "$repo has no release '$ref' with a package: building it from the source"
     mkdir "$work/src"
     fetch "https://github.com/$repo/archive/$ref.tar.gz" -o "$work/src.tar.gz" || die "'$ref' is no release, branch or commit of $repo"
-    tar -xzf "$work/src.tar.gz" -C "$work/src" --strip-components=1
+    tar -xzf "$work/src.tar.gz" -C "$work/src" --strip-components=1 || die "the source of '$ref' did not come whole. Run this again. Nothing was changed."
     src="$work/src"; from="$repo@$ref"
     [ -x "$src/dist/build-deb.sh" ] || die "'$ref' is from before box was a package. Use the install.sh of that version."
   fi
   mkdir "$work/out"
-  bash "$src/dist/build-deb.sh" "$work/out" "$from" >/dev/null
+  bash "$src/dist/build-deb.sh" "$work/out" "$from" >/dev/null || die "box's package could not be built from $src, and the reason stands above. Nothing was changed."
   mv "$work"/out/*.deb "$work/box.deb"
 }
 
@@ -95,7 +95,7 @@ main() {
   trap "rm -rf '$work'" EXIT
   trap 'exit 130' INT
   get_package
-  dpkg-deb -R "$work/box.deb" "$work/tree"
+  dpkg-deb -R "$work/box.deb" "$work/tree" || die "that is no whole package of box: the file is cut short, or another one. Get it again. Nothing was changed."
   # An install from before 0.12.0, and then its Incus, which is of another series too. As
   # dpkg calls it: with the version of box's package that is here, and as root, which alone
   # can look into every home (#355).

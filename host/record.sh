@@ -109,21 +109,33 @@ unfinished() {
 # for another apt, as on a server in its first minutes. 'apt-get check' does: it takes the
 # lock, and fails when dpkg was cut short.
 cut_short() { ! apt-get -o DPkg::Lock::Timeout=300 check >/dev/null || [ -n "$(dpkg --audit)" ]; }
+# A power cut can leave the package lists that were just fetched empty. apt takes them for
+# good, and fetches none again before their release file goes too (#362). With 'all', every
+# list goes. True when some did, and then an update has to follow.
+apt_lists="${BOX_VAR:-/var}/lib/apt/lists"
+mend_lists() {
+  [ "${1:-}" = all ] || [ -n "$(find "$apt_lists" -maxdepth 1 -name '*_*' -type f -size 0 2>/dev/null)" ] || return 1
+  rm -f "$apt_lists"/*_*
+}
+# By hand, where repair_dpkg cannot be run, or fails.
+# shellcheck disable=SC2034  # its users source this
+by_hand_dpkg="sudo dpkg --configure -a; sudo rm -f $apt_lists/*_*; sudo apt-get update; sudo apt-get -f install"
 repair_dpkg() {
   local again
   if cut_short; then
     echo "Finishing what was cut short here before: dpkg --configure -a"
     # Nobody is asked about a changed file under /etc, whichever package stopped there:
     # the owner's stays, as in the install itself.
-    if ! dpkg --force-confdef --force-confold --configure -a </dev/null; then
+    if ! dpkg --force-confdef --force-confold --configure -a </dev/null || cut_short 2>/dev/null; then
       # One that was cut off while it was unpacked can only be installed again. box itself
       # has no source: what follows installs or removes it.
       again="$(dpkg-query -W -f '${db:Status-Eflag} ${binary:Package}\n' | sed -n 's/^reinstreq //p')"
-      [ -n "$again" ] || return 1
-      again="$(sed '/^box$/d' <<<"$again")"
-      # shellcheck disable=SC2086  # package names
-      [ -z "$again" ] || apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-        install --fix-broken --reinstall --no-remove -y $again </dev/null
+      [ "$again" != box ] || return 0
+      # Without names: a new incus-base also needs the new incus-client (#362).
+      mend_lists all
+      apt-get -o DPkg::Lock::Timeout=300 update || true
+      apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+        install --fix-broken --no-remove -y </dev/null
     fi
   fi
 }

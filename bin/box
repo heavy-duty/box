@@ -1582,6 +1582,10 @@ if [ -z "${INCUS_CONF:-}" ] && [ ! -w "${HOME:-/nonexistent}" ]; then
   own_conf="$INCUS_CONF"
   trap 'rm -rf -- "$own_conf"' EXIT
 fi
+# Empty after a power cut, and then the client refuses every command (#362): see client_conf
+# in host/as-root.sh.
+conf="${INCUS_CONF:-$HOME/.config/incus}/config.yml"
+[ ! -f "$conf" ] || [ -s "$conf" ] || rm -f -- "$conf" || true
 # The last thing box does. exec, but not where it would skip that trap (#357).
 go_to() {
   [ -n "${own_conf:-}" ] || exec "$@"

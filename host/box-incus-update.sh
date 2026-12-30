@@ -13,6 +13,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$here/running.sh"
 # shellcheck source=SCRIPTDIR/record.sh
 . "$here/record.sh"
+# shellcheck source=SCRIPTDIR/as-root.sh
+. "$here/as-root.sh"
+client_conf
 
 timer=box-incus-update.timer; service=box-incus-update.service; by_hand=box-updates-now.service
 state="${BOX_UPDATE_STATE:-/var/lib/box/incus-update}"   # "last <epoch> <how it ended>", "waiting <epoch> <version>"
@@ -208,11 +211,12 @@ install() {
   if cut_short; then
     new="$(installed)"
     ! running >/dev/null || only_when_quiet
-    installing=1; repair_dpkg || die "dpkg could not finish what was cut off, and says why above"
+    installing=1; repair_dpkg || die "what was cut off could not be finished, and the reason stands above. By hand: $by_hand_dpkg"
     installing=""; [ -z "$stopping" ] || { how="stopped before an install"; exit 143; }
   fi
   # A source that cannot be read is a failure, but the install goes on: it may be
   # somebody else's (#317).
+  mend_lists || true
   soon "${apt[@]}" -o APT::Update::Error-Mode=any update || source=$?
   plan="$("${apt_incus[@]}" -s "${upgrade[@]}")"
   if ! grep -qE '^(Inst|Conf|Remv) ' <<<"$plan"; then

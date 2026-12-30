@@ -142,18 +142,29 @@ no_answer() { fail "Incus does not answer, so nobody can say what is in it (see:
 has_incus=""; broken=""
 data=$var/lib/incus/storage-pools
 uses=""          # packages that others' things need, in an Incus that stays
+loose=()         # bridges of granted users whose project went in a run that was cut short
 granted=" "      # the projects of box's users, with spaces around each
 bridge_of() { local b="incusbr-$1"; [ "${#b}" -le 15 ] || b="user-$1"; echo "$b"; }   # as in revoke-user.sh
 
 volumes() { ask "storage-pools/$(in_url "$1")/volumes?recursion=1&all-projects=true" type project name config/user.box.disk config/size; }
 images() { ask "images?recursion=1&all-projects=true" project fingerprint cached; }
 
+# The bridge of a user whose project is gone. Their certificate goes after it, and with an
+# Incus that stays nobody can say whether box made them (#362).
+loose_bridge() {   # loose_bridge <network> <all projects>
+  local certs
+  [ -z "$stays" ] && [[ "$1" =~ ^(incusbr|user)-([0-9]+)$ ]] || return 1
+  [ "$1" = "$(bridge_of "${BASH_REMATCH[2]}")" ] && ! grep -qx "user-${BASH_REMATCH[2]}" <<<"$2" || return 1
+  certs="$(ask "certificates?recursion=1" name)" || no_answer
+  grep -qx "incus-user-${1#*-}" <<<"$certs"
+}
+
 # Everything on an Incus that goes with box; on one that stays, what box made there
 # and what of others hangs on that.
 read_incus() {
   local projects rows p n tag type pool driver kind owner uid used url at bytes unknown ours max cached
   local -A pools=()
-  has_incus=""; broken=""; granted=" "; uses=""
+  has_incus=""; broken=""; granted=" "; uses=""; loose=()
   # Without a database it has never run: a setup that was cut short. And when the purge had
   # begun, all this has been asked.
   if [ -n "$stays" ] || [ ! -e "$var/lib/incus/database" ] || [ -e "$here/stay" ]; then unknown=""
@@ -253,7 +264,8 @@ read_incus() {
     case "$n" in
       boxnet) entry items network "$n" "$p" ;;
       incusbr0) if given network; then entry items network "$n" "$p"; else uses+=" dnsmasq-base"; fi ;;
-      *) if [ -z "$stays" ]; then entry others network "$n" "$p"; else uses+=" dnsmasq-base"; fi ;;
+      *) if loose_bridge "$n" "$projects"; then loose+=("$n"); entry items network "$n" "$p"
+         elif [ -z "$stays" ]; then entry others network "$n" "$p"; else uses+=" dnsmasq-base"; fi ;;
     esac
   done <<<"$rows"
 
@@ -310,7 +322,7 @@ installed() {
   { dpkg-query -W -f '${Package} ${db:Status-Status}\n' "$@" 2>/dev/null || true; } | awk '$2 != "not-installed" { print $1 }' | sort -u
 }
 # What an apt call would take off this host.
-simulate() { apt-get -s "$@" || fail "apt cannot say what a removal would do, and says why above. Mend that first: sudo dpkg --configure -a; sudo apt-get -f install"; }
+simulate() { apt-get -s "$@" || fail "apt cannot say what a removal would do, and says why above. Mend that first: $by_hand_dpkg"; }
 would_remove() { simulate "$@" | awk '$1 == "Remv" || $1 == "Purg" { sub(/:.*/, "", $2); print $2 }' | sort -u; }
 less() { grep -vxF -f <(printf '%s' "$1") || true; }   # stdin without the lines of $1
 packages=()   # the ones to purge
@@ -619,9 +631,28 @@ revoke_users() {
     [ -z "$(incus project get "$p" user.box.pool)" ] || opts+=(--purge-pool)
     BOX_YES=1 BOX_EVERYTHING=1 bash "$here/revoke-user.sh" "$user" "${opts[@]}" || stuck "$user still has what 'box grant' made."
   done
+  for p in ${loose[@]+"${loose[@]}"}; do drop network "$p" default || stuck "The bridge $p was not deleted, and Incus says why above."; done
   # A pool whose project went in a run that was cut short.
   list="$(ask "storage-pools?recursion=1" name config/user.box.grant)"
   while IFS="$S" read -r pool owner; do [ -z "$owner" ] || drop_pool "$pool"; done <<<"$list"
+}
+# A power cut can take a new volume that Incus lists. A plain, empty directory stands in its
+# place then, and with that Incus can delete neither it nor its project (#362). In btrfs the
+# root of each subvolume has the number 256, and nothing else has.
+drop_lost() {
+  local pools pool driver list type p n ours at
+  pools="$(ask "storage-pools?recursion=1" name driver)"
+  while IFS="$S" read -r pool driver; do
+    [ "$driver" = btrfs ] || continue
+    list="$(volumes "$pool")"
+    while IFS="$S" read -r type p n ours _; do
+      at="$data/$pool/custom/${p}_$n"
+      if [ "$type" != custom ] || [ ! -d "$at" ]; then continue; fi
+      case "$delete_others$granted" in 1*|*" $p "*) ;; *) [ "$p$ours" = default1 ] || continue ;; esac
+      [ "$(stat -f -c %T "$at")" = btrfs ] && [ "$(stat -c %i "$at")" != 256 ] || continue
+      ! rmdir "$at" || echo "the volume $(plain "$pool/$n") was lost in a power cut; its empty directory is gone"
+    done <<<"$list"
+  done <<<"$pools"
 }
 drop_pool() {   # with the images that Incus keeps on it
   local list type fp
@@ -818,7 +849,8 @@ everything() {
     exec {e}>"${BOX_RUN:-/run}/box-$f.lock"
     flock -n "$e" || { echo "An install or a host setup is at work. This waits for it."; flock "$e"; }
   done
-  repair_dpkg   # after a run that was cut short
+  # After a run that was cut short.
+  repair_dpkg || fail "what was cut off could not be finished, and the reason stands above. $(so_far) By hand: $by_hand_dpkg. Then: $(again)"
   open_door
   read_incus
   if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
@@ -833,6 +865,7 @@ everything() {
     rm -f "$var/lib/box/stack"
     purge_packages; finished
   elif [ -n "$has_incus" ]; then
+    drop_lost
     if [ "$granted" != " " ]; then step "granted users"; fi
     revoke_users; finished
     if [ "${#others[@]}" -gt 0 ]; then step "what box did not make (--delete-others)"; drop_others || true; finished; fi

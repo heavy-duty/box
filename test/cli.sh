@@ -2006,6 +2006,23 @@ check "revoke: --yes is a yes too (#331)" 0 "[--yes] [gig] [--purge] [--yes]" as
 as_root_is() { env FAKE_UID=0 PATH="$SHIMDIR:$NOSUDO" bash -c 'umask 077; . "$1"; as_root me; umask; echo "$PATH:"' _ "$ROOT/host/as-root.sh"; }
 check "as_root: goes on where it is root already (#331)" 0 ":/usr/local/sbin:/usr/sbin:/sbin:" as_root_is
 check "as_root: ...with a umask that others can read (#331)" 0 "0022" as_root_is
+# What a power cut leaves of the client's settings (#362).
+client_conf_of() {   # client_conf_of <what it holds> <who>: what is left after it
+  local d; d="$(mktemp -d)"; mkdir -p "$d/.config/incus"; printf %s "$1" >"$d/.config/incus/config.yml"
+  INCUS_CONF="" HOME="$d" client_conf_by "$2" >/dev/null 2>&1 || true
+  echo "left: $(cat "$d/.config/incus/config.yml" 2>/dev/null || echo none)"; rm -rf "$d"
+}
+client_conf_by() {
+  case "$1" in
+    box) "$BOX" help ;;
+    updates) bash "$ROOT/host/box-incus-update.sh" show ;;
+    as_root) as_root_is ;;
+  esac
+}
+for c in box updates as_root; do
+  check "$c: empty settings of the Incus client are deleted, and it writes new ones (#362)" 0 "left: none" client_conf_of "" "$c"
+  check "$c: ...and others stay (#362)" 0 "left: remotes: {}" client_conf_of "remotes: {}" "$c"
+done
 # The restricted tier has nothing to do where a host is set up. Where it is not, saying
 # so would be a first run that does nothing and succeeds (#63).
 # shellcheck disable=SC2016  # expands in the child shell or stub
@@ -8008,6 +8025,7 @@ HANGS='case "${HANG:+$*}" in ?*) case " $* " in *"$HANG"*) echo $$ > "$U/hung"; 
 { printf '#!/bin/sh\necho "apt-get $*" >> "$U/log"\n%s\n' "$HANGS"; cat <<'SHIM'
 case "$*" in
   *" check") [ ! -s "$U/half" ] ;;
+  *" install --fix-broken "*) ls "$U/var/lib/apt/lists" > "$U/lists-then"; [ -z "${NOFIX:-}" ] || exit 100; rm -f "$U/half" ;;
   *" update") exit "${UPDATE:-0}" ;;
   *" -s "*) [ -z "${NEW:-}" ] || printf 'Inst incus-base [7.0.2-1] (9 x [amd64])\nInst incus [7.0.2-1] (%s Debian:13 [amd64])\nConf incus (%s x)\n' "$NEW" "$NEW" ;;
   *" --download-only "*) exit "${DOWNLOAD:-0}" ;;
@@ -8030,7 +8048,7 @@ printf '#!/bin/sh\necho "${FAKE_UID:-0}"\n' > "$U/id"
 chmod +x "$U"/*
 fresh323() { rm -f "$U/ops" "$U/state" "$U/half"; echo 7.0.2-1 > "$U/version"; : > "$U/log"; }
 upd() { local v=(); while [[ "${1:-}" == *=* ]]; do v+=("$1"); shift; done; : > "$U/log"
-  env U="$U" BOX_RUN="$U" BOX_PROC="$U/proc" BOX_INCUS_RUN="$U/incus-run" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" "${v[@]}" bash "$BOX" updates "$@" 2>&1; }
+  env U="$U" BOX_RUN="$U" BOX_PROC="$U/proc" BOX_VAR="$U/var" BOX_INCUS_RUN="$U/incus-run" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" "${v[@]}" bash "$BOX" updates "$@" 2>&1; }
 op() {   # op <description> <status> <instance> [<word of the command>], as Incus 7.0.2 prints it
   printf -- '- id: ed147255\n  class: websocket\n  description: %s\n  status: %s\n  status_code: 103\n  resources:\n    instances:\n      - /1.0/instances/%s\n  metadata:\n    command:\n      - bash\n      - %s\n  may_cancel: true\n  err: ""\n' "$1" "$2" "$3" "${4:--l}"; }
 did() { grep -qx installed "$U/log"; }
@@ -8046,7 +8064,7 @@ check "updates: a pool where btrfs lost count is counted anew, once what is dele
 # A stop comes in the middle of each of these: it ends at once, and with it what it ran (#355).
 stop_during() {   # stop_during <what hangs>
   : > "$U/log"; rm -f "$U/hung"; mkfifo "$U/hung"
-  env U="$U" HANG="$1" NEW=7.0.3-1 BOX_RUN="$U" BOX_UPDATE_STATE="$U/state" BOX_BTRFS_SYS="$U/sys" BOX_POOLS="$U/pools" PATH="$U:$PATH" timeout 40 bash "$ROOT/host/box-incus-update.sh" install >/dev/null 2>&1 & local main=$! child s=$SECONDS
+  env U="$U" HANG="$1" NEW=7.0.3-1 BOX_RUN="$U" BOX_VAR="$U/var" BOX_UPDATE_STATE="$U/state" BOX_BTRFS_SYS="$U/sys" BOX_POOLS="$U/pools" PATH="$U:$PATH" timeout 40 bash "$ROOT/host/box-incus-update.sh" install >/dev/null 2>&1 & local main=$! child s=$SECONDS
   read -r child < "$U/hung" || true; kill -TERM "$(pgrep -P "$main")"; wait "$main"; echo "rc $?"
   [ $((SECONDS - s)) -lt 15 ] || echo late
   for _ in 1 2 3 4 5; do kill -0 "$child" 2>/dev/null || break; /bin/sleep 0.2; done
@@ -8108,14 +8126,18 @@ half() { fresh323; echo "incus-base half-configured ok" > "$U/half"; }
 half; check "updates: an install that was cut off is a problem, and named (#360)" 0 "left these halfway: incus-base" upd
 check "updates: ...also while they are off (#360)" 0 "left these halfway: incus-base" upd ENABLED=disabled ACTIVE=inactive
 check "updates: ...but not while one runs (#360)" 1 "" grep halfway <(upd BYHAND=active)
-half; check "updates: ...now finishes it (#360)" 0 "nothing new" bash -c '"$@" now >/dev/null 2>&1; exec "$@"' _ env U="$U" BOX_RUN="$U" BOX_PROC="$U/proc" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" bash "$BOX" updates
+half; check "updates: ...now finishes it (#360)" 0 "nothing new" bash -c '"$@" now >/dev/null 2>&1; exec "$@"' _ env U="$U" BOX_RUN="$U" BOX_PROC="$U/proc" BOX_VAR="$U/var" BOX_UPDATE_STATE="$U/state" PATH="$U:$PATH" bash "$BOX" updates
 check "updates: ...by dpkg, and asks nobody (#360)" 0 "" grep -q '^dpkg --force-confdef --force-confold --configure -a$' <(half; upd now >/dev/null; cat "$U/log")
 half; op "Executing command" Running web > "$U/ops"
 check "updates: ...not under an open session, as it can restart Incus (#360)" 3 "  web" upd now
 check "updates: ...really (#360)" 0 "" test -s "$U/half"
 check "updates: ...and at once with --force (#360)" 0 "newest build" upd now --force
 half; check "updates: ...also where Incus does not answer (#360)" 0 "Finishing what was cut short" upd MUTE=1 now
-half; check "updates: one that cannot be finished is a failure (#360)" 1 "dpkg could not finish" upd NOMEND=1 now
+half; check "updates: one that cannot be finished is a failure (#360)" 1 "could not be finished" upd NOMEND=1 NOFIX=1 now
+check "updates: ...with what to do by hand (#362)" 1 "By hand: sudo dpkg --configure -a; sudo rm -f" upd NOMEND=1 NOFIX=1 now
+half; mkdir -p "$U/var/lib/apt/lists"; : > "$U/var/lib/apt/lists/deb_Packages"; echo x > "$U/var/lib/apt/lists/deb_InRelease"
+check "updates: ...one that dpkg alone cannot finish is installed again, from lists that are fetched anew (#362)" 0 "newest build" upd NOMEND=1 now
+check "updates: ...really (#362)" 0 "" test ! -s "$U/lists-then"
 # File copies, which Incus has no operation for (#355). As ps and ss print them of Incus 7.0.2.
 copying() {   # copying <pid of the box> | vm <local port> <pid of the owner> [<state>]
   if [ "$1" = vm ]; then printf 'v_str %s 0 0 *:%s 2458646663:8443 users:(("incusd",pid=%s,fd=7))\n' "${4:-ESTAB}" "$2" "$3" >> "$U/ss.out"
@@ -9886,6 +9908,16 @@ check "box-firewall.service, incus drop-in: neither requires the other, nor does
 # shellcheck disable=SC2016  # expands in the child shell or stub
 check "incus-user drop-in: a group opens nothing, and the list is set with each start of the socket (#354)" 0 "[Socket],SocketMode=0600,ExecStartPost=/usr/bin/setfacl -m g::- -M /etc/box/users.acl /var/lib/incus/unix.socket.user" \
   bash -c 'grep -v "^#" "$1" | paste -sd,' _ "$SYSD/incus-user.socket.d/box.conf"
+# The line itself, on a directory of the test's own.
+# shellcheck disable=SC2016  # expands in the child shell
+pid_files() {
+  local d cmd; d="$(mktemp -d)"; mkdir -p "$d/boxnet/dnsmasq.hosts" "$d/lan"
+  : >"$d/boxnet/dnsmasq.pid"; : >"$d/boxnet/dnsmasq.leases"; echo "pid: 7" >"$d/lan/dnsmasq.pid"
+  cmd="$(sed -n 's|^ExecStartPre=-/usr/bin/find /var/lib/incus/networks |find "$1" |p' "$SYSD/incus.service.d/box.conf")"
+  [ -z "$cmd" ] || bash -c "$cmd" _ "$d"
+  echo "left: $(cd "$d" && find . -type f | sort | paste -sd' ')"; rm -rf "$d"
+}
+check "incus drop-in: a network whose pid file a power cut left empty starts again (#362)" 0 "left: ./boxnet/dnsmasq.leases ./lan/dnsmasq.pid" pid_files
 check "incus drop-in: a VM killed for lack of memory leaves Incus alone (#342)" 0 "" unit_has incus.service.d/box.conf Service "OOMPolicy=continue"
 check "docker drop-in: box's rules come back with each start of Docker (#330)" 0 "" unit_has docker.service.d/box.conf Service "ExecStartPost=-/usr/sbin/box-firewall --docker"
 # nftables.service calls it whenever it has removed every rule: also when it is turned
@@ -12074,7 +12106,7 @@ UE="$(mktemp -d)"; mkdir "$UE/bin" "$UE/host"
 cp "$ROOT"/host/{uninstall,record,running,incus,as-root,gpu,disk}.sh "$UE/host/"
 cat > "$UE/host/revoke-user.sh" <<'SHIM'
 echo "revoke $* BOX_YES=${BOX_YES:-}${BOX_EVERYTHING:+ as a part}" >> "$UE/log"
-[ -z "${UE_NOREVOKE:-}" ] || exit 1
+[ -z "${UE_NOREVOKE:-}" ] && ! ls -d "$UE/h/var/lib/incus/storage-pools/default/custom/user-"* >/dev/null 2>&1 || exit 1
 sed -i '/^user-/d' "$UE/h/projects" "$UE/h/profiles" "$UE/h/instances" "$UE/h/volumes"
 sed -i '/,incusbr-1000,/d' "$UE/h/networks"
 SHIM
@@ -12127,9 +12159,10 @@ case "$*" in
   "profile device remove default "*) gone "^$5\$" devices "device $5" ;;
   "profile delete "*) gone "^$p,$3\$" profiles "profile $3" ;;
   "storage show default") grep -q '^default,' "$h/pools" || exit 1; printf '%s\n' 'driver: btrfs' '  - /1.0/profiles/default' "${UE_POOLUSED:+  - /1.0/$UE_POOLUSED}" ;;
-  "storage delete "*) [ -z "${UE_POOLSTAYS:-}" ] || exit 1; gone "^$3," pools "pool $3"
+  "storage delete "*) [ -z "${UE_POOLSTAYS:-}" ] || exit 1; gone "^$3," pools "pool $3"; rm -rf "$h/var/lib/incus/storage-pools/$3"
     [ -z "${UE_LATER:-}" ] || echo "${UE_LATER#* }" >> "$h/${UE_LATER%% *}" ;;
-  "storage volume delete "*) gone "^$p,custom,$5,$4\$" volumes "volume $4/$5" ;;
+  "storage volume delete "*) [ ! -d "$h/var/lib/incus/storage-pools/$4/custom/${p}_$5" ] || { echo "Error: Not a Btrfs subvolume" >&2; exit 1; }
+    gone "^$p,custom,$5,$4\$" volumes "volume $4/$5" ;;
   "delete -f "*) gone "^$p,$3," instances "instance $3" ;;
   "network show "*) grep -q "^$p,$3," "$h/networks" ;;
   "network delete "*) gone "^$p,$3," networks "network $3" ;;
@@ -12163,7 +12196,9 @@ hook=""; sim=""; marks=""; rec=1; while [[ "$me" = apt-* && "${1:-}" = -* ]]; do
 case "$me" in
   apt-get)
     case "$sim $*" in
-      " check") exit "${UE_CHECK:-0}" ;;
+      " check") [ -e "$h/mended" ] || exit "${UE_CHECK:-0}" ;;
+      " update") ;;
+      " install --fix-broken"*) exit 100 ;;
       "1 purge --auto-remove"*) [ -z "${UE_APTBROKEN:-}" ] || exit 100; shift 2; gone "$@" | sed 's/$/ [1]/; s/^/Purg /' ;;
       "1 autoremove") gone | sed 's/$/ [1]/; s/^/Remv /' ;;
       " purge -y "*|" remove -y "*) echo "$1 ${*:3}" >> "$UE/log"; [ -z "${UE_NOPURGE:-}" ] || exit 100; verb="$1"; shift 2
@@ -12184,7 +12219,8 @@ case "$me" in
       case "$f" in *Provides*) while read -r p _; do printf 'installed\t%s\t\t%s\n' "$p" "$(awk -v p="$p" '$1 == p { printf "%s,", $2 }' "$h/needs")"; done < "$h/packages"; exit ;; esac
       for p; do s="$(sed -n "s/^$p //p" "$h/packages")"; [ -n "$s" ] || { rc=1; continue; }
       case "$f $s" in *Status*config-files) echo "$p config-files" ;; *Status*) echo "$p installed" ;; *) echo "$p ${s%% *}" ;; esac; done; exit "$rc" ;;
-  dpkg) [ "$1" = --audit ] || echo "dpkg $*" >> "$UE/log" ;;
+  dpkg) [ "$1" = --audit ] || { echo "dpkg $*" >> "$UE/log"; [ -n "${UE_NOMEND:-}" ] || : > "$h/mended"; } ;;
+  stat) case "$1 $2" in "-f -c") echo btrfs ;; "-c %i") echo "${UE_INO:-4711}" ;; *) exec /usr/bin/stat "$@" ;; esac ;;
   systemctl)
     case "$*" in
       "is-active --quiet box-uninstall") [ -n "${UE_RUNNING:-}" ] ;;
@@ -12213,7 +12249,7 @@ case "$me" in
 esac
 SHIM
 chmod +x "$UE/bin/incus" "$UE/bin/stub"
-for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables sleep box; do ln -s stub "$UE/bin/$k"; done
+for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel stat nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables sleep box; do ln -s stub "$UE/bin/$k"; done
 ue_host() {   # a host as box leaves it, with one box and one granted user
   rm -rf "$UE/h" "$UE/run" "$UE/log" "$UE/stray"; mkdir -p "$UE/h/etc/box/firewall.d" "$UE/h/bin" "$UE/h/var/lib/apt" "$UE/h/var/lib/incus" "$UE/h/sys/net/ipv4/conf/all" "$UE/h/sys/net/ipv6/conf/all"
   cp -P "$UE/bin/"* "$UE/h/bin/"; : > "$UE/log"; : > "$UE/h/var/lib/incus/unix.socket"
@@ -12626,6 +12662,27 @@ two_starts() { ue_host; exec 8>"$UE/box-uninstall.lock"; flock 8; ( ue -- --yes;
 check "uninstall --everything: two at the same moment go one after the other (#355)" 0 "another one has ended meanwhile" two_starts
 check "uninstall --everything: ...and the copy of the first is whole (#355)" 0 "the copy: first" two_starts
 check "uninstall --everything: ...as the second begins nothing (#355)" 1 "" grep -E "did not wait|began" <(two_starts)
+check "uninstall --everything: ...and one that cannot be mended says what to do by hand (#362)" 1 "By hand: sudo dpkg --configure -a; sudo rm -f" fresh UE_CHECK=100 UE_NOMEND=1 -- --yes
+# A volume that a power cut took, and Incus still lists: it can delete neither that nor its project (#362).
+lost_volume() {   # lost_volume <project> <volume> [<a file in it>]
+  ue_host; echo "$1,custom,$2,default" >> "$UE/h/volumes"; at="$UE/h/var/lib/incus/storage-pools/default/custom/$1_$2"; mkdir -p "$at"; [ -z "${3:-}" ] || : > "$at/$3"; }
+for who in default,data user-1000,anns; do
+  lost_volume "${who%,*}" "${who#*,}"; ue -- --yes > "$UE/out"
+  check "uninstall --everything: a volume that was lost in a power cut is no obstacle: $who (#362)" 0 "box is gone from this host" cat "$UE/out"
+  check "uninstall --everything: ...and it says so: $who (#362)" 0 "the volume default/${who#*,} was lost" cat "$UE/out"
+done
+lost_volume default data file; check "uninstall --everything: ...one with anything in it is not touched (#362)" 1 "was not deleted" ue -- --yes
+check "uninstall --everything: ...really (#362)" 0 "" test -e "$at/file"
+lost_volume default data; check "uninstall --everything: ...nor one that btrfs still has (#362)" 1 "was not deleted" ue UE_INO=256 -- --yes
+check "uninstall --everything: ...really, though it is empty (#362)" 0 "" test -d "$at"
+lost_volume default theirs; check "uninstall --everything: ...nor one of somebody else's (#362)" 3 "volume default/theirs" ue -- --yes
+check "uninstall --everything: ...really, though Incus cannot use it (#362)" 0 "" test -d "$at"
+# A run that was cut short between a user's project and their bridge.
+ue_host; echo default,user-4000000001,bridge,YES,x >> "$UE/h/networks"
+check "uninstall --everything: the bridge of a user whose project is gone is box's (#362)" 0 "box is gone from this host" ue -- --yes
+check "uninstall --everything: ...and is deleted (#362)" 0 "" ue_log '^incus default: network user-4000000001$'
+ue_host; echo default,incusbr-1002,bridge,YES,x >> "$UE/h/networks"
+check "uninstall --everything: ...but not one that only has such a name (#362)" 3 "network incusbr-1002" ue -- --yes
 fresh UE_POOL=gig -- --yes >/dev/null; check "uninstall --everything: a grant's own pool goes with its user (#357)" 0 "" ue_log '^revoke ann --purge --purge-pool'
 ue_host; echo gig,user-1000 >> "$UE/h/pools"; ue -- --dry-run > "$UE/out"
 check "uninstall --everything: ...listed with the name that the user has now (#357)" 0 "made for ann by 'box grant --pool'" cat "$UE/out"
