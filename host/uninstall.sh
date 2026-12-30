@@ -647,7 +647,13 @@ revoke_users() {
       echo "the account $uid is gone; deleting its project"
       drop project "$p" ""
       bridge="$(bridge_of "$uid")"
-      ! incus network show "$bridge" >/dev/null 2>&1 || incus network delete "$bridge"
+      list="$(incus network show "$bridge" 2>/dev/null </dev/null)" || true
+      if [[ "$list" == *$'\nmanaged: false'* ]]; then   # half made in a power cut, as in revoke-user.sh
+        pkill -f "^dnsmasq .*--interface=$bridge " || true
+        ip link delete "$bridge" || stuck "The bridge $bridge was not deleted."
+      elif [ -n "$list" ]; then
+        incus network delete "$bridge" || stuck "The bridge $bridge was not deleted, and Incus says why above."
+      fi
       list="$(ask "certificates?recursion=1" name fingerprint)"
       while IFS="$S" read -r name fp; do [ "$name" != "incus-user-$uid" ] || incus config trust remove "$fp"; done <<<"$list"
       continue
@@ -755,18 +761,55 @@ stop_units() {
   for u in "$@"; do ! systemctl cat "$u" >/dev/null 2>&1 || list+=("$u"); done
   [ "${#list[@]}" -eq 0 ] || systemctl stop "${list[@]}"
 }
+# The running containers, as "ours|unclear <cgroup>". A plain LXC names its cgroups as Incus
+# does, by the container, and of two with one name the second gets a '-1' (#365). What tells
+# them apart is the monitor of each, a process that has the folder of its containers in its
+# command line, and whose child is the container.
+cgroups="${BOX_CGROUP:-/sys/fs/cgroup}"
+containers() {
+  local proc="${BOX_PROC:-/proc}" m g pids pid children child whose seen=" " name
+  for m in "$cgroups"/lxc.monitor.*; do
+    [ -e "$m/cgroup.procs" ] || continue
+    whose=""
+    pids="$(cat "$m/cgroup.procs" 2>/dev/null)" || true
+    for pid in $pids; do
+      case " $(tr '\0' ' ' 2>/dev/null < "$proc/$pid/cmdline") " in *" $var/lib/incus/containers "*) whose=ours ;; esac
+      children="$(cat "$proc/$pid/task/$pid/children" 2>/dev/null)" || true
+      for child in $children; do
+        g="$(sed -n 's|^0::/\(lxc\.payload\.[^/]*\).*|\1|p' "$proc/$child/cgroup" 2>/dev/null)" || true
+        [ -n "$g" ] || continue
+        seen+="$g "; [ -z "$whose" ] || echo "ours $g"
+      done
+    done
+    [ -z "$whose" ] || echo "ours ${m##*/}"
+  done
+  # One whose monitor is dead. Of one that was killed the cgroup stays, with nothing in it.
+  for g in "$cgroups"/lxc.payload.*; do
+    grep -qsx "populated 1" "$g/cgroup.events" || continue
+    g="${g##*/}"; name="${g#lxc.payload.}"
+    case "$seen" in *" $g "*) continue ;; esac
+    if [ -L "$var/lib/incus/containers/$name" ] || [ -L "$var/lib/incus/containers/${name%-[0-9]*}" ]; then echo "unclear $g"; fi
+  done
+}
 # An Incus that does not answer is not asked: its processes end, its mounts and
 # bridges go, and its packages take the data with them.
 kill_incus() {
-  local g m
+  local g m list
   stop_units incus.socket incus-user.socket || true
   systemctl kill --kill-whom=all -s KILL incus.service incus-user.service 2>/dev/null || true
-  for g in /sys/fs/cgroup/lxc.payload.* /sys/fs/cgroup/lxc.monitor.*; do [ ! -e "$g/cgroup.kill" ] || echo 1 > "$g/cgroup.kill"; done
+  # All of them end by themselves in that moment, too.
+  list="$(containers)"
+  while read -r m g; do [ "$m" != ours ] || { echo 1 > "$cgroups/$g/cgroup.kill"; } 2>/dev/null || true; done <<<"$list"
+  while read -r m g; do
+    [ "$m" != unclear ] || echo "the container in $cgroups/$g may be one of Incus, or of a plain LXC: nothing says whose it is, so it runs on. To end it: echo 1 | sudo tee $cgroups/$g/cgroup.kill" >&2
+  done <<<"$list"
   stop_units incus-startup.service incus-user.service incus.service || true
   while IFS= read -r m; do umount -l "$m" || true; done \
-    < <(awk '$2 ~ "^/var/lib/incus/" { print $2 }' /proc/self/mounts | sort -r)
+    < <(awk -v at="$var/lib/incus/" 'index($2, at) == 1 { print $2 }' "${BOX_MOUNTS:-/proc/self/mounts}" | sort -r)
+  # By name, and with the folder that Incus keeps for each of its networks: 'user-7' may be
+  # a bridge of somebody else.
   for m in $(ip -o link show type bridge | sed -n 's/^[0-9]*: \([^:@]*\).*/\1/p' | grep -xE 'boxnet|incusbr0|incusbr-[0-9]+|user-[0-9]+' || true); do
-    ip link delete "$m"
+    [ ! -d "$var/lib/incus/networks/$m" ] || ip link delete "$m"
   done
 }
 

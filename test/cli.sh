@@ -12299,8 +12299,10 @@ case "$*" in
   "storage volume delete "*) [ ! -d "$h/var/lib/incus/storage-pools/$4/custom/${p}_$5" ] || { echo "Error: Not a Btrfs subvolume" >&2; exit 1; }
     gone "^$p,custom,$5,$4\$" volumes "volume $4/$5" ;;
   "delete -f "*) gone "^$p,$3," instances "instance $3" ;;
-  "network show "*) grep -q "^$p,$3," "$h/networks" ;;
-  "network delete "*) gone "^$p,$3," networks "network $3" ;;
+  "network show "*) if [ "$3" = "${UE_HALFBRIDGE:-}" ]; then printf 'name: %s\nmanaged: false\n' "$3"; exit; fi
+    grep -q "^$p,$3," "$h/networks" && printf 'name: %s\nmanaged: true\n' "$3" ;;
+  "network delete "*) [ "$3" != "${UE_HALFBRIDGE:-}" ] || { echo "Error: Network not found" >&2; exit 1; }
+    gone "^$p,$3," networks "network $3" ;;
   "image delete "*) gone "^$p,$3," images "image $3" ;;
   "operation list local: --all-projects --format yaml") cat "$h/ops" 2>/dev/null || echo "[]" ;;
   "config trust list "*) echo incus-user-1000,f00 ;;
@@ -12385,11 +12387,13 @@ case "$me" in
   rm|rmdir|mkdir)   # the real one, and never outside this test
     for p; do case "$p" in -*|--|0700|"$UE"/*) ;; *) echo "$me $*" >> "$UE/stray"; exit 1 ;; esac; done
     exec "/usr/bin/$me" "$@" ;;
-  *) echo "$me $*" >> "$UE/log"; exit 1 ;;   # ip, umount, ufw, iptables
+  ip) case "$*" in "-o link show type bridge") cat "$h/bridges" 2>/dev/null ;; *) echo "ip $*" >> "$UE/log"; [ "$1 $2" = "link delete" ] ;; esac ;;
+  umount) echo "umount $*" >> "$UE/log" ;;
+  *) echo "$me $*" >> "$UE/log"; exit 1 ;;   # ufw, iptables, pkill
 esac
 SHIM
 chmod +x "$UE/bin/incus" "$UE/bin/stub"
-for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel stat nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables sleep ps box; do ln -s stub "$UE/bin/$k"; done
+for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel stat nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables sleep ps pkill box; do ln -s stub "$UE/bin/$k"; done
 ue_host() {   # a host as box leaves it, with one box and one granted user
   rm -rf "$UE/h" "$UE/run" "$UE/log" "$UE/stray"; mkdir -p "$UE/h/etc/box/firewall.d" "$UE/h/bin" "$UE/h/var/lib/apt" "$UE/h/var/lib/incus" "$UE/h/sys/net/ipv4/conf/all" "$UE/h/sys/net/ipv6/conf/all"
   cp -P "$UE/bin/"* "$UE/h/bin/"; : > "$UE/log"; : > "$UE/h/var/lib/incus/unix.socket"
@@ -12401,7 +12405,7 @@ ue_host() {   # a host as box leaves it, with one box and one granted user
     printf '%s\n' default,one,1, user-1000,anns,1, > instances
     printf '%s\n' default,boxnet,bridge,YES,x default,incusbr0,bridge,YES,x default,incusbr-1000,bridge,YES,x default,ens3,physical,NO, > networks
     echo default,aaa,yes > images
-    : > volumes; : > nft; : > mounts; : > var/lib/apt/extended_states
+    : > volumes; : > nft; : > mounts; : > mounted; : > var/lib/apt/extended_states
     printf '%s\n' 'box incus' 'incus incus-base' 'incus incus-client' 'incus lxcfs' 'incus libnew' > needs
     printf '%s\n' 'box 1' 'incus 1' 'incus-base 100' 'incus-client 10' 'lxcfs 5' 'libnew 7' 'theirs 9' > packages
     printf '%s\n' box theirs > manual
@@ -12419,7 +12423,7 @@ ue_host() {   # a host as box leaves it, with one box and one granted user
 ue() {   # ue [VAR=val ...] -- <args>
   local e=(); while [ "$#" -gt 0 ] && [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   env UE="$UE" TMPDIR="$UE" BOX_HOST_RECORD="$UE/h/etc/box/host-record" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" \
-    BOX_UNINSTALL_RUN="$UE/run" BOX_RUN="$UE" BOX_MOUNTINFO="$UE/h/mounts" PATH="$UE/h/bin:$NOSUDO" ${e[@]+"${e[@]}"} \
+    BOX_UNINSTALL_RUN="$UE/run" BOX_RUN="$UE" BOX_MOUNTINFO="$UE/h/mounts" BOX_CGROUP="$UE/h/cgroup" BOX_PROC="$UE/h/proc" BOX_MOUNTS="$UE/h/mounted" PATH="$UE/h/bin:$NOSUDO" ${e[@]+"${e[@]}"} \
     bash "$UE/host/uninstall.sh" "$@" </dev/null 2>&1
 }
 fresh() { ue_host; ue "$@"; }
@@ -12717,6 +12721,37 @@ check "uninstall --everything: an Incus that does not answer is not guessed at (
 check "uninstall --everything: ...nothing is removed (#321)" 0 "" ue_not '^(unit|revoke|teardown|purge)'
 check "uninstall --everything: ...one that never ran has nothing in it (#321)" 0 "box is gone from this host" fresh UE_DEAD=1 -- --yes
 was_here; check "uninstall --everything: ...one that was here before box is left alone (#321)" 1 "Nothing was removed" ue UE_DEAD=1 -- --yes --delete-others
+# Its containers are ended, and none of a plain LXC, which names its cgroups the same way (#365).
+runs() {   # runs <cgroup's name> <pid> <folder of the containers> [<no monitor>]: a running container
+  local c="$UE/h/cgroup" p="$UE/h/proc"
+  mkdir -p "$c/lxc.payload.$1" "$p/$2/task/$2" "$p/1$2"; echo 0 > "$c/lxc.payload.$1/cgroup.kill"; echo "populated 1" > "$c/lxc.payload.$1/cgroup.events"
+  [ -z "${4:-}" ] || return 0
+  mkdir -p "$c/lxc.monitor.$1"; echo 0 > "$c/lxc.monitor.$1/cgroup.kill"; echo "$2" > "$c/lxc.monitor.$1/cgroup.procs"
+  printf '[lxc monitor] %s %s\0' "$3" "${1%-1}" > "$p/$2/cmdline"; echo "1$2 " > "$p/$2/task/$2/children"
+  echo "0::/lxc.payload.$1/init.scope" > "$p/1$2/cgroup"; }
+killed() { ( cd "$UE/h/cgroup" && grep -lx 1 -- */cgroup.kill | sed 's|/cgroup.kill||; s|^lxc\.||' | xargs ); }
+lxc_host() { ue_host; ours="$UE/h/var/lib/incus/containers"; mkdir -p "$UE/h/var/lib/incus/database" "$ours"
+  for n in one user-1000_anns stopped stuck; do ln -s "$UE" "$ours/$n"; done
+  runs one 21 /var/lib/lxc; runs one-1 22 "$ours"; runs user-1000_anns 23 "$ours"; runs plain 24 /var/lib/lxc; runs stopped 25 /var/lib/lxc; }
+lxc_host; ue UE_DEAD=1 -- --yes > "$UE/out"
+check "uninstall --everything: without --delete-others no container ends (#365)" 0 "" test -z "$(killed)"
+ue UE_DEAD=1 -- --yes --delete-others > "$UE/out"
+check "uninstall --everything: with it those of a dead Incus end, and none of a plain LXC, whatever its name (#365)" 0 "" \
+  test "$(killed)" = "monitor.one-1 monitor.user-1000_anns payload.one-1 payload.user-1000_anns"
+check "uninstall --everything: ...and all goes (#365)" 0 "box is gone from this host" cat "$UE/out"
+check "uninstall --everything: ...with nothing to say of the others (#365)" 1 "" grep "may be one of Incus" "$UE/out"
+lxc_host; runs stuck 26 - alone; runs else 27 - alone; ln -s "$UE" "$ours/empty"; runs empty 28 - alone; echo "populated 0" > "$UE/h/cgroup/lxc.payload.empty/cgroup.events"; ue UE_DEAD=1 -- --yes --delete-others > "$UE/out"
+check "uninstall --everything: one that nothing tells apart is named (#365)" 0 "echo 1 | sudo tee $UE/h/cgroup/lxc.payload.stuck/cgroup.kill" cat "$UE/out"
+check "uninstall --everything: ...and runs on (#365)" 1 "" grep -E "stuck|else" <(killed)
+check "uninstall --everything: ...one that Incus has no such name for is not even named (#365)" 1 "" grep "payload.else" "$UE/out"
+check "uninstall --everything: ...nor one with nothing in it any more (#365)" 1 "" grep "payload.empty" "$UE/out"
+lxc_host; rm "$UE/h/cgroup/lxc.payload.one-1/cgroup.kill"; mkdir "$UE/h/cgroup/lxc.payload.one-1/cgroup.kill"
+check "uninstall --everything: a container that ends in that moment is no obstacle (#365)" 0 "box is gone from this host" ue UE_DEAD=1 -- --yes --delete-others
+lxc_host; mkdir -p "$UE/h/var/lib/incus/networks/boxnet"; printf '%s\n' '3: boxnet: <UP> mtu 1500' '4: user-7: <UP> mtu 1500' > "$UE/h/bridges"
+printf '%s\n' "x $UE/h/var/lib/incus/devices tmpfs" "x /var/lib/incus-else tmpfs" > "$UE/h/mounted"; ue UE_DEAD=1 -- --yes --delete-others > "$UE/out"
+check "uninstall --everything: ...its bridges go, and none that only has such a name (#365)" 0 "boxnet" sed -n 's/^ip link delete //p' "$UE/log"
+check "uninstall --everything: ...really (#365)" 0 "" ue_not '^ip link delete user-7'
+check "uninstall --everything: ...and its mounts alone (#365)" 0 "umount -l $UE/h/var/lib/incus/devices" grep umount "$UE/log"
 
 # Halfway, and again.
 # shellcheck disable=SC2016
@@ -12728,7 +12763,7 @@ for k in UE_NOREVOKE UE_NOTEARDOWN UE_NOSTOP UE_NOPURGE UE_POOLSTAYS; do
 done
 ue_host; check "uninstall --everything: names what is left (#321)" 1 "  group incus" ue UE_NOGROUPDEL=1 -- --yes
 # box and its record are gone by then, and with them the command. The copy has both.
-ue_on() { env UE="$UE" TMPDIR="$UE" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" BOX_UNINSTALL_RUN="$UE/run" BOX_RUN="$UE" PATH="$UE/h/bin:$NOSUDO" bash "$UE/h/var/lib/box-uninstall/uninstall.sh" "$@" 2>&1; }
+ue_on() { env UE="$UE" TMPDIR="$UE" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" BOX_UNINSTALL_RUN="$UE/run" BOX_RUN="$UE" BOX_CGROUP="$UE/h/cgroup" BOX_PROC="$UE/h/proc" BOX_MOUNTS="$UE/h/mounted" PATH="$UE/h/bin:$NOSUDO" bash "$UE/h/var/lib/box-uninstall/uninstall.sh" "$@" 2>&1; }
 check "uninstall --everything: ...and how to go on without box (#332)" 0 "sudo bash $UE/h/var/lib/box-uninstall/uninstall.sh --work" cat "$UE/run/log"
 check "uninstall --everything: ...which ends it (#332)" 0 "box is gone from this host" ue_on --work
 check "uninstall --everything: ...really (#332)" 1 "" grep incus "$UE/h/etc/group"
@@ -12878,6 +12913,14 @@ lost_volume default data; check "uninstall --everything: ...nor one that btrfs s
 check "uninstall --everything: ...really, though it is empty (#362)" 0 "" test -d "$at"
 lost_volume default theirs; check "uninstall --everything: ...nor one of somebody else's (#362)" 3 "volume default/theirs" ue -- --yes
 check "uninstall --everything: ...really, though Incus cannot use it (#362)" 0 "" test -d "$at"
+# An account that is gone, with a bridge that a power cut left half made (#365).
+gone_user() { ue_host; sed -i 's/user-1000/user-1001/; s/incusbr-1000/incusbr-1001/' "$UE/h/projects" "$UE/h/profiles" "$UE/h/instances" "$UE/h/networks"; }
+gone_user; ue -- --yes > "$UE/out"
+check "uninstall --everything: a user whose account is gone goes too (#365)" 0 "box is gone from this host" cat "$UE/out"
+check "uninstall --everything: ...with their bridge (#365)" 0 "" ue_log '^incus default: network incusbr-1001$'
+gone_user; sed -i /incusbr-1001/d "$UE/h/networks"; ue UE_HALFBRIDGE=incusbr-1001 -- --yes > "$UE/out"
+check "uninstall --everything: ...also one that Incus does not manage (#365)" 0 "box is gone from this host" cat "$UE/out"
+check "uninstall --everything: ...which goes with its dnsmasq (#365)" 0 "" ue_after '^pkill -f .dnsmasq .*--interface=incusbr-1001 $' '^ip link delete incusbr-1001$'
 # A run that was cut short between a user's project and their bridge.
 ue_host; echo default,user-4000000001,bridge,YES,x >> "$UE/h/networks"
 check "uninstall --everything: the bridge of a user whose project is gone is box's (#362)" 0 "box is gone from this host" ue -- --yes
