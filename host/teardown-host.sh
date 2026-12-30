@@ -59,6 +59,8 @@ has_incus=""; ! command -v incus >/dev/null || has_incus=1
 . "$(dirname "$0")/incus.sh"
 # shellcheck source=SCRIPTDIR/disk.sh
 . "$(dirname "$0")/disk.sh"
+# shellcheck source=SCRIPTDIR/running.sh
+. "$(dirname "$0")/running.sh"
 no_answer="Incus does not answer, or not to you (see: incus project list)"
 
 # A card given to a box is the operator's to take back, at a moment of their
@@ -113,7 +115,7 @@ fi
 if [ -n "$has_incus" ]; then
   # Incus would lose track of snapshots, and then it cannot delete the box (#362).
   does="$(incus_does default read)" || fail "$no_answer. Nothing was removed."
-  [ -z "$does" ] || fail "Incus is ${does//$'\n'/, }. Run this again when that has ended (see: incus operation list). Nothing was removed.$(end="$(end_export "$does")"; echo "${end:+$'\n'       $end}")"
+  [ -z "$does" ] || fail "Incus is ${does//$'\n'/, }. Run this again when that has ended (see: incus operation list). Nothing was removed.$([[ "$does" != *exporting* ]] || echo $'\n'"       $(how_to_end -).")"
   # One delete at a time: a multi-name 'incus delete' aborts at the first missing
   # name.
   for i in $boxes; do

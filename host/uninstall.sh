@@ -155,6 +155,22 @@ granted=" "      # the projects of box's users, with spaces around each
 bridge_of() { local b="incusbr-$1"; [ "${#b}" -le 15 ] || b="user-$1"; echo "$b"; }   # as in revoke-user.sh
 
 volumes() { ask "storage-pools/$(in_url "$1")/volumes?recursion=1&all-projects=true" type project name config/user.box.disk config/size; }
+# The refresh of images that is at work, by its number. Until it is done a new one does not
+# say that Incus itself fetched it, and looks like somebody's (#364).
+refreshing() {
+  disk_get "/1.0/operations?recursion=1&all-projects=true" op | awk -F'\t' '
+    { split($2, a, "/"); k = a[1] "/" a[2] }
+    a[1] == "running" && a[3] == "description" && $3 ~ /^(Updating|Refreshing) images?$/ { is[k] }
+    a[3] == "id" { id[k] = $3 }
+    END { for (k in is) print id[k] }'
+}
+uncached() {   # of $cached, those that are nobody's we know
+  local p n tag
+  while IFS="$S" read -r p n tag; do
+    case "$granted" in *" $p "*) ;; *) [ -z "$n" ] || [ "$tag" = true ] || return 0 ;; esac
+  done <<<"$cached"
+  return 1
+}
 images() { ask "images?recursion=1&all-projects=true" project fingerprint cached; }
 
 # The bridge of a user whose project is gone. Their certificate goes after it, and with an
@@ -278,6 +294,14 @@ read_incus() {
   done <<<"$rows"
 
   cached="$(images)" || no_answer
+  if [ -z "$stays" ] && uncached; then
+    for n in $(refreshing); do
+      echo "Incus is refreshing its images. This waits for it." >&2
+      timeout --foreground -k 5 600 incus query "/1.0/operations/$n/wait?timeout=590" </dev/null >/dev/null 2>&1 || true
+    done
+    [ -z "$(refreshing)" ] || fail "Incus is still refreshing its images, and before that ends nobody can say which are somebody's. $(so_far) Run this again later: $(again)"
+    cached="$(images)" || no_answer
+  fi
   if [ -z "$stays" ]; then
     # An image that Incus downloaded for a box is cached; any other was put there.
     while IFS="$S" read -r p n tag; do
@@ -648,18 +672,31 @@ revoke_users() {
 # A power cut can take a new volume that Incus lists. A plain, empty directory stands in its
 # place then, and with that Incus can delete neither it nor its project (#362). In btrfs the
 # root of each subvolume has the number 256, and nothing else has.
+mounted_in() { A="$(readlink -f "$1")" awk 'BEGIN { at = ENVIRON["A"]; gsub(/ /, "\\040", at) } $5 == at || index($5, at "/") == 1 { is = 1 } END { exit !is }' "${BOX_MOUNTINFO:-/proc/self/mountinfo}"; }
 drop_lost() {
-  local pools pool driver list type p n ours at
-  pools="$(ask "storage-pools?recursion=1" name driver)"
-  while IFS="$S" read -r pool driver; do
+  local pools pool driver owner list type p n ours at used
+  pools="$(ask "storage-pools?recursion=1" name driver config/user.box.grant)"
+  while IFS="$S" read -r pool driver owner; do
     [ "$driver" = btrfs ] || continue
     list="$(volumes "$pool")"
     while IFS="$S" read -r type p n ours _; do
       at="$data/$pool/custom/${p}_$n"
-      if [ "$type" != custom ] || [ ! -d "$at" ]; then continue; fi
+      if [ "$type" != custom ] || [ ! -d "$at" ] || [ -L "$at" ]; then continue; fi
       case "$delete_others$granted" in 1*|*" $p "*) ;; *) [ "$p$ours" = default1 ] || continue ;; esac
       [ "$(stat -f -c %T "$at")" = btrfs ] && [ "$(stat -c %i "$at")" != 256 ] || continue
-      ! rmdir "$at" || echo "the volume $(plain "$pool/$n") was lost in a power cut; its empty directory is gone"
+      if rmdir "$at" 2>/dev/null; then echo "the volume $(plain "$pool/$n") was lost in a power cut; its empty directory is gone"; continue; fi
+      # A box has written there since (#364). Only on a pool that box made: another one may be
+      # laid out in ways of its own.
+      if [ -z "$owner" ] && ! { [ "$pool" = default ] && given pool; }; then
+        echo "the volume $(plain "$pool/$n") was lost in a power cut, and there are files in the plain folder in its place. box did not make that pool, so it leaves them. If nobody needs them: sudo rm -rI --one-file-system $(printf %q "$at")" >&2
+        continue
+      fi
+      # The boxes that write there go in a moment, with it.
+      used="$(used_by "storage-pools/$(in_url "$pool")/volumes/custom/$(in_url "$n")?project=$(in_url "$p")" | sed -n 's|^instances/\([^/?]*\).*|\1|p')" || true
+      for type in $used; do incus --project "$p" stop -f "$type" 2>/dev/null || true; done
+      if mounted_in "$at"; then echo "something is mounted in $(printf %q "$at"), so that folder stays" >&2; continue; fi
+      gone+=("the lost volume $(plain "$pool/$n")")
+      rm -rf --one-file-system -- "$at" && echo "the volume $(plain "$pool/$n") was lost in a power cut; the plain folder in its place is gone, with what was in it" || true
     done <<<"$list"
   done <<<"$pools"
 }
@@ -842,7 +879,19 @@ refuse_work() {   # refuse_work [<the work>]
   local now
   now="${1-$(at_work)}"
   [ -z "$now" ] || fail "$(work_text "$now")
-       $(so_far) Wait for it, or end it (incus operation list; incus operation delete <ID>). Then: $(again)"
+       $(so_far) $(wait_text "$now") Then: $(again)"
+}
+wait_text() {   # wait_text <the work>
+  local now p user who=()
+  echo -n "Wait for it to end (see: incus operation list --all-projects)."
+  while IFS= read -r now; do
+    case "$now" in *"Backing up "*|"the file of "*) ;; *) continue ;; esac
+    user=-
+    p="${now#* (project }"; p="${p%%)*}"
+    case "$users" in *" $p "*) user="$(id -nu "${p#user-}" 2>/dev/null || echo -)" ;; esac
+    case " ${who[*]-} " in *" $user "*) ;; *) who+=("$user") ;; esac
+  done <<<"$1"
+  [ "${#who[@]}" -eq 0 ] || echo -n " $(how_to_end "${who[@]}")."
 }
 # A granted user can begin one export after another, and hold this up for ever (#363). So
 # their access is closed before the look that counts. A service is not locked out: it needs
@@ -987,7 +1036,7 @@ now="$(at_work)"
 [ -z "$now" ] || { find_users; work_text "$now"; echo; }
 if [ "$dry" -eq 1 ]; then echo "Nothing was changed (--dry-run)."; exit 0; fi
 if [ "${#others[@]}" -gt 0 ] && [ "$delete_others" -eq 0 ]; then refuse_others; fi
-[ -z "$(not_theirs "$now")" ] || fail "$(so_far) Wait for that, or end it (incus operation list; incus operation delete <ID>). Then: $(again)"
+[ -z "$(not_theirs "$now")" ] || fail "$(so_far) $(wait_text "$now") Then: $(again)"
 [ -z "$now" ] || echo "With a yes the granted users are locked out first, so that they begin nothing new. What is at work by then still has to end."
 if [ "$yes" -eq 0 ]; then
   [ -t 0 ] || fail "refusing to run without a terminal to confirm on. --yes (or BOX_YES=1) means yes." 2

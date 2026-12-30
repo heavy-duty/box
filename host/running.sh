@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# Sourced by box-incus-update.sh, which restarts Incus, and by uninstall.sh, which ends it.
+# Sourced by box-incus-update.sh, which restarts Incus, by uninstall.sh, which ends it, and
+# by revoke-user.sh and teardown-host.sh, for how_to_end.
 unit() { systemctl show -P "$1" "$2" 2>/dev/null || true; }
 
 # What a restart of Incus would end, or wait for while no command works: the boxes with
@@ -25,4 +26,29 @@ running() {
   pid="$(unit MainPID incus.service)"
   find "${BOX_PROC:-/proc}/${pid:-0}/fd" -regextype posix-extended -lname '/var/lib/incus/*' -printf '%l\n' 2>/dev/null |
     awk '/^\/var\/lib\/incus\/(backups|images|isos)\// { print "the file of an import or export"; exit }' || true
+}
+
+# How to end an export or import that Incus is at work on, as a sentence without its full stop.
+# Incus cannot cancel one: 'incus export <box> - | sleep 9999' lasts for as long as its
+# client does, and some seconds more (measured with 7.0.2, #364). A granted user is locked
+# out before this, and all they run can go. Anybody else has a session here to lose, so of
+# them only the clients are named, by their numbers.
+how_to_end() {   # how_to_end <a granted user, or - for anybody else>...
+  local who way="" skip=" " list
+  for who; do
+    # One in incus-admin is an admin, whatever else they were given.
+    if [ "$who" = - ] || [ "$who" = root ] || [[ " $(id -nG "$who" 2>/dev/null) " == *" incus-admin "* ]]; then continue; fi
+    skip+="$who "; way+="${way:+; }sudo pkill -KILL -u $who   (it ends all that $who runs)"
+  done
+  if [ "$(wc -w <<<"$skip")" -lt "$#" ]; then
+    list="$(ps -eo pid=,user:32=,args= | LC_ALL=C awk -v skip="$skip" '
+      $3 !~ /^(.*\/)?incus$/ || index(skip, " " $2 " ") { next }
+      { pid = $1; user = $2; for (i = 4; $i ~ /^-/; i++) if ($i == "--project") i++
+        if ($i == "storage") i += 2
+        if ($i !~ /^(export|import)$/) next
+        sub(/^ *[0-9]+ +[^ ]+ +/, ""); gsub(/[^ -~]/, "?")
+        printf "%ssudo kill %s   (%s: %s)", (n++ ? "; " : ""), pid, user, substr($0, 1, 60) }')"
+    way+="${way:+; }${list:-of an admin no such client runs on this host now, so it is on another one, or has just ended}"
+  fi
+  echo "An export or import lasts for as long as its client, and Incus cannot cancel it. What ends the client: $way"
 }

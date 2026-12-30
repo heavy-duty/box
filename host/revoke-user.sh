@@ -52,6 +52,8 @@ bridge="incusbr-$uid"
 . "$(dirname "$0")/incus.sh"
 # shellcheck source=SCRIPTDIR/disk.sh
 . "$(dirname "$0")/disk.sh"
+# shellcheck source=SCRIPTDIR/running.sh
+. "$(dirname "$0")/running.sh"
 # shellcheck source=SCRIPTDIR/user-socket.sh
 . "$(dirname "$0")/user-socket.sh"
 answers=1
@@ -263,10 +265,10 @@ if has_project; then
   if [ -n "$why" ]; then
     echo "box revoke: $why, so nothing of $project was deleted.$([ "$admin_member" -eq 1 ] || echo " $user is locked out already, and can begin nothing new.")" >&2
     echo "  When that has ended (see: incus operation list --project $project):  box revoke $user --purge$([ "$purge_pool" -eq 0 ] || echo " --purge-pool")$([ "$force" -eq 0 ] || echo " --force")" >&2
-    end="$(end_export "$does")"
-    if [ -n "$end" ]; then
-      [ "$own" -eq 1 ] || echo "  To end all that $user runs, their exports too:  sudo pkill -u $user" >&2
-      echo "  $end" >&2
+    if [[ "$does" = *exporting* ]]; then
+      # With nothing of theirs running, it is an admin who exports their box.
+      who="$user"; [ "$own" -eq 0 ] && pgrep -u "$user" >/dev/null 2>&1 || who=-
+      echo "  $(how_to_end "$who")." >&2
     fi
     [ "$admin_member" -eq 1 ] || echo "  Or to let them in again:  box grant $([ "$service" -eq 0 ] || echo "--service ")$user" >&2
     exit 1

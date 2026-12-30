@@ -2688,9 +2688,10 @@ check "revoke --purge: ...or to give it back (#363)" 1 "box grant --service svc"
 rm "$RS/state/ops"; : >"$RS/log"
 check "revoke --purge: ...and that command gets to the end (#363)" 0 "everything the tier created is gone" rs_revoke svc --purge
 # An export whose reader waits never ends, and Incus does not cancel it (#364).
-rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"
-check "revoke --purge: ...what ends an export of theirs (#364)" 1 "sudo pkill -u svc" rs_revoke svc --purge
-check "revoke --purge: ...or of another one (#364)" 1 "pgrep -af 'incus.* export '" rs_revoke svc --purge
+rs_reset; printf '%s' "$BACKS_UP" >"$RS/state/ops"; echo '  77 root     incus --project user-1500 export r1 -' >"$RS/state/units"; rm "$RS/state/service"
+check "revoke --purge: ...what ends an export of somebody else (#364)" 1 "What ends the client: sudo kill 77 " rs_revoke svc --purge
+: >"$RS/state/alive"
+check "revoke --purge: ...or of theirs (#364)" 1 "What ends the client: sudo pkill -KILL -u svc " rs_revoke svc --purge
 no_pkill() { ! SUDO_USER=svc rs_revoke svc "$@" 2>&1 | grep pkill; }
 check "revoke --purge: ...never the processes of the one who asks (#364)" 0 "" no_pkill --purge
 rs_reset; : >"$RS/state/alive"
@@ -4619,7 +4620,7 @@ for c in "removed|rm work --force" "deleted|snapshot rm work s1 --force" "rename
   check "box ${c#*|}: ...an export that has ended is no reason (#361)" 0 "work" atwork ${c#*|}
 done
 op_of "Backing up instance" running work
-check "rm: ...with what ends an export that nobody reads (#364)" 1 "To see it: incus operation list. An export that nobody reads never ends. To end one, end its process, which this shows: pgrep -af 'incus.* export '" atwork rm work --force
+check "rm: ...with what ends an export that nobody reads (#364)" 1 "To see it: incus operation list. An export lasts for as long as its client, and Incus cannot cancel it. This shows the client, to kill it: pgrep -af 'incus.* export '" atwork rm work --force
 op_of "Backing up instance" running work2
 check "rm: ...nor is one of another box (#361)" 0 "removed work" atwork rm work --force
 op_of "Executing command" running work
@@ -12058,7 +12059,7 @@ for k in TD_DEAD=1 TD_HANG=1 TD_NOLIST=1 TD_PROJECT=user-1000; do
   check "teardown-host: ...before anything is removed (#312): $k" 1 "" grep -vE '^incus .*(list|show)( |$)' "$TDW/log"
 done
 check "teardown-host: not while Incus exports a box, whose snapshots it would lose (#362)" 1 "Incus is exporting r1. Run this again when that has ended" teardown TD_OPS="$BACKS_UP"
-check "teardown-host: ...with what ends one that nobody reads (#364)" 1 "pgrep -af 'incus.* export '" teardown TD_OPS="$BACKS_UP"
+check "teardown-host: ...with what ends one that nobody reads (#364)" 1 "Incus cannot cancel it. What ends the client: " teardown TD_OPS="$BACKS_UP"
 check "teardown-host: ...before anything is removed (#362)" 1 "" grep -vE '^incus (.*(list|show)|query [^ ]*)( |$)' "$TDW/log"
 check "teardown-host: an Incus that stops answering keeps the firewall (#312)" 1 "firewall was left in place" teardown TD_DIES=1
 check "teardown-host: ...all of it (#312)" 1 "" grep -v '^incus ' "$TDW/log"
@@ -12246,11 +12247,15 @@ case "$*" in
   "query /1.0/storage-pools?"*) sed 's/$/,btrfs/; s/^\(bulk,.*\),btrfs/\1,dir/' "$h/pools" | list - name config/user.box.grant driver ;;
   "query /1.0/storage-pools/"*/resources) printf '{\n\t"space": {\n\t\t"used": 4096\n\t}\n}\n' ;;
   "query /1.0/storage-pools/"*/buckets*) list /dev/null ;;
+  "query /1.0/storage-pools/"*/volumes/custom/*) printf '%s\n' "- /1.0/instances/one?project=user-1000" | used ;;
   "query /1.0/storage-pools/"*/volumes*) o="${2#*pools/}"; grep ",${o%%/*}\$" "$h/volumes" | sed 's/\(,custom,data\),.*/\1,x,1,5368709120/' | list - project type name - config/user.box.disk config/size ;;
   "query /1.0/storage-pools/default") printf '%s\n' '  - /1.0/profiles/default' "${UE_POOLUSED:+  - /1.0/$UE_POOLUSED}" | used ;;
   "query /1.0/instances?"*) list "$h/instances" project name expanded_config/user.box type ;;
   "query /1.0/networks?"*) list "$h/networks" project name type managed ;;
   "query /1.0/networks/boxnet") cat "$h/boxnet-used" 2>/dev/null | used ;;
+  "query /1.0/operations?"*) [ ! -e "$h/refresh" ] || printf '{\n\t"running": [\n\t\t{\n\t\t\t"description": "%s",\n\t\t\t"id": "r1"\n\t\t}\n\t]\n}\n' "$(cat "$h/refresh")" ;;
+  "query /1.0/operations/r1/wait?"*) [ -n "${UE_REFRESHES:-}" ] || { rm "$h/refresh"; sed -i 's/^default,new,$/default,new,yes/' "$h/images"; } ;;
+  "stop -f "*) echo "stop $p $3" >> "$UE/log" ;;
   "query /1.0/images?"*) list "$h/images" project fingerprint cached ;;
   "query /1.0/certificates?"*) { echo incus-user-4000000001,f00; db 'lap;\"top,f01'; } | list - name fingerprint ;;
   "query /1.0/network-acls?"*) db default,web-only user-1000,theirs | list - project name ;;
@@ -12351,6 +12356,7 @@ case "$me" in
   userdel) sed -i "/^$1:/d" "$h/etc/passwd" ;;
   groupdel) [ -n "${UE_NOGROUPDEL:-}" ] || sed -i "/^$1:/d" "$h/etc/group" ;;
   sleep) ;;
+  ps) cat "$h/ps" 2>/dev/null ;;
   nft) case "$*" in *"list ruleset") cat "$h/nft" ;; *) exit 1 ;; esac ;;
   iptables-save|ip6tables-save) ;;
   rm|rmdir|mkdir)   # the real one, and never outside this test
@@ -12360,7 +12366,7 @@ case "$me" in
 esac
 SHIM
 chmod +x "$UE/bin/incus" "$UE/bin/stub"
-for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel stat nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables sleep box; do ln -s stub "$UE/bin/$k"; done
+for k in apt-get apt-mark apt-cache dpkg-query dpkg systemctl systemd-run id gpasswd userdel groupdel stat nft iptables-save ip6tables-save rm rmdir mkdir ip umount ufw iptables sleep ps box; do ln -s stub "$UE/bin/$k"; done
 ue_host() {   # a host as box leaves it, with one box and one granted user
   rm -rf "$UE/h" "$UE/run" "$UE/log" "$UE/stray"; mkdir -p "$UE/h/etc/box/firewall.d" "$UE/h/bin" "$UE/h/var/lib/apt" "$UE/h/var/lib/incus" "$UE/h/sys/net/ipv4/conf/all" "$UE/h/sys/net/ipv6/conf/all"
   cp -P "$UE/bin/"* "$UE/h/bin/"; : > "$UE/log"; : > "$UE/h/var/lib/incus/unix.socket"
@@ -12372,7 +12378,7 @@ ue_host() {   # a host as box leaves it, with one box and one granted user
     printf '%s\n' default,one,1, user-1000,anns,1, > instances
     printf '%s\n' default,boxnet,bridge,YES,x default,incusbr0,bridge,YES,x default,incusbr-1000,bridge,YES,x default,ens3,physical,NO, > networks
     echo default,aaa,yes > images
-    : > volumes; : > nft; : > var/lib/apt/extended_states
+    : > volumes; : > nft; : > mounts; : > var/lib/apt/extended_states
     printf '%s\n' 'box incus' 'incus incus-base' 'incus incus-client' 'incus lxcfs' 'incus libnew' > needs
     printf '%s\n' 'box 1' 'incus 1' 'incus-base 100' 'incus-client 10' 'lxcfs 5' 'libnew 7' 'theirs 9' > packages
     printf '%s\n' box theirs > manual
@@ -12390,7 +12396,7 @@ ue_host() {   # a host as box leaves it, with one box and one granted user
 ue() {   # ue [VAR=val ...] -- <args>
   local e=(); while [ "$#" -gt 0 ] && [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   env UE="$UE" TMPDIR="$UE" BOX_HOST_RECORD="$UE/h/etc/box/host-record" BOX_ETC="$UE/h/etc" BOX_VAR="$UE/h/var" BOX_PROC_SYS="$UE/h/sys" \
-    BOX_UNINSTALL_RUN="$UE/run" BOX_RUN="$UE" PATH="$UE/h/bin:$NOSUDO" ${e[@]+"${e[@]}"} \
+    BOX_UNINSTALL_RUN="$UE/run" BOX_RUN="$UE" BOX_MOUNTINFO="$UE/h/mounts" PATH="$UE/h/bin:$NOSUDO" ${e[@]+"${e[@]}"} \
     bash "$UE/host/uninstall.sh" "$@" </dev/null 2>&1
 }
 fresh() { ue_host; ue "$@"; }
@@ -12774,6 +12780,28 @@ for how in "an admin's:one" "a service's:anns?project=user-1000"; do
 done
 ADMIN=1 ann_works "Backing up instance" "anns?project=user-1000"
 check "uninstall --everything: one in incus-admin is not called locked out (#363)" 1 "Nothing was removed. Wait for" ue -- --yes
+# Incus cannot cancel an export, and one whose reader is stuck lasts for ever: its client has to end (#364).
+clients() { printf '%s\n' " 71 ann    incus export anns -" " 72 dan    /usr/bin/incus --project default export one -" " 73 dan    incus exec one -- export" " 74 dan    vim incus export" " 75 root   incus storage volume export default data -" > "$UE/h/ps"; }
+ann_works "Backing up instance" "anns?project=user-1000"; clients; ue -- --yes > "$UE/out"
+check "uninstall --everything: for a granted user's export it says what ends it (#364)" 0 "Incus cannot cancel it. What ends the client: sudo pkill -KILL -u ann " cat "$UE/out"
+check "uninstall --everything: ...and no command that Incus refuses (#364)" 1 "" grep -E "operation delete|sudo kill " "$UE/out"
+for v in A=1 UE_SERVICE=true ADMIN; do
+  case "$v" in A=1) ann_works "Backing up instance" one ;; ADMIN) ADMIN=1 ann_works "Backing up instance" "anns?project=user-1000"; v=A=1 ;; *) ann_works "Backing up instance" "anns?project=user-1000" ;; esac
+  clients; ue "$v" -- --yes > "$UE/out"
+  check "uninstall --everything: of anybody else it names the clients alone (#364)" 0 "sudo kill 71   (ann: incus export anns -); sudo kill 72   (dan: /usr/bin/incus --project default export one -); sudo kill 75   (root: incus storage volume export default data -). Then:" cat "$UE/out"
+  check "uninstall --everything: ...never all that an admin runs (#364)" 1 "" grep pkill "$UE/out"
+done
+ann_works "Backing up instance" one; check "uninstall --everything: ...or that there is none here (#364)" 1 "no such client runs on this host now" ue -- --yes
+ann_works "Restoring backup" one; ue -- --yes > "$UE/out"; check "uninstall --everything: ...and what ends by itself needs no such advice (#364)" 1 "" grep "What ends the client" "$UE/out"
+# An image that Incus is just fetching anew does not say yet that it is Incus's own (#364).
+for what in "Updating images" "Refreshing image"; do
+  ue_host; echo "$what" > "$UE/h/refresh"; echo default,new, >> "$UE/h/images"
+  check "uninstall --everything: an image that Incus is refreshing is not somebody's: $what (#364)" 0 "box is gone from this host" ue -- --yes
+done
+ue_host; echo "Updating images" > "$UE/h/refresh"; echo default,new, >> "$UE/h/images"
+check "uninstall --everything: ...and where that does not end, --delete-others is not the advice (#364)" 1 "still refreshing its images" ue UE_REFRESHES=1 -- --yes
+ue_host; echo "Updating images" > "$UE/h/refresh"; echo default,theirs, >> "$UE/h/images"
+check "uninstall --everything: ...while one that somebody put there stays theirs (#364)" 3 "image theirs" ue -- --yes
 for what in "Executing command:one" "Updating images:" "Cleaning up expired backups:"; do
   ue_host; work "${what%:*}" "${what##*:}"
   check "uninstall --everything: ...but no session, and no upkeep of Incus: ${what%:*} (#360)" 0 "box is gone from this host" ue -- --yes
@@ -12805,8 +12833,24 @@ for who in default,data user-1000,anns; do
   check "uninstall --everything: a volume that was lost in a power cut is no obstacle: $who (#362)" 0 "box is gone from this host" cat "$UE/out"
   check "uninstall --everything: ...and it says so: $who (#362)" 0 "the volume default/${who#*,} was lost" cat "$UE/out"
 done
-lost_volume default data file; check "uninstall --everything: ...one with anything in it is not touched (#362)" 1 "was not deleted" ue -- --yes
-check "uninstall --everything: ...really (#362)" 0 "" test -e "$at/file"
+# A box starts all the same, and writes in that directory (#364).
+lost_volume default data file; echo keep > "$UE/h/outside"; ln -s "$UE/h/outside" "$at/link"; ue -- --yes > "$UE/out"
+check "uninstall --everything: ...nor is one that a box has written to since (#364)" 0 "box is gone from this host" cat "$UE/out"
+check "uninstall --everything: ...which goes with what is in it (#364)" 0 "" test ! -e "$at"
+check "uninstall --everything: ...and says so (#364)" 0 "the plain folder in its place is gone, with what was in it" cat "$UE/out"
+check "uninstall --everything: ...once the box that uses it is stopped (#364)" 0 "" ue_log '^stop default one$'
+check "uninstall --everything: ...following no link (#364)" 0 "keep" cat "$UE/h/outside"
+lost_volume default data file; echo "1 1 0:1 / $at/sub rw" > "$UE/h/mounts"
+check "uninstall --everything: ...nor with something mounted in it (#364)" 1 "something is mounted in" ue -- --yes
+check "uninstall --everything: ...really (#364)" 0 "" test -e "$at/file"
+lost_volume default data; echo bulk2, >> "$UE/h/pools"; sed -i 's/,default$/,bulk2/' "$UE/h/volumes"
+at="$UE/h/var/lib/incus/storage-pools/bulk2/custom/default_data"; mkdir -p "$at"; : > "$at/file"; ue -- --yes --delete-others > "$UE/out"
+check "uninstall --everything: ...and on a pool that box did not make it is only named, with the command (#364)" 0 "sudo rm -rI --one-file-system $at" cat "$UE/out"
+check "uninstall --everything: ...really, with --delete-others too (#364)" 0 "" test ! -e "$UE/stray" -a -z "$(grep 'the plain folder in its place is gone' "$UE/out")"
+lost_volume default data file; check "uninstall --everything: ...nor is one with files that btrfs still has emptied (#364)" 1 "was not deleted" ue UE_INO=256 -- --yes
+check "uninstall --everything: ...really (#364)" 0 "" test -e "$at/file"
+lost_volume default theirs file; check "uninstall --everything: ...nor somebody else's (#364)" 3 "volume default/theirs" ue -- --yes
+check "uninstall --everything: ...really, with what is in it (#364)" 0 "" test -e "$at/file"
 lost_volume default data; check "uninstall --everything: ...nor one that btrfs still has (#362)" 1 "was not deleted" ue UE_INO=256 -- --yes
 check "uninstall --everything: ...really, though it is empty (#362)" 0 "" test -d "$at"
 lost_volume default theirs; check "uninstall --everything: ...nor one of somebody else's (#362)" 3 "volume default/theirs" ue -- --yes

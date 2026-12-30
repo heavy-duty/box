@@ -3027,11 +3027,13 @@ in_the_way() {   # in_the_way <instance> <what Incus said>: says it, and why
 
 # Both at once loses snapshots: see incus_does in host/disk.sh.
 not_while() {   # not_while <read|deleted> <instance> <box> <what was not done>
-  local does
+  local does end=""
   disk_remote="$remote"
   does="$(incus_does "$(client_project)" "$1")" || die "could not see whether Incus is at work on $3, so nothing was $4"
   does="$(B="${2#"$remote"}" awk '$NF == ENVIRON["B"] { sub(/ [^ ]*$/, ""); print; exit }' <<<"$does")"
-  [ -z "$does" ] || die "Incus is $does $3, so nothing was $4: both at once would lose snapshots. Try again when it has ended, which can be after the command that began it was cut off. To see it: incus operation list$([ -z "$remote" ] || echo " $remote")$(end="$(end_export "$does")"; echo "${end:+. $end}")"
+  # As how_to_end in host/running.sh, which is for root.
+  [ "$does" != exporting ] || end=". An export lasts for as long as its client, and Incus cannot cancel it. This shows the client, to kill it: pgrep -af 'incus.* export '"
+  [ -z "$does" ] || die "Incus is $does $3, so nothing was $4: both at once would lose snapshots. Try again when it has ended, which can be after the command that began it was cut off. To see it: incus operation list$([ -z "$remote" ] || echo " $remote")$end"
 }
 
 cmd_new() {
