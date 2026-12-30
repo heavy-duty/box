@@ -12761,7 +12761,8 @@ done
 real_teardown() {   # real_teardown <command...>: with everything it touches in the test's own host
   cp "$UE/host/teardown-host.sh" "$UE/teardown.stub"; cp "$ROOT/host/teardown-host.sh" "$UE/host/"
   [ ! -d "$UE/h/var/lib/box-uninstall" ] || cp "$ROOT/host/teardown-host.sh" "$UE/h/var/lib/box-uninstall/"
-  rm "$UE/h/bin/ufw"; mkdir -p "$UE/h/none"
+  # A UFW without rules, never the machine's own, which only root may ask. New file: the stub is a link.
+  rm "$UE/h/bin/ufw"; printf '#!/bin/sh\n' > "$UE/h/bin/ufw"; chmod +x "$UE/h/bin/ufw"; mkdir -p "$UE/h/none"
   BOX_SUDOERS_D="$UE/h/none" BOX_SHARE_DIR="$UE/h/none/shares" BOX_DISK_LOCK="$UE/h/none/disk.lock" BOX_GPU_ROOT="$UE/h/none" "$@"
   local rc=$?; mv "$UE/teardown.stub" "$UE/host/teardown-host.sh"; return "$rc"
 }
